@@ -77,7 +77,7 @@ const api = {
   cancelCuration: vi.fn(async () => job('cancelled')),
   retryCuration: vi.fn(async () => job('classifying')),
 }
-vi.mock('../src/lib/api', () => ({ api, ApiError: class extends Error {} }))
+vi.mock('../src/lib/api', () => ({ api, errorMessage: (_e: unknown, fallback: string) => fallback }))
 vi.mock('../src/lib/navigate', () => ({ navigate: vi.fn() }))
 
 const { CurateLibraryModal } = await import('../src/components/library/CurateLibraryModal')
@@ -156,4 +156,38 @@ it('offers a retry when a run failed', async () => {
   expect(document.body.textContent).toContain('Reconnect your Claude API key')
   await act(async () => button('Retry from where it stopped').click())
   expect(api.retryCuration).toHaveBeenCalledWith('j1')
+})
+
+it('tells canvases that did not load from having none, and asks again', async () => {
+  api.curationSources.mockRejectedValueOnce(new Error('offline'))
+  await mount()
+  expect(document.body.textContent).toContain('Could not load your canvases.')
+  expect(document.body.textContent).not.toContain('You manage no canvas to organise.')
+  await act(async () => button('Try again').click())
+  expect(document.querySelectorAll('[data-testid="curate-sources"] li')).toHaveLength(2)
+})
+
+it('shows the unclassified items as soon as their tab opens', async () => {
+  state.curations = [job('ready')]
+  await mount()
+  const tab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
+    b.textContent!.startsWith('Unclassified'),
+  )!
+  /* the tab opens on the press; the click may land elsewhere once the dialog has changed height */
+  await act(async () => tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0))
+  })
+  expect(api.curationItems).toHaveBeenLastCalledWith('j1', 'none')
+  expect(document.querySelector('[data-testid="curate-items"]')).not.toBeNull()
+})
+
+it('says when a category’s items did not load, and asks again', async () => {
+  state.curations = [job('ready')]
+  api.curationItems.mockRejectedValueOnce(new Error('offline'))
+  await mount()
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('Could not load these items.')
+  await act(async () => button('Try again').click())
+  expect(document.querySelector('[data-testid="curate-items"]')).not.toBeNull()
+  expect(document.querySelector('[role="alert"]')).toBeNull()
 })

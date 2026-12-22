@@ -51,17 +51,18 @@ describe.skipIf(!findBrowserPath())('components in the editor', { timeout: 60_00
     )
   }
 
-  /* the Layers panel's faces are Radix tabs, which switch on a real pointer press */
+  /* the word at the head of the Layers panel names its open face; its menu holds the others */
   async function switchTab(label: string) {
-    const tabs = await page.$$('[data-slot="panel-icon-tab"]')
-    for (const tab of tabs) {
-      const text = await tab.evaluate((el) => el.textContent?.trim() ?? '')
-      if (text === label) {
-        await tab.click()
-        return
-      }
-    }
-    throw new Error(`no ${label} tab`)
+    await page.click('[data-layers-view]')
+    const row = await page.waitForSelector(`::-p-xpath(//*[@role="menuitemradio"][.="${label}"])`)
+    await row!.click()
+    await page.waitForFunction(
+      (name) =>
+        !document.querySelector('[role="menu"]') &&
+        document.querySelector('[data-layers-view]')?.textContent?.trim() === name,
+      {},
+      label,
+    )
   }
 
   async function shortcut(key: string, shift = false) {
@@ -131,7 +132,7 @@ describe.skipIf(!findBrowserPath())('components in the editor', { timeout: 60_00
     /* Layers is summoned, closed by default: these tests work in it */
     await page.evaluate(() => localStorage.setItem('doop:layers-open', '1'))
     await page.goto(`${origin}/c/${canvasId}`)
-    await page.waitForSelector('[data-slot="frame-section-heading"]')
+    await page.waitForSelector('[data-layers-view]')
   }, 60_000)
 
   afterAll(async () => {
@@ -166,7 +167,7 @@ describe.skipIf(!findBrowserPath())('components in the editor', { timeout: 60_00
   })
 
   it('lists it in the panel with a preview, and places it into the selected frame', async () => {
-    await switchTab('Assets')
+    await switchTab('Components')
     await page.waitForSelector('[data-component-card="Pill"] iframe')
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/panel.png` })
     /* a click on the card places nothing; its menu does */
@@ -279,7 +280,7 @@ describe.skipIf(!findBrowserPath())('components in the editor', { timeout: 60_00
   it('renames a component from the panel menu, and Escape keeps the old name', async () => {
     const name = async () => (await canvas()).components![0]!.name
     const field = '[data-component-card] input[aria-label="Component name"]'
-    await switchTab('Assets')
+    await switchTab('Components')
     await page.waitForSelector('[data-component-card="Pill"]')
 
     /* Escape leaves the name alone */

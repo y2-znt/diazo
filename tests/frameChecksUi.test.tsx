@@ -62,6 +62,11 @@ function mount(node: React.ReactNode) {
   act(() => root.render(<TooltipProvider>{node}</TooltipProvider>))
 }
 
+/** The Quality line of the Inspector opens its lists in place. */
+function openQuality() {
+  act(() => container.querySelector<HTMLButtonElement>('[data-testid="frame-quality"] button')!.click())
+}
+
 beforeEach(() => {
   useStore.getState().setCanvas({ id: 'c', name: 'Canvas', frames: [frame], createdAt: 1, updatedAt: 10 })
   useStore.setState({ selectedElement: null, selectedElements: [], elementPanelOpen: false })
@@ -92,6 +97,7 @@ it('shows the issue count, or a check when clean', () => {
 
 it('summarises each width, the keyboard walk and the issues in the Inspector', () => {
   mount(<Inspector frame={{ ...frame, checks }} />)
+  openQuality()
   const text = container.textContent ?? ''
   expect(text).toContain('Responsive and accessibility')
   expect(text).toContain('375px')
@@ -104,16 +110,19 @@ it('summarises each width, the keyboard walk and the issues in the Inspector', (
 
 it('flags a result measured on an older document', () => {
   mount(<Inspector frame={{ ...frame, html: '<h1>Changed</h1>', checks }} />)
+  openQuality()
   expect(container.textContent).toContain('The design changed since this result')
 })
 
 it('says the frame has not been checked yet', () => {
   mount(<Inspector frame={frame} />)
+  openQuality()
   expect(container.textContent).toContain('Not checked yet')
 })
 
 it('selects the blamed element when an issue is clicked', () => {
   mount(<Inspector frame={{ ...frame, checks }} />)
+  openQuality()
   const button = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('120px past'))
   act(() => button!.click())
   expect(useStore.getState().selectedElement).toEqual({ frameId: 'f', selector: '[data-doop-id="grid"]' })

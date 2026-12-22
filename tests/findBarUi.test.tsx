@@ -198,9 +198,9 @@ describe('results', () => {
     expect(sections).toEqual(['canvas', 'library'])
     const text = host.textContent ?? ''
     expect(text.indexOf('On canvases')).toBeLessThan(text.indexOf('Library items'))
-    /* a library row names its kind and its category */
+    /* a library row names its kind, the first segment of its id, and its category */
     const libraryRow = host.querySelector('li[data-section="library"]')!
-    expect(libraryRow.querySelector('[data-slot="badge"]')!.textContent).toBe('cp')
+    expect(libraryRow.textContent).toContain('cp.scb-otp-input')
     expect(libraryRow.textContent).toContain('Inputs & forms')
   })
 
@@ -305,5 +305,23 @@ describe('a modal palette for the keyboard', () => {
     await act(async () => root.unmount())
     expect(document.activeElement).toBe(before)
     before.remove()
+  })
+})
+
+describe('a search that got no answer', () => {
+  it('says so instead of “no results”, and asks again on Try again', async () => {
+    openCanvas()
+    findEverywhere.mockReset()
+    findEverywhere.mockRejectedValueOnce(new Error('offline'))
+    findEverywhere.mockResolvedValue({ hits: [], total: 0, frames: 0 })
+    await mount()
+    await click(segment('All'))
+    await type('sign')
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('The search did not answer.')
+    expect(host.textContent).not.toContain('Nothing matches')
+    await click(button('Try again'))
+    await wait()
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(host.textContent).toContain('Nothing matches “sign”')
   })
 })

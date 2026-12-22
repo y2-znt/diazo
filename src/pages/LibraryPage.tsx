@@ -315,8 +315,13 @@ export function LibraryPage({ libraryId, itemId }: { libraryId: string; itemId: 
           </div>
           {panel && detail && (
             <Sheet open onOpenChange={(open) => !open && setPanel(null)}>
-              <SheetContent side="right" className="w-[min(1100px,100vw)] overflow-y-auto p-5 sm:max-w-none">
-                <SheetTitle>{panel === 'settings' ? t('library.settings') : t('library.inbox')}</SheetTitle>
+              <SheetContent
+                side="right"
+                className="w-[min(1100px,100vw)] overflow-y-auto p-4 max-sm:rounded-none sm:max-w-none sm:p-5"
+              >
+                <SheetTitle className="pr-10">
+                  {panel === 'settings' ? t('library.settings') : t('library.inbox')}
+                </SheetTitle>
                 {panel === 'settings' ? (
                   <LibrarySettings detail={detail} onChanged={() => void fetchPage().catch(() => {})} />
                 ) : (
@@ -331,7 +336,9 @@ export function LibraryPage({ libraryId, itemId }: { libraryId: string; itemId: 
               itemId={itemId}
               curator={curator}
               onClose={() => navigate(`/l/${libraryId}${location.search}`)}
-              renderUse={(item) => <UseItemButton libraryId={libraryId} item={item} origin={origin} />}
+              renderUse={(item, quiet) => (
+                <UseItemButton libraryId={libraryId} item={item} origin={origin} quiet={quiet} />
+              )}
             />
           )}
         </PageBody>

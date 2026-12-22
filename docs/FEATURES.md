@@ -1,6 +1,6 @@
 # Diazo features
 
-Status: current, updated 2026-12-21
+Status: current, updated 2026-12-22
 
 What this fork adds on top of [kgoedecke/doop](https://github.com/kgoedecke/doop), and the
 upstream pull requests it merged ahead of upstream. Resync notes are in
@@ -40,9 +40,17 @@ upstream pull requests it merged ahead of upstream. Resync notes are in
   where there is none) into Ask, the agent composer rising from the bar in place of the right
   chat panel. Agent tasks are glass cards above the bar (two, then "n more"); Layers is summoned
   (toggle or L) and the Inspector follows the selection, both as glass islands. Frame names carry
-  a status dot, with their tags on hover, selection or in review; the zoom level is a small glass
+  a status dot, with their tags on hover; the zoom level is a small glass
   pill in the corner. In review the bar turns into Fix / Keep / Idea with counts, an eraser and Send
-  review, and each note sits beside its mark ([design/abyss.md](design/abyss.md)).
+  review ([design/abyss.md](design/abyss.md)).
+- **Review notes in the margin** — in review mode a note sits outside its frame, 16px from the edge
+  and 236px wide at every zoom, on the side its mark is on and level with it; the notes of one side
+  stack without covering one another. Where the window or a neighbouring frame leaves no room, it
+  goes back beside its mark, once the camera rests. The frame's name is followed by its open marks
+  (1 fix, 1 keep, 1 idea; the digits alone on a narrow frame) and nothing else.
+  `src/lib/noteColumns.ts` picks the side, `NoteColumns.tsx` lets the browser stack the notes.
+  Outside review mode the canvas shows the designs alone. A mark opened from the Comments panel, or
+  from a link, shows with its note until the note closes.
 - **Abyss dialogs** — every dialog, sheet and confirm shares one glass language: a 15px title with
   quiet context after it, right-aligned actions with one blue action at most, the × last in focus
   order. Share follows mockup 09 (invite line, people with their access, link access and workspace
@@ -158,13 +166,14 @@ upstream pull requests it merged ahead of upstream. Resync notes are in
   frame's own size reports layout problems with the element and a short message: content past the
   frame's right or bottom edge (`FC-OFF-FRAME`), text cut off by an ellipsis or its box (`FC-CLIP`)
   and text or controls overlapping by more than 4px (`FC-OVERLAP`).
-- **Send to Orca** (desktop app) — a ready-for-dev frame can be sent to an Orca worktree on
-  this Mac or a paired environment (the `vps` target): the desktop app creates the worktree
-  and starts a coding agent in it after a native confirmation, and the canvas watches the
-  task's live state until the PR. The agent reads its brief — the frame's PNG export, the
-  canvas's design tokens and code links — over MCP (`get_handoff`) and reports with
-  `update_dev_task`; nothing writes into the worktree and no absolute path
-  ever reaches the server ([docs/orca.md](orca.md)).
+- **Send to Orca** (not usable yet) — the server and the desktop app each have their part of
+  sending a ready-for-dev frame to an Orca worktree, on this Mac or a paired environment (the
+  `vps` target). The editor has no button for it yet, and the web app does not pass the job to the
+  desktop app. The server builds the brief, keeps the task and broadcasts its state; the desktop
+  app creates the worktree and starts a coding agent in it after a native confirmation. The agent
+  reads its brief — the frame's PNG export, the canvas's design tokens and code links — over MCP
+  (`get_handoff`) and reports with `update_dev_task`; nothing writes into the worktree and no
+  absolute path ever reaches the server ([docs/orca.md](orca.md)).
 - **Zoomed-out frame pictures** — frames too small for live documents show stored previews at
   their on-screen width. Edits keep the previous picture until its replacement loads. Unchanged
   previews survive a server restart, and moving a frame does not render it again. A neutral
@@ -325,7 +334,7 @@ upstream pull requests it merged ahead of upstream. Resync notes are in
   the running one; instance admins (and a local install's user) get an "Update available · N new
   commits" card, in the browser and the desktop app, with the commit titles, a link to the compare
   page and the command for their install (`diazo-local update`, `docker compose pull && docker
-compose up -d`, `kubectl -n doop rollout restart deploy/doop`). Dismissed per build;
+compose up -d`, `kubectl -n doop rollout restart deploy`). Dismissed per build;
   `DOOP_UPDATE_CHECK=false` turns it off.
 - **Agents add fonts** — the `upload_font` MCP tool adds a TTF/OTF/WOFF/WOFF2 file (10 MB, one
   face) to a font library, as Settings → Fonts does: the canvas's (its workspace's, else its
@@ -414,7 +423,7 @@ compose up -d`, `kubectl -n doop rollout restart deploy/doop`). Dismissed per bu
   fixed category (draft, review, approved, done); the defaults are Draft, Changes requested,
   Ready for review, Approved and Implemented, and old `ready_for_dev` / `needs_review` data reads
   as Approved / Ready for review (`workspaces.frame_statuses`, migration 0084). The Inspector's
-  Development section picks one; the badge above the frame and in Layers shows it. Sending a
+  status chip picks one; the badge above the frame and in Layers shows it. Sending a
   review moves each frame with a fix mark to Changes requested; resolving its last open mark moves
   it to Ready for review; nothing reaches Approved on its own. Agents see the status in
   `get_canvas`, `get_frame` and `get_review`, and set one with `set_frame_approval` only when a

@@ -51,9 +51,24 @@ function Control({ unsaved = false }: { unsaved?: boolean }) {
     </TooltipProvider>
   )
 }
-function toggle() {
-  return container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Mark as approved"]')!
+/** The status chip, whose menu holds every status. */
+function chip() {
+  return container.querySelector<HTMLButtonElement>('[data-frame-status]')!
 }
+function row(name: string) {
+  return [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((el) => el.textContent === name)!
+}
+async function openMenu() {
+  await act(async () => {
+    chip().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+  })
+}
+async function pick(name: string) {
+  await openMenu()
+  await act(async () => row(name).click())
+}
+/** Whether the open menu refuses a sign-off for now. */
+const signOffWaits = () => row('Approved').hasAttribute('data-disabled')
 
 beforeEach(() => {
   useStore.getState().setCanvas({ id: 'c', name: 'Canvas', frames: [frame], createdAt: 1, updatedAt: 10 })
@@ -75,59 +90,65 @@ afterEach(() => {
 
 it('waits for confirmation, shows attribution on hover or focus, and lets a person revoke approval', async () => {
   let finish!: (result: Frame) => void
-  const save = vi.spyOn(api, 'setFrameApproval').mockImplementationOnce(
+  const save = vi.spyOn(api, 'setFrameStatus').mockImplementationOnce(
     () =>
       new Promise((resolve) => {
         finish = resolve
       }),
   )
-  act(() => toggle().click())
-  expect(toggle().disabled).toBe(true)
-  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  await pick('Approved')
+  expect(chip().disabled).toBe(true)
+  expect(chip().textContent).toBe('Draft')
   expect(useStore.getState().canvas!.frames[0]!.approval).toBeUndefined()
-  expect(save).toHaveBeenCalledWith('f', 'ready_for_dev', 10)
+  expect(save).toHaveBeenCalledWith('f', 'approved', 10)
   await act(async () => finish(approved))
   expect(container.textContent).not.toContain('Reviewer')
   expect(container.textContent).not.toContain(new Date(11).toLocaleString())
-  expect(toggle().getAttribute('aria-checked')).toBe('true')
-  await act(async () => toggle().focus())
+  expect(chip().textContent).toBe('Approved')
+  await act(async () => chip().blur())
+  await act(async () => chip().focus())
   expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('Approved by Reviewer')
   expect(document.querySelector('[role="tooltip"]')?.textContent).toContain(new Date(11).toLocaleString())
   save.mockResolvedValueOnce({ ...approved, updatedAt: 12, approval: null })
-  await act(async () => toggle().click())
+  await openMenu()
+  expect(row('Approved').getAttribute('aria-checked')).toBe('true')
+  expect(document.querySelector('[role="menu"]')!.textContent).toContain('Approved by Reviewer')
+  await act(async () => row('Draft').click())
   expect(save).toHaveBeenLastCalledWith('f', 'draft', 11)
-  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  expect(chip().textContent).toBe('Draft')
 })
 
-it('shows needs review after a remote edit and disables approval during streaming or unsaved edits', () => {
+it('shows needs review after a remote edit and disables approval during streaming or unsaved edits', async () => {
   act(() =>
     useStore.getState().upsertFrame({ ...approved, approval: { ...approved.approval!, status: 'needs_review' } }),
   )
-  expect(container.textContent).toContain('This design changed after approval')
-  expect(toggle().disabled).toBe(false)
-  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  expect(chip().textContent).toBe('Needs review')
+  await openMenu()
+  expect(document.querySelector('[role="menu"]')!.textContent).toContain('Previously approved by Reviewer')
+  expect(document.querySelector('[role="menuitemradio"][aria-checked="true"]')).toBeNull()
+  expect(signOffWaits()).toBe(false)
   act(() => useStore.setState({ streams: { f: { name: 'Agent', color: '#000' } } }))
-  expect(toggle().disabled).toBe(true)
+  expect(signOffWaits()).toBe(true)
   act(() => {
     useStore.setState({ streams: {} })
     root.render(<Control unsaved />)
   })
-  expect(toggle().disabled).toBe(true)
+  expect(signOffWaits()).toBe(true)
 })
 
 it('keeps a rejected approval as draft and reports the server conflict', async () => {
-  vi.spyOn(api, 'setFrameApproval').mockRejectedValueOnce(
+  vi.spyOn(api, 'setFrameStatus').mockRejectedValueOnce(
     new ApiError(409, JSON.stringify({ error: 'Review the latest design.' })),
   )
-  await act(async () => toggle().click())
+  await pick('Approved')
   expect(useStore.getState().canvas!.frames[0]!.approval).toBeUndefined()
-  expect(toggle().disabled).toBe(false)
-  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  expect(chip().disabled).toBe(false)
+  expect(chip().textContent).toBe('Draft')
   expect(useStore.getState().notice?.text).toBe('Review the latest design.')
 })
 
 it('keeps a newer collaborator edit when an older approval response arrives', async () => {
-  vi.spyOn(api, 'setFrameApproval').mockImplementationOnce(async () => {
+  vi.spyOn(api, 'setFrameStatus').mockImplementationOnce(async () => {
     useStore.getState().upsertFrame({
       ...approved,
       html: '<h1>New design</h1>',
@@ -136,7 +157,7 @@ it('keeps a newer collaborator edit when an older approval response arrives', as
     })
     return approved
   })
-  await act(async () => toggle().click())
+  await pick('Approved')
   expect(useStore.getState().canvas!.frames[0]!).toMatchObject({
     html: '<h1>New design</h1>',
     updatedAt: 12,
@@ -197,7 +218,6 @@ it('blocks context-menu approval from the first HTML keystroke until the debounc
   const item = () =>
     [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Mark ready for dev')!
   expect(item().hasAttribute('data-disabled')).toBe(true)
-  expect(toggle().disabled).toBe(true)
   await act(async () => setFramesApproval([frame], 'ready_for_dev'))
   expect(approve).not.toHaveBeenCalled()
   act(() => vi.advanceTimersByTime(700))
@@ -217,20 +237,21 @@ it('keeps approval disabled until every overlapping design request has settled',
     first = api.updateFrame('f', { html: '<p>One</p>' })
     second = api.updateFrame('f', { width: 900 })
   })
-  expect(toggle().disabled).toBe(true)
+  await openMenu()
+  expect(signOffWaits()).toBe(true)
   await act(async () => {
     responses[0]!(new Response(JSON.stringify(frame)))
     await first
   })
-  expect(toggle().disabled).toBe(true)
+  expect(signOffWaits()).toBe(true)
   await act(async () => {
     responses[1]!(new Response(JSON.stringify(frame)))
     await second
   })
-  expect(toggle().disabled).toBe(false)
+  expect(signOffWaits()).toBe(false)
   vi.mocked(fetch).mockRejectedValueOnce(new Error('Offline'))
   await act(async () => {
     await expect(api.updateFrame('f', { height: 500 })).rejects.toThrow('Offline')
   })
-  expect(toggle().disabled).toBe(false)
+  expect(signOffWaits()).toBe(false)
 })

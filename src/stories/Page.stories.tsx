@@ -37,7 +37,7 @@ export const SettingsLike: Story = {
   render: function Render() {
     const [pane, setPane] = useState('General')
     return (
-      <DashLayout className="min-h-[640px]">
+      <DashLayout className="min-h-[640px] md:grid-cols-1">
         <DashMain className="[background:var(--ground)]">
           <PageHeader title="Settings" />
           <PageBody width="settings">
@@ -69,10 +69,29 @@ export const SettingsLike: Story = {
   },
 }
 
+/** The tabs of a page narrower than they are: the open one is in view, and the page has not moved. */
+export const TabsNarrow: Story = {
+  name: 'PageTabs, worst case',
+  render: function Render() {
+    const [pane, setPane] = useState('Appearance')
+    return (
+      <div className="w-[320px] p-4">
+        <PageTabs aria-label="Settings">
+          {PANES.map((p, i) => (
+            <PageTab key={p} active={p === pane} count={i * 37} onClick={() => setPane(p)}>
+              {p}
+            </PageTab>
+          ))}
+        </PageTabs>
+      </div>
+    )
+  },
+}
+
 /** A list page: the title with its meta, the one blue action, a section heading. */
 export const ListPage: Story = {
   render: () => (
-    <DashLayout className="min-h-[420px]">
+    <DashLayout className="min-h-[420px] md:grid-cols-1">
       <DashMain className="[background:var(--ground)]">
         <PageHeader
           title="Automations"

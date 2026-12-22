@@ -9,6 +9,7 @@ import { StatusLabel } from '@/components/ui/status-label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { MetaLine, Tile, TileBody, TileCover } from '@/components/ui/tile'
 import { AvatarStack } from '@/components/ui/avatar'
+import { FailureLine } from '@/components/FailureLine'
 import { FramePreview } from '@/components/FramePreview'
 import { Toast, ToastAction, ToastSpinner, ToastStack } from '@/components/ui/toast'
 import { CodeBlock } from '@/components/ui/code-block'
@@ -65,8 +66,13 @@ export const Settings: Story = {
           control={<Input placeholder="https://hooks.example.com/doop" />}
         />
         <CardRow label="Created">
-          <span className="text-body text-ink-soft">2d ago</span>
+          <span className="text-body text-ink-2">2d ago</span>
         </CardRow>
+        {/* nothing but an action: on a phone it sits right under its label */}
+        <CardRow
+          label="deployment-assistant-with-a-name-nobody-wanted-to-shorten"
+          action={<Button size="sm">Disconnect</Button>}
+        />
       </SettingsCard>
       <SettingsCard tone="flat" className="border-accent-ink/30">
         <CardHeader>
@@ -89,12 +95,16 @@ export const Notices: Story = {
         <Callout>Your free tasks are used up.</Callout>
         <Callout tone="success">Connected — the agent runs on your subscription.</Callout>
         <Callout tone="error">Couldn’t reach Figma. Check the token and try again.</Callout>
+        <Callout action={<Button size="sm">Choose a plan</Button>}>
+          <b>Studio has no plan yet.</b> Its canvases are read only until its owner picks one.
+        </Callout>
       </div>
       <div className="flex flex-wrap items-center gap-4">
         <Note>12 frames · edited 2d ago</Note>
         <Note tone="success">Saved</Note>
         <Note tone="error">Couldn’t save</Note>
         <Note size="sm">A larger note</Note>
+        <FailureLine onRetry={() => {}}>Could not load the list.</FailureLine>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Badge>free</Badge>
@@ -134,6 +144,34 @@ export const Notices: Story = {
           <Dot tone="muted" size="sm" /> muted, small
         </span>
       </div>
+    </div>
+  ),
+}
+
+/** The same messages at 260px, with more to say than room and a word that cannot break. */
+export const NoticesNarrow: Story = {
+  name: 'Callouts and notes, worst case',
+  render: () => (
+    <div className="flex w-[260px] flex-col items-start gap-3">
+      <Callout className="w-full" action={<Button size="sm">Choose a plan</Button>}>
+        <b>The very long workspace name of a very long company has no plan yet.</b> Its canvases are read only until its
+        owner picks one.
+      </Callout>
+      <Callout className="w-full" tone="error">
+        Could not reach https://hooks.example.com/services/T000/B000/a-token-that-never-ends-and-cannot-break
+      </Callout>
+      <Callout className="w-full" tone="success">
+        The library “Design system of the whole group, third edition” is ready. Its items are being indexed.
+      </Callout>
+      <Note tone="error">
+        Could not save “a-guide-with-a-name-that-never-ends-and-cannot-break.md”. Check your connection and try again.
+      </Note>
+      <Note tone="error" className="w-full truncate">
+        Could not save this rule. Check your connection and try again.
+      </Note>
+      <Note tone="success" size="sm">
+        Saved. Every open canvas takes the new version within a few seconds.
+      </Note>
     </div>
   ),
 }
@@ -229,6 +267,20 @@ export const Code: Story = {
     <div className="flex max-w-[520px] flex-col gap-3">
       <CodeBlock text="claude mcp add --transport http doop https://doop.design/mcp" />
       <CodeBlock density="rail" text="claude mcp add --transport http doop https://doop.design/mcp" />
+      <div className="flex w-[260px] flex-col gap-3">
+        <CodeBlock
+          text={JSON.stringify(
+            {
+              mcpServers: {
+                doop: { type: 'http', url: 'https://doop.design/mcp', headers: { Authorization: 'Bearer …' } },
+              },
+            },
+            null,
+            2,
+          )}
+        />
+        <CodeBlock density="rail" text="claude mcp add --transport http doop https://doop.design/mcp" />
+      </div>
     </div>
   ),
 }

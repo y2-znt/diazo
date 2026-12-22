@@ -91,9 +91,10 @@ describe.skipIf(!findBrowserPath() || !CLIPBOARD_IS_RELIABLE)('canvas clipboard 
 
   async function choose(label: string) {
     const handle = await page.waitForFunction(
+      /* a row's words: after its icon in the element menu, first in the frame's */
       (label) =>
         [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-          (el) => el.firstChild?.textContent === label,
+          (row) => [...row.childNodes].find((node) => (node as Element).ariaHidden !== 'true')?.textContent === label,
         ),
       {},
       label,

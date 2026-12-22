@@ -453,16 +453,18 @@ export function Home() {
 
         <section className="relative flex-none px-4 pb-[calc(48px+env(safe-area-inset-bottom))] pt-2 md:px-12">
           {currentWorkspace && !currentWorkspace.active && (
-            <Callout className="mb-6 flex max-w-[760px] flex-col gap-2 sm:flex-row sm:items-center">
-              <span className="flex-1">
-                <b>{t('home.noPlanTitle', { name: currentWorkspace.name })}</b>{' '}
-                {currentWorkspace.role !== 'owner' ? t('home.noPlanAskOwner') : t('home.noPlanChoose')}
-              </span>
-              {currentWorkspace.role === 'owner' && (
-                <Button variant="primary" size="sm" onClick={() => setUpgrade({ workspaceId: currentWorkspace.id })}>
-                  {t('home.choosePlan')}
-                </Button>
-              )}
+            <Callout
+              className="mb-6 max-w-[760px]"
+              action={
+                currentWorkspace.role === 'owner' && (
+                  <Button variant="primary" size="sm" onClick={() => setUpgrade({ workspaceId: currentWorkspace.id })}>
+                    {t('home.choosePlan')}
+                  </Button>
+                )
+              }
+            >
+              <b>{t('home.noPlanTitle', { name: currentWorkspace.name })}</b>{' '}
+              {currentWorkspace.role !== 'owner' ? t('home.noPlanAskOwner') : t('home.noPlanChoose')}
             </Callout>
           )}
 

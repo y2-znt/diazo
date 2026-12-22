@@ -81,7 +81,7 @@ describe('the update card', () => {
   it.each<[InstallType, string, string]>([
     ['local', 'diazo-local update', 'Run it in Terminal'],
     ['docker', 'docker compose pull && docker compose up -d', 'docker compose up -d --build'],
-    ['kubernetes', 'kubectl -n doop rollout restart deploy/doop', 'imagePullPolicy Always'],
+    ['kubernetes', 'kubectl -n doop rollout restart deploy', 'imagePullPolicy Always'],
     ['source', 'git pull && bun install && bun run build', 'restart the server'],
   ])('gives a %s install its own command', async (install, command, hint) => {
     await render(<ServerUpdateCardView status={status({ install })} onDismiss={() => {}} />)

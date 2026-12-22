@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react'
 import { useStore } from '../lib/store'
 import { roleByAgentName } from '../../shared/agents'
 import { useIsMobile } from '../hooks/use-mobile'
-import { usePanelLayout } from '../lib/panelLayout'
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from './ui/sheet'
 import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
@@ -46,7 +45,7 @@ function save(p: Progress) {
 export function Onboarding({ canvasId }: { canvasId: string }) {
   const t = useT()
   const isMobile = useIsMobile()
-  const docked = usePanelLayout() === 'docked'
+  const layersOpen = useStore((s) => s.layersOpen)
   const tasks = useStore((s) => s.tasks)
   const presences = useStore((s) => s.presences)
   const [progress, setProgress] = useState<Progress>(load)
@@ -174,22 +173,13 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
     )
   }
 
+  /* Layers opens in this same corner, down to its pages: the card waits for it to close */
+  if (layersOpen) return null
+
   return (
-    /* bottom left of the canvas, beside the Layers panel in the tool rail's
-       column (--rail-left): the rail stops near the top, so the card can hug
-       the panel. A window too short to stack them (the rail ends ~308px down,
-       the card is up to ~250px tall) moves the card past the rail
-       (--chrome-left) so it can't cover the tools. Clear of the zoom control
-       on the right. Docked panels make the rail a full-height column, so the
-       card always sits past it */
-    <div
-      className={cn(
-        'glass pointer-events-auto absolute bottom-3.5 z-40 flex w-[340px] flex-col gap-3 rounded-panel px-5 pt-4 pb-5 transition-[left] duration-150 max-md:right-4 max-md:bottom-4 max-md:left-auto',
-        docked
-          ? 'left-[var(--chrome-left,14px)]'
-          : 'left-[var(--rail-left,14px)] md:[@media(max-height:599px)]:left-[var(--chrome-left,14px)]',
-      )}
-    >
+    /* the bottom left corner, above the Motion timeline when it is open. In a
+       window where it would reach the bar, it sits above the bar instead */
+    <div className="glass pointer-events-auto absolute bottom-[calc(var(--chrome-bottom,0px)+12px)] left-3 z-40 flex w-[340px] flex-col gap-3 rounded-panel px-5 pt-4 pb-5 max-[1240px]:bottom-[calc(var(--chrome-bottom,0px)+72px)]">
       <header className="flex items-center justify-between">
         <span className="text-heading font-medium">{t('canvas.gettingStarted')}</span>
         <IconButton size="sm" className="-mr-1" aria-label={t('canvas.dismiss')} onClick={dismiss}>

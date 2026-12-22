@@ -1,14 +1,17 @@
 import type { Page } from 'puppeteer-core'
 import type { Frame } from '../shared/types'
+import type { useStore } from '../src/lib/store'
 import { fixtureUrl } from './browser'
+
+type AppState = ReturnType<typeof useStore.getState>
 
 declare global {
   interface Window {
     canvasPageHarness: {
       seed: (frames: Frame[]) => void
       frames: () => Frame[]
-      /** state the room or the camera would have set */
-      hear: (state: object) => void
+      /** sets app state the room, a person or the camera would have set */
+      set: (state: Partial<AppState>) => void
       /** resolves once the stage has done what the last camera move asked:
        *  level of detail applied, pictures asked for and landed */
       settled: () => Promise<void>
@@ -66,7 +69,7 @@ export async function prepareCanvasPage(page: Page, respond?: FixtureResponder):
     const body =
       path === '/api/auth/get-session'
         ? { user: { id: 'u', name: 'Tester', email: 'tester@test.dev' }, session: { id: 's', userId: 'u' } }
-        : path === '/api/canvases/c/fonts'
+        : path === '/api/canvases/c/fonts' || path === '/api/canvases/c/people'
           ? []
           : {}
     void request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })

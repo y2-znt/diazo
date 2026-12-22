@@ -40,27 +40,29 @@ export function FindTextList({
         return (
           <li key={`${hit.frame.id}:${i}`}>
             {opensFrame && (
-              <p className="truncate px-2 pt-2 pb-0.5 text-caption text-ink-faint first:pt-0.5">{hit.frame.name}</p>
+              <p className="m-0 truncate px-2 pt-2 pb-1 text-caption text-ink-3 first:pt-0.5" title={hit.frame.name}>
+                {hit.frame.name}
+              </p>
             )}
             <Pressable
               focus="none"
               id={`find-hit-${i}`}
               onClick={() => onGo(i)}
               className={cn(
-                'flex w-full items-center gap-2 rounded-row px-2 py-1 text-left transition-colors duration-100 motion-reduce:transition-none',
-                i === active ? 'bg-paper-deep' : 'hover:bg-sub',
+                'flex w-full items-center gap-2 rounded-row px-2 py-1.5 text-left transition-colors duration-fast hover:duration-instant motion-reduce:transition-none',
+                i === active ? 'bg-fill-3' : 'hover:bg-fill-2',
               )}
             >
-              <span className="min-w-0 flex-1 truncate text-body text-ink-soft">
+              <span className="min-w-0 flex-1 truncate text-body text-ink-2">
                 {hit.match.before}
-                <mark className="rounded-tag bg-brand/20 text-ink">{hit.match.text}</mark>
+                <mark className="rounded-tag bg-signal-wash font-medium text-ink">{hit.match.text}</mark>
                 {hit.match.after}
               </span>
               {locked && (
                 <LockIcon
                   width={12}
                   height={12}
-                  className="flex-none text-ink-faint"
+                  className="flex-none text-ink-2"
                   aria-label={t('actions.findLocked')}
                 />
               )}

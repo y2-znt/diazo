@@ -4,20 +4,24 @@ import { cva, type VariantProps } from 'class-variance-authority'
 import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
 
-import { CheckIcon } from './icons'
+import { Button } from './button'
+import { CheckIcon, CopyIcon } from './icons'
 
-/* A copyable command. `density="rail"` is the squeezed form for the narrow
-   dashboard rail, where the command is clipped to one line and the copy button
-   does the work — previously an ancestor selector reaching in from the page. */
-const codeBlockVariants = cva('relative rounded-[10px] bg-code font-mono text-code-ink', {
+/* A copyable command. The well is dark in both themes, so it carries the dark
+   tokens itself: its edge shows on a dark page and its button reads in light.
+   `density="rail"` is the squeezed form for a narrow card, where the command
+   is cut to one line and the copy button, a glyph there, does the work. */
+const codeBlockVariants = cva('dark relative rounded-control bg-code font-mono text-code-ink shadow-ring', {
   variants: {
     density: {
-      default: 'py-[13px] pl-3.5 pr-16 text-xs leading-[1.55] whitespace-pre-wrap break-all',
-      rail: 'overflow-hidden text-ellipsis whitespace-nowrap py-2 pl-[9px] pr-[46px] text-[10.5px] leading-[1.55]',
+      default: 'min-h-11 py-3 pr-24 pl-3.5 text-meta/5 break-all whitespace-pre-wrap max-xs:pr-12',
+      rail: 'truncate py-2 pr-9 pl-2.5 text-micro/4',
     },
   },
   defaultVariants: { density: 'default' },
 })
+
+const COPIED_MS = 1500
 
 function CodeBlock({
   text,
@@ -27,25 +31,24 @@ function CodeBlock({
 }: Omit<React.ComponentProps<'div'>, 'children'> & VariantProps<typeof codeBlockVariants> & { text: string }) {
   const [copied, setCopied] = React.useState(false)
   const t = useT()
+  const rail = density === 'rail'
+  function copy() {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), COPIED_MS)
+    }, console.error)
+  }
   return (
     <div data-slot="code-block" className={cn(codeBlockVariants({ density, className }))} {...props}>
       {text}
-      <button
-        type="button"
-        aria-label={copied ? t('common.copied') : t('common.copy')}
-        className={cn(
-          'absolute rounded-[6px] bg-white/[0.08] px-2 py-1 text-caption/3.5 text-code-ink transition-colors hover:bg-white/[0.18]',
-          density === 'rail' ? 'right-[5px] top-[5px]' : 'right-2 top-2',
-        )}
-        onClick={() => {
-          navigator.clipboard.writeText(text).then(() => {
-            setCopied(true)
-            window.setTimeout(() => setCopied(false), 1500)
-          }, console.error)
-        }}
+      <Button
+        size={rail ? 'icon-sm' : 'sm'}
+        className={cn('absolute font-ui', rail ? 'top-1 right-1 size-6' : 'top-2 right-2 max-xs:px-2')}
+        onClick={copy}
       >
-        {copied ? <CheckIcon size={12} /> : t('ui.copyCode')}
-      </button>
+        {copied ? <CheckIcon /> : <CopyIcon />}
+        <span className={rail ? 'sr-only' : 'max-xs:sr-only'}>{copied ? t('common.copied') : t('common.copy')}</span>
+      </Button>
     </div>
   )
 }

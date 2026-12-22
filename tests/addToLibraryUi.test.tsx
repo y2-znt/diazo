@@ -35,13 +35,15 @@ const importToLibrary = vi.fn(async (_id: string, input: { dryRun?: boolean }) =
   report: input.dryRun ? REPORT : { ...REPORT, duplicates: [] },
   applied: input.dryRun ? [] : [{ frameId: 'f1', libraryFrameId: 'copy' }],
 }))
+const listLibraries = vi.fn(async () => ({ libraries: [{ id: 'lib1', name: 'Design Library', role: 'manage' }] }))
 const navigate = vi.fn()
 vi.mock('../src/lib/api', () => ({
   api: {
-    listLibraries: async () => ({ libraries: [{ id: 'lib1', name: 'Design Library', role: 'manage' }] }),
+    listLibraries: () => listLibraries(),
     getLibraryDetail: async () => ({ taxonomy: { kinds: [], sources: [], categories: [] } }),
     importToLibrary: (id: string, input: { dryRun?: boolean }) => importToLibrary(id, input),
   },
+  errorMessage: (_e: unknown, fallback: string) => fallback,
 }))
 vi.mock('../src/lib/navigate', () => ({ navigate: (to: string) => navigate(to) }))
 
@@ -51,16 +53,23 @@ let root: Root
 let host: HTMLDivElement
 const onClose = vi.fn()
 
-beforeEach(async () => {
-  host = document.createElement('div')
-  document.body.append(host)
-  root = createRoot(host)
-  await act(async () => root.render(<AddToLibraryModal frameIds={['f1']} onClose={onClose} />))
+async function settle() {
   for (let i = 0; i < 3; i++) {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0))
     })
   }
+}
+
+async function mount() {
+  await act(async () => root.render(<AddToLibraryModal frameIds={['f1']} onClose={onClose} />))
+  await settle()
+}
+
+beforeEach(() => {
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
 })
 
 afterEach(async () => {
@@ -72,6 +81,7 @@ afterEach(async () => {
 const button = (text: string) => [...document.querySelectorAll('button')].find((b) => b.textContent === text)!
 
 it('says where it already is and offers the three ways on', async () => {
+  await mount()
   const box = document.querySelector('[data-testid="add-duplicates"]')!.textContent
   expect(box).toContain('already in Design Library, Sections/Chat: AI SDK UI')
   expect(box).toContain('same page')
@@ -82,4 +92,15 @@ it('says where it already is and offers the three ways on', async () => {
   expect(importToLibrary).toHaveBeenLastCalledWith('lib1', { frameIds: ['f1'], asVariantOf: 'bk.ai-sdk-ui' })
   await act(async () => button('Import anyway').click())
   expect(importToLibrary).toHaveBeenLastCalledWith('lib1', { frameIds: ['f1'], force: true })
+})
+
+it('tells a list that did not load from having no library, and asks again', async () => {
+  listLibraries.mockRejectedValueOnce(new Error('offline'))
+  await mount()
+  expect(document.body.textContent).toContain('Could not load your libraries.')
+  expect(document.body.textContent).not.toContain('No library you can add to')
+  await act(async () => button('Try again').click())
+  await settle()
+  expect(document.querySelector('[data-testid="add-duplicates"]')).not.toBeNull()
+  expect(document.body.textContent).not.toContain('Could not load your libraries.')
 })

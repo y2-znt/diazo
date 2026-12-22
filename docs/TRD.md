@@ -2,7 +2,7 @@
 
 How Diazo is built, what it depends on, and what limits it. Read by Bryan and by agents before they design or review a change.
 
-Status: active, updated 2026-11-16
+Status: active, updated 2026-12-22
 
 Intent is in [PRD.md](PRD.md), decisions in [adr/](adr/README.md), accepted behaviour in `.workflow/specs/`, status in [ROADMAP.md](ROADMAP.md). The module-by-module reference, with every library version and test name, is [TECHSTACK.md](TECHSTACK.md).
 
@@ -101,9 +101,9 @@ Tauri. macOS ships the Chromium (CEF) build in `desktop/src-tauri-chromium`; Win
 
 ## Phases
 
-1. Motion Studio backend — the contract the redesign's Motion UI needs. Roadmap: `motion-studio-backend`.
-2. Frontend redesign — replaces its motion adapter with the backend contract. Roadmap: `frontend-redesign`.
-3. Orca integration — after the redesign settles the Inspector. Roadmap: `orca-integration`.
+1. Motion Studio backend — the contract the redesign's Motion UI needs. Merged; its last checks are open in `.workflow/changes/motion-studio-backend/`.
+2. Frontend redesign — replaces its motion adapter with the backend contract. Merged, then replaced by Abyss: see [its archive note](../.workflow/archive/frontend-redesign/archive-note.md).
+3. Orca integration — after the redesign settles the Inspector. The server and desktop parts are merged; the rest is in `.workflow/changes/orca-integration/`.
 
 ## Risks and technical debt
 

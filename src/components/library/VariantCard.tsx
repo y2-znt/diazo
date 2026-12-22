@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react'
+import { cn } from '@/lib/utils'
 import type { LibraryItemSummary } from '../../../shared/library'
 import { focusOfItem } from '../../lib/findLibrary'
 import { useT } from '../../lib/i18n'
-import { IconButton } from '../ui/icon-button'
+import { frostedSurface, IconButton } from '../ui/icon-button'
 import { CopyIcon } from '../ui/icons'
 import { FindPreview } from '../FindPreview'
 import { ItemThumb } from './ItemThumb'
@@ -43,7 +44,7 @@ export function VariantCard({
     <div
       tabIndex={0}
       data-variant-id={item.id}
-      className="flex flex-col overflow-hidden rounded-card bg-fill outline-none focus-visible:ring-2 focus-visible:ring-brand"
+      className="flex flex-col overflow-hidden rounded-card bg-fill focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
       onKeyDown={(e) => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && e.currentTarget === e.target) {
           e.preventDefault()
@@ -51,16 +52,31 @@ export function VariantCard({
         }
       }}
     >
-      <div className="relative aspect-[4/3] overflow-hidden bg-sub">
-        {live ? <FindPreview frameId={item.frameId} focus={focusOfItem(item)} /> : <ItemThumb item={item} />}
+      <div className="relative aspect-[4/3] overflow-hidden bg-fill">
+        {live ? (
+          <FindPreview
+            frameId={item.frameId}
+            focus={focusOfItem(item)}
+            className="h-full rounded-none bg-transparent shadow-none"
+          />
+        ) : (
+          <ItemThumb item={item} />
+        )}
         {scriptedNote && item.scripted && (
-          <span className="absolute right-1.5 bottom-1.5 rounded-tag bg-surface/90 px-1.5 py-0.5 text-micro text-ink-soft shadow-ring">
+          <span
+            className={cn(
+              'absolute right-1.5 bottom-1.5 rounded-tag px-1.5 py-0.5 text-caption text-ink',
+              frostedSurface,
+            )}
+          >
             {scriptedNote}
           </span>
         )}
       </div>
-      <div className="flex items-center gap-1.5 px-2.5 py-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-caption text-ink-soft">{item.id}</span>
+      <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-2">
+        <span className="min-w-0 flex-1 truncate font-mono text-caption text-ink-2" title={item.id}>
+          {item.id}
+        </span>
         <IconButton size="sm" aria-label={t('library.copyId')} onClick={() => copyItemId(item.id, onCopied)}>
           <CopyIcon width={13} height={13} aria-hidden />
         </IconButton>

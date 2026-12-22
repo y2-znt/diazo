@@ -161,3 +161,9 @@ export function defaultFocus(g: FrameGroup, query: string): string {
   if (g.item) return g.inside[0]?.item?.id ?? g.item.id
   return g.id && g.id.toLowerCase().includes(q.toLowerCase()) ? g.id : q
 }
+
+/** An item's kind when its id does not already open with it, as `cp.button`
+ *  does: a variant with a bare id takes its family's. */
+export function unsaidKind(item: { id: string; kind: string }): string | null {
+  return !item.kind || item.id.startsWith(`${item.kind}.`) ? null : item.kind
+}

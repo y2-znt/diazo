@@ -39,8 +39,9 @@
         seed: (frames) =>
           useStore.getState().setCanvas({ id: 'c', name: 'Canvas', frames, role: 'edit', createdAt: 0, updatedAt: 0 }),
         frames: () => useStore.getState().canvas?.frames ?? [],
-        /* what the room would have said since: presences, runs, cards, streams */
-        hear: (state) => useStore.setState(state),
+        /* what else the room would have sent (presences, runs, cards, comments, reviews),
+           a tool, a camera */
+        set: (state) => useStore.setState(state),
         /* Resolves once the stage has done everything the last camera move
            asked of it: the level of detail and every picture request wait
            out the camera's settle (CAMERA_SETTLE_MS) before they act, the

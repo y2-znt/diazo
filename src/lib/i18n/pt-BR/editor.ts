@@ -40,6 +40,7 @@ export const editor: Catalog['editor'] = {
   taskMore: { one: 'mais {count}', other: 'mais {count}' },
   taskMoreTitle: 'Abrir todas as tarefas',
   taskWorking: '{name} está trabalhando',
+  taskDrafting: '{name} está rascunhando {frame}',
   taskStateWorking: 'trabalhando',
   taskStateReview: 'aguardando revisão',
   taskStateDone: 'concluído',

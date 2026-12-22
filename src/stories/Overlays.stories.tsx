@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { useState } from 'react'
-import { Modal, ModalActions, ModalLede, ModalTitle } from '@/components/ui/modal'
+import { Modal, ModalActions, ModalLede, ModalSpacer, ModalTitle } from '@/components/ui/modal'
 import { ConfirmDialog } from '@/components/ui/alert-dialog'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { Button } from '@/components/ui/button'
@@ -66,6 +66,36 @@ function ModalDemo() {
 
 export const ModalStory: Story = { name: 'Modal', render: () => <ModalDemo /> }
 
+/** A foot with an action at each end. On a phone the one before the spacer
+ *  keeps its size at the left, the others share the rest. */
+function ModalTwoEndsDemo() {
+  const [open, setOpen] = useState(false)
+  const close = () => setOpen(false)
+  return (
+    <>
+      <Button onClick={() => setOpen(true)}>Edit a skill</Button>
+      {open && (
+        <Modal onClose={close}>
+          <ModalTitle>A skill whose name is a good deal longer than the dialog that shows it</ModalTitle>
+          <ModalLede>Its description, on as many lines as it takes.</ModalLede>
+          <ModalActions>
+            <Button onClick={close}>Delete</Button>
+            <ModalSpacer />
+            <Button variant="ghost" onClick={close}>
+              Cancel
+            </Button>
+            <Button variant="action" onClick={close}>
+              Save
+            </Button>
+          </ModalActions>
+        </Modal>
+      )}
+    </>
+  )
+}
+
+export const ModalTwoEnds: Story = { name: 'Modal, actions at both ends', render: () => <ModalTwoEndsDemo /> }
+
 function ConfirmDemo() {
   const [open, setOpen] = useState(false)
   return (
@@ -88,20 +118,31 @@ function ConfirmDemo() {
 
 export const Confirm: Story = { name: 'Confirm dialog', render: () => <ConfirmDemo /> }
 
+const SHEETS = [
+  { open: 'Open sheet', side: 'right', className: undefined },
+  { open: 'Wide sheet', side: 'right', className: 'w-[min(960px,100vw)] max-sm:rounded-none sm:max-w-none' },
+  { open: 'Bottom sheet', side: 'bottom', className: 'h-[min(78svh,680px)]' },
+] as const
+
+/** Its own size, then the size its caller gives it: a plain width or height wins. */
 export const SheetStory: Story = {
   name: 'Sheet',
   render: () => (
-    <Sheet>
-      <SheetTrigger asChild>
-        <Button>Open sheet</Button>
-      </SheetTrigger>
-      <SheetContent>
-        <SheetHeader>
-          <SheetTitle>Getting started</SheetTitle>
-          <SheetDescription>Connect your own agent, or give the Diazo Agent a task.</SheetDescription>
-        </SheetHeader>
-      </SheetContent>
-    </Sheet>
+    <div className="flex flex-wrap gap-2">
+      {SHEETS.map(({ open, side, className }) => (
+        <Sheet key={open}>
+          <SheetTrigger asChild>
+            <Button>{open}</Button>
+          </SheetTrigger>
+          <SheetContent side={side} className={className}>
+            <SheetHeader>
+              <SheetTitle>Getting started</SheetTitle>
+              <SheetDescription>Connect your own agent, or give the Diazo Agent a task.</SheetDescription>
+            </SheetHeader>
+          </SheetContent>
+        </Sheet>
+      ))}
+    </div>
   ),
 }
 

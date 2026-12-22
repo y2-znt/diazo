@@ -149,8 +149,8 @@ running instance announces a newer image to its admins once the `docker.yml` run
 `main` commit has succeeded (`server/updateCheck.ts`), never from a push alone. Each install
 declares how it updates through `DOOP_INSTALL`: `local` (`install-local.sh` →
 `diazo-local update`), `docker` (compose → `docker compose pull && docker compose up -d`),
-`kubernetes` (`deploy/k3s/doop.yaml` → `kubectl -n doop rollout restart deploy/doop`, which
-re-pulls `:main` under `imagePullPolicy: Always`). The desktop shell's own updates come from
+`kubernetes` (`deploy/k3s/` → `kubectl -n doop rollout restart deploy`, which restarts the web
+server and the agent's worker, and re-pulls `:main` under `imagePullPolicy: Always`). The desktop shell's own updates come from
 this fork's releases (next section).
 
 ## Desktop app (Tauri: macOS DMG + Windows NSIS installer + Linux AppImage/.deb/.rpm)

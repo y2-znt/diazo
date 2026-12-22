@@ -239,7 +239,8 @@ Each has a story.
 - `Card` (`tone` default/flat/raised/dashed, `shape` hero for the 18px empty-state corner),
   `SettingsCard` - one section of a settings pane (Settings, Workspace, Admin): no box, a 15px
   title and a line of description, its rows on hairlines, separated from the next section by
-  space (`tone` is accepted and ignored); `CardRow` - its labelled row, whose
+  space (`tone` is accepted and ignored); `CardRow` - its labelled row, which leaves no gap on a
+  phone when it holds only an action, and whose
   `control` slot holds the field at one width (`controlWidth` md 280px, lg 420px) so a card's
   fields line up, full width on phones; `EmptyState` (`card` hero on a list page, `dashed` with an `illustration` row on a table page:
   title, description, one `action`), `Tile` (the cover-and-meta grid tile on Home, Community and
@@ -277,6 +278,16 @@ density="rail"` (the group caption with its chevron) and `DashNavItem density="r
   `FrameThumb` is the boxed well a row or menu item leads with (`rounded-row`, `shadow-ring`,
   paper-deep fill): `size` xs 34x22 (table rows, menu items), sm 64x40 (list rows, the search
   palette, the export checklist), md 96px tall at its column's width (frame strips).
+- What went wrong, went well or is worth knowing: `Callout` (a wash of its role, no border, the glyph
+  on its first line; `action` is the one button that answers it, at its end or under it),
+  `Note tone="error|success"` (a line under a field) and `FailureLine` (a list that did not load, a
+  change that was not saved, with `onRetry`). All three lead with the same glyph, `AlertIcon` for a
+  failure, and a failure is announced. A list that did not load never reads as an empty one, and a
+  refused value says what is expected.
+- `List` rows (`ListRow`, `ListItem`, `ListTitle`, `ListSummary`, `ListMeta`) carry the side panels'
+  look themselves: no rule between them, a fill under the pointer, one line each. `CodeBlock` brings
+  its own dark tokens, edge and Copy button; `Checkbox` takes a click on its square with or without a
+  label. Add none of these from outside.
 - `Modal`, `Sheet`, `AlertDialog`, `DropdownMenu`, `ContextMenu`, `Tooltip`, `Toast` - overlays.
   Every dialog speaks one language (abyss.md, Dialogs; Share is the reference, mockup 09):
   `glass-strong` over the blurred `--scrim`, `rounded-sheet` (22px), 22 / 24px padding, a 15px
@@ -286,19 +297,27 @@ density="rail"` (the group caption with its chevron) and `DashNavItem density="r
   `variant="action"` button; Cancel and Close stay ghost or ring. It enters 6px up from .98 over
   280ms on the Abyss curve and leaves in 200ms. `ConfirmDialog` confirms with the blue action, or
   ink for a destructive one (Delete is ink + confirm, not red). `Sheet` is the same glass on its
-  side's two corners. The command palette is a `Modal` around `Command`: a 56px search line at
-  15px, ink-3 group captions, 32px rows and each chord as a `Kbd` (`CommandShortcut`).
+  side's two corners; a plain width or height from its caller wins over its own. On a phone the
+  actions share the foot, but one placed before a `ModalSpacer` keeps its size at the left. A
+  `Toast` shows over an open sheet or dialog, and pressing it does not close them. What a phone's
+  sheet opens with a field in it unfolds inside the sheet (`PagesFoot`, `CodeLinkSection`): a
+  `Popover` would sit outside it, and could not be typed in. The command palette is a `Modal` around
+  `Command`: a 56px search line at 15px, ink-3 group captions, 32px rows and each chord as a `Kbd`
+  (`CommandShortcut`).
   A dropdown is one menu everywhere: `DropdownMenuContent width="sm|md|lg"` (160 / 220 / 260px;
   unset is the 340px reading width) instead of a `w-[…]` or a re-skin, `DropdownMenuCaption` over a
   group, `DropdownMenuRadioGroup` / `DropdownMenuRadioItem` for pick-one rows (the check is drawn
   for you), and `description` on an item or radio item for the caption sub-line under its label.
+  A right-click menu is 220px wide, or up to 280px for a label its chord leaves no room for (off a
+  Mac, ⌘ is written Ctrl+). `ContextMenuContent` sets that. Its rows are `ContextMenuRow`s: the glyph,
+  the label, the chord, and `blocked`, the reason a command cannot run, told in a tooltip.
   `Disclosure` (`collapsible.tsx`) - the fold-away aside in place of a `<details>`: a label with a
   turning chevron, the body kept mounted while folded.
 - `PageHeader`, `PageBody`, `PageTabs` / `PageTab`, `PageSectionHeading`, `PageState`,
   `PageStateScreen`, `StillJelly` (`page.tsx`) - the secondary pages' language on the slim rail
   (Settings, Workspace, Libraries, Automations, Integrations, Community, Admin): a quiet 15px title
   with the page's actions at the right edge (one `action` button at most), quiet text tabs for
-  panes (the lit one on `bg-fill-3`), and one calm full-page state for not found, no access and
+  panes (the lit one on `bg-fill-3`, brought into view when the row is wider than a phone), and one calm full-page state for not found, no access and
   nothing yet: a still jellyfish, a 15px title, one sentence, one action (`PageStateScreen` adds
   the wordmark when there is no rail, as for a canvas).
 - `AuthScreen` + `AuthCard` (`screen.tsx`) - every signed-out screen (sign-in, OAuth consent, the
@@ -327,7 +346,7 @@ density="rail"` (the group caption with its chevron) and `DashNavItem density="r
 - Editor chrome (`PropertyField`, `Toolbar`, `Panel`, `Menu`) - the canvas page's own set, still on
   exact pixel sizes until its pass. `Panel` has three surfaces: `floating` (a `glass-strong`
   island over the board), `docked` (a flush column with a hairline on its canvas side, the Appearance setting's
-  docked layout) and `inline` (filling a phone sheet).
+  docked layout) and `inline` (filling a phone sheet, whose glass and corners show through).
 - Sizing a primitive: a named step (`text-body`) where the box height is fixed or a `leading-*` sits
   beside it; a step with a leading modifier (`text-body/4`) where the box came from padding plus the
   browser's default leading, so putting it on the scale did not grow it.

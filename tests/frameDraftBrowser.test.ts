@@ -100,7 +100,7 @@ describe.skipIf(!findBrowserPath())('a frame an agent draws', { timeout: 60_000 
   /** Set the state, and wait for the browser to have drawn it. */
   const hear = (state: object) =>
     page.evaluate(async (state) => {
-      window.canvasPageHarness.hear(state)
+      window.canvasPageHarness.set(state)
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     }, state)
 

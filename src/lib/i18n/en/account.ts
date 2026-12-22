@@ -4,6 +4,7 @@ export const account = {
   nameSaved: 'Saved — agents pick it up within a minute',
   passwordChangeFailed: 'That password could not be changed',
   passwordUpdated: 'Password updated — every other session was signed out',
+  notifyLoadFailed: 'Could not load this setting.',
   notifySaveFailed: 'That could not be saved — try again',
   verificationSendFailed: 'That email could not be sent',
   verificationSent: 'Verification email sent',

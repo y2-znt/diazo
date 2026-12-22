@@ -12,6 +12,7 @@ const base = OTP_RESULT.hits[0]!
 const variants = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ ...base.variants[0]!, id: `cp.scb-otp-input-v${i}` }))
 let detail: LibraryItemDetail
+let missing = false
 const setLibraryItemMeta = vi.fn(async (_lib: string, _id: string, patch: { tags?: string[] }) => ({
   ...detail,
   item: { ...detail.item, tags: patch.tags ?? detail.item.tags },
@@ -20,7 +21,10 @@ vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 vi.mock('../src/components/FindPreview', () => ({ FindPreview: () => <iframe title="live" /> }))
 vi.mock('../src/lib/api', () => ({
   api: {
-    libraryItem: async () => detail,
+    libraryItem: async () => {
+      if (missing) throw new Error('404')
+      return detail
+    },
     setLibraryItemMeta: (lib: string, id: string, patch: { tags?: string[] }) => setLibraryItemMeta(lib, id, patch),
   },
 }))
@@ -44,6 +48,7 @@ async function mount(curator: boolean) {
 }
 
 beforeEach(() => {
+  missing = false
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
   detail = {
     libraryId: 'lib1',
@@ -121,5 +126,11 @@ describe('the item view', () => {
     await mount(false)
     expect(host.querySelectorAll('iframe').length).toBeLessThanOrEqual(12)
     expect(host.querySelectorAll('[data-variant-id]')).toHaveLength(40)
+  })
+
+  it('names an item that is not there', async () => {
+    missing = true
+    await mount(false)
+    expect(host.querySelector('[data-slot="empty-state"]')?.textContent).toContain('This item is not in the library.')
   })
 })

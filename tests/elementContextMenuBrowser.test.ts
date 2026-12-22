@@ -54,22 +54,22 @@ describe.skipIf(!findBrowserPath())('frame and element context menus', () => {
       )
   }
 
+  /* a row's words: after its icon in the element menu, first in the frame's */
   async function items() {
-    return page.$$eval('[role="menuitem"]', (nodes) => nodes.map((node) => node.firstChild?.textContent))
+    return page.$$eval('[role="menuitem"]', (rows) =>
+      rows.map(
+        (row) => [...row.childNodes].find((node) => (node as Element).ariaHidden !== 'true')?.textContent ?? undefined,
+      ),
+    )
+  }
+
+  async function rowNamed(label: string) {
+    await expect.poll(items).toContain(label)
+    return (await page.$$('[role="menuitem"]'))[(await items()).indexOf(label)]!
   }
 
   async function choose(label: string) {
-    const handle = await page.waitForFunction(
-      (text) =>
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-          (el) => el.firstChild?.textContent === text,
-        ),
-      {},
-      label,
-    )
-    const item = await handle.asElement()?.toElement('div')
-    if (!item) throw new Error(`Missing menu item: ${label}`)
-    await item.click()
+    await (await rowNamed(label)).click()
     await page.waitForFunction(() => !document.querySelector('[role="menu"]'))
   }
 
@@ -224,8 +224,8 @@ describe.skipIf(!findBrowserPath())('frame and element context menus', () => {
       'Copy HTML',
       'Copy selector',
       'Copy link to element',
-      'Export…',
       'Copy as PNG',
+      'Export…',
       'Move up',
       'Move down',
       'Lock',
@@ -245,13 +245,58 @@ describe.skipIf(!findBrowserPath())('frame and element context menus', () => {
     expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('id="text"')
   })
 
+  /* ⌘ is one glyph and Ctrl+ is five: off a Mac a chord leaves its label less
+     room, and the menu grows for it */
+  it.each([
+    ['en', 'MacIntel'],
+    ['en', 'Linux x86_64'],
+    ['pt-BR', 'MacIntel'],
+    ['pt-BR', 'Linux x86_64'],
+  ])('gives both menus one width that cuts no label, in %s on %s', async (locale, platform) => {
+    await page.evaluateOnNewDocument((platform) => {
+      Object.defineProperty(navigator, 'platform', { get: () => platform })
+    }, platform)
+    await page.evaluate((locale) => localStorage.setItem('doop-locale', locale), locale)
+    await page.reload()
+    await page.waitForFunction(() => !!window.contextMenuHarness)
+    /* read once at the load: the tests after this one share the storage */
+    await page.evaluate(() => localStorage.removeItem('doop-locale'))
+    await page.evaluate((frame) => {
+      const others = ['g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q'].map((id) => ({ ...frame, id, x: 2000 }))
+      window.contextMenuHarness.seed([frame, ...others])
+    }, saved)
+    const expectRoomForLabels = async () => {
+      const { width, cut } = await page.$eval('[role="menu"]', (menu) => ({
+        width: (menu as HTMLElement).offsetWidth,
+        cut: [...menu.querySelectorAll<HTMLElement>('[role="menuitem"] > span:not([aria-hidden])')]
+          .filter((label) => label.scrollWidth > label.clientWidth)
+          .map((label) => label.textContent),
+      }))
+      expect(cut).toEqual([])
+      expect(width).toBeGreaterThanOrEqual(220)
+      expect(width).toBeLessThanOrEqual(platform === 'MacIntel' ? 220 : 280)
+    }
+    await page.click('[data-frame-title]', { button: 'right' })
+    await page.waitForSelector('[role="menu"]')
+    await expectRoomForLabels()
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[role="menu"]'))
+    /* a group of twelve: the longest labels the frame menu writes */
+    await page.evaluate(() => window.contextMenuHarness.selectMany(['f', ...'ghijklmnopq']))
+    await page.click('[data-frame-title]', { button: 'right' })
+    await page.waitForSelector('[role="menu"]')
+    await expectRoomForLabels()
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[role="menu"]'))
+    await rightClick('#text')
+    await page.waitForFunction(() => document.querySelectorAll('[role="menuitem"]').length > 10)
+    await expectRoomForLabels()
+  })
+
   it('shares hide, unlock, and link actions with the layer panel', async () => {
     await rightClick('#locked')
-    expect(
-      await page.$$eval('[role="menuitem"]', (items) =>
-        items.find((el) => el.firstChild?.textContent === 'Delete element')?.getAttribute('aria-disabled'),
-      ),
-    ).toBe('true')
+    const remove = await rowNamed('Delete element')
+    expect(await remove.evaluate((row) => row.getAttribute('aria-disabled'))).toBe('true')
     await choose('Unlock')
     await expect.poll(() => saved.html).not.toContain('data-doop-locked')
     await rightClick('#text')

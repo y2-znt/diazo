@@ -26,8 +26,8 @@ const panelVariants = cva('group/panel flex min-w-0 flex-col overflow-hidden tex
          canvas beside it (Settings → Appearance → Canvas panels); the
          caller says which side takes the hairline */
       docked: 'pointer-events-auto absolute inset-y-0 z-[35] rounded-none border-line bg-paper shadow-none',
-      /* filling a Sheet: no chrome of its own, the sheet provides it */
-      inline: 'h-full w-full rounded-none border-0 bg-paper shadow-none',
+      /* filling a Sheet: no surface of its own, the sheet's glass and corners show */
+      inline: 'h-full w-full rounded-none border-0 bg-transparent shadow-none',
     },
   },
   defaultVariants: { surface: 'floating' },
@@ -154,7 +154,7 @@ const PanelHeader = React.forwardRef<HTMLElement, React.ComponentProps<'header'>
       ref={ref}
       data-slot="panel-header"
       className={cn(
-        'sticky top-0 z-[2] flex h-[42px] shrink-0 items-center justify-between gap-2 border-b border-line bg-paper pr-1.5 pl-1.5 text-body font-semibold group-data-[surface=floating]/panel:border-line-soft group-data-[surface=floating]/panel:bg-transparent text-ink [&>:first-child:not([data-slot=panel-tabs])]:pl-2',
+        'sticky top-0 z-[2] flex h-[42px] shrink-0 items-center justify-between gap-2 border-b border-line bg-paper pr-1.5 pl-1.5 text-body font-semibold group-data-[surface=floating]/panel:border-line-soft group-data-[surface=floating]/panel:bg-transparent group-data-[surface=inline]/panel:border-line-soft group-data-[surface=inline]/panel:bg-transparent text-ink [&>:first-child:not([data-slot=panel-tabs])]:pl-2',
         className,
       )}
       {...props}

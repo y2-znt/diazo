@@ -1,14 +1,14 @@
 # AGENTS.md: Diazo
 
 Entry point for coding agents working in this repository. Bryan reads it too.
-Status: current, updated 2026-11-16
+Status: current, updated 2026-12-22
 
 Diazo is a free, self-hosted multiplayer design canvas for humans and AI agents, forked from doop (`kgoedecke/doop`, AGPL-3.0). A canvas (`/c/<id>`) holds frames that render real HTML in sandboxed iframes. People edit in the browser or the desktop app, agents through the built-in MCP server, and everyone sees one WebSocket room per canvas.
 
 ## Read first
 
 1. [.workflow/project.md](.workflow/project.md): intent, project map and conventions.
-2. [docs/PRD.md](docs/PRD.md) for what and why; [docs/TRD.md](docs/TRD.md) for how.
+2. [docs/PRD.md](docs/PRD.md) for what and why; [docs/TRD.md](docs/TRD.md) for how; [docs/ROADMAP.md](docs/ROADMAP.md) for what is going on now.
 3. [docs/adr/README.md](docs/adr/README.md): accepted decisions. Do not contradict one without a new ADR.
 4. [docs/GLOSSARY.md](docs/GLOSSARY.md): use these words in code, UI and docs.
 5. [docs/TECHSTACK.md](docs/TECHSTACK.md) (module by module), [docs/DESIGN.md](docs/DESIGN.md) (tokens and UI primitives), [docs/CODESTYLE.md](docs/CODESTYLE.md) (lint and format rules).
@@ -25,24 +25,27 @@ bun run format:check    # expected: no changes
 bun run doc-lint        # expected: "doc-lint passed"
 bunx vitest run tests/<file>.test.ts   # expected: that file passes
 bun run test            # expected: all pass; slow, CI shards it in four
-cargo test --workspace  # expected: exits 0; only for crates/ (ADR 0016, proposed)
+cargo test --workspace  # expected: exits 0; only for crates/ (ADR 0017, proposed)
 cargo run -p diazo-server  # expected: answers http://127.0.0.1:4410/healthz
 ```
 
-Before a commit: `bun run typecheck && bun run lint && bun run test`, plus `bun run doc-lint` when docs changed. Self-host with `docker compose up` (Postgres, port 4400).
+Before a commit: `bun run typecheck && bun run lint` and the tests you touched, plus `bun run doc-lint` when docs changed. CI runs the whole suite on every pull request. Self-host with `docker compose up` (Postgres, port 4400).
 
 ## Workflow: Stip
 
-- No code without a change: `stip-explore`, then `stip-validate`, before `stip-apply`.
-- A change lives in `.workflow/changes/<id>/`: proposal.md, spec.md (`- AC-n` criteria), tasks.md, evidence.md, state.json.
+- Work is planned in Linear (team `DIA`, project `diazo/dev`), and an issue's state lives there. [docs/ROADMAP.md](docs/ROADMAP.md) is the public summary. GitHub issues are off: someone outside the team opens a draft pull request that states the problem and the outcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
+- **An issue is enough** for a fix, a test, a refactor, a document, a screen that follows the design rules, or one step of a plan already written down. The same pull request updates the standing doc it changes (`docs/runs.md`, `docs/design/abyss.md`).
+- **A spec comes first** when the feature is new and nothing says how it must behave, when it brings in a language, a service or a dependency the project will rely on, or when the issue asks for one. The reasons are in [ADR 0016](docs/adr/0016-plan-in-linear-and-write-specs-when-needed.md).
+- With a spec: `stip-explore`, then `stip-validate`, before `stip-apply`. It lives in `.workflow/changes/<id>/`: proposal.md, spec.md (`- AC-n` criteria), tasks.md, evidence.md, state.json.
 - `stip-check` marks each AC-n passed, failed or unverified, with the evidence location. Merged is not verified.
 - `stip-docs` updates the status line of every doc the change touched, the ADR index, the glossary and `docs/FEATURES.md`.
-- `stip-archive` promotes the spec to `.workflow/specs/`. A decision that outlives the change becomes an ADR first.
+- `stip-archive` promotes the spec to `.workflow/specs/`. A change closed by hand moves to `.workflow/archive/` with an `archive-note.md` that names its pull requests. A decision that outlives the change becomes an ADR first.
 
 ## Branches and pull requests
 
-- Work on `feat/*`, `fix/*`, `docs/*` or `chore/*`. Open a pull request into `dev`; `dev` goes to `staging` (deployed to the VPS for testing), then to `main` (public: the curl installers and the `:main` / `:latest` image). See [ADR 0006](docs/adr/0006-merge-through-dev-staging-and-main.md).
-- Never push to `dev`, `staging` or `main` directly. Every pull request is first written as a local draft for Bryan to read.
+- Work on `feat/*`, `fix/*`, `docs/*` or `chore/*`, with the issue number in the name (`fix/dia-12-short-topic`). Open a pull request into `dev`; `dev` goes to `staging` (deployed to the VPS for testing), then to `main` (public: the curl installers and the `:main` / `:latest` image). See [ADR 0006](docs/adr/0006-merge-through-dev-staging-and-main.md).
+- One pull request per issue. Its description says `Fixes DIA-n`; then check that the issue shows the pull request.
+- Never push to `dev`, `staging` or `main` directly. An agent that works for Bryan writes each pull request as a local draft for him to read first. For anyone else, a draft pull request is enough.
 - `origin` is `BRYANN2K/diazo`. Never push to `upstream` (`kgoedecke/doop`); take its work with [docs/runbooks/upstream-resync.md](docs/runbooks/upstream-resync.md).
 - Commits and pull request titles: Conventional Commits with a lowercase subject, one idea per commit (`feat(canvas): add snap guides`). Commitlint enforces it.
 - No mention of an AI tool or model in commits, pull requests or docs: no co-author trailer for one, no "generated with" line.
@@ -62,7 +65,7 @@ Before a commit: `bun run typecheck && bun run lint && bun run test`, plus `bun 
 
 ## Boundaries
 
-- **Always:** run the checks above before calling a task done; record evidence in the Stip change.
+- **Always:** run the checks above before calling a task done; record evidence in the pull request, and in the Stip change when there is one.
 - **Ask first:** new dependencies, schema or data migrations, CI or release changes, accepting an ADR, deleting files.
 - **Never:** commit secrets or `.env` files (`doop-secrets` lives in the cluster only, never on disk); add an ingress, cloudflared or Funnel (the instance is Tailscale only, [ADR 0004](docs/adr/0004-expose-the-instance-over-tailscale-only.md)); edit an accepted ADR; skip or delete a failing test.
 

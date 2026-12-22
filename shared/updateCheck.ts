@@ -74,8 +74,9 @@ export function updateCommand(install: InstallType): string {
       return 'diazo-local update'
     case 'docker':
       return 'docker compose pull && docker compose up -d'
+    /* every deployment of the namespace: the agent's worker runs the same image (deploy/k3s/worker.yaml) */
     case 'kubernetes':
-      return 'kubectl -n doop rollout restart deploy/doop'
+      return 'kubectl -n doop rollout restart deploy'
     case 'source':
       return 'git pull && bun install && bun run build'
   }

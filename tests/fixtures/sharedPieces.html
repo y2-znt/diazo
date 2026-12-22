@@ -1,0 +1,110 @@
+<!doctype html>
+<html class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react'
+      import { createRoot } from 'react-dom/client'
+      import { createPortal, flushSync } from 'react-dom'
+      import { Button } from '/src/components/ui/button.tsx'
+      import { CardRow, SettingsCard } from '/src/components/ui/card.tsx'
+      import { Checkbox } from '/src/components/ui/checkbox.tsx'
+      import { CodeBlock } from '/src/components/ui/code-block.tsx'
+      import { Modal, ModalActions, ModalSpacer, ModalTitle } from '/src/components/ui/modal.tsx'
+      import { PageTab, PageTabs } from '/src/components/ui/page.tsx'
+      import { Sheet, SheetContent, SheetTitle } from '/src/components/ui/sheet.tsx'
+      import { Toast, ToastAction, ToastStack } from '/src/components/ui/toast.tsx'
+      import { TooltipProvider } from '/src/components/ui/tooltip.tsx'
+      import '/src/styles.css'
+
+      const h = React.createElement
+      const TABS = ['General', 'Members', 'Libraries', 'Fonts', 'Integrations', 'Billing', 'Usage']
+
+      function SquareAlone() {
+        const [on, setOn] = React.useState(false)
+        return h(Checkbox, { 'aria-label': 'Alone', checked: on, onChange: (e) => setOn(e.target.checked) })
+      }
+
+      function SheetWithMessage() {
+        const [open, setOpen] = React.useState(true)
+        const [answered, setAnswered] = React.useState(0)
+        return h(
+          React.Fragment,
+          null,
+          h(
+            Sheet,
+            { open, onOpenChange: setOpen },
+            h(
+              SheetContent,
+              { side: 'bottom', className: 'h-[400px] p-0' },
+              h(SheetTitle, null, `Answered ${answered}`),
+            ),
+          ),
+          createPortal(
+            h(
+              ToastStack,
+              null,
+              h(Toast, null, 'Could not save', h(ToastAction, { onClick: () => setAnswered((n) => n + 1) }, 'Retry')),
+            ),
+            document.body,
+          ),
+        )
+      }
+
+      const PIECES = {
+        checkbox: () => h(SquareAlone),
+        code: () => h('div', { style: { width: 300 } }, h(CodeBlock, { text: 'npx diazo '.repeat(20) })),
+        cardRow: () =>
+          h(
+            SettingsCard,
+            null,
+            h(CardRow, { label: 'With nothing', action: h(Button, null, 'Go') }),
+            h(CardRow, { label: 'With a note', action: h(Button, null, 'Go') }, 'A note'),
+          ),
+        sheet: () =>
+          h(
+            Sheet,
+            { open: true },
+            h(
+              SheetContent,
+              { side: 'right', className: 'w-[min(960px,100vw)] max-sm:rounded-none sm:max-w-none' },
+              h(SheetTitle, null, 'An item'),
+            ),
+          ),
+        message: () => h(SheetWithMessage),
+        modal: () =>
+          h(
+            Modal,
+            { onClose: () => {} },
+            h(ModalTitle, null, 'Skill'),
+            h(
+              ModalActions,
+              null,
+              h(Button, null, 'Delete'),
+              h(ModalSpacer),
+              h(Button, null, 'Cancel'),
+              h(Button, { variant: 'action' }, 'Save'),
+            ),
+          ),
+        tabs: ({ open }) =>
+          h(
+            'div',
+            { style: { height: 2000, paddingTop: 300 } },
+            h(
+              PageTabs,
+              { 'aria-label': 'Panes' },
+              TABS.map((name) => h(PageTab, { key: name, active: name === open, count: 12 }, name)),
+            ),
+          ),
+      }
+
+      const root = createRoot(document.getElementById('root'))
+      window.renderPiece = (name, props = {}) =>
+        flushSync(() => root.render(h(TooltipProvider, null, h(PIECES[name], props))))
+    </script>
+  </body>
+</html>

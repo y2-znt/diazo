@@ -12,7 +12,7 @@ const api = {
   newLibrary: vi.fn(async (_input: unknown) => ({ id: 'newlib' })),
 }
 const navigate = vi.fn()
-vi.mock('../src/lib/api', () => ({ api, ApiError: class extends Error {} }))
+vi.mock('../src/lib/api', () => ({ api, errorMessage: (_e: unknown, fallback: string) => fallback }))
 vi.mock('../src/lib/navigate', () => ({ navigate: (to: string) => navigate(to) }))
 
 const { NewLibraryModal } = await import('../src/components/library/NewLibraryModal')

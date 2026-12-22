@@ -81,6 +81,14 @@ async function tab(page: Page, name: string): Promise<void> {
   await pause(1200)
 }
 
+/** Open one of the faces of the Layers panel, from the menu of its title. */
+async function layersFace(page: Page, name: string): Promise<void> {
+  await page.click('[data-layers-view]')
+  await pause(300)
+  await clickText(page, '[role=menuitemradio]', name)
+  await pause(1200)
+}
+
 /** Select frames by their Layers rows (⇧ adds to the selection). */
 async function selectFrames(page: Page, ...names: string[]): Promise<void> {
   for (const [i, name] of names.entries()) {
@@ -169,6 +177,8 @@ const SHOTS: Record<string, Shot> = {
     await selectFrames(page, 'Mobile — Interview notes')
     await zoomSelection(page)
     await openInspector(page)
+    await page.click('[data-testid="frame-quality"] button')
+    await pause(300)
     await scrollTo(page, 'Responsive and accessibility')
   },
   async code(page, ids) {
@@ -176,13 +186,15 @@ const SHOTS: Record<string, Shot> = {
     await selectFrames(page, 'Pricing')
     await zoomSelection(page)
     await openInspector(page)
-    await clickText(page, 'button', 'Export as code')
+    await page.click('button[aria-label="More actions"]')
+    await pause(300)
+    await clickText(page, '[role=menuitem]', 'Export as code')
     await pause(4000)
   },
   async tokens(page, ids) {
     await openCanvas(page, ids)
     await page.click('button[aria-label="Close panel"]')
-    await tab(page, 'Tokens')
+    await layersFace(page, 'Variables')
     await page.click('button[title="Sync with repo"], button[aria-label="Sync with repo"]')
     await pause(4000)
   },

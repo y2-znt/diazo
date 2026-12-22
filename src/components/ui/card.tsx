@@ -126,11 +126,12 @@ function CardRow({
       {...props}
     >
       {label ? (
-        <span className="flex-none text-body font-medium text-ink-2 sm:w-[160px] sm:font-normal sm:text-ink-3">
+        <span className="min-w-0 flex-none text-body font-medium break-words text-ink-2 sm:w-[160px] sm:font-normal">
           {label}
         </span>
       ) : null}
-      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+      {/* nothing in it, no slot: on a phone it would leave a gap between the label and the action */}
+      <span data-slot="card-row-body" className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5 empty:hidden">
         {control ? (
           <span
             data-slot="card-control"

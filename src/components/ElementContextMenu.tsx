@@ -12,8 +12,31 @@ import { MOD_KEY } from '../lib/keys'
 import { canEditOpenCanvas, useStore } from '../lib/store'
 import { useT } from '../lib/i18n'
 import { changeInstance, componentContextOf, goToMain, promptMakeComponent } from '../lib/components'
-import { ContextMenuContent, ContextMenuItem, ContextMenuSeparator } from './ui/context-menu'
-import { MenuHint } from './ui/menu'
+import { ContextMenuContent, ContextMenuSeparator } from './ui/context-menu'
+import {
+  ChevronDownIcon,
+  ChevronUpIcon,
+  ClipboardIcon,
+  CodeIcon,
+  ComponentIcon,
+  CopyIcon,
+  EditIcon,
+  EyeClosedIcon,
+  EyeIcon,
+  HotspotIcon,
+  ImageIcon,
+  ImagesIcon,
+  LinkIcon,
+  LockIcon,
+  LockOpenIcon,
+  PlusIcon,
+  ScissorsIcon,
+  TargetIcon,
+  TrashIcon,
+  UndoStepIcon,
+  UnlinkIcon,
+} from './ui/icons'
+import { ContextMenuRow } from './ContextMenuRow'
 import { FrameExportModal } from './FrameExportModal'
 
 /** What the live document said about a right-clicked element; a Layers row
@@ -85,19 +108,28 @@ function ElementMenuItems({ frame, selector, hit, onRename, onExport }: ElementI
      a second element on the canvas, as ⌘V does, not a layer in this frame */
   const frameClip = hasFrameClip()
   const canEdit = useStore(canEditOpenCanvas)
+  /* why a row cannot run, most telling reason first; false when it can */
+  const frameLocked = !!frame.locked && t('stage.menuFrameLocked')
+  const elementLocked = frameLocked || (locked && t('stage.menuElementLocked'))
+  const missing = !exists && t('stage.menuNoElement')
+  const noPaste =
+    !frameClip && (elementLocked || (!hasElementClip() ? t('stage.menuNothingToPaste') : !!selector && missing))
   return (
     <>
-      <ContextMenuItem
-        disabled={!exists}
+      <ContextMenuRow
+        icon={<CopyIcon />}
+        label={t('common.copy')}
+        keys={`${MOD_KEY}C`}
+        blocked={missing}
         onSelect={() => {
           if (selector) writeCanvasClipboard(() => copyPicked(frame, [selector]))
         }}
-      >
-        {t('common.copy')}
-        <MenuHint>{MOD_KEY}C</MenuHint>
-      </ContextMenuItem>
-      <ContextMenuItem
-        disabled={!canEdit || !exists || locked}
+      />
+      <ContextMenuRow
+        icon={<ScissorsIcon />}
+        label={t('common.cut')}
+        keys={`${MOD_KEY}X`}
+        blocked={(!canEdit && t('canvas.readOnlyViewBanner')) || missing || elementLocked}
         onSelect={() => {
           if (!selector) return
           /* the clipboard answers later; a frame edited meanwhile is not saved over */
@@ -107,114 +139,144 @@ function ElementMenuItems({ frame, selector, hit, onRename, onExport }: ElementI
             () => deleteLayer(frame, selector),
           )
         }}
-      >
-        {t('common.cut')}
-        <MenuHint>{MOD_KEY}X</MenuHint>
-      </ContextMenuItem>
-      <ContextMenuItem
-        disabled={frameClip ? false : locked || !hasElementClip() || (!!selector && !exists)}
+      />
+      <ContextMenuRow
+        icon={<ClipboardIcon />}
+        label={t('stage.paste')}
+        keys={`${MOD_KEY}V`}
+        blocked={noPaste}
         onSelect={() => {
           if (frameClip) pasteFrameCentered(frame.canvasId)
           else pasteLayer(frame, selector)
         }}
-      >
-        {t('stage.paste')}
-        <MenuHint>{MOD_KEY}V</MenuHint>
-      </ContextMenuItem>
+      />
       {selector && exists && (
         <>
           {onRename && (
-            <ContextMenuItem disabled={locked} onSelect={onRename}>
-              {t('panels.layersRename')}
-            </ContextMenuItem>
+            <ContextMenuRow
+              icon={<EditIcon />}
+              label={t('panels.layersRename')}
+              blocked={elementLocked}
+              onSelect={onRename}
+            />
           )}
-          <ContextMenuItem disabled={locked} onSelect={() => duplicateLayer(frame, selector)}>
-            {t('stage.duplicate')}
-            <MenuHint>{MOD_KEY}D</MenuHint>
-          </ContextMenuItem>
-          <ContextMenuItem disabled={!!frame.locked} onSelect={() => setLayerHidden(frame, selector, !hidden)}>
-            {hidden ? t('stage.show') : t('stage.hide')}
-            <MenuHint>{MOD_KEY}⇧H</MenuHint>
-          </ContextMenuItem>
+          <ContextMenuRow
+            icon={<PlusIcon />}
+            label={t('stage.duplicate')}
+            keys={`${MOD_KEY}D`}
+            blocked={elementLocked}
+            onSelect={() => duplicateLayer(frame, selector)}
+          />
+          <ContextMenuRow
+            icon={hidden ? <EyeIcon /> : <EyeClosedIcon />}
+            label={hidden ? t('stage.show') : t('stage.hide')}
+            keys={`${MOD_KEY}⇧H`}
+            blocked={frameLocked}
+            onSelect={() => setLayerHidden(frame, selector, !hidden)}
+          />
           <ContextMenuSeparator />
           {!component && (
-            <ContextMenuItem disabled={locked} onSelect={() => promptMakeComponent(frame, selector)}>
-              {t('components.create')}
-              <MenuHint>{MOD_KEY}⌥K</MenuHint>
-            </ContextMenuItem>
+            <ContextMenuRow
+              icon={<ComponentIcon />}
+              label={t('components.create')}
+              keys={`${MOD_KEY}⌥K`}
+              blocked={elementLocked}
+              onSelect={() => promptMakeComponent(frame, selector)}
+            />
           )}
           {component && (
-            <ContextMenuItem onSelect={() => goToMain(component.def)}>
-              {t('components.goToMainComponent')}
-            </ContextMenuItem>
+            <ContextMenuRow
+              icon={<TargetIcon />}
+              label={t('components.goToMainComponent')}
+              onSelect={() => goToMain(component.def)}
+            />
           )}
           {component?.kind === 'instance' && (
             <>
               {component.part && component.overriddenParts.includes(component.part) && (
-                <ContextMenuItem
-                  disabled={locked}
+                <ContextMenuRow
+                  icon={<UndoStepIcon />}
+                  label={t('components.resetElement')}
+                  blocked={elementLocked}
                   onSelect={() =>
                     void changeInstance(frame, { instanceId: component.instanceId, reset: [component.part!] })
                   }
-                >
-                  {t('components.resetElement')}
-                </ContextMenuItem>
+                />
               )}
-              <ContextMenuItem
-                disabled={locked}
+              <ContextMenuRow
+                icon={<UndoStepIcon />}
+                label={t('components.resetOverrides')}
+                blocked={elementLocked}
                 onSelect={() => void changeInstance(frame, { instanceId: component.instanceId, reset: true })}
-              >
-                {t('components.resetOverrides')}
-              </ContextMenuItem>
-              <ContextMenuItem
-                disabled={locked}
+              />
+              <ContextMenuRow
+                icon={<UnlinkIcon />}
+                label={t('components.detachInstance')}
+                blocked={elementLocked}
                 onSelect={() => void changeInstance(frame, { instanceId: component.instanceId, detach: true })}
-              >
-                {t('components.detachInstance')}
-              </ContextMenuItem>
+              />
             </>
           )}
           <ContextMenuSeparator />
-          <ContextMenuItem
+          <ContextMenuRow
+            icon={<CodeIcon />}
+            label={t('stage.copyHtml')}
             onSelect={() => {
               const html = elementHtml(frame.html, selector)
               if (html) navigator.clipboard.writeText(html).catch(console.error)
             }}
-          >
-            {t('stage.copyHtml')}
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={() => navigator.clipboard.writeText(selector).catch(console.error)}>
-            {t('stage.copySelector')}
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={() => void copyElementLink(frame, { selector, ...hit })}>
-            {t('stage.copyLinkToElement')}
-          </ContextMenuItem>
+          />
+          <ContextMenuRow
+            icon={<HotspotIcon />}
+            label={t('stage.copySelector')}
+            onSelect={() => navigator.clipboard.writeText(selector).catch(console.error)}
+          />
+          <ContextMenuRow
+            icon={<LinkIcon />}
+            label={t('stage.copyLinkToElement')}
+            onSelect={() => void copyElementLink(frame, { selector, ...hit })}
+          />
+          <ContextMenuRow
+            icon={<ImageIcon />}
+            label={t('stage.copyAsPng')}
+            onSelect={() => void copyElementPng(frame, exportTarget(frame, selector), scale)}
+          />
+          <ContextMenuRow
+            icon={<ImagesIcon />}
+            label={t('stage.exportEllipsis')}
+            onSelect={() => onExport(exportTarget(frame, selector))}
+          />
           <ContextMenuSeparator />
-          <ContextMenuItem onSelect={() => onExport(exportTarget(frame, selector))}>
-            {t('stage.exportEllipsis')}
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={() => void copyElementPng(frame, exportTarget(frame, selector), scale)}>
-            {t('stage.copyAsPng')}
-          </ContextMenuItem>
+          <ContextMenuRow
+            icon={<ChevronUpIcon />}
+            label={t('stage.moveUp')}
+            keys="⌥↑"
+            blocked={elementLocked}
+            onSelect={() => shiftLayer(frame, selector, -1)}
+          />
+          <ContextMenuRow
+            icon={<ChevronDownIcon />}
+            label={t('stage.moveDown')}
+            keys="⌥↓"
+            blocked={elementLocked}
+            onSelect={() => shiftLayer(frame, selector, 1)}
+          />
+          <ContextMenuRow
+            icon={ownLock ? <LockOpenIcon /> : <LockIcon />}
+            label={ownLock ? t('stage.unlock') : t('stage.lock')}
+            keys={`${MOD_KEY}⇧L`}
+            blocked={frameLocked}
+            onSelect={() => setLayerLocked(frame, selector, !ownLock)}
+          />
           <ContextMenuSeparator />
-          <ContextMenuItem disabled={locked} onSelect={() => shiftLayer(frame, selector, -1)}>
-            {t('stage.moveUp')}
-            <MenuHint>⌥↑</MenuHint>
-          </ContextMenuItem>
-          <ContextMenuItem disabled={locked} onSelect={() => shiftLayer(frame, selector, 1)}>
-            {t('stage.moveDown')}
-            <MenuHint>⌥↓</MenuHint>
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          <ContextMenuItem disabled={!!frame.locked} onSelect={() => setLayerLocked(frame, selector, !ownLock)}>
-            {ownLock ? t('stage.unlock') : t('stage.lock')}
-            <MenuHint>{MOD_KEY}⇧L</MenuHint>
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          <ContextMenuItem tone="danger" disabled={locked} onSelect={() => deleteLayer(frame, selector)}>
-            {t('stage.deleteElement')}
-            <MenuHint>⌫</MenuHint>
-          </ContextMenuItem>
+          <ContextMenuRow
+            icon={<TrashIcon />}
+            label={t('stage.deleteElement')}
+            keys="⌫"
+            tone="danger"
+            blocked={elementLocked}
+            onSelect={() => deleteLayer(frame, selector)}
+          />
         </>
       )}
     </>

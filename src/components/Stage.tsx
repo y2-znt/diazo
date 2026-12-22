@@ -36,8 +36,9 @@ import { isTypingTarget, MOD_KEY } from '../lib/keys'
 import { cn } from '../lib/utils'
 import { gesture } from '../lib/gesture'
 import { hasFrameClip, pasteFrameAtScreen } from '../lib/frameClipboard'
-import { MenuHint } from './ui/menu'
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from './ui/context-menu'
+import { ClipboardIcon, PlusIcon } from './ui/icons'
+import { ContextMenuRow } from './ContextMenuRow'
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from './ui/context-menu'
 import { ZoomControls } from './ZoomControls'
 import { isDrawingTool, resolvePointerAction, toolForKey, type Tool } from '../lib/tools'
 import { useCanvasDrawing } from './CanvasDrawing'
@@ -1287,14 +1288,14 @@ export function Stage({
 
         {canvas && (
           <ContextMenuContent>
-            <ContextMenuItem
-              disabled={!hasFrameClip()}
+            <ContextMenuRow
+              icon={<ClipboardIcon />}
+              label={t('stage.paste')}
+              keys={`${MOD_KEY}V`}
+              blocked={!hasFrameClip() && t('stage.menuNoFrameToPaste')}
               onSelect={() => pasteFrameAtScreen(canvas.id, bgAt.current.x, bgAt.current.y)}
-            >
-              {t('stage.paste')}
-              <MenuHint>{MOD_KEY}V</MenuHint>
-            </ContextMenuItem>
-            <ContextMenuItem onSelect={onAddFrame}>{t('stage.newFrame')}</ContextMenuItem>
+            />
+            <ContextMenuRow icon={<PlusIcon />} label={t('stage.newFrame')} onSelect={onAddFrame} />
           </ContextMenuContent>
         )}
       </ContextMenu>

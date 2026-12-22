@@ -55,6 +55,11 @@ function mount(node: React.ReactNode) {
   act(() => root.render(<TooltipProvider>{node}</TooltipProvider>))
 }
 
+/** The Quality line of the Inspector opens its lists in place. */
+function openQuality() {
+  act(() => container.querySelector<HTMLButtonElement>('[data-testid="frame-quality"] button')!.click())
+}
+
 beforeEach(() => {
   useStore.getState().setCanvas({ id: 'c', name: 'Canvas', frames: [frame], createdAt: 1, updatedAt: 10 })
   useStore.setState({ selectedElement: null, selectedElements: [], elementPanelOpen: false })
@@ -88,6 +93,9 @@ it('shows the issue count on a danger tag (its "!" is drawn by the tone)', () =>
 it('lists issues in the Inspector quality section', () => {
   mount(<Inspector frame={{ ...frame, lint: lintWithIssues }} />)
   expect(container.textContent).toContain('Quality')
+  expect(container.querySelector('[data-quality-summary]')!.textContent).toBe('2 issues · shown in review')
+  expect(container.textContent).not.toContain('AS-COL-02')
+  openQuality()
   expect(container.textContent).toContain('AS-COL-02')
   expect(container.textContent).toContain('span renders text as a gradient')
   expect(container.textContent).toContain('AS-COPY-03')
@@ -95,11 +103,13 @@ it('lists issues in the Inspector quality section', () => {
 
 it('says the frame is clean when the lint has no issues', () => {
   mount(<Inspector frame={{ ...frame, lint: { ...lintWithIssues, issues: [] } }} />)
+  openQuality()
   expect(container.textContent).toContain('No lint issues')
 })
 
 it('selects the blamed element when an issue is clicked', () => {
   mount(<Inspector frame={{ ...frame, lint: lintWithIssues }} />)
+  openQuality()
   const button = [...container.querySelectorAll('button')].find((b) =>
     b.textContent?.includes('span renders text as a gradient'),
   )
@@ -110,6 +120,7 @@ it('selects the blamed element when an issue is clicked', () => {
 
 it('does not react to clicks on issues with no element', () => {
   mount(<Inspector frame={{ ...frame, lint: lintWithIssues }} />)
+  openQuality()
   const button = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('generic CTA'))
   act(() => button!.click())
   expect(useStore.getState().selectedElement).toBeNull()

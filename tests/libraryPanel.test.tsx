@@ -104,4 +104,17 @@ describe('the Library tab', () => {
     expect(insertLibraryItem).not.toHaveBeenCalled()
     expect(navigate).toHaveBeenCalledWith('/l/lib1/i/cp.scb-otp-input?from=proj&frame=target')
   })
+
+  it('says the items did not load, and loads them on Try again', async () => {
+    libraryItems.mockRejectedValueOnce(new Error('offline'))
+    await mount()
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not load this library’s items.')
+    const retry = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Try again')!
+    await act(async () => {
+      retry.click()
+      await new Promise((r) => setTimeout(r, 200))
+    })
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(tile()).not.toBeNull()
+  })
 })

@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import type { LibraryCategory, LibraryPreview } from '../../../shared/library'
 import type { RulePresetName } from '../../../shared/libraryRules'
-import { api } from '../../lib/api'
+import { api, errorMessage } from '../../lib/api'
 import { useT } from '../../lib/i18n'
+import { MOD_KEY } from '../../lib/keys'
+import { FailureLine } from '../FailureLine'
 import { Button } from '../ui/button'
 import { IconButton } from '../ui/icon-button'
 import { XIcon } from '../ui/icons'
@@ -36,6 +38,7 @@ export function ConvertToLibraryModal({
   const [preview, setPreview] = useState<{ preset: RulePresetName; report: LibraryPreview } | null>(null)
   const [categories, setCategories] = useState<LibraryCategory[] | null>(null)
   const [failed, setFailed] = useState(false)
+  const [convertError, setConvertError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [curating, setCurating] = useState(false)
 
@@ -65,6 +68,7 @@ export function ConvertToLibraryModal({
   async function convert() {
     if (!report) return
     setBusy(true)
+    setConvertError(null)
     try {
       await api.createLibrary(canvasId, {
         preset: chosen,
@@ -72,8 +76,8 @@ export function ConvertToLibraryModal({
       })
       onConverted?.()
       onClose()
-    } catch {
-      setFailed(true)
+    } catch (e) {
+      setConvertError(errorMessage(e, t('library.convertFailed')))
     } finally {
       setBusy(false)
     }
@@ -92,8 +96,8 @@ export function ConvertToLibraryModal({
   return (
     <Modal size="lg" onClose={onClose}>
       <ModalTitle>{t('library.convertTitle')}</ModalTitle>
-      <ModalLede>{t('library.convertLede')}</ModalLede>
-      <p className="mt-2 text-caption text-ink-faint">
+      <ModalLede>{t('library.convertLede', { mod: MOD_KEY })}</ModalLede>
+      <p className="mt-2 text-caption text-ink-3">
         {t('library.convertStep', { step: step === 'preset' ? 1 : step === 'report' ? 2 : 3, total: 3 })}
       </p>
       {step === 'preset' && (
@@ -107,21 +111,21 @@ export function ConvertToLibraryModal({
             <SegmentedItem value="sheets">{t('library.presetSheets')}</SegmentedItem>
             <SegmentedItem value="blank">{t('library.presetBlank')}</SegmentedItem>
           </Segmented>
-          <p className="text-caption text-ink-faint">
+          <p className="text-caption text-ink-3">
             {chosen === 'sheets' ? t('library.presetSheetsHint') : t('library.presetBlankHint')}
             {detected === chosen ? ` · ${t('library.presetDetected')}` : ''}
           </p>
-          <div className="text-copy text-ink-soft" aria-live="polite">
+          <div className="text-copy text-ink-2" aria-live="polite">
             {failed ? (
-              <p className="text-accent-ink">{t('library.previewFailed')}</p>
+              <FailureLine>{t('library.previewFailed')}</FailureLine>
             ) : report ? (
               counts
             ) : (
               <p>{t('library.previewing')}</p>
             )}
           </div>
-          <div className="mt-2 flex items-center gap-2 rounded-card p-3 shadow-ring">
-            <p className="min-w-0 flex-1 text-caption text-ink-soft">{t('library.curateHint')}</p>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-control bg-fill p-3">
+            <p className="min-w-0 flex-[1_1_14rem] text-caption text-ink-2">{t('library.curateHint')}</p>
             <Button size="sm" onClick={() => setCurating(true)}>
               {t('library.curateOpen')}
             </Button>
@@ -130,7 +134,7 @@ export function ConvertToLibraryModal({
       )}
       {step === 'report' && report && (
         <Tabs defaultValue="items" className="mt-3">
-          <TabsList>
+          <TabsList className="max-w-full justify-start overflow-x-auto [scrollbar-width:none]">
             <TabsTrigger value="items">{t('library.tabItems')}</TabsTrigger>
             <TabsTrigger value="ignored">{t('library.tabIgnored', { count: report.ignored.length })}</TabsTrigger>
             <TabsTrigger value="unreadable">
@@ -140,7 +144,7 @@ export function ConvertToLibraryModal({
               {t('library.tabDuplicates', { count: report.duplicates.length })}
             </TabsTrigger>
           </TabsList>
-          <TabsContent value="items" className="mt-2 text-copy text-ink-soft">
+          <TabsContent value="items" className="mt-2 text-copy text-ink-2">
             {counts}
             {report.scripted > 0 && <p>{t('library.countScripted', { count: report.scripted })}</p>}
           </TabsContent>
@@ -163,7 +167,7 @@ export function ConvertToLibraryModal({
       {step === 'taxonomy' && report && (
         <div className="mt-3 flex flex-col gap-1.5">
           <span className="text-label font-medium text-ink">{t('library.categoriesLabel')}</span>
-          <p className="text-caption text-ink-faint">{t('library.categoriesHint')}</p>
+          <p className="text-caption text-ink-3">{t('library.categoriesHint')}</p>
           <ul className="flex max-h-72 flex-col gap-1 overflow-y-auto" data-testid="library-categories">
             {shownCategories.map((c, i) => (
               <li key={i} className="flex items-center gap-1.5">
@@ -184,11 +188,12 @@ export function ConvertToLibraryModal({
                   aria-label={t('library.removeCategory')}
                   onClick={() => setCategories(shownCategories.filter((_, j) => j !== i))}
                 >
-                  <XIcon width={12} height={12} aria-hidden />
+                  <XIcon size={12} aria-hidden />
                 </IconButton>
               </li>
             ))}
           </ul>
+          {convertError && <FailureLine className="mt-1.5">{convertError}</FailureLine>}
         </div>
       )}
       <ModalActions>
@@ -216,10 +221,12 @@ export function ConvertToLibraryModal({
 }
 
 function FrameList({ rows }: { rows: { id: string; text: string }[] }) {
+  const t = useT()
+  if (!rows.length) return <p className="text-copy text-ink-2">{t('library.noneHere')}</p>
   return (
-    <ul className="flex max-h-60 flex-col gap-0.5 overflow-y-auto text-caption text-ink-faint">
+    <ul className="flex max-h-60 flex-col gap-1 overflow-y-auto text-caption text-ink-2">
       {rows.slice(0, 200).map((r) => (
-        <li key={r.id} className="truncate">
+        <li key={r.id} className="flex-none truncate" title={r.text}>
           {r.text}
         </li>
       ))}

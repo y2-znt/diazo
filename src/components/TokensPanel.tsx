@@ -23,14 +23,15 @@ import { useCanvasFonts } from '../lib/customFonts'
 import { DEVICE_FONTS } from '../lib/deviceFonts'
 import { fontStack, libraryFamilies } from '../../shared/fonts'
 import { WEB_FONTS, webFontStack } from '../../shared/webFonts'
-import { api } from '../lib/api'
+import { api, errorMessage } from '../lib/api'
 import { recordUpdate, trackSave } from '../lib/history'
 import { usePageCanvas } from '../lib/pages'
 import { Button } from './ui/button'
 import { Pressable } from './ui/pressable'
 import { Input } from './ui/input'
 import { ListHint } from './ui/list'
-import { Modal, ModalActions, ModalLede, ModalSpacer, ModalTitle } from './ui/modal'
+import { Modal, ModalActions, ModalSpacer, ModalTitle } from './ui/modal'
+import { FailureLine } from './FailureLine'
 import { sectionHeading } from './PagesPanel'
 import { TokenSyncModal } from './TokenSyncModal'
 import {
@@ -40,7 +41,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './ui/dropdown-menu'
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from './ui/context-menu'
+import { ContextMenu, ContextMenuContent, ContextMenuSeparator, ContextMenuTrigger } from './ui/context-menu'
+import { ContextMenuRow } from './ContextMenuRow'
 import { ConfirmDialog } from './ui/alert-dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
 import {
@@ -51,6 +53,7 @@ import {
   ChevronRightIcon,
   CodeIcon,
   DesktopIcon,
+  EditIcon,
   PaletteIcon,
   PlusIcon,
   RadiusIcon,
@@ -59,6 +62,7 @@ import {
   SquareDashedIcon,
   TextIcon,
   TextSizeIcon,
+  TrashIcon,
   VerticalPaddingIcon,
   XIcon,
 } from './ui/icons'
@@ -111,11 +115,7 @@ const TOKEN_TYPE_ICON: Record<TokenType, typeof PaletteIcon> = {
   letterSpacing: SpaceIcon,
 }
 
-function firstMessage(e: unknown, fallback: string): string {
-  return e instanceof Error ? e.message.replace(/^\d+\s*/, '') : fallback
-}
-
-const sectionBtn = 'size-5 rounded-tag text-ink-faint hover:bg-paper-deep hover:text-ink'
+const sectionBtn = 'size-5 rounded-tag text-ink-3 hover:bg-fill-2 hover:text-ink max-md:size-10'
 
 /** The Tokens tab: the canvas's design tokens by type, shown under one
  *  theme at a time, with the theme picker and the add button on one line. */
@@ -160,7 +160,7 @@ export function TokensSection() {
     try {
       await api.setTokenThemes(canvasId, next, renames)
     } catch (e) {
-      setThemeError(firstMessage(e, t('panels.tokensThemesSaveFailed')))
+      setThemeError(errorMessage(e, t('panels.tokensThemesSaveFailed')))
     } finally {
       setThemeBusy(false)
     }
@@ -187,7 +187,12 @@ export function TokensSection() {
   return (
     <>
       {/* Themes, in the Pages section's dress: the heading with its plus, the picker under it */}
-      <div className={cn('mt-1.5 flex h-6 flex-none items-center justify-between pr-2.5 pl-3.5', sectionHeading)}>
+      <div
+        className={cn(
+          'mt-1.5 flex h-6 flex-none items-center justify-between pr-2.5 pl-3.5 max-md:mt-0 max-md:h-10 max-md:pr-0.5',
+          sectionHeading,
+        )}
+      >
         <span className={sectionHeading}>{t('panels.tokensThemesTitle')}</span>
         {!readOnly && (
           <Button
@@ -223,10 +228,15 @@ export function TokensSection() {
             onDelete={() => void saveThemes(themes.filter((m) => m !== theme))}
           />
         ))}
-        {themeError && <p className="px-2.5 pt-1 text-caption text-accent-ink">{themeError}</p>}
+        {themeError && <FailureLine className="px-2.5 py-1">{themeError}</FailureLine>}
       </div>
       {/* Tokens: the heading with its plus, the rows by type under it */}
-      <div className={cn('mt-1.5 flex h-6 flex-none items-center justify-between pr-2.5 pl-3.5', sectionHeading)}>
+      <div
+        className={cn(
+          'mt-1.5 flex h-6 flex-none items-center justify-between pr-2.5 pl-3.5 max-md:mt-0 max-md:h-10 max-md:pr-0.5',
+          sectionHeading,
+        )}
+      >
         <span className={sectionHeading}>{t('panels.tokensTitle')}</span>
         {!readOnly && (
           <span className="flex items-center">
@@ -281,7 +291,7 @@ export function TokensSection() {
               {/* the group row, folded like a frame in the layer tree: chevron, glyph, name */}
               <Pressable
                 aria-expanded={!shut}
-                className="flex h-[27px] w-full items-center gap-1 rounded-row pr-2.5 pl-1 text-left text-body text-ink-soft hover:bg-sub"
+                className="flex h-[30px] w-full items-center gap-1 rounded-row pr-2.5 pl-1 text-left text-body text-ink-2 transition-colors duration-fast hover:bg-fill-2 hover:duration-instant max-md:h-10"
                 onClick={() =>
                   setFolded((prev) => {
                     const next = new Set(prev)
@@ -291,10 +301,10 @@ export function TokensSection() {
                   })
                 }
               >
-                <span className="grid size-4 flex-none place-items-center text-ink-faint">
+                <span className="grid size-4 flex-none place-items-center text-ink-3">
                   {shut ? <ChevronRightIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
                 </span>
-                <span className="grid size-4 flex-none place-items-center text-ink-faint">
+                <span className="grid size-4 flex-none place-items-center text-ink-3">
                   <Icon className="size-3.5" />
                 </span>
                 <span className="min-w-0 flex-1 truncate pl-0.5">{t(TOKEN_GROUP_LABEL[type])}</span>
@@ -303,7 +313,7 @@ export function TokensSection() {
                 rows.map((token) => (
                   <Pressable
                     key={token.name}
-                    className="flex h-[27px] w-full items-center gap-2 rounded-row pr-2.5 pl-6 text-left hover:bg-sub"
+                    className="flex h-[30px] w-full items-center gap-2 rounded-row pr-2.5 pl-6 text-left transition-colors duration-fast hover:bg-fill-2 hover:duration-instant max-md:h-10"
                     onClick={() => setOpen({ name: token.name })}
                   >
                     <TokenSwatch token={token} tokens={tokens} theme={shown ?? undefined} size={12} />
@@ -313,7 +323,7 @@ export function TokensSection() {
                     <span
                       className={cn(
                         'max-w-[45%] flex-none truncate font-mono text-caption',
-                        shown && token.themes?.[shown] === undefined ? 'text-ink-faint' : 'text-ink-soft',
+                        shown && token.themes?.[shown] === undefined ? 'text-ink-3' : 'text-ink-2',
                       )}
                       title={shown && token.themes?.[shown] === undefined ? t('panels.tokensValueInherits') : undefined}
                     >
@@ -352,7 +362,7 @@ export function TokenSwatch({
   theme?: string
 }) {
   if (token.type !== 'color')
-    return <span className="inline-block flex-none rounded-tag bg-paper-deep" style={{ width: size, height: size }} />
+    return <span className="inline-block flex-none rounded-tag bg-fill-2" style={{ width: size, height: size }} />
   const resolved = resolveToken(tokens, token.name, theme) ?? effectiveValue(token, theme)
   return (
     <span
@@ -474,7 +484,7 @@ export function TokenModal({
       }
       onClose()
     } catch (e) {
-      setError(firstMessage(e, t('panels.tokensSaveFailed')))
+      setError(errorMessage(e, t('panels.tokensSaveFailed')))
     } finally {
       setBusy(false)
     }
@@ -487,16 +497,15 @@ export function TokenModal({
       await api.deleteToken(canvasId, token.name)
       onClose()
     } catch (e) {
-      setError(firstMessage(e, t('panels.tokensSaveFailed')))
+      setError(errorMessage(e, t('panels.tokensSaveFailed')))
       setBusy(false)
     }
   }
 
   if (!creating && !token)
     return (
-      <Modal size="md" onClose={onClose}>
-        <ModalTitle className="sr-only">{t('panels.tokensGone')}</ModalTitle>
-        <ModalLede>{t('panels.tokensGone')}</ModalLede>
+      <Modal size="sm" onClose={onClose}>
+        <ModalTitle>{t('panels.tokensGone')}</ModalTitle>
         <ModalActions>
           <Button variant="ghost" onClick={onClose}>
             {t('common.close')}
@@ -507,11 +516,9 @@ export function TokenModal({
 
   return (
     <Modal size="lg" onClose={() => !busy && onClose()}>
-      <div className="flex flex-wrap items-baseline gap-2.5">
-        <ModalTitle>
-          {t(creating ? 'panels.tokensNewTitle' : 'panels.tokensEditTitle', { type: t(TOKEN_TYPE_LABEL[draft.type]) })}
-        </ModalTitle>
-      </div>
+      <ModalTitle>
+        {t(creating ? 'panels.tokensNewTitle' : 'panels.tokensEditTitle', { type: t(TOKEN_TYPE_LABEL[draft.type]) })}
+      </ModalTitle>
       <form
         className="mt-4 flex flex-col gap-3"
         onSubmit={(e) => {
@@ -533,8 +540,8 @@ export function TokenModal({
         </Row>
         {/* every theme's value on its own row, the default first; a themed one
             can go back to following the default with the reset at its end */}
-        <div className="grid grid-cols-[132px_minmax(0,1fr)] items-start gap-3">
-          <span data-row-label className="pt-2 text-label text-ink-soft">
+        <div className={cn(FORM_ROW, 'items-start')}>
+          <span data-row-label className="text-label text-ink-2 xs:pt-2">
             {t('panels.tokensValue')}
           </span>
           <div className="flex min-w-0 flex-col gap-1.5">
@@ -544,14 +551,11 @@ export function TokenModal({
                   key={theme ?? DEFAULT_THEME}
                   className={cn(
                     '-mx-1.5 flex items-center gap-2 rounded-row px-1.5 py-1',
-                    (theme ?? null) === (currentTheme ?? null) && 'bg-sub',
+                    (theme ?? null) === (currentTheme ?? null) && 'bg-fill',
                   )}
                 >
                   {themes.length > 0 && (
-                    <span
-                      data-theme-label
-                      className="w-[72px] flex-none truncate font-mono text-caption text-ink-faint"
-                    >
+                    <span data-theme-label className="w-[72px] flex-none truncate font-mono text-caption text-ink-3">
                       {theme ?? DEFAULT_THEME}
                     </span>
                   )}
@@ -582,7 +586,7 @@ export function TokenModal({
         {/* Enter anywhere in the form saves */}
         <Button type="submit" className="hidden" aria-hidden tabIndex={-1} disabled={!canSave} />
       </form>
-      {error && <p className="mt-2.5 text-copy text-accent-ink">{error}</p>}
+      {error && <FailureLine className="mt-3">{error}</FailureLine>}
       <ModalActions>
         {token && !readOnly && (
           <Button variant="ghost" disabled={busy} onClick={() => setConfirmDelete(true)}>
@@ -690,7 +694,7 @@ function ValueInput({
           <Button
             variant="bare"
             size="icon-sm"
-            className="absolute top-1/2 right-1 size-6 -translate-y-1/2 rounded-tag text-ink-faint hover:text-ink"
+            className="absolute top-1/2 right-1 size-6 -translate-y-1/2 rounded-tag text-ink-3 hover:text-ink"
             aria-label={t('panels.tokensResetTheme')}
             title={t('panels.tokensResetTheme')}
             onClick={onReset}
@@ -708,15 +712,15 @@ function ValueInput({
   const numberField = (inputProps: ComponentProps<'input'>) => (
     <span
       className={cn(
-        'flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control border border-line-soft bg-fill pr-2 pl-2.5 focus-within:border-action focus-within:ring-4 focus-within:ring-action/22',
+        'flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control border border-line-soft bg-fill pr-1 pl-1.5 focus-within:border-action focus-within:ring-4 focus-within:ring-action/22',
         disabled && 'opacity-50',
       )}
     >
       <span
         className={cn(
-          'grid size-5 flex-none place-items-center rounded-tag text-ink-faint',
-          scrub.canScrub && 'cursor-ew-resize hover:bg-sub hover:text-ink',
-          scrub.scrubbing && 'bg-sub text-ink',
+          'grid size-5 flex-none place-items-center rounded-tag text-ink-3',
+          scrub.canScrub && 'cursor-ew-resize hover:bg-fill-2 hover:text-ink',
+          scrub.scrubbing && 'bg-fill-2 text-ink',
         )}
         title={scrub.canScrub ? t('inspector.scrubHint') : undefined}
         onPointerDown={scrub.onPointerDown}
@@ -738,7 +742,7 @@ function ValueInput({
         <Button
           variant="bare"
           size="icon-sm"
-          className="size-6 flex-none rounded-tag text-ink-faint hover:text-ink"
+          className="size-6 flex-none rounded-tag text-ink-3 hover:text-ink"
           aria-label={t('panels.tokensResetTheme')}
           title={t('panels.tokensResetTheme')}
           onClick={onReset}
@@ -897,7 +901,7 @@ function ValueInput({
         <Button
           variant="bare"
           size="icon-sm"
-          className="size-7 flex-none rounded-tag text-ink-faint hover:text-ink"
+          className="size-7 flex-none rounded-tag text-ink-3 hover:text-ink"
           aria-label={t('panels.tokensResetTheme')}
           title={t('panels.tokensResetTheme')}
           onClick={onReset}
@@ -909,12 +913,14 @@ function ValueInput({
   )
 }
 
-/** One row of the token form: the label in a fixed column, the control filling the rest. */
+/** A row of the token form: the label in a fixed column, or over its control on a phone. */
+const FORM_ROW = 'grid gap-x-3 gap-y-1.5 xs:grid-cols-[132px_minmax(0,1fr)]'
+
 function Row({ label, children }: { label: string; children: ReactNode }) {
   /* a div, not a label: a colour row holds a swatch label of its own */
   return (
-    <div className="grid grid-cols-[132px_minmax(0,1fr)] items-center gap-3">
-      <span data-row-label className="text-label text-ink-soft">
+    <div className={cn(FORM_ROW, 'xs:items-center')}>
+      <span data-row-label className="text-label text-ink-2">
         {label}
       </span>
       <div className="flex min-w-0 items-center">{children}</div>
@@ -979,8 +985,8 @@ function ThemeRow({
   const row = (
     <div
       className={cn(
-        'group flex h-[27px] items-center gap-1 rounded-row pr-2.5 pl-2.5 text-body text-ink-soft hover:bg-sub',
-        on && 'bg-paper-deep text-ink hover:bg-paper-deep',
+        'group flex h-[30px] items-center gap-1 rounded-row pr-2.5 pl-2.5 text-body text-ink-2 transition-colors duration-fast hover:bg-fill-2 hover:duration-instant max-md:h-10',
+        on && 'bg-fill-2 text-ink',
       )}
     >
       <span className="grid size-4 flex-none place-items-center text-ink">
@@ -1035,33 +1041,40 @@ function ThemeRow({
           {theme}
         </Pressable>
       )}
-      {bad && <span className="text-caption text-accent-ink">{t('panels.tokensThemeInvalidShort')}</span>}
     </div>
   )
+  const refused = bad && <FailureLine className="px-2.5 py-1">{t('panels.tokensThemeInvalid')}</FailureLine>
   if (fixed || readOnly) return row
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
-      <ContextMenuContent
-        onCloseAutoFocus={(e) => {
-          if (renameStarting.current) {
-            renameStarting.current = false
-            e.preventDefault()
-          }
-        }}
-      >
-        <ContextMenuItem
-          onSelect={() => {
-            renameStarting.current = true
-            startRename()
+    <>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
+        <ContextMenuContent
+          onCloseAutoFocus={(e) => {
+            if (renameStarting.current) {
+              renameStarting.current = false
+              e.preventDefault()
+            }
           }}
         >
-          {t('panels.tokensRenameThemeItem')}
-        </ContextMenuItem>
-        <ContextMenuItem tone="danger" onSelect={onDelete}>
-          {t('panels.tokensDeleteTheme')}
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
+          <ContextMenuRow
+            icon={<EditIcon />}
+            label={t('panels.tokensRenameThemeItem')}
+            onSelect={() => {
+              renameStarting.current = true
+              startRename()
+            }}
+          />
+          <ContextMenuSeparator />
+          <ContextMenuRow
+            icon={<TrashIcon />}
+            label={t('panels.tokensDeleteTheme')}
+            tone="danger"
+            onSelect={onDelete}
+          />
+        </ContextMenuContent>
+      </ContextMenu>
+      {refused}
+    </>
   )
 }

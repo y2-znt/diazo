@@ -5,32 +5,34 @@ import { cn } from '@/lib/utils'
 import { CheckIcon } from './icons'
 
 /* A checkbox drawn as a square that fills with ink when checked. The real
-   input stays in the DOM (visually hidden, not display:none) so the control
-   keeps native keyboard behaviour and form semantics; `peer-focus-visible`
-   draws the focus ring on the square. */
+   input lies over the square, transparent, so the square takes a click by
+   itself, with or without a label around it, and keeps native keyboard
+   behaviour and form semantics; `peer-focus-visible` draws the focus ring on
+   the square. On a phone the input reaches 8px past it, for a finger. */
 function Checkbox({ className, boxClassName, ...props }: React.ComponentProps<'input'> & { boxClassName?: string }) {
   return (
-    <>
+    <span data-slot="checkbox-control" className={cn('relative grid size-5 flex-none', className)}>
       <input
         type="checkbox"
         data-slot="checkbox"
-        className={cn('peer pointer-events-none absolute opacity-0', className)}
+        className="peer absolute inset-0 z-[1] m-0 size-full cursor-pointer appearance-none opacity-0 disabled:cursor-default max-md:-inset-2 max-md:size-9"
         {...props}
       />
       <span
         aria-hidden="true"
         className={cn(
-          'grid size-5 flex-none place-items-center rounded-tag border border-ink-faint bg-fill text-paper transition-colors peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-brand peer-disabled:opacity-50',
+          'grid size-5 place-items-center rounded-tag border border-ink-3 bg-fill text-on-ink transition-colors peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-signal peer-disabled:opacity-50',
           boxClassName,
         )}
       >
         {props.checked ? <CheckIcon size={14} /> : null}
       </span>
-    </>
+    </span>
   )
 }
 
-/** A checkbox with a title and supporting copy, framed as a selectable card. */
+/** A checkbox with a title and supporting copy, framed as a selectable card:
+ *  a fill at rest, a deeper fill and a ring once chosen. */
 function CheckboxCard({
   checked,
   disabled,
@@ -48,17 +50,18 @@ function CheckboxCard({
 }) {
   return (
     <label
+      data-slot="checkbox-card"
       className={cn(
-        'relative mt-3.5 grid cursor-pointer grid-cols-[22px_1fr] items-start gap-3 rounded-card border border-line bg-fill p-3.75 transition-[border-color,background] hover:border-ink-faint',
-        checked &&
-          'border-ink hover:border-ink [background:linear-gradient(110deg,color-mix(in_srgb,var(--brand)_8%,transparent),transparent_72%),var(--fill)]',
+        'mt-3.5 grid cursor-pointer grid-cols-[20px_1fr] items-start gap-3 rounded-card p-3.5 transition-[background-color,box-shadow] duration-fast hover:duration-instant',
+        checked ? 'bg-fill-2 shadow-ring' : 'bg-fill hover:bg-fill-2',
+        disabled && 'cursor-default',
         className,
       )}
     >
       <Checkbox checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
-      <span>
-        <span className="block text-copy/4 font-bold text-ink">{title}</span>
-        {description ? <span className="mt-1 block text-label text-ink-soft">{description}</span> : null}
+      <span className="min-w-0 break-words">
+        <span className="block text-body/5 font-medium text-ink">{title}</span>
+        {description ? <span className="mt-0.5 block text-copy text-ink-2">{description}</span> : null}
       </span>
     </label>
   )

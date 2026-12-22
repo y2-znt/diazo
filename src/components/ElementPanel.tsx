@@ -28,6 +28,7 @@ import { flexSizeAxis } from '../lib/flexLayout'
 import { cn } from '@/lib/utils'
 import { LayerKindIcon } from './LayerKindIcon'
 import { FlexLayoutControls, PaddingControls } from './FlexLayoutControls'
+import { FailureLine } from './FailureLine'
 import {
   Panel,
   PanelBody,
@@ -64,7 +65,7 @@ import {
   type TokenType,
 } from '../../shared/designTokens'
 import { TOKEN_TYPE_LABEL, TokenSwatch } from './TokensPanel'
-import { api } from '../lib/api'
+import { api, errorMessage } from '../lib/api'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { BracesIcon, PlusIcon } from './ui/icons'
 import type { FieldToken } from './ui/property-field'
@@ -546,14 +547,17 @@ function TokenMenu({
     try {
       const { results, tokens: next } = await api.createTokens(canvasId, [{ name: typed, type, value: value.trim() }])
       const [result] = results
-      if (result?.result === 'error') throw new Error(result.message)
+      if (result?.result === 'error') {
+        setError(result.message ?? t('inspector.tokenCreateFailed'))
+        return
+      }
       /* the room will send the same list; applying it now shows the chip at once */
       const state = useStore.getState()
       if (state.canvas?.id === canvasId) state.setTokensLocal(next, state.canvas.tokenThemes ?? [])
       onPick(typed)
       close()
     } catch (e) {
-      setError(e instanceof Error ? e.message.replace(/^\d+\s*/, '') : t('inspector.tokenCreateFailed'))
+      setError(errorMessage(e, t('inspector.tokenCreateFailed')))
     } finally {
       setBusy(false)
     }
@@ -637,7 +641,7 @@ function TokenMenu({
                       onChange={(e) => setValue(e.target.value)}
                     />
                   </label>
-                  {error && <p className="px-0.5 text-micro text-accent-ink">{error}</p>}
+                  {error && <FailureLine className="px-0.5">{error}</FailureLine>}
                   <button
                     type="submit"
                     disabled={!canCreate}

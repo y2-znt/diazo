@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Superseded: the product no longer builds or writes Stip packs — the change workflow described below remains Diazo's own dev process only.
+Superseded by [ADR 0016](0016-plan-in-linear-and-write-specs-when-needed.md). The product no longer builds or writes Stip packs. The steps below remain for a Diazo change that needs a spec.
 
 ## Context
 

@@ -1,4 +1,4 @@
-//! The part of the backend that answers from Rust (ADR 0016).
+//! The part of the backend that answers from Rust (ADR 0017).
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;

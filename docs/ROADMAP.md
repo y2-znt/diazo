@@ -1,77 +1,105 @@
 # Diazo roadmap
 
-What gets built, in what order, and where each piece stands. Read by Bryan and by agents choosing or checking the next change.
+What is being built, what comes after, and what is not decided. Read by anyone who wants to follow the project or help.
+Status: current, updated 2026-12-22
 
-Status: active, updated 2026-11-16
+The team plans its work in Linear (team `DIA`, project `diazo/dev`). **The state of an issue lives there.** This page is the short version: if the two disagree, Linear is right. The issue links open for team members only. To propose something from outside, read [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-Each row is a change in `.workflow/changes/<id>/`. Status is its workflow phase. No change below has been checked yet: the code on the branches exists, but its evidence is not recorded.
+The states: **now**, someone is on it; **next**, it comes after that; **later**, we want it but it is not started; **done**, it is merged into `dev`.
 
-## Now
+## Ask v2
 
-| Change                   | Outcome                                                                       | Serves | Depends on              | Status | Evidence                             |
-| ------------------------ | ----------------------------------------------------------------------------- | ------ | ----------------------- | ------ | ------------------------------------ |
-| `motion-studio-backend`  | A page carries a seekable composition; agents, REST and the desktop render it | G7     | –                       | draft  | none yet; PR to reopen against `dev` |
-| `frontend-redesign`      | The Cyanotype bench UI, self-hosted fonts, the Motion Studio panel            | G1, G7 | `motion-studio-backend` | draft  | none yet; PR to reopen against `dev` |
-| `mac-all-in-one-install` | One command installs the local server and the app, started at login           | G2     | –                       | draft  | none yet; PR #6                      |
+One place to ask an agent for work, follow it and review it ([DIA-2]). A run is one piece of agent work, from the request to the result.
 
-## Next
+| Issue    | Outcome                                                                                                | State |
+| -------- | ------------------------------------------------------------------------------------------------------ | ----- |
+| [DIA-3]  | A clear change asked in the chat is drawn at once, then you keep it or revert it.                      | done  |
+| [DIA-4]  | One menu picks the model and its effort.                                                               | now   |
+| [DIA-5]  | A Runs tab lists the work of every agent and opens each run.                                           | now   |
+| [DIA-6]  | Cards above the bar show the two runs that matter most.                                                | now   |
+| [DIA-9]  | The name of a frame says what the agent is doing with it.                                              | done  |
+| [DIA-11] | The agent runs outside the web server, so a restart no longer cuts its work.                           | done  |
+| [DIA-30] | The test instance runs the agent beside the web server.                                                | done  |
+| [DIA-23] | The mockups of the Ask screens are settled. DIA-7 and DIA-8 wait for them.                             | next  |
+| [DIA-7]  | One field replaces the two agent fields and carries what is selected.                                  | next  |
+| [DIA-8]  | You follow, answer and review a run in its thread.                                                     | next  |
+| [DIA-10] | We know how often each model picks the right answer to an ask: words, a drawing, a plan or a question. | later |
+| [DIA-12] | An outside agent can ask the person a question.                                                        | later |
+| [DIA-13] | A canvas job takes far fewer model turns, with a render at least as good.                              | later |
+| [DIA-14] | Runs are the only record of agent work.                                                                | later |
 
-| Change             | Outcome                                                                                                                                   | Serves | Depends on                                   | Status    |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ------ | -------------------------------------------- | --------- |
-| `orca-integration` | Ready for dev → an Orca worktree and coding agent, with live status on the frame                                                          | G4     | `frontend-redesign` (Inspector)              | exploring |
-| `motion-studio`    | Phases 2 to 5: keyframes and code export, media and captions, 3D, server renders                                                          | G7     | `motion-studio-backend`, `frontend-redesign` | exploring |
-| `agent-cost`       | Script tools and server-side checks: a canvas job in about 9 model turns instead of 24 to 52, with renders equal or better (quality gate) | G3, G5 | –                                            | draft     |
+## The new design
 
-Motion Studio phases, from [its proposal](../.workflow/changes/motion-studio/proposal.md):
+Every screen follows the same rules, in dark and in light ([DIA-15]). The design is called Abyss and its rules are in [design/abyss.md](design/abyss.md). Home, sign-in, the editor, the dialogs and the secondary pages are done.
 
-| Phase   | Scope                                                                                     | Done when                                                 |
-| ------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 0       | Runtime with `--t`, markup contract, `MO-*` lint, snapshots and checks at any time        | An agent-written frame scrubs and snapshots at any time   |
-| 1 (MVP) | Timeline on a page, storyboard, camera across frames, the agent animates, MP4 and WebM    | A 15 s film from three frames, with no tool outside Diazo |
-| 2       | Layer keyframes and easing, transitions, text animator, masks, library clips, code export | A motion spec a developer can paste                       |
-| 3       | Video and audio layers, transcript cuts, captions, beats, generated video                 | A narrated walkthrough cut inside Diazo                   |
-| 4       | Blender link through the desktop app, three.js layers, 3D in ordinary frames              | A 3D hero that is also a shot in the film                 |
-| 5       | Server renders, Lottie, HyperFrames import and export, motion duel                        | –                                                         |
+| Issue    | Outcome                                                          | State |
+| -------- | ---------------------------------------------------------------- | ----- |
+| [DIA-25] | The app looks like its mockups: fills, icons, glass.             | done  |
+| [DIA-29] | Review notes sit beside the frame and no longer hide the design. | done  |
+| [DIA-31] | The Inspector and the Layers panel follow their mockup.          | done  |
+| [DIA-16] | The last panels are checked against the design rules.            | done  |
+| [DIA-32] | The shared pieces and the last dialogs follow the design.        | done  |
+| [DIA-33] | Review marks show in review mode only.                           | done  |
+| [DIA-17] | The README shows what Diazo looks like.                          | next  |
+| [DIA-34] | The small gaps left after the redesign are fixed.                | next  |
+| [DIA-18] | Each colour role has one name in the code.                       | later |
 
-Orca phases, from [its proposal](../.workflow/changes/orca-integration/proposal.md): 0 spike, 1 "Send to Orca" and the status light on this Mac and the VPS, 2 preview, drift review and remote hosts, 3 code duel, session search and automations.
+## The release
 
-## Later
+`main` is what people install. [DIA-19] brings Ask v2 and the new design to it, with the server, the installers and the desktop app together. It comes next, once the maintainer has used both on the test instance and says go.
 
-- One brand pass over the shared components that still show doop's mark or name (`ShellTitle`, `Avatar kind=agent`, `StageBoard`).
-- Desktop 0.16.0 release, which ships the Local Server menu and the ACP and repo commands that need a shell release.
-- Acceptance criteria for the migrated prose specs in `.workflow/specs/`, written by the next change that targets each one.
-- Decide the future of the inherited iOS app, browser and editor plugins, and the Team plan (PRD Q1, Q2).
+## Other work
 
-## Pending checks
+| Issue    | Outcome                                                                     | State |
+| -------- | --------------------------------------------------------------------------- | ----- |
+| [DIA-21] | The local database is protected while in use, and a backup can be restored. | next  |
+| [DIA-22] | A test fails because the code is wrong, not because the machine is busy.    | next  |
+| [DIA-24] | An agent can check motion effects before it saves them.                     | later |
 
-| Change                   | AC         | What is missing                                                          |
-| ------------------------ | ---------- | ------------------------------------------------------------------------ |
-| `motion-studio-backend`  | AC-1–AC-11 | Approval, then the change check on the branch: CI suite and Rust tests   |
-| `frontend-redesign`      | AC-1–AC-7  | Approval, then screenshots in light and dark against the redesign frames |
-| `mac-all-in-one-install` | AC-1–AC-9  | Approval, then a run on a clean Apple silicon Mac with macOS 26          |
+New to the team? Start with [DIA-1], then take an issue that has no assignee.
 
-## Done
+## Not decided
 
-Built before the change workflow and migrated by hand; each `archive-note.md` names the merge commits. No recorded evidence.
-
-| Change               | Archived   | Spec                                    |
-| -------------------- | ---------- | --------------------------------------- |
-| `design-libraries`   | 2026-11-16 | `.workflow/specs/design-libraries.md`   |
-| `ai-dev-features`    | 2026-11-16 | –                                       |
-| `link-local-project` | 2026-11-16 | –                                       |
-| `image-descriptions` | 2026-11-16 | `.workflow/specs/image-descriptions.md` |
-
-## Parallel waves
-
-```
-Wave 1  motion-studio-backend   mac-all-in-one-install
-Wave 2  frontend-redesign
-Wave 3  orca-integration        motion-studio (phase 2)
-```
+- **Rust.** Writing the web server in Rust is a brainstorm ([DIA-26], [DIA-27], [DIA-28]). The current server is measured first, and a first Rust crate may join the repository to try it. No decision is taken yet. Until then, server-side changes are paused: DIA-10, DIA-12, DIA-13 and DIA-14 wait.
+- **Motion Studio and Orca.** Part of both is merged. What is left is described in the proposals ([Motion Studio](../.workflow/changes/motion-studio/proposal.md), [Orca](../.workflow/changes/orca-integration/proposal.md)), but no issue plans it.
+- **What came with doop.** Nobody has decided what happens to the iOS app, the browser and editor plugins, and the Team plan ([PRD](PRD.md), Q1 and Q2). Leave them alone for now.
 
 ## Not doing
 
-- Natron, Friction, Synfig and similar tools as integrations: each is a second editor with its own model.
-- Embedding the HyperFrames runtime: its default adapter is GSAP ([ADR 0010](adr/0010-adopt-the-hyperframes-contract-with-a-waapi-runtime.md)).
-- Upstream PR #299 (an older component library): it would add a second component system.
-- A public ingress, tunnel or Funnel for the owner's instance ([ADR 0004](adr/0004-expose-the-instance-over-tailscale-only.md)).
+- A public address for the owner's instance ([ADR 0004](adr/0004-expose-the-instance-over-tailscale-only.md)).
+- Running the HyperFrames code inside Motion Studio ([ADR 0010](adr/0010-adopt-the-hyperframes-contract-with-a-waapi-runtime.md)).
+- Merging doop's pull request #299, a second component system ([upstream resync](runbooks/upstream-resync.md)).
+
+[DIA-1]: https://linear.app/bryann2k/issue/DIA-1
+[DIA-2]: https://linear.app/bryann2k/issue/DIA-2
+[DIA-3]: https://linear.app/bryann2k/issue/DIA-3
+[DIA-4]: https://linear.app/bryann2k/issue/DIA-4
+[DIA-5]: https://linear.app/bryann2k/issue/DIA-5
+[DIA-6]: https://linear.app/bryann2k/issue/DIA-6
+[DIA-7]: https://linear.app/bryann2k/issue/DIA-7
+[DIA-8]: https://linear.app/bryann2k/issue/DIA-8
+[DIA-9]: https://linear.app/bryann2k/issue/DIA-9
+[DIA-10]: https://linear.app/bryann2k/issue/DIA-10
+[DIA-11]: https://linear.app/bryann2k/issue/DIA-11
+[DIA-12]: https://linear.app/bryann2k/issue/DIA-12
+[DIA-13]: https://linear.app/bryann2k/issue/DIA-13
+[DIA-14]: https://linear.app/bryann2k/issue/DIA-14
+[DIA-15]: https://linear.app/bryann2k/issue/DIA-15
+[DIA-16]: https://linear.app/bryann2k/issue/DIA-16
+[DIA-17]: https://linear.app/bryann2k/issue/DIA-17
+[DIA-18]: https://linear.app/bryann2k/issue/DIA-18
+[DIA-19]: https://linear.app/bryann2k/issue/DIA-19
+[DIA-21]: https://linear.app/bryann2k/issue/DIA-21
+[DIA-22]: https://linear.app/bryann2k/issue/DIA-22
+[DIA-23]: https://linear.app/bryann2k/issue/DIA-23
+[DIA-24]: https://linear.app/bryann2k/issue/DIA-24
+[DIA-25]: https://linear.app/bryann2k/issue/DIA-25
+[DIA-26]: https://linear.app/bryann2k/issue/DIA-26
+[DIA-27]: https://linear.app/bryann2k/issue/DIA-27
+[DIA-28]: https://linear.app/bryann2k/issue/DIA-28
+[DIA-29]: https://linear.app/bryann2k/issue/DIA-29
+[DIA-30]: https://linear.app/bryann2k/issue/DIA-30
+[DIA-31]: https://linear.app/bryann2k/issue/DIA-31
+[DIA-32]: https://linear.app/bryann2k/issue/DIA-32
+[DIA-33]: https://linear.app/bryann2k/issue/DIA-33
+[DIA-34]: https://linear.app/bryann2k/issue/DIA-34

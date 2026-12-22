@@ -34,6 +34,7 @@ vi.mock('../src/lib/api', () => ({
     previewLibrary: (id: string, opts?: { preset?: string }) => previewLibrary(id, opts),
     createLibrary: (id: string, opts: unknown) => createLibrary(id, opts),
   },
+  errorMessage: (_e: unknown, fallback: string) => fallback,
 }))
 
 const { ConvertToLibraryModal } = await import('../src/components/library/ConvertToLibraryModal')
@@ -89,4 +90,14 @@ it('walks to the report, then to the categories, and applies them edited', async
   })
   expect(onConverted).toHaveBeenCalled()
   expect(onClose).toHaveBeenCalled()
+})
+
+it('says when the library was refused, and stays on the categories', async () => {
+  createLibrary.mockRejectedValueOnce(new Error('offline'))
+  await click('Next')
+  await click('Next')
+  await click('Turn into a library')
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('Could not turn this canvas into a library.')
+  expect(document.body.textContent).toContain('Step 3 of 3')
+  expect(onClose).not.toHaveBeenCalled()
 })

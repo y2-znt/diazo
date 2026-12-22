@@ -8,6 +8,7 @@ export const components: Catalog['components'] = {
   empty:
     'Ainda não há componentes. Clique com o botão direito em um elemento e escolha Criar componente, ou peça a um agente para criar um.',
   previewTitle: 'Prévia de {name}',
+  previewUnavailable: 'Prévia indisponível',
   placeAria: 'Inserir {name}',
   dragHint: '{name}: arraste para o canvas para inserir',
   moreActions: 'Mais opções de {name}',
@@ -28,12 +29,15 @@ export const components: Catalog['components'] = {
   pullUpdate: 'Puxar atualização da biblioteca',
   pulled: '“{name}” atualizado a partir da biblioteca',
   upToDate: 'Já está atualizado',
+  pullFailed: 'Não foi possível atualizar “{name}” a partir da biblioteca.',
   findRepeated: 'Encontrar designs repetidos',
   nothingRepeats: 'Nada se repete neste canvas.',
+  scanFailed: 'Não foi possível procurar designs repetidos.',
   copiesInFrames: { one: '{copies} cópias em {count} frame', other: '{copies} cópias em {count} frames' },
   makeAndLink: 'Criar um componente e vincular todos',
   importFromCanvas: 'Importar de outro canvas',
   noLibraries: 'Nenhum outro canvas que você pode abrir tem componentes.',
+  librariesFailed: 'Não foi possível ler os outros canvases.',
   imported: '“{name}” importado',
   importFailed: 'Não foi possível importar.',
   /* the Design panel */

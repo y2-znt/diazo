@@ -14,8 +14,7 @@ import { Note } from './ui/note'
 import { Checkbox } from './ui/checkbox'
 import { CardDescription, CardHeader, CardRow, CardTitle, SettingsCard } from './ui/card'
 import { DeleteAccountCard } from './DeleteAccount'
-
-/* settings fields are a fixed column on desktop and full width on a phone */
+import { FailureLine } from './FailureLine'
 
 /* A message kept in state: our own as a key, translated where it renders so a
    language switch reaches it too; the server's as the text it sent. */
@@ -62,6 +61,7 @@ export function AccountSettings() {
   const [pwError, setPwError] = useState<Notice | null>(null)
 
   const [verifyNote, setVerifyNote] = useState<Notice | null>(null)
+  const [verifyError, setVerifyError] = useState<Notice | null>(null)
 
   /* null until the server has answered — the switch renders inert meanwhile */
   const [notify, setNotify] = useState<NotificationSettings | null>(null)
@@ -69,7 +69,7 @@ export function AccountSettings() {
   /* one save at a time: two in flight could land out of order and show the older choice */
   const [savingNotify, setSavingNotify] = useState(false)
   const refreshNotify = useCallback(() => {
-    api.notificationSettings().then(setNotify, () => {})
+    api.notificationSettings().then(setNotify, () => setNotifyError({ key: 'account.notifyLoadFailed' }))
   }, [])
   useEffect(refreshNotify, [refreshNotify])
 
@@ -156,10 +156,10 @@ export function AccountSettings() {
   async function resendVerification() {
     if (!user?.email) return
     setVerifyNote(null)
+    setVerifyError(null)
     const { error } = await authClient.sendVerificationEmail({ email: user.email })
-    setVerifyNote(
-      error ? errorNotice(error.message, 'account.verificationSendFailed') : { key: 'account.verificationSent' },
-    )
+    if (error) return setVerifyError(errorNotice(error.message, 'account.verificationSendFailed'))
+    setVerifyNote({ key: 'account.verificationSent' })
   }
 
   return (
@@ -203,7 +203,7 @@ export function AccountSettings() {
             }}
           />
           {photoError ? (
-            <Note tone="error">{noticeText(t, photoError)}</Note>
+            <FailureLine>{noticeText(t, photoError)}</FailureLine>
           ) : photoNote ? (
             <Note tone="success">{noticeText(t, photoNote)}</Note>
           ) : (
@@ -232,7 +232,7 @@ export function AccountSettings() {
           }
         >
           {nameError ? (
-            <Note tone="error">{noticeText(t, nameError)}</Note>
+            <FailureLine>{noticeText(t, nameError)}</FailureLine>
           ) : nameNote ? (
             <Note tone="success">{noticeText(t, nameNote)}</Note>
           ) : dirty ? (
@@ -252,13 +252,17 @@ export function AccountSettings() {
             )
           }
         >
-          <span className="min-w-0 font-mono text-body [overflow-wrap:anywhere]">{user?.email}</span>
+          <span className="min-w-0 text-body text-ink [overflow-wrap:anywhere]">{user?.email}</span>
           {user?.emailVerified ? (
             <Badge tone="success">{t('account.verified')}</Badge>
           ) : (
-            <Badge>{t('account.unverified')}</Badge>
+            <Badge tone="caution">{t('account.unverified')}</Badge>
           )}
-          {verifyNote && <Note tone="success">{noticeText(t, verifyNote)}</Note>}
+          {verifyError ? (
+            <FailureLine>{noticeText(t, verifyError)}</FailureLine>
+          ) : verifyNote ? (
+            <Note tone="success">{noticeText(t, verifyNote)}</Note>
+          ) : null}
         </CardRow>
       </SettingsCard>
 
@@ -268,7 +272,7 @@ export function AccountSettings() {
           <CardDescription>{t('account.notificationsDescription')}</CardDescription>
         </CardHeader>
         <CardRow label={t('account.commentEmailsRow')}>
-          <label className="relative flex cursor-pointer items-center gap-2.5 text-body text-ink">
+          <label className="relative flex cursor-pointer items-start gap-2.5 text-body text-ink has-disabled:cursor-default">
             <Checkbox
               checked={notify?.commentEmails ?? true}
               disabled={!notify || !notify.emailConfigured || savingNotify}
@@ -280,7 +284,7 @@ export function AccountSettings() {
           {notify && !notify.emailConfigured ? (
             <Note>{t('account.emailNotConfigured')}</Note>
           ) : notifyError ? (
-            <Note tone="error">{noticeText(t, notifyError)}</Note>
+            <FailureLine>{noticeText(t, notifyError)}</FailureLine>
           ) : null}
         </CardRow>
       </SettingsCard>
@@ -326,7 +330,7 @@ export function AccountSettings() {
           }
         >
           {pwError ? (
-            <Note tone="error">{noticeText(t, pwError)}</Note>
+            <FailureLine>{noticeText(t, pwError)}</FailureLine>
           ) : pwNote ? (
             <Note tone="success">{noticeText(t, pwNote)}</Note>
           ) : (
