@@ -4,6 +4,7 @@ import { useStore } from '../lib/store'
 import { withFindPreviewScript, type FindPreviewMessage, type ItemFocus } from '../lib/findPreviewRuntime'
 import { clearLivePreview, frameHtml, setLivePreview, type ItemRef } from '../lib/findSnapshot'
 import { FramePreview } from './FramePreview'
+import { frostedSurface } from './ui/icon-button'
 
 /**
  * The ⌘F preview: the frame rendered live (not its top-crop image) and
@@ -168,7 +169,8 @@ export function FindPreview({
   /* zoom on the matched component with a margin; otherwise fit the frame's width */
   let scale = size.w / fw
   let tx = 0
-  let ty = 0
+  /* a frame shorter than the box sits in its middle */
+  let ty = Math.max(0, (size.h - fh * scale) / 2)
   if (target) {
     const pad = 24
     scale = Math.min((size.w - pad * 2) / target.w, (size.h - pad * 2) / target.h, 1.6)
@@ -179,7 +181,7 @@ export function FindPreview({
   return (
     <div
       ref={wrapRef}
-      className={cn('relative h-56 flex-none overflow-hidden rounded-row bg-sub ring-1 ring-line-soft', className)}
+      className={cn('relative h-56 flex-none overflow-hidden rounded-row bg-fill-2 shadow-ring', className)}
       data-playing={visible ? 'true' : 'false'}
       onPointerEnter={() => {
         if (!interactive || !token) return
@@ -205,7 +207,12 @@ export function FindPreview({
         <FramePreview frameId={frameId} empty={null} />
       )}
       {staticNote && current?.scripted && (
-        <span className="pointer-events-none absolute right-1.5 bottom-1.5 rounded-tag bg-surface/90 px-1.5 py-0.5 text-micro text-ink-soft shadow-ring">
+        <span
+          className={cn(
+            'pointer-events-none absolute right-1.5 bottom-1.5 rounded-tag px-1.5 py-0.5 text-caption text-ink',
+            frostedSurface,
+          )}
+        >
           {staticNote}
         </span>
       )}

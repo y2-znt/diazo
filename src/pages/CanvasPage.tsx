@@ -1,6 +1,7 @@
 import { CAPTURE_PREFIX, pasteWebCapture } from '../lib/webCapture'
 import { DialogFamilyProvider, DialogFamilyTabs } from '../components/DialogFamily'
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
 import { canEditOpenCanvas, roleOf, useStore, type PanelTab } from '../lib/store'
 import { MOD_KEY, isControlTarget, isTypingTarget } from '../lib/keys'
 import { enterSelection, exitSelection, selectSibling } from '../lib/selectionKeys'
@@ -17,6 +18,7 @@ import {
   type RepoManifest,
   type RepoScreen,
   type SyncKeyInfo,
+  errorMessage,
 } from '../lib/api'
 import { navigate } from '../App'
 import { DiazoMark } from '../components/Logo'
@@ -84,6 +86,7 @@ import { SelectionBar, SelectionBarAction } from '../components/ui/selection-bar
 import { Input } from '../components/ui/input'
 import { Field } from '../components/ui/field'
 import { MOTION_TIMELINE_H, MotionTimeline } from '../components/motion/MotionTimeline'
+import { FailureLine } from '../components/FailureLine'
 import { Checkbox, CheckboxCard } from '../components/ui/checkbox'
 import { Toast, ToastAction, ToastSpinner, ToastStack } from '../components/ui/toast'
 import { Note } from '../components/ui/note'
@@ -118,7 +121,7 @@ const ARROW_NUDGE: Record<string, [number, number]> = {
   ArrowDown: [0, 1],
 }
 const LAYERS_W = 252
-const INSPECTOR_W = 272
+const INSPECTOR_W = 288
 /* the top line on desktop: two 40px islands 12px from the top; panels hang
    8px under them */
 const TOP_H = 52
@@ -191,9 +194,11 @@ const STARTER_HTML = `<!doctype html>
 </body>
 </html>`
 
+/* A panel in a phone's sheet: one height whatever it holds, the canvas still showing over it. */
+const PHONE_SHEET = 'h-[min(78svh,680px)] max-h-[calc(100svh-56px)] gap-0 p-0'
+
 /* Small captions the import flow repeats under its fields. */
 const importNoteCls = 'mt-2.5 text-[11.5px] leading-[1.4] text-ink-faint'
-const errorNoteCls = 'mt-2.5 text-[13px] text-accent-ink'
 
 export function CanvasPage({
   canvasId,
@@ -1030,7 +1035,7 @@ export function CanvasPage({
               frame={selectedFrame}
               selector={panelElement.selector}
               surface={panelSurface}
-              className="w-[272px]"
+              className="w-[288px]"
               style={
                 docked
                   ? { right: 0, top: DOCKED_TOP_H }
@@ -1042,7 +1047,7 @@ export function CanvasPage({
             <Inspector
               frame={selectedFrame}
               surface={panelSurface}
-              className="w-[272px]"
+              className="w-[288px]"
               style={
                 docked
                   ? { right: 0, top: DOCKED_TOP_H }
@@ -1053,7 +1058,7 @@ export function CanvasPage({
           {!isMobile && pageShown && (
             <PagePanel
               surface={panelSurface}
-              className="w-[272px]"
+              className="w-[288px]"
               style={
                 docked
                   ? { right: 0, top: DOCKED_TOP_H }
@@ -1120,7 +1125,7 @@ export function CanvasPage({
                  tooltip would pop on the sheet's auto-focus; the finger is
                  the focus on a phone anyway */
               onOpenAutoFocus={(e) => e.preventDefault()}
-              className="max-h-[calc(100svh-56px)] gap-0 rounded-t-2xl border-line bg-surface p-0 shadow-pop data-[side=bottom]:h-[min(78svh,680px)]"
+              className={PHONE_SHEET}
             >
               <SheetTitle className="sr-only">{t('canvas.layers')}</SheetTitle>
               <LayersPanel
@@ -1139,21 +1144,13 @@ export function CanvasPage({
               if (!open) select(null)
             }}
           >
-            <SheetContent
-              side="bottom"
-              showCloseButton={false}
-              className="max-h-[calc(100svh-56px)] gap-0 rounded-t-2xl border-line bg-surface p-0 shadow-pop data-[side=bottom]:h-[min(78svh,680px)]"
-            >
+            <SheetContent side="bottom" showCloseButton={false} className={PHONE_SHEET}>
               <SheetTitle className="sr-only">{t('canvas.frameInspector')}</SheetTitle>
               {selectedFrame && <Inspector frame={selectedFrame} surface="inline" />}
             </SheetContent>
           </Sheet>
           <Sheet open={askOpen && !guest && !uiHidden} onOpenChange={setAskOpen}>
-            <SheetContent
-              side="bottom"
-              showCloseButton={false}
-              className="max-h-[calc(100svh-56px)] gap-0 rounded-t-2xl border-line bg-surface p-0 shadow-pop data-[side=bottom]:h-[min(78svh,680px)]"
-            >
+            <SheetContent side="bottom" showCloseButton={false} className={PHONE_SHEET}>
               <SheetTitle className="sr-only">{t('canvas.canvasActivity')}</SheetTitle>
               <ActivityPanel canvasId={canvasId} onClose={() => setAskOpen(false)} surface="inline" />
             </SheetContent>
@@ -1277,22 +1274,26 @@ export function CanvasPage({
           onConverted={() => showToast(translate('library.converted'))}
         />
       )}
-      {/* every message at once, stacked: the newest in front */}
-      <ToastStack>
-        {storeNotice && (
-          <Toast key="notice" tone={storeNotice.busy ? 'agent' : undefined}>
-            {storeNotice.busy && <ToastSpinner />}
-            {storeNotice.text}
-          </Toast>
-        )}
-        {toast && <Toast key="toast">{toast}</Toast>}
-        {updateReady && (
-          <Toast key="update">
-            {t('canvas.appUpdated')}
-            <ToastAction onClick={() => location.reload()}>{t('canvas.reload')}</ToastAction>
-          </Toast>
-        )}
-      </ToastStack>
+      {/* every message at once, stacked: the newest in front. Out of the page's
+          layers, so a phone's sheet does not cover it */}
+      {createPortal(
+        <ToastStack>
+          {storeNotice && (
+            <Toast key="notice" tone={storeNotice.busy ? 'agent' : undefined}>
+              {storeNotice.busy && <ToastSpinner />}
+              {storeNotice.text}
+            </Toast>
+          )}
+          {toast && <Toast key="toast">{toast}</Toast>}
+          {updateReady && (
+            <Toast key="update">
+              {t('canvas.appUpdated')}
+              <ToastAction onClick={() => location.reload()}>{t('canvas.reload')}</ToastAction>
+            </Toast>
+          )}
+        </ToastStack>,
+        document.body,
+      )}
     </div>
   )
 }
@@ -1333,11 +1334,6 @@ function ImportModal({
   const [repoSelected, setRepoSelected] = useState<Set<string>>(new Set())
   const [extractSystem, setExtractSystem] = useState(true)
   const [showPages, setShowPages] = useState(false)
-
-  function errorMessage(caught: unknown, fallback: string) {
-    if (caught instanceof ApiError) return String(caught.body.error ?? fallback)
-    return caught instanceof Error ? caught.message.replace(/^\d+\s*/, '') : fallback
-  }
 
   function normalizedUrl() {
     const clean = url.trim()
@@ -1595,7 +1591,7 @@ function ImportModal({
             {busy === 'importing' && (
               <p className={cn(importNoteCls, 'text-accent-ink')}>{t('canvas.repoImporting')}</p>
             )}
-            {error && <p className={errorNoteCls}>{error}</p>}
+            {error && <FailureLine className="mt-2.5">{error}</FailureLine>}
             <ModalActions className="justify-between">
               <Button
                 variant="ghost"
@@ -1665,7 +1661,7 @@ function ImportModal({
                   title={t('canvas.wholeSiteTitle')}
                   description={t('canvas.wholeSiteDescription')}
                 />
-                {error && <p className={errorNoteCls}>{error}</p>}
+                {error && <FailureLine className="mt-2.5">{error}</FailureLine>}
                 <ImportStepFooter note={t('canvas.websiteNote')} onBack={() => setSource(null)} backDisabled={!!busy}>
                   <Button
                     variant="action"
@@ -1770,7 +1766,7 @@ function ImportModal({
                 {t('canvas.capturingPages', { count: selectedCount })}
               </p>
             )}
-            {error && <p className={errorNoteCls}>{error}</p>}
+            {error && <FailureLine className="mt-2.5">{error}</FailureLine>}
             <ModalActions className="justify-between">
               <Button
                 variant="ghost"
@@ -2062,7 +2058,7 @@ function GithubSection({
   }, [canvasId, installPass])
 
   function failed(caught: unknown, fallback: string) {
-    setError(caught instanceof ApiError ? String(caught.body.error ?? fallback) : fallback)
+    setError(errorMessage(caught, fallback))
     setBusy(null)
   }
 
@@ -2273,7 +2269,7 @@ function GithubSection({
             </Button>
           </div>
         )}
-        {error && <p className={errorNoteCls}>{error}</p>}
+        {error && <FailureLine className="mt-2.5">{error}</FailureLine>}
       </div>
       <ImportStepFooter
         note={appEnabled ? t('canvas.githubNoteApp') : t('canvas.githubNoteToken')}

@@ -6,6 +6,7 @@ import { recordServerChange } from '../lib/history'
 import { useStore } from '../lib/store'
 import { timeAgo } from '../lib/time'
 import { useT } from '../lib/i18n'
+import { FailureLine } from './FailureLine'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { ConfirmDialog } from './ui/alert-dialog'
@@ -68,7 +69,7 @@ export function RunReplayModal({ canvasId, runId, onClose }: { canvasId: string;
       <ModalLede>
         {timeline?.run ? `${timeline.run.label} · ${timeAgo(timeline.run.startedAt)}` : t('replay.lede')}
       </ModalLede>
-      {error && <p className="mt-2 text-body text-ink-2">{error}</p>}
+      {error && <FailureLine className="mt-3">{error}</FailureLine>}
       {!timeline && !error && <ModalLede>{t('replay.loading')}</ModalLede>}
       {timeline && (
         <div className="mt-3 max-h-[60vh] overflow-y-auto">
@@ -122,7 +123,7 @@ function FrameDiff({ change }: { change: RunFrameChange }) {
   const afterVersion = useVersion(change.frameId, change.afterVersionId)
   const after: Shown | null | undefined = change.afterVersionId ? afterVersion : live ? shownOf(live) : null
   return (
-    <div className="border-b border-line-soft px-4 py-3">
+    <div className="px-4 py-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-body font-medium">{change.name}</span>
         {change.created && <Badge tone="outline">{t('replay.createdByRun')}</Badge>}
@@ -164,9 +165,9 @@ function Side({ label, shown }: { label: string; shown: Shown | null | undefined
   const scale = shown ? Math.min(1, SIDE_W / shown.width) : 1
   return (
     <figure className="flex min-w-0 flex-1 flex-col gap-1">
-      <figcaption className="text-caption text-muted-foreground">{label}</figcaption>
+      <figcaption className="text-caption text-ink-2">{label}</figcaption>
       <div
-        className="overflow-hidden rounded-card border border-border bg-white"
+        className="overflow-hidden rounded-card bg-white shadow-ring"
         style={{ width: SIDE_W, height: shown ? Math.min(shown.height * scale, 260) : 80 }}
       >
         {shown && (

@@ -1,4 +1,4 @@
-# 0016. Try Rust for the backend, one route at a time
+# 0017. Try Rust for the backend, one route at a time
 
 One architecture decision for Diazo. Read by anyone, human or agent, about to change the backend or `crates/`.
 

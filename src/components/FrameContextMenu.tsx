@@ -15,9 +15,34 @@ import { canRenderLiveFrame, hasLiveSnapshot, reloadLiveFrame, snapshotLiveFrame
 import { openExternal } from '../lib/desktop'
 import { MOD_KEY } from '../lib/keys'
 import { t as translate, useT } from '../lib/i18n'
-import { ContextMenuContent, ContextMenuItem, ContextMenuSeparator } from './ui/context-menu'
+import { ContextMenuContent, ContextMenuSeparator } from './ui/context-menu'
+import {
+  BlendIcon,
+  CheckIcon,
+  CircleIcon,
+  ClipboardIcon,
+  ClockIcon,
+  CopyIcon,
+  EditIcon,
+  EyeClosedIcon,
+  EyeIcon,
+  FrameIcon,
+  ImageIcon,
+  ImagePlusIcon,
+  ImagesIcon,
+  LibraryIcon,
+  LinkIcon,
+  LockIcon,
+  LockOpenIcon,
+  NewWindowIcon,
+  PlusIcon,
+  ReloadIcon,
+  ScissorsIcon,
+  TrashIcon,
+  WebIcon,
+} from './ui/icons'
+import { ContextMenuRow } from './ContextMenuRow'
 import { AddToLibraryModal } from './library/AddToLibraryModal'
-import { MenuHint } from './ui/menu'
 import { DriftModal } from './DriftModal'
 import { FrameExportModal } from './FrameExportModal'
 import { FrameHistoryModal } from './FrameHistoryModal'
@@ -123,6 +148,14 @@ export function FrameContextMenu({
       setSnapshotBusy(false)
     }
   }
+  const many = groupSize > 1
+  /* why a row cannot run; false when it can */
+  const locked = allLocked && t(many ? 'stage.menuFramesLocked' : 'stage.menuFrameLocked')
+  const noRename = frame.locked ? t('stage.menuFrameLocked') : isStackLocked(frame) && t('stage.menuElementLocked')
+  const noSignOff =
+    (savingApproval && t('stage.menuStatusSaving')) ||
+    (!allReady && ((streaming && t('stage.menuStillDrawing')) || (pendingSave && t('stage.menuChangesSaving'))))
+  const noLive = !canRenderLiveFrame() && t('stage.menuLiveDesktopOnly')
   return (
     <>
       <ContextMenuContent
@@ -137,19 +170,22 @@ export function FrameContextMenu({
           if (exportFrames || historyOpen || addingToLibrary) event.preventDefault()
         }}
       >
-        <ContextMenuItem
+        <ContextMenuRow
+          icon={<CopyIcon />}
+          label={many ? t('stage.copyFrames', { count: groupSize }) : t('common.copy')}
+          keys={`${MOD_KEY}C`}
           onSelect={() => {
             const frames = groupFrames()
             if (frames.length) writeCanvasClipboard(() => copyFrames(frames))
           }}
-        >
-          {groupSize > 1 ? t('stage.copyFrames', { count: groupSize }) : t('common.copy')}
-          <MenuHint>{MOD_KEY}C</MenuHint>
-        </ContextMenuItem>
+        />
         {!readOnly && (
           <>
-            <ContextMenuItem
-              disabled={allLocked}
+            <ContextMenuRow
+              icon={<ScissorsIcon />}
+              label={many ? t('stage.cutFrames', { count: groupSize }) : t('common.cut')}
+              keys={`${MOD_KEY}X`}
+              blocked={locked}
               onSelect={() => {
                 const frames = groupFrames()
                 if (frames.length)
@@ -158,93 +194,128 @@ export function FrameContextMenu({
                     () => deleteFrames(frames),
                   )
               }}
-            >
-              {groupSize > 1 ? t('stage.cutFrames', { count: groupSize }) : t('common.cut')}
-              <MenuHint>{MOD_KEY}X</MenuHint>
-            </ContextMenuItem>
-            <ContextMenuItem onSelect={() => setAddingToLibrary(groupFrames().map((f) => f.id))}>
-              {t('library.addToLibrary')}
-            </ContextMenuItem>
-            {onRename && (
-              <ContextMenuItem disabled={isStackLocked(frame)} onSelect={() => (renameRequested.current = true)}>
-                {t('panels.layersRename')}
-              </ContextMenuItem>
-            )}
-            <ContextMenuItem
-              disabled={!hasFrameClip()}
+            />
+            <ContextMenuRow
+              icon={<ClipboardIcon />}
+              label={t('stage.paste')}
+              keys={`${MOD_KEY}V`}
+              blocked={!hasFrameClip() && t('stage.menuNoFrameToPaste')}
               onSelect={() => pasteFrameAtScreen(frame.canvasId, at.current.x, at.current.y)}
-            >
-              {t('stage.paste')}
-              <MenuHint>{MOD_KEY}V</MenuHint>
-            </ContextMenuItem>
-            <ContextMenuItem onSelect={() => duplicateFrames(groupFrames())}>
-              {groupSize > 1 ? t('stage.duplicateFrames', { count: groupSize }) : t('stage.duplicate')}
-              <MenuHint>{MOD_KEY}D</MenuHint>
-            </ContextMenuItem>
-            <ContextMenuItem onSelect={() => setFramesHidden(groupFrames(), !allHidden)}>
-              {groupSize > 1
-                ? t(allHidden ? 'stage.showFrames' : 'stage.hideFrames', { count: groupSize })
-                : t(allHidden ? 'stage.show' : 'stage.hide')}
-              <MenuHint>{MOD_KEY}⇧H</MenuHint>
-            </ContextMenuItem>
+            />
+            {onRename && (
+              <ContextMenuRow
+                icon={<EditIcon />}
+                label={t('panels.layersRename')}
+                blocked={noRename}
+                onSelect={() => (renameRequested.current = true)}
+              />
+            )}
+            <ContextMenuRow
+              icon={<PlusIcon />}
+              label={many ? t('stage.duplicateFrames', { count: groupSize }) : t('stage.duplicate')}
+              keys={`${MOD_KEY}D`}
+              onSelect={() => duplicateFrames(groupFrames())}
+            />
+            <ContextMenuRow
+              icon={allHidden ? <EyeIcon /> : <EyeClosedIcon />}
+              label={
+                many
+                  ? t(allHidden ? 'stage.showFrames' : 'stage.hideFrames', { count: groupSize })
+                  : t(allHidden ? 'stage.show' : 'stage.hide')
+              }
+              keys={`${MOD_KEY}⇧H`}
+              onSelect={() => setFramesHidden(groupFrames(), !allHidden)}
+            />
+            <ContextMenuSeparator />
+            <ContextMenuRow
+              icon={<LibraryIcon />}
+              label={t('library.addToLibrary')}
+              onSelect={() => setAddingToLibrary(groupFrames().map((f) => f.id))}
+            />
+            {!many && (
+              <ContextMenuRow
+                icon={<ImagePlusIcon />}
+                label={isThumbnail ? t('stage.removeThumbnail') : t('stage.setAsThumbnail')}
+                onSelect={() => void setThumbnail(frame, !isThumbnail)}
+              />
+            )}
+            <ContextMenuRow
+              icon={allReady ? <CircleIcon /> : <CheckIcon />}
+              label={
+                many
+                  ? t(allReady ? 'stage.moveFramesToDraft' : 'stage.markFramesReady', { count: groupSize })
+                  : t(allReady ? 'stage.moveToDraft' : 'stage.markReadyForDev')
+              }
+              blocked={noSignOff}
+              onSelect={() => void changeApproval()}
+            />
           </>
         )}
         <ContextMenuSeparator />
-        <ContextMenuItem
+        <ContextMenuRow
+          icon={<LinkIcon />}
+          label={t('stage.copyLink')}
           onSelect={() => navigator.clipboard.writeText(`${location.origin}/c/${frame.canvasId}?frame=${frame.id}`)}
-        >
-          {t('stage.copyLink')}
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={() => void copyFramePng(frame)}>{t('stage.copyAsPng')}</ContextMenuItem>
-        <ContextMenuItem onSelect={() => void copyImageUrl(frame)}>{t('stage.copyImageUrl')}</ContextMenuItem>
-        <ContextMenuItem onSelect={() => setExportFrames(groupFrames())}>{t('stage.exportEllipsis')}</ContextMenuItem>
-        <ContextMenuItem onSelect={() => setHistoryOpen(true)}>{t('stage.versionHistory')}</ContextMenuItem>
-        {!readOnly && groupSize === 1 && (
-          <ContextMenuItem onSelect={() => void setThumbnail(frame, !isThumbnail)}>
-            {isThumbnail ? t('stage.removeThumbnail') : t('stage.setAsThumbnail')}
-          </ContextMenuItem>
-        )}
+        />
+        <ContextMenuRow icon={<WebIcon />} label={t('stage.copyImageUrl')} onSelect={() => void copyImageUrl(frame)} />
+        <ContextMenuRow icon={<ImageIcon />} label={t('stage.copyAsPng')} onSelect={() => void copyFramePng(frame)} />
+        <ContextMenuRow
+          icon={<ImagesIcon />}
+          label={t('stage.exportEllipsis')}
+          onSelect={() => setExportFrames(groupFrames())}
+        />
         {liveUrl && (
           <>
             <ContextMenuSeparator />
-            <ContextMenuItem disabled={!canRenderLiveFrame()} onSelect={() => reloadLiveFrame(frame.id)}>
-              {t('stage.liveReload')}
-            </ContextMenuItem>
+            <ContextMenuRow
+              icon={<ReloadIcon />}
+              label={t('stage.liveReload')}
+              blocked={noLive}
+              onSelect={() => reloadLiveFrame(frame.id)}
+            />
             {hasLiveSnapshot() && (
-              <ContextMenuItem disabled={snapshotBusy || !canRenderLiveFrame()} onSelect={() => void snapshotLive()}>
-                {snapshotBusy ? t('stage.liveSnapshotting') : t('stage.liveSnapshot')}
-              </ContextMenuItem>
+              <ContextMenuRow
+                icon={<FrameIcon />}
+                label={snapshotBusy ? t('stage.liveSnapshotting') : t('stage.liveSnapshot')}
+                blocked={noLive || (snapshotBusy && t('stage.menuSnapshotting'))}
+                onSelect={() => void snapshotLive()}
+              />
             )}
-            <ContextMenuItem onSelect={() => (openExternal(liveUrl) ? undefined : window.open(liveUrl, '_blank'))}>
-              {t('stage.liveOpenBrowser')}
-            </ContextMenuItem>
+            <ContextMenuRow
+              icon={<NewWindowIcon />}
+              label={t('stage.liveOpenBrowser')}
+              onSelect={() => (openExternal(liveUrl) ? undefined : window.open(liveUrl, '_blank'))}
+            />
           </>
         )}
-        {!readOnly && (
-          <ContextMenuItem onSelect={() => setDriftOpen(true)}>{t('stage.compareWithUrl')}</ContextMenuItem>
-        )}
+        <ContextMenuSeparator />
+        <ContextMenuRow icon={<ClockIcon />} label={t('stage.versionHistory')} onSelect={() => setHistoryOpen(true)} />
         {!readOnly && (
           <>
+            <ContextMenuRow
+              icon={<BlendIcon />}
+              label={t('stage.compareWithUrl')}
+              onSelect={() => setDriftOpen(true)}
+            />
+            <ContextMenuRow
+              icon={allLocked ? <LockOpenIcon /> : <LockIcon />}
+              label={
+                many
+                  ? t(allLocked ? 'stage.unlockFrames' : 'stage.lockFrames', { count: groupSize })
+                  : t(allLocked ? 'stage.unlock' : 'stage.lock')
+              }
+              keys={`${MOD_KEY}⇧L`}
+              onSelect={() => setFramesLocked(groupFrames(), !allLocked)}
+            />
             <ContextMenuSeparator />
-            <ContextMenuItem
-              disabled={savingApproval || (!allReady && (pendingSave || streaming))}
-              onSelect={() => void changeApproval()}
-            >
-              {allReady ? t('stage.moveToDraft') : t('stage.markReadyForDev')}
-              {groupSize > 1 && <MenuHint>{t('stage.framesCount', { count: groupSize })}</MenuHint>}
-            </ContextMenuItem>
-            <ContextMenuSeparator />
-            <ContextMenuItem onSelect={() => setFramesLocked(groupFrames(), !allLocked)}>
-              {groupSize > 1
-                ? t(allLocked ? 'stage.unlockFrames' : 'stage.lockFrames', { count: groupSize })
-                : t(allLocked ? 'stage.unlock' : 'stage.lock')}
-              <MenuHint>{MOD_KEY}⇧L</MenuHint>
-            </ContextMenuItem>
-            <ContextMenuSeparator />
-            <ContextMenuItem tone="danger" disabled={allLocked} onSelect={() => deleteFrames(groupFrames())}>
-              {groupSize > 1 ? t('stage.deleteFrames', { count: groupSize }) : t('stage.deleteFrame')}
-              <MenuHint>⌫</MenuHint>
-            </ContextMenuItem>
+            <ContextMenuRow
+              icon={<TrashIcon />}
+              label={many ? t('stage.deleteFrames', { count: groupSize }) : t('stage.deleteFrame')}
+              keys="⌫"
+              tone="danger"
+              blocked={locked}
+              onSelect={() => deleteFrames(groupFrames())}
+            />
           </>
         )}
       </ContextMenuContent>

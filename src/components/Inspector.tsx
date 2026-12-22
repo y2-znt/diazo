@@ -1,37 +1,66 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { Frame } from '../../shared/types'
 import { canEditOpenCanvas, useStore } from '../lib/store'
 import { api, errorMessage } from '../lib/api'
 import { beginFrameSave } from '../lib/frameSaves'
-import { copyFramePng, downloadFrameExport, downloadFrameHtml } from '../lib/frameExport'
-import { setExportSettings, useExportSettings } from '../lib/exportSettings'
+import { copyFramePng, downloadFrameHtml } from '../lib/frameExport'
+import { useExportSettings } from '../lib/exportSettings'
 import { fitExportScale, formatExportScale } from '../../shared/exportScale'
-import { ExportOptions } from './ExportOptions'
 import { deleteFrameTracked, recordUpdate, trackSave } from '../lib/history'
-import { setFramesLocked } from '../lib/layerEdits'
+import { setFramesLocked, standaloneSelector } from '../lib/layerEdits'
 import { FrameHistoryModal } from './FrameHistoryModal'
 import { FrameApprovalControl } from './FrameApproval'
 import { CodeLinkSection } from './CodeLinkSection'
 import { FrameCodeModal } from './FrameCodeModal'
+import { FrameExportModal } from './FrameExportModal'
+import { FrameQuality } from './FrameQuality'
+import { FrameRootStyle } from './FrameRootStyle'
+import { InspectorGroup, InspectorNumber } from './InspectorGroup'
 import { cn } from '@/lib/utils'
-import { Panel, PanelClose, PanelHeader, type PanelSurface } from './ui/panel'
-import { Collapsible, CollapsibleContent } from './ui/collapsible'
-import { CopyIcon, FrameIcon, LockIcon, SaveIcon } from './ui/icons'
+import { Panel, PanelBody, PanelClose, PanelHeader, type PanelSurface } from './ui/panel'
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/dropdown-menu'
+import {
+  BookOpenIcon,
+  ClockIcon,
+  CodeIcon,
+  CopyIcon,
+  EditIcon,
+  FrameIcon,
+  ImageIcon,
+  LockIcon,
+  MoreHorizontalIcon,
+  ReloadIcon,
+  SaveIcon,
+  TrashIcon,
+  WebIcon,
+  XIcon,
+} from './ui/icons'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Textarea } from './ui/textarea'
-import { NumberField, PropertyScrubContext } from './ui/property-field'
+import { PropertyScrubContext } from './ui/property-field'
+import { ToggleChipGroup, ToggleChipItem } from './ui/toggle-chip'
+import { Tooltip } from './ui/tooltip'
 import { normalizeRotation } from '../../shared/frameRotation'
 import { MIN_FRAME_SIZE } from '../lib/frameResize'
-import { checksAreCurrent, runFrameChecksNow } from '../lib/frameChecks'
-import { t as translate, useT } from '../lib/i18n'
+import { getLocale, t as translate, useT, type PlainMessageKey } from '../lib/i18n'
+import { timeShort } from '../lib/time'
 
 const HTML_OPEN_KEY = 'doop:inspector-html'
 
-/* the rail's filled buttons: a grey well, 28px, tall enough to hit on a phone */
-const fillBtn = 'h-7 rounded-row bg-sub px-2 text-label font-normal text-ink hover:bg-paper-deep max-md:min-h-10'
-/* the position and size fields, tall enough to hit on a phone */
-const boxField = 'max-md:h-10 max-md:min-h-10'
+/* the three widths the frame checks measure at, named after the device */
+const DEVICES: readonly { width: number; label: PlainMessageKey }[] = [
+  { width: 1440, label: 'inspector.deviceDesktop' },
+  { width: 768, label: 'inspector.deviceTablet' },
+  { width: 375, label: 'inspector.devicePhone' },
+]
 
 type BoxKey = 'x' | 'y' | 'width' | 'height' | 'rotation'
 type FrameBox = Pick<Frame, BoxKey>
@@ -63,16 +92,19 @@ export function Inspector({
   const [showHtml, setShowHtml] = useState(() => localStorage.getItem(HTML_OPEN_KEY) === '1')
   const [draft, setDraft] = useState(frame.html)
   const [saveState, setSaveState] = useState<'idle' | 'dirty' | 'saved'>('idle')
-  const [copiedUrl, setCopiedUrl] = useState(false)
   const exportSettings = useExportSettings()
   /* what the frame actually renders at: a huge frame caps a large pick */
   const exportScale = fitExportScale(frame, exportSettings.scale)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [codeOpen, setCodeOpen] = useState(false)
-  const [htmlCopy, setHtmlCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [exportOpen, setExportOpen] = useState(false)
+  /* the frame whose rotation the menu asked for: its field stays through zero */
+  const [rotationFor, setRotationFor] = useState<string | null>(null)
+  const rotationRow = useRef<HTMLDivElement>(null)
+  /* what the closing menu hands the focus to: the field it was asked to show */
+  const focusNext = useRef<'rotation' | 'html' | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const queuedSave = useRef<{ timer: number; finish: () => void } | null>(null)
-  const copyTimer = useRef<number | null>(null)
   const frameId = useRef(frame.id)
   /* the frame as it was when a scrub began: the drag previews in the store
      and this is what one undo step and one save are measured against */
@@ -88,17 +120,7 @@ export function Inspector({
       setDraft(frame.html)
       setSaveState('idle')
     }
-    /* a copy confirmation belongs to the frame it was copied from */
-    if (switched) setHtmlCopy('idle')
   }, [frame.id, frame.html, draft])
-
-  /* the confirmation timer must not fire after the panel is gone */
-  useEffect(
-    () => () => {
-      if (copyTimer.current) window.clearTimeout(copyTimer.current)
-    },
-    [],
-  )
 
   function onHtmlChange(value: string) {
     setDraft(value)
@@ -126,23 +148,22 @@ export function Inspector({
     queuedSave.current = { timer, finish }
   }
 
-  async function copyHtml() {
-    /* one timer only, so an older copy can't clear the newest tick early */
-    if (copyTimer.current) window.clearTimeout(copyTimer.current)
+  /* the menu that asked has closed by now, so the answer is a notice */
+  async function copyText(text: string, copied: string, failed: string) {
+    const notify = useStore.getState().pushNotice
     try {
-      await navigator.clipboard.writeText(draft)
-      setHtmlCopy('copied')
-      copyTimer.current = window.setTimeout(() => setHtmlCopy('idle'), 1500)
+      await navigator.clipboard.writeText(text)
+      notify(copied)
     } catch (caught) {
       console.error(caught)
-      /* a failure stays up until the next attempt, so it can be read */
-      setHtmlCopy('failed')
+      notify(failed)
     }
   }
 
   /* the choice to show the raw HTML editor sticks across frames and visits */
   function toggleHtml(next: boolean) {
     setShowHtml(next)
+    if (next) focusNext.current = 'html'
     localStorage.setItem(HTML_OPEN_KEY, next ? '1' : '0')
   }
 
@@ -198,397 +219,290 @@ export function Inspector({
     },
   }
 
+  const device = DEVICES.find(({ width }) => width === frame.width)
+  const rotated = !!frame.rotation || rotationFor === frame.id
+
   return (
     <Panel
       surface={surface}
       className={cn(
-        surface === 'floating' && 'top-2.5 bottom-3.5 w-[244px] transition-[right] duration-150',
-        surface === 'docked' && 'w-[244px] border-l',
+        /* as tall as its content; the page sets how far down it may go */
+        surface === 'floating' &&
+          'top-2.5 max-h-[calc(100%-24px)] w-[288px] rounded-[18px] transition-[right] duration-150',
+        surface === 'docked' && 'w-[288px] border-l',
         'max-md:overflow-y-auto max-md:overscroll-contain',
         className,
       )}
       style={style}
     >
-      <PanelHeader className="pl-2.5">
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <FrameIcon className="size-3.5 flex-none text-ink-faint" />
+      <PanelHeader className="h-auto border-b-0 pt-3.5 pr-4 pb-0 pl-2">
+        <span className="flex min-w-0 flex-1 items-center gap-1">
+          <FrameIcon className="mr-0.5 size-[15px] flex-none text-ink-3" />
           <NameInput key={frame.id} value={frame.name} onCommit={(v) => v.trim() && commitMeta({ name: v.trim() })} />
         </span>
-        <PanelClose onClick={() => select(null)} />
+        <span className="flex flex-none items-center gap-0.5">
+          <DropdownMenu>
+            <Tooltip label={t('inspector.moreActions')} side="bottom" align="end">
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="bare"
+                  size="icon-sm"
+                  className="rounded-pill max-md:size-10"
+                  aria-label={t('inspector.moreActions')}
+                >
+                  <MoreHorizontalIcon className="size-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+            </Tooltip>
+            <DropdownMenuContent
+              width="md"
+              /* the canvas listens on window: a letter that finds a row, or ⌫,
+                 must not reach it */
+              onKeyDown={(e) => e.stopPropagation()}
+              onEscapeKeyDown={(e) => e.stopPropagation()}
+              onCloseAutoFocus={(e) => {
+                const next = focusNext.current
+                if (!next) return
+                focusNext.current = null
+                e.preventDefault()
+                if (next === 'html') {
+                  textareaRef.current?.focus()
+                  return
+                }
+                const field = rotationRow.current?.querySelector('input')
+                field?.focus()
+                field?.select()
+              }}
+            >
+              {canEdit && (
+                <DropdownMenuItem title={t('inspector.frameCodeActionTitle')} onSelect={() => setCodeOpen(true)}>
+                  <CodeIcon />
+                  {t('inspector.frameCodeAction')}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onSelect={() => setExportOpen(true)}>
+                <SaveIcon />
+                {t('inspector.exportImage')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                title={t('inspector.copyPngTitle', { scale: formatExportScale(exportScale) })}
+                onSelect={() => void copyFramePng(frame, exportSettings.scale)}
+              >
+                <ImageIcon />
+                {t('inspector.copyPng')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                title={t('inspector.copyImageUrlTitle')}
+                onSelect={() =>
+                  void copyText(
+                    `${location.origin}/i/${frame.id}.png?scale=${exportScale}`,
+                    t('inspector.imageUrlCopied'),
+                    t('inspector.copyImageUrlFailed'),
+                  )
+                }
+              >
+                <WebIcon />
+                {t('inspector.copyImageUrl')}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuCheckboxItem indicator="end" checked={showHtml} onCheckedChange={toggleHtml}>
+                <EditIcon />
+                <span className="flex-1">{t('inspector.editHtml')}</span>
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuItem
+                onSelect={() => void copyText(draft, t('inspector.htmlCopied'), t('inspector.copyHtmlFailed'))}
+              >
+                <CopyIcon />
+                {t('inspector.copyHtml')}
+              </DropdownMenuItem>
+              <DropdownMenuItem title={t('inspector.exportHtmlTitle')} onSelect={() => downloadFrameHtml(frame, draft)}>
+                <SaveIcon />
+                {t('inspector.exportHtml')}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  setRotationFor(frame.id)
+                  focusNext.current = 'rotation'
+                }}
+              >
+                <ReloadIcon />
+                {t('inspector.rotate')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                title={t('inspector.pinReferenceTitle')}
+                onSelect={() => api.pinReference(frame.canvasId, frame.id).catch(console.error)}
+              >
+                <BookOpenIcon />
+                {t('inspector.pinReference')}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setHistoryOpen(true)}>
+                <ClockIcon />
+                {t('inspector.history')}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                tone="danger"
+                disabled={!!frame.locked}
+                title={frame.locked ? t('inspector.unlockToDelete') : undefined}
+                onSelect={() => deleteFrameTracked(frame)}
+              >
+                <TrashIcon />
+                {t('common.delete')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <PanelClose className="size-[26px] rounded-pill max-md:size-10" onClick={() => select(null)} />
+        </span>
       </PanelHeader>
+      <div className="flex flex-none items-center justify-between gap-1.5 px-4 pt-3 pb-3">
+        <FrameApprovalControl key={frame.id} frame={frame} hasUnsavedChanges={saveState === 'dirty'} />
+        <span
+          className="flex min-w-0 flex-1 justify-end whitespace-pre font-mono text-micro text-ink-3"
+          title={t('inspector.lastEditBy', {
+            name: `${frame.updatedBy} · ${new Date(frame.updatedAt).toLocaleString(getLocale())}`,
+          })}
+          data-frame-touched=""
+        >
+          {saveState === 'dirty' ? (
+            t('inspector.saving')
+          ) : saveState === 'saved' ? (
+            t('inspector.saved')
+          ) : (
+            <>
+              {/* a long name gives way, never the time */}
+              <span className="min-w-0 truncate">{firstName(frame.updatedBy)}</span>
+              <span className="flex-none">{` · ${timeShort(frame.updatedAt)}`}</span>
+            </>
+          )}
+        </span>
+      </div>
       {frame.locked && (
-        <div className="flex items-center justify-between gap-2 border-b border-line-soft bg-sub py-1.5 pr-2 pl-3">
-          <span
-            className="flex min-w-0 items-center gap-1.5 text-label text-ink-soft"
-            title={t('inspector.lockedTitle')}
-          >
+        <div className="flex flex-none items-center justify-between gap-2 border-t border-line-soft bg-fill py-1.5 pr-3 pl-4">
+          <span className="flex min-w-0 items-center gap-1.5 text-label text-ink-2" title={t('inspector.lockedTitle')}>
             <LockIcon className="size-3 flex-none" />
             {t('inspector.locked')}
           </span>
-          <Button
-            variant="bare"
-            className="h-6 rounded-[6px] bg-fill-2 px-2 text-label font-normal text-ink hover:bg-fill-3"
-            onClick={() => setFramesLocked([frame], false)}
-          >
+          <Button size="sm" onClick={() => setFramesLocked([frame], false)}>
             {t('inspector.unlock')}
           </Button>
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <InspectorGroup title={t('inspector.groupDevelopment')}>
-          <FrameApprovalControl key={frame.id} frame={frame} hasUnsavedChanges={saveState === 'dirty'} />
-          {canEdit && (
-            <Button
-              variant="bare"
-              className={cn(fillBtn, 'mt-1.5 w-full gap-1.5')}
-              title={t('inspector.frameCodeActionTitle')}
-              onClick={() => setCodeOpen(true)}
+      <PanelBody>
+        <PropertyScrubContext.Provider value={boxScrub}>
+          <InspectorGroup title={t('inspector.sectionFrame')}>
+            <div className="grid grid-cols-2 gap-2">
+              <InspectorNumber
+                label={t('inspector.width')}
+                name="W"
+                min={MIN_FRAME_SIZE}
+                value={frame.width}
+                onCommit={(width) => editBox({ width })}
+              />
+              <InspectorNumber
+                label={t('inspector.height')}
+                name="H"
+                min={MIN_FRAME_SIZE}
+                value={frame.height}
+                onCommit={(height) => editBox({ height })}
+              />
+              <InspectorNumber
+                label={t('inspector.xPosition')}
+                name="X"
+                min={-Infinity}
+                value={frame.x}
+                onCommit={(x) => editBox({ x })}
+              />
+              <InspectorNumber
+                label={t('inspector.yPosition')}
+                name="Y"
+                min={-Infinity}
+                value={frame.y}
+                onCommit={(y) => editBox({ y })}
+              />
+              {rotated && (
+                <div ref={rotationRow} className="col-span-2 flex">
+                  <InspectorNumber
+                    label={t('inspector.rotation')}
+                    name={t('inspector.rotation')}
+                    unit="°"
+                    min={-Infinity}
+                    value={frame.rotation ?? 0}
+                    onCommit={(rotation) => editBox({ rotation: normalizeRotation(rotation) ?? 0 })}
+                  />
+                </div>
+              )}
+            </div>
+            <ToggleChipGroup
+              aria-label={t('inspector.deviceWidth')}
+              className="mt-2.5 gap-1.5"
+              value={device ? String(device.width) : ''}
+              onValueChange={(width) => commitMeta({ width: Number(width) })}
             >
-              {t('inspector.frameCodeAction')}
-            </Button>
-          )}
-        </InspectorGroup>
+              {DEVICES.map(({ width, label }) => (
+                <ToggleChipItem
+                  key={width}
+                  value={String(width)}
+                  size="sm"
+                  className="h-6 px-[9px] py-0 font-normal max-md:h-10"
+                  title={`${width}`}
+                >
+                  {t(label)}
+                </ToggleChipItem>
+              ))}
+            </ToggleChipGroup>
+          </InspectorGroup>
+        </PropertyScrubContext.Provider>
+        {!frame.htmlDeferred && !standaloneSelector(frame) && <FrameRootStyle frame={frame} canEdit={canEdit} />}
         <InspectorGroup title={t('inspector.codeLinkTitle')}>
           <CodeLinkSection
             key={mainOf ? `component:${mainOf.id}` : `frame:${frame.id}`}
             canvasId={frame.canvasId}
             canEdit={canEdit}
+            inSheet={surface === 'inline'}
             target={mainOf ? { kind: 'component', id: mainOf.id, name: mainOf.name } : { kind: 'frame', id: frame.id }}
           />
         </InspectorGroup>
-        <PropertyScrubContext.Provider value={boxScrub}>
-          <InspectorGroup title={t('inspector.sectionPosition')}>
-            <div className="grid grid-cols-2 gap-1.5">
-              <NumberField
-                label={t('inspector.xPosition')}
-                prefix="X"
-                unit="px"
-                min={-Infinity}
-                value={frame.x}
-                className={boxField}
-                onCommit={(x) => editBox({ x })}
-              />
-              <NumberField
-                label={t('inspector.yPosition')}
-                prefix="Y"
-                unit="px"
-                min={-Infinity}
-                value={frame.y}
-                className={boxField}
-                onCommit={(y) => editBox({ y })}
-              />
-            </div>
-          </InspectorGroup>
-          <InspectorGroup title={t('inspector.sectionLayout')}>
-            <div className="grid grid-cols-2 gap-1.5">
-              <NumberField
-                label={t('inspector.width')}
-                prefix="W"
-                unit="px"
-                min={MIN_FRAME_SIZE}
-                value={frame.width}
-                className={boxField}
-                onCommit={(width) => editBox({ width })}
-              />
-              <NumberField
-                label={t('inspector.height')}
-                prefix="H"
-                unit="px"
-                min={MIN_FRAME_SIZE}
-                value={frame.height}
-                className={boxField}
-                onCommit={(height) => editBox({ height })}
-              />
-              <NumberField
-                label={t('inspector.rotation')}
-                prefix="∠"
-                unit="°"
-                min={-Infinity}
-                value={frame.rotation ?? 0}
-                className={boxField}
-                onCommit={(rotation) => editBox({ rotation: normalizeRotation(rotation) ?? 0 })}
-              />
-            </div>
-          </InspectorGroup>
-        </PropertyScrubContext.Provider>
-        <InspectorGroup title={t('lint.groupQuality')}>
-          <FrameLintIssues frame={frame} />
-          <FrameChecksSummary frame={frame} canRun={canEdit} />
-        </InspectorGroup>
-        <InspectorGroup title={t('inspector.groupExport')}>
-          <div className="grid grid-cols-2 gap-1.5">
-            <div className="col-span-2">
-              <ExportOptions value={exportSettings} onChange={setExportSettings} />
-            </div>
-            <Button
-              variant="bare"
-              className={cn(fillBtn, 'col-span-2 gap-1.5')}
-              title={t('inspector.exportImageTitle')}
-              onClick={() => void downloadFrameExport(frame, exportSettings.format, exportSettings.scale)}
-            >
-              <SaveIcon className="size-3.5" />
-              {t('inspector.export')}
-            </Button>
-            <Button
-              variant="bare"
-              className={cn(fillBtn, 'col-span-2')}
-              title={t('inspector.copyPngTitle', { scale: formatExportScale(exportScale) })}
-              onClick={() => void copyFramePng(frame, exportSettings.scale)}
-            >
-              {t('inspector.copyPng')}
-            </Button>
-            <Button
-              variant="bare"
-              className={cn(fillBtn, 'col-span-2')}
-              title={t('inspector.copyImageUrlTitle')}
-              onClick={() => {
-                navigator.clipboard.writeText(`${location.origin}/i/${frame.id}.png?scale=${exportScale}`).then(() => {
-                  setCopiedUrl(true)
-                  window.setTimeout(() => setCopiedUrl(false), 1500)
-                }, console.error)
-              }}
-            >
-              {copiedUrl ? t('common.copied') : t('inspector.copyImageUrl')}
-            </Button>
-          </div>
-        </InspectorGroup>
-        <InspectorGroup title={t('inspector.groupMemory')}>
-          <Button
-            variant="bare"
-            className={cn(fillBtn, 'w-full')}
-            title={t('inspector.pinReferenceTitle')}
-            onClick={() => api.pinReference(frame.canvasId, frame.id).catch(console.error)}
+        <FrameQuality frame={frame} canRun={canEdit} />
+        {showHtml && (
+          <InspectorGroup
+            title={t('inspector.tabHtml')}
+            action={
+              <Button
+                variant="bare"
+                size="icon-sm"
+                className="-mr-1.5 rounded-pill"
+                aria-label={t('inspector.hideHtmlEditor')}
+                title={t('inspector.hideHtmlEditor')}
+                onClick={() => toggleHtml(false)}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            }
           >
-            {t('inspector.pinReference')}
-          </Button>
-        </InspectorGroup>
-        <Collapsible className="flex min-h-0 flex-col" open={showHtml} onOpenChange={toggleHtml}>
-          <div className="border-b border-line-soft px-3 py-2">
-            {/* the heading folds the raw editor; the buttons take the HTML out */}
-            <button
-              type="button"
-              aria-expanded={showHtml}
-              title={showHtml ? t('inspector.hideHtmlEditor') : t('inspector.editHtml')}
-              onClick={() => toggleHtml(!showHtml)}
-              className="mb-1.5 -ml-1 flex h-5 items-center gap-1 rounded-[5px] px-1 text-label text-ink-soft hover:text-ink"
-            >
-              {t('inspector.code')}
-            </button>
-            <div className="grid grid-cols-2 gap-1.5">
-              <Button
-                variant="bare"
-                className={cn(fillBtn, 'gap-1.5')}
-                title={t('inspector.copyHtmlTitle')}
-                onClick={copyHtml}
-              >
-                <CopyIcon className="size-3.5" />
-                {htmlCopy === 'copied' ? t('common.copied') : t('common.copy')}
-              </Button>
-              <Button
-                variant="bare"
-                className={cn(fillBtn, 'gap-1.5')}
-                title={t('inspector.exportHtmlTitle')}
-                onClick={() => downloadFrameHtml(frame, draft)}
-              >
-                <SaveIcon className="size-3.5" />
-                {t('inspector.export')}
-              </Button>
-            </div>
-            {htmlCopy === 'failed' && (
-              <p className="pt-2 text-caption text-accent-ink">{t('inspector.copyHtmlFailed')}</p>
-            )}
-          </div>
-          <CollapsibleContent className="relative flex min-h-0 flex-col">
             <Textarea
               ref={textareaRef}
               variant="code"
-              className="h-[320px] flex-none max-md:h-auto max-md:min-h-[160px] max-md:flex-1"
+              className="h-[320px] rounded-control max-md:h-[240px]"
               value={draft}
               spellCheck={false}
               placeholder="<!doctype html>…"
               onChange={(e) => onHtmlChange(e.target.value)}
             />
-          </CollapsibleContent>
-        </Collapsible>
-      </div>
-      <footer className="flex flex-none items-center justify-between gap-2 border-t border-line-soft py-2 pr-2 pl-3">
-        <span className="min-w-0 truncate text-caption text-ink-faint">
-          {saveState === 'dirty'
-            ? t('inspector.saving')
-            : saveState === 'saved'
-              ? t('inspector.saved')
-              : t('inspector.lastEditBy', { name: frame.updatedBy })}
-        </span>
-        <span className="flex flex-none items-center gap-0.5">
-          <Button
-            variant="bare"
-            size="sm"
-            className="h-7 rounded-row px-2 text-label font-normal"
-            onClick={() => setHistoryOpen(true)}
-          >
-            {t('inspector.history')}
-          </Button>
-          <Button
-            variant="bare-danger"
-            size="sm"
-            className="h-7 rounded-row px-2 text-label font-normal"
-            disabled={!!frame.locked}
-            title={frame.locked ? t('inspector.unlockToDelete') : undefined}
-            onClick={() => deleteFrameTracked(frame)}
-          >
-            {t('common.delete')}
-          </Button>
-        </span>
-      </footer>
+          </InspectorGroup>
+        )}
+      </PanelBody>
       {codeOpen && <FrameCodeModal frameId={frame.id} onClose={() => setCodeOpen(false)} />}
+      {exportOpen && <FrameExportModal frame={frame} onClose={() => setExportOpen(false)} />}
       {historyOpen && <FrameHistoryModal frame={frame} onClose={() => setHistoryOpen(false)} />}
     </Panel>
   )
 }
 
-/** The anti-slop verdict: score, then each issue — clicking one selects the
- *  element it blames so the fix is one click away. */
-function FrameLintIssues({ frame }: { frame: Frame }) {
-  const t = useT()
-  const pickElement = useStore((s) => s.pickElement)
-  const lint = frame.lint
-  if (!lint) {
-    return <p className="m-0 text-label text-ink-faint">{t('lint.notLinted')}</p>
-  }
-  if (lint.issues.length === 0) {
-    return <p className="m-0 text-label text-success-ink">{t('lint.noIssues')}</p>
-  }
-  return (
-    <ul className="m-0 flex list-none flex-col gap-1 p-0">
-      {lint.issues.map((issue, i) => (
-        <li key={`${issue.ruleId}-${i}`}>
-          <button
-            type="button"
-            className="flex w-full items-start gap-1.5 rounded-[6px] px-1 py-0.5 text-left text-label hover:bg-sub"
-            title={issue.selector ? t('lint.pickIssueTitle') : undefined}
-            onClick={() => issue.selector && pickElement({ frameId: frame.id, selector: issue.selector })}
-          >
-            <span
-              className={cn(
-                'mt-0.5 shrink-0 rounded-tag px-1 py-px text-micro font-medium',
-                issue.severity === 'error' ? 'bg-warning/[0.12] text-warning-ink' : 'bg-sub text-ink-faint',
-              )}
-            >
-              {issue.severity === 'error' ? t('lint.issueSeverityError') : t('lint.issueSeverityWarning')}
-            </span>
-            <span className="min-w-0 flex-1 text-ink-soft">
-              <span className="font-medium text-ink">{issue.ruleId}</span> {issue.message}
-            </span>
-          </button>
-        </li>
-      ))}
-    </ul>
-  )
-}
-
-/** The frame checks (375 / 768 / 1440 + keyboard walk): one line per width,
- *  the keyboard summary, then each issue — clicking one selects the element
- *  it blames, as with the lint. */
-function FrameChecksSummary({ frame, canRun }: { frame: Frame; canRun: boolean }) {
-  const t = useT()
-  const pickElement = useStore((s) => s.pickElement)
-  const [running, setRunning] = useState(false)
-  const [failed, setFailed] = useState(false)
-  const checks = frame.checks
-  const run = async () => {
-    setRunning(true)
-    setFailed(false)
-    const ok = await runFrameChecksNow(frame.id)
-    setRunning(false)
-    setFailed(!ok)
-  }
-  return (
-    <div className="mt-2 flex flex-col gap-1 border-t border-line-soft pt-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-label font-medium text-ink">{t('checks.heading')}</span>
-        {canRun && (
-          <Button variant="bare" size="inline" disabled={running} onClick={() => void run()}>
-            {running ? t('checks.running') : t('checks.run')}
-          </Button>
-        )}
-      </div>
-      {failed && <p className="m-0 text-label text-warning-ink">{t('checks.runFailed')}</p>}
-      {!checks ? (
-        <p className="m-0 text-label text-ink-faint">{t('checks.notChecked')}</p>
-      ) : (
-        <>
-          {!checksAreCurrent(frame) && <p className="m-0 text-label text-ink-faint">{t('checks.stale')}</p>}
-          <ul className="m-0 flex list-none flex-col gap-0.5 p-0 text-label text-ink-soft">
-            {checks.viewports.map((vp) => (
-              <li key={vp.width} className="flex justify-between gap-2">
-                <span className="font-medium text-ink">{t('checks.widthRow', { width: vp.width })}</span>
-                <span>
-                  {vp.issues === 0 ? t('checks.widthClean') : t('checks.widthIssues', { count: vp.issues })}
-                  {vp.overflowPx > 0 && ` · ${t('checks.widthOverflow', { px: vp.overflowPx })}`}
-                </span>
-              </li>
-            ))}
-            <li>
-              {checks.focus
-                ? t('checks.focusSummary', {
-                    reached: checks.focus.reached,
-                    focusables: checks.focus.focusables,
-                    hidden: checks.focus.withoutVisibleFocus,
-                  })
-                : t('checks.focusUnavailable')}
-            </li>
-          </ul>
-          {checks.issues.length === 0 ? (
-            <p className="m-0 text-label text-success-ink">{t('checks.noIssues')}</p>
-          ) : (
-            <ul className="m-0 flex list-none flex-col gap-1 p-0">
-              {checks.issues.map((issue, i) => (
-                <li key={`${issue.ruleId}-${i}`}>
-                  <button
-                    type="button"
-                    className="flex w-full items-start gap-1.5 rounded-[6px] px-1 py-0.5 text-left text-label hover:bg-sub"
-                    title={issue.selector ? t('lint.pickIssueTitle') : undefined}
-                    onClick={() => issue.selector && pickElement({ frameId: frame.id, selector: issue.selector })}
-                  >
-                    <span
-                      className={cn(
-                        'mt-0.5 shrink-0 rounded-tag px-1 py-px text-micro font-medium',
-                        issue.severity === 'error' ? 'bg-warning/[0.12] text-warning-ink' : 'bg-sub text-ink-faint',
-                      )}
-                    >
-                      {issue.severity === 'error' ? t('lint.issueSeverityError') : t('lint.issueSeverityWarning')}
-                    </span>
-                    <span className="min-w-0 flex-1 text-ink-soft">
-                      <span className="font-medium text-ink">{issue.ruleId}</span> {issue.message}{' '}
-                      <span className="text-ink-faint">
-                        (
-                        {issue.widths.length === 0
-                          ? t('checks.keyboard')
-                          : issue.widths.length === checks.viewports.length
-                            ? t('checks.allWidths')
-                            : issue.widths.join(' / ')}
-                        )
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </>
-      )}
-    </div>
-  )
-}
-
-/** One titled block of the rail: a 12px grey heading over its controls. */
-function InspectorGroup({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="border-b border-line-soft px-3 py-2">
-      <h3 className="mb-1.5 flex h-5 items-center text-label font-normal text-ink-soft">{title}</h3>
-      {children}
-    </section>
-  )
+/** A person's or an agent's first name, all the line beside the status has
+ *  room for; the whole name is in its title. */
+function firstName(name: string): string {
+  return name.trim().split(/\s+/)[0] || name
 }
 
 /** The frame's name, edited in place in the panel header. */
@@ -606,7 +520,7 @@ function NameInput({ value, onCommit }: { value: string; onCommit: (v: string) =
       variant="bare"
       inputSize="auto"
       aria-label={t('inspector.frameName')}
-      className="h-7 min-w-0 flex-1 truncate rounded-[6px] px-1 text-body font-medium hover:bg-fill focus:bg-fill focus:shadow-field-focus md:text-body max-md:min-h-10"
+      className="h-[26px] min-w-0 flex-1 truncate rounded-tag px-1 text-lead font-medium hover:bg-fill focus:bg-fill focus:shadow-field-focus md:text-lead max-md:min-h-10"
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => draft !== value && onCommit(draft)}

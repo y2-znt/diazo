@@ -448,6 +448,11 @@ long work does not share a process with the people on the canvas.
    `http://127.0.0.1:$PORT`. The access of a run travels on that link: use a private network, or https.
 4. Start the web process first: it applies the migrations. Then start `bun run worker`, as many as
    the work needs. In the published image the command is `node_modules/.bin/tsx server/worker.ts`.
+5. Give the worker 40 s to stop (`terminationGracePeriodSeconds`, `docker stop -t`): it waits
+   `DOOP_RUNNER_GRACE_MS` for its runs, then up to 5 s to hand them back. On an update, restart the
+   workers too: both sides run the same version.
+
+[`deploy/k3s/worker.yaml`](../deploy/k3s/worker.yaml) is a complete example, for Kubernetes.
 
 Each worker takes `DOOP_RUNNER_CONCURRENCY` runs at once. It is working if it logs `[worker] up`, then
 `[runner] claim` for each run, and if `GET /healthz` on the web process says `mode: "separate"`, with

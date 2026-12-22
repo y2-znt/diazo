@@ -8,7 +8,8 @@ import { Button } from './ui/button'
 import { Textarea } from './ui/textarea'
 import { CheckIcon, LinkIcon, ReloadIcon, SparkIcon } from './ui/icons'
 import { IconButton } from './ui/icon-button'
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from './ui/context-menu'
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from './ui/context-menu'
+import { ContextMenuRow } from './ContextMenuRow'
 import { MentionText, useAgentMention, useMentionPicker } from './MentionPicker'
 import { copyCommentLink } from '../lib/commentLink'
 import { authorColor } from '../lib/comments'
@@ -162,10 +163,11 @@ export function CommentPin({
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
-        <ContextMenuItem onSelect={() => void copyCommentLink(root)}>
-          <LinkIcon size="rail" />
-          {t('stage.copyCommentLink')}
-        </ContextMenuItem>
+        <ContextMenuRow
+          icon={<LinkIcon />}
+          label={t('stage.copyCommentLink')}
+          onSelect={() => void copyCommentLink(root)}
+        />
       </ContextMenuContent>
     </ContextMenu>
   )

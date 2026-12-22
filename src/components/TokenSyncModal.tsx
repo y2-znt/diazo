@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { TokenDiffEntry } from '../../shared/tokenSync'
 import { api, errorMessage } from '../lib/api'
 import { t as translate, useT } from '../lib/i18n'
+import { FailureLine } from './FailureLine'
 import { Modal, ModalActions, ModalLede, ModalTitle } from './ui/modal'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
@@ -107,11 +108,9 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
   }
 
   const row = (e: TokenDiffEntry, checkable: boolean) => (
-    <li key={e.name} className="flex items-start gap-2 border-t border-line py-2 first:border-t-0">
+    <li key={e.name} className="flex items-start gap-2 py-2">
       {checkable && (
-        <label className="relative mt-0.5 flex">
-          <Checkbox aria-label={e.name} checked={picked.has(e.name)} onChange={() => toggle(e.name)} />
-        </label>
+        <Checkbox className="mt-0.5" aria-label={e.name} checked={picked.has(e.name)} onChange={() => toggle(e.name)} />
       )}
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-1.5">
@@ -122,13 +121,13 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
           </Badge>
         </span>
         {e.doop && (
-          <span className="block truncate text-caption text-ink-faint">
+          <span className="block truncate text-caption text-ink-3">
             {t('panels.tokenSyncDoop')}: {e.doop.value}
             {themesLine(e.doop.themes)}
           </span>
         )}
         {e.repo && (
-          <span className="block truncate text-caption text-ink-soft" title={`${e.repo.file}:${e.repo.line}`}>
+          <span className="block truncate text-caption text-ink-2" title={`${e.repo.file}:${e.repo.line}`}>
             {t('panels.tokenSyncRepo')}: {e.repo.value}
             {themesLine(e.repo.themes)} — {e.repo.file}
             {e.repo.line ? `:${e.repo.line}` : ''}
@@ -142,7 +141,7 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
     <Modal size="lg" onClose={onClose} aria-label={t('panels.tokenSyncTitle')}>
       <ModalTitle>{t('panels.tokenSyncTitle')}</ModalTitle>
       {!preview && !error && <ModalLede className="mt-4">{t('panels.tokenSyncReading')}</ModalLede>}
-      {error && !preview && <p className="mt-4 text-copy text-danger">! {error}</p>}
+      {error && !preview && <FailureLine className="mt-4">{error}</FailureLine>}
       {patch && !written && (
         <>
           <ModalLede>{t('panels.tokenSyncPatchLede', { repo: patch.repo })}</ModalLede>
@@ -155,10 +154,10 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
               value={patch.patch}
             />
           ) : (
-            <p className="mt-3 text-copy text-ink-soft">{t('panels.tokenSyncPatchEmpty')}</p>
+            <p className="mt-3 text-copy text-ink-2">{t('panels.tokenSyncPatchEmpty')}</p>
           )}
           {patch.skipped.length > 0 && (
-            <ul className="mt-2 space-y-0.5 text-caption text-ink-faint">
+            <ul className="mt-2 space-y-0.5 text-caption text-ink-3">
               {patch.skipped.map((s) => (
                 <li key={s.name}>
                   {s.name}: {s.reason}
@@ -166,9 +165,9 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
               ))}
             </ul>
           )}
-          {error && <p className="mt-2 text-caption text-danger">! {error}</p>}
+          {error && <FailureLine className="mt-2">{error}</FailureLine>}
           <ModalActions>
-            <Button variant="bare" onClick={() => setPatch(null)}>
+            <Button variant="ghost" onClick={() => setPatch(null)}>
               {t('common.back')}
             </Button>
             <Button
@@ -185,7 +184,7 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
       {written && (
         <>
           <ModalLede className="mt-4">{t('panels.tokenSyncWritten', { repo: written.repo })}</ModalLede>
-          <ul className="mt-2 space-y-0.5 text-caption text-ink-faint">
+          <ul className="mt-2 space-y-0.5 text-caption text-ink-3">
             {written.written.map((p) => (
               <li key={p}>{p}</li>
             ))}
@@ -200,9 +199,7 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
           <ModalLede>
             {t('panels.tokenSyncLede', { repo: preview.repo, files: preview.files.length, same: preview.same })}
           </ModalLede>
-          {preview.entries.length === 0 && (
-            <p className="mt-3 text-copy text-ink-soft">{t('panels.tokenSyncInSync')}</p>
-          )}
+          {preview.entries.length === 0 && <p className="mt-3 text-copy text-ink-2">{t('panels.tokenSyncInSync')}</p>}
           {incoming.length > 0 && (
             <ul
               className="stagger-children mt-3 max-h-[300px] list-none overflow-y-auto p-0"
@@ -213,19 +210,19 @@ export function TokenSyncModal({ canvasId, onClose }: { canvasId: string; onClos
           )}
           {doopOnly.length > 0 && (
             <>
-              <p className="mt-3 text-caption text-ink-faint">{t('panels.tokenSyncDoopOnly')}</p>
+              <p className="mt-3 text-caption text-ink-3">{t('panels.tokenSyncDoopOnly')}</p>
               <ul className="max-h-[160px] list-none overflow-y-auto p-0">{doopOnly.map((e) => row(e, false))}</ul>
             </>
           )}
-          {preview.truncated && <p className="mt-2 text-caption text-ink-faint">{t('panels.tokenSyncTruncated')}</p>}
-          {error && <p className="mt-2 text-caption text-danger">! {error}</p>}
+          {preview.truncated && <p className="mt-2 text-caption text-ink-3">{t('panels.tokenSyncTruncated')}</p>}
+          {error && <FailureLine className="mt-2">{error}</FailureLine>}
           <ModalActions>
-            <Button variant="bare" onClick={onClose}>
+            <Button variant="ghost" onClick={onClose}>
               {t('common.cancel')}
             </Button>
             {outgoing.length > 0 && (
               <Button
-                variant="bare"
+                variant="ghost"
                 disabled={busy}
                 title={t('panels.tokenSyncToRepoTitle')}
                 onClick={() => void previewPatch()}

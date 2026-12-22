@@ -125,8 +125,8 @@ export function FrameHistoryModal({ frame, onClose }: { frame: Frame; onClose: (
       ) : (
         <>
           <ModalLede>{t('panels.historyLede')}</ModalLede>
-          <div className="mt-3.5 overflow-hidden rounded-card bg-fill">
-            <ListRow className="border-b-0" onClick={() => setSelected('current')}>
+          <div className="mt-3.5 flex flex-col rounded-card bg-fill py-1.5">
+            <ListRow onClick={() => setSelected('current')}>
               <ListTitle>{t('panels.historyCurrent')}</ListTitle>
               <ListSummary>
                 {Math.round(live.width)}×{Math.round(live.height)} · {kb(live.html.length)}
@@ -138,7 +138,7 @@ export function FrameHistoryModal({ frame, onClose }: { frame: Frame; onClose: (
             {versions === null && !error && <ModalLede className="px-4 pb-3">{t('common.loading')}</ModalLede>}
             {versions?.length === 0 && <ModalLede className="px-4 pb-3">{t('panels.historyEmpty')}</ModalLede>}
             {(versions ?? []).map((v, i) => (
-              <ListRow key={v.id} className="border-b-0 border-t border-line-soft" onClick={() => setSelected(v)}>
+              <ListRow key={v.id} onClick={() => setSelected(v)}>
                 <ListTitle>v{(versions?.length ?? 0) - i}</ListTitle>
                 <ListSummary>
                   {Math.round(v.width)}×{Math.round(v.height)} · {kb(v.htmlBytes)}

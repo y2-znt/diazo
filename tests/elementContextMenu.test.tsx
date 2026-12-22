@@ -51,6 +51,10 @@ it('does not parse frame HTML for closed menus, including after a frame update',
     expect(items.find((item) => item.textContent?.startsWith('Delete element'))?.getAttribute('aria-disabled')).toBe(
       'true',
     )
+    /* a row that cannot run is wrapped with the reason its tooltip gives */
+    const blocked = items.filter((item) => item.getAttribute('aria-disabled') === 'true')
+    expect(blocked.length).toBeGreaterThan(0)
+    for (const item of blocked) expect(item.closest('[data-menu-reason]')).not.toBeNull()
   } finally {
     await act(async () => root.unmount())
     container.remove()

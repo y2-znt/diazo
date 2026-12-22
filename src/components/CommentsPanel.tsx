@@ -15,7 +15,8 @@ import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { PanelBody } from './ui/panel'
 import { CheckIcon, LinkIcon } from './ui/icons'
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from './ui/context-menu'
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from './ui/context-menu'
+import { ContextMenuRow } from './ContextMenuRow'
 import { MentionText, useMentionPicker } from './MentionPicker'
 import { copyCommentLink } from '../lib/commentLink'
 import { Disclosure } from './ui/collapsible'
@@ -205,10 +206,11 @@ function ThreadRow({ thread }: { thread: CommentThreadGroup }) {
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent>
-          <ContextMenuItem onSelect={() => void copyCommentLink(root)}>
-            <LinkIcon size="rail" />
-            {t('stage.copyCommentLink')}
-          </ContextMenuItem>
+          <ContextMenuRow
+            icon={<LinkIcon />}
+            label={t('stage.copyCommentLink')}
+            onSelect={() => void copyCommentLink(root)}
+          />
         </ContextMenuContent>
       </ContextMenu>
       {resolved && thread.replies.length > 0 && (

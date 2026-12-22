@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import { type PlainMessageKey, useT } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 
 /**
@@ -11,7 +12,7 @@ import { cn } from '@/lib/utils'
  */
 export function FramePreview({
   frameId,
-  empty = 'empty canvas',
+  empty,
   className,
 }: {
   frameId?: string | null
@@ -20,13 +21,14 @@ export function FramePreview({
   /** the fallback text's size and colour; the image itself always fills the box */
   className?: string
 }) {
+  const t = useT()
   const [failedId, setFailedId] = useState<string | null>(null)
   const fallback = (text: ReactNode) =>
     text === null ? null : (
-      <span className={cn('grid h-full w-full place-items-center text-label text-ink-faint', className)}>{text}</span>
+      <span className={cn('grid h-full w-full place-items-center text-label text-ink-2', className)}>{text}</span>
     )
-  if (!frameId) return fallback(empty)
-  if (failedId === frameId) return fallback('preview unavailable')
+  if (!frameId) return fallback(empty === undefined ? t('common.emptyCanvas') : empty)
+  if (failedId === frameId) return fallback(t('common.previewUnavailable'))
   return (
     <img
       src={`/i/${frameId}.jpg?preview`}
@@ -49,10 +51,10 @@ const THUMB_SIZE = {
 type FrameThumbSize = keyof typeof THUMB_SIZE
 
 /** What each size says when there is nothing to preview; xs is too small for words. */
-const THUMB_EMPTY: Record<FrameThumbSize, ReactNode> = {
+const THUMB_EMPTY: Record<FrameThumbSize, PlainMessageKey | null> = {
   xs: null,
-  sm: 'empty',
-  md: 'empty canvas',
+  sm: 'common.empty',
+  md: 'common.emptyCanvas',
 }
 
 /**
@@ -62,7 +64,7 @@ const THUMB_EMPTY: Record<FrameThumbSize, ReactNode> = {
 export function FrameThumb({
   frameId,
   size = 'sm',
-  empty = THUMB_EMPTY[size],
+  empty,
   className,
 }: {
   frameId?: string | null
@@ -72,16 +74,18 @@ export function FrameThumb({
   /** placement only (margins, flex); the box comes from `size` */
   className?: string
 }) {
+  const t = useT()
+  const words = THUMB_EMPTY[size]
   return (
     <span
       className={cn(
-        'grid flex-none place-items-center overflow-hidden rounded-tag bg-paper-deep shadow-ring',
+        'grid flex-none place-items-center overflow-hidden rounded-tag bg-fill-2 shadow-ring',
         THUMB_SIZE[size],
         className,
       )}
       aria-hidden
     >
-      <FramePreview frameId={frameId} empty={empty} className="text-micro" />
+      <FramePreview frameId={frameId} empty={empty === undefined ? words && t(words) : empty} className="text-micro" />
     </span>
   )
 }

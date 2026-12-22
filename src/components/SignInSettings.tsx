@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { adminApi, ApiError, type AdminInstanceSettings } from '../lib/api'
 import { useT, type PlainMessageKey } from '../lib/i18n'
 import type { InstanceSettingsPatch, InstanceSettingsRefusal } from '../../shared/instanceSettings'
+import { Callout } from './ui/callout'
 import { CardDescription, CardHeader, CardRow, CardTitle, SettingsCard } from './ui/card'
 import { Switch } from './ui/switch'
-import { Callout } from './ui/callout'
+import { InfoIcon } from './ui/icons'
+import { Skeleton } from './ui/skeleton'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
+import { FailureLine } from './FailureLine'
 
 /* the Select cannot carry an empty value, so "no default workspace" is this */
 const NONE = '__none__'
@@ -35,12 +38,16 @@ export function SignInSettings() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  useEffect(() => {
+  const load = useCallback(() => {
     adminApi
       .instanceSettings()
-      .then(setView)
+      .then((next) => {
+        setView(next)
+        setFailed(false)
+      })
       .catch(() => setFailed(true))
   }, [])
+  useEffect(load, [load])
 
   async function save(patch: InstanceSettingsPatch) {
     setBusy(true)
@@ -55,8 +62,22 @@ export function SignInSettings() {
     }
   }
 
-  if (failed) return <p className="mt-7 text-copy text-ink-soft">{t('admin.signInLoadFailed')}</p>
-  if (!view) return <p className="mt-7 text-copy text-ink-soft">{t('admin.loading')}</p>
+  if (failed) {
+    return (
+      <FailureLine className="mt-7" onRetry={load}>
+        {t('admin.signInLoadFailed')}
+      </FailureLine>
+    )
+  }
+  if (!view) {
+    return (
+      <div className="mt-7 flex max-w-[880px] flex-col gap-3" aria-label={t('admin.loading')} aria-busy>
+        <Skeleton className="h-10 w-60 max-w-full" />
+        <Skeleton shape="row" index={1} />
+        <Skeleton shape="row" index={2} />
+      </div>
+    )
+  }
 
   const { settings, providers, workspaces } = view
   const sso = providers.displayName ?? 'SSO'
@@ -71,8 +92,12 @@ export function SignInSettings() {
       : null
 
   return (
-    <div className="mt-4 flex flex-col gap-4">
-      {error && <Callout tone="error">{error}</Callout>}
+    <div className="flex flex-col">
+      {error && (
+        <Callout tone="error" className="mt-6 max-w-[880px]">
+          {error}
+        </Callout>
+      )}
       <SettingsCard>
         <CardHeader>
           <CardTitle>{t('admin.methodsTitle')}</CardTitle>
@@ -90,7 +115,7 @@ export function SignInSettings() {
         </CardRow>
         {social.map((name) => (
           <CardRow key={name} label={name}>
-            <span className="text-body text-ink-soft">{t('admin.providerSocialHint')}</span>
+            <span className="text-body text-ink-2">{t('admin.providerSocialHint')}</span>
           </CardRow>
         ))}
         <CardRow label={t('admin.providerSso', { provider: sso })}>
@@ -105,7 +130,7 @@ export function SignInSettings() {
               blocker={redirectBlocker}
             />
           ) : (
-            <span className="text-body text-ink-soft">{t('admin.ssoNotConfigured')}</span>
+            <span className="text-body text-ink-2">{t('admin.ssoNotConfigured')}</span>
           )}
         </CardRow>
       </SettingsCard>
@@ -123,7 +148,7 @@ export function SignInSettings() {
               disabled={busy}
               onValueChange={(value) => void save({ defaultWorkspaceId: value === NONE ? null : value })}
             >
-              <SelectTrigger aria-label={t('admin.defaultWorkspace')}>
+              <SelectTrigger className="w-full" aria-label={t('admin.defaultWorkspace')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -137,7 +162,7 @@ export function SignInSettings() {
             </Select>
           }
         >
-          <span className="text-body text-ink-soft">{t('admin.defaultWorkspaceHint')}</span>
+          <span className="text-body text-ink-2">{t('admin.defaultWorkspaceHint')}</span>
         </CardRow>
       </SettingsCard>
     </div>
@@ -173,9 +198,14 @@ function Setting({
           {label}
         </label>
       </div>
-      <span className="text-caption text-ink-faint">
+      <span className="max-w-[62em] text-caption text-ink-2">
         {hint}
-        {blocker && <span className="block text-warning-ink">{blocker}</span>}
+        {blocker && (
+          <span className="mt-1 flex items-start gap-1.5 text-caution-ink">
+            <InfoIcon size="rail" className="mt-px flex-none" />
+            <span className="min-w-0">{blocker}</span>
+          </span>
+        )}
       </span>
     </div>
   )

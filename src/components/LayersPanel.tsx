@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useMemo,
   useRef,
@@ -14,7 +15,7 @@ import type { Frame } from '../../shared/types'
 import type { ComponentDef } from '../../shared/components'
 import { canEditOpenCanvas, pickedSelectors, useStore } from '../lib/store'
 import { currentPageCanvas, usePageCanvas } from '../lib/pages'
-import { PagesPanel, sectionHeading } from './PagesPanel'
+import { PagesFoot } from './PagesPanel'
 import { getIdentity } from '../lib/identity'
 import { presenceColor } from '../lib/presence'
 import { deleteFramesTracked } from '../lib/history'
@@ -50,27 +51,27 @@ import {
   transferLayer,
 } from '../lib/layerEdits'
 import { cn } from '@/lib/utils'
-import { AgentIcon } from './AgentIcon'
 import { LayerKindIcon } from './LayerKindIcon'
 import { ComponentsPanel } from './ComponentsPanel'
 import { LibraryPanel } from './library/LibraryPanel'
 import { useHasLibraries } from '../lib/findLibrary'
 import { FrameContextMenu } from './FrameContextMenu'
 import { FrameStatusMark } from './FrameApproval'
-import {
-  Panel,
-  PanelBody,
-  PanelClose,
-  PanelHeader,
-  PanelIconTab,
-  PanelTabs,
-  PanelTabsRoot,
-  type PanelResize,
-  type PanelSurface,
-} from './ui/panel'
+import { Panel, PanelBody, PanelClose, PanelHeader, type PanelResize, type PanelSurface } from './ui/panel'
 import { TokensSection } from './TokensPanel'
 import { Button } from './ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/dropdown-menu'
 import { Input } from './ui/input'
+import { Kbd } from './ui/kbd'
+import { MenuKeys } from './MainMenu'
 import { Tooltip } from './ui/tooltip'
 import { ContextMenu, ContextMenuTrigger } from './ui/context-menu'
 import { ElementContextMenu } from './ElementContextMenu'
@@ -87,19 +88,29 @@ import {
   LibraryIcon,
   LockIcon,
   LockOpenIcon,
-  PanelCollapseIcon,
   PlusIcon,
   SearchIcon,
 } from './ui/icons'
-import { t as translate, useT } from '@/lib/i18n'
-import { useFitLevel } from '@/hooks/use-fit-level'
+import { t as translate, useT, type PlainMessageKey } from '@/lib/i18n'
+import { chordHint } from '../lib/actions/chords'
+import { isTypingTarget } from '../lib/keys'
 
 /* the tree indents 16px per level; frame rows sit at depth 0 */
 const INDENT = 16
+/* where a top-level row's caret starts */
+const ROW_START = 10
 
-const sectionBtn = 'size-5 rounded-[5px] text-ink-faint hover:bg-paper-deep hover:text-ink'
-const editorChip =
-  'inline-flex h-4 flex-none items-center gap-[3px] rounded-full px-1.5 text-[10px] font-medium leading-none text-ground'
+/* how many of a frame's own rows come into view with it when it is selected */
+const PEEK_ROWS = 6
+
+/** The panel's faces: the header's word names the open one, its menu holds all. */
+type View = 'layers' | 'components' | 'tokens' | 'library'
+const VIEWS: readonly { value: View; label: PlainMessageKey; Icon: typeof LayersIcon }[] = [
+  { value: 'layers', label: 'panels.layersTitle', Icon: LayersIcon },
+  { value: 'components', label: 'panels.layersViewComponents', Icon: ComponentIcon },
+  { value: 'tokens', label: 'panels.layersViewVariables', Icon: BracesIcon },
+  { value: 'library', label: 'panels.layersViewLibraries', Icon: LibraryIcon },
+]
 
 function rowKey(frameId: string, selector: string) {
   return `${frameId}|${selector}`
@@ -221,6 +232,29 @@ function visibleRows(frames: Frame[], query: string, expanded: Set<string>): Vis
   return rows
 }
 
+/** `expanded` with the selected frame open, down to its design when one box
+ *  holds all of it, and every row above the selected element. */
+function withSelection(
+  expanded: Set<string>,
+  frames: Frame[],
+  frameId: string | null,
+  element: { frameId: string; selector: string } | null,
+): Set<string> {
+  const next = new Set(expanded)
+  const selected = frameId && frames.find((f) => f.id === frameId)
+  if (selected) {
+    next.add(selected.id)
+    const [only, ...more] = frameTree(selected)
+    if (only && !more.length && !standaloneSelector(selected)) next.add(rowKey(selected.id, only.selector))
+  }
+  if (!element) return next
+  next.add(element.frameId)
+  const frame = frames.find((f) => f.id === element.frameId)
+  for (const node of (frame && ancestorsOf(frameTree(frame), element.selector)) ?? [])
+    next.add(rowKey(element.frameId, node.selector))
+  return next
+}
+
 /** The Layers rail: every frame on the canvas, opening into the element tree
  *  of its HTML. Selection runs both ways — a row selects the element in the
  *  frame, a click in the frame highlights its row. */
@@ -243,11 +277,12 @@ export function LayersPanel({
 }) {
   /* a row's pointerleave never fires if the panel goes away under it */
   useEffect(() => () => useStore.getState().setHoveredLayer(null), [])
-  /* which of the panel's two faces shows: the layer tree, or the design
-     tokens; in the store so the collapsed rail can open straight onto one */
-  const tab = useStore((s) => s.layersTab)
-  const setTab = useStore((s) => s.setLayersTab)
+  /* which of the panel's faces shows; in the store, so a command can open the
+     panel straight onto one. The last library gone, its face is the tree again */
   const hasLibraries = useHasLibraries()
+  const wanted = useStore((s) => s.layersTab)
+  const tab: View = wanted === 'library' && !hasLibraries ? 'layers' : wanted
+  const setTab = useStore((s) => s.setLayersTab)
   /* view and comment links browse the tree; nothing in it moves or changes */
   const readOnly = useStore((s) => !canEditOpenCanvas(s))
   const pageCanvas = usePageCanvas()
@@ -266,15 +301,15 @@ export function LayersPanel({
   const pickedRows = useMemo(() => new Set(pickedKeys.split('\n')), [pickedKeys])
   const setLayersOpen = useStore((s) => s.setLayersOpen)
   const t = useT()
-  /* the tabs fold to fit: first the ones not in view drop their labels, then
-     the open one (LayersIsland) */
-  const { measure: measureStrip, level: stripLevel } = useFitLevel<HTMLDivElement>(
-    2,
-    [tab, hasLibraries, t('panels.layersTitle')].join('|'),
-  )
-  const fold = (value: string) => (value === tab ? stripLevel >= 2 : stripLevel >= 1)
   const [query, setQuery] = useState('')
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const [searching, setSearching] = useState(false)
+  const searchField = useRef<HTMLInputElement>(null)
+  const treeRef = useRef<HTMLDivElement>(null)
+  /* a panel opened on a selection opens on it: the frame, and every row above
+     the picked element */
+  const [expanded, setExpanded] = useState<Set<string>>(() =>
+    withSelection(new Set(), frames, selectedId, selectedElement),
+  )
   /* the row being dragged and where it would land; the pointer handlers are
      bound to the window for the length of the press, so they read the rows
      through a ref rather than a stale closure */
@@ -289,21 +324,12 @@ export function LayersPanel({
   const [seenFrame, setSeenFrame] = useState(selectedId)
   if (seenFrame !== selectedId) {
     setSeenFrame(selectedId)
-    if (selectedId) setExpanded((prev) => new Set(prev).add(selectedId))
+    if (selectedId) setExpanded((prev) => withSelection(prev, frames, selectedId, null))
   }
   const [seenElement, setSeenElement] = useState(selectedElement)
   if (seenElement !== selectedElement) {
     setSeenElement(selectedElement)
-    if (selectedElement) {
-      const { frameId, selector } = selectedElement
-      const frame = frames.find((f) => f.id === frameId)
-      const above = frame ? (ancestorsOf(frameTree(frame), selector) ?? []) : []
-      setExpanded((prev) => {
-        const next = new Set(prev).add(frameId)
-        for (const node of above) next.add(rowKey(frameId, node.selector))
-        return next
-      })
-    }
+    if (selectedElement) setExpanded((prev) => withSelection(prev, frames, null, selectedElement))
   }
 
   /* ⌥L (Collapse layers) folds every row */
@@ -330,6 +356,43 @@ export function LayersPanel({
     rowsRef.current = rows
   }, [rows])
   const currentKey = selectedElement ? rowKey(selectedElement.frameId, selectedElement.selector) : selectedId
+
+  /* a selected frame comes into view with the first of its layers, wherever it
+     sits in the list; a picked element brings its own row (Row) */
+  useEffect(() => {
+    if (!selectedId || useStore.getState().selectedElement) return
+    const list = rowsRef.current
+    const first = list.findIndex((r) => r.frame.id === selectedId)
+    if (first < 0) return
+    let last = first
+    while (last - first < PEEK_ROWS && list[last + 1]?.frame.id === selectedId) last++
+    for (const row of [list[last], list[first]])
+      treeRef.current?.querySelector(`[data-row-key="${CSS.escape(row!.key)}"]`)?.scrollIntoView({ block: 'nearest' })
+  }, [selectedId])
+
+  function openSearch() {
+    setSearching(true)
+    searchField.current?.focus()
+  }
+  /* a filter nobody can see would leave rows missing: closing clears it */
+  function closeSearch() {
+    setSearching(false)
+    setQuery('')
+  }
+  function show(next: View) {
+    if (next !== 'layers') closeSearch()
+    setTab(next)
+  }
+
+  /* "/" searches the panel it is typed in; the canvas's own "/" asks the agent.
+     A menu or a popover of the panel is not in it: its keys are its own */
+  function onPanelKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || tab !== 'layers') return
+    if (isTypingTarget(e.target) || !e.currentTarget.contains(e.target as Node)) return
+    e.preventDefault()
+    e.stopPropagation()
+    openSearch()
+  }
 
   /* a layer row opens the element properties panel; a frame row closes it
      and leaves the frame's own inspector to the frame-name click */
@@ -379,10 +442,12 @@ export function LayersPanel({
      layer back. A frame row only changes places with the rows around it. */
   function dropAt(dragged: VisibleRow, x: number, y: number): Drop | null {
     const under = document.elementFromPoint(x, y)
-    const el = under?.closest<HTMLElement>('[data-row-key]')
-    const row = el ? rowsRef.current.find((r) => r.key === el.dataset.rowKey) : undefined
+    /* the line round the open frame counts as the top edge of the row under it */
+    const el = under?.closest<HTMLElement>('[data-row-key], [data-row-divider]')
+    const key = el?.dataset.rowKey ?? el?.dataset.rowDivider
+    const row = el ? rowsRef.current.find((r) => r.key === key) : undefined
     const inList = !!under?.closest('[data-slot="panel-body"]')
-    const fraction = el ? (y - el.getBoundingClientRect().top) / el.getBoundingClientRect().height : 0
+    const fraction = el?.dataset.rowKey ? (y - el.getBoundingClientRect().top) / el.getBoundingClientRect().height : 0
     if (dragged.kind === 'frame') return row || inList ? restackAt(dragged, row, fraction) : null
     /* the list's empty tail is the root: out of every frame, onto the canvas, at the back */
     if (!row || !el) {
@@ -547,6 +612,12 @@ export function LayersPanel({
     e.stopPropagation()
   }
 
+  const { label: viewLabel } = VIEWS.find((view) => view.value === tab)!
+  /* the first row of the frame after the selected one: the line above it closes
+     the open frame, as the one above the frame itself opens it */
+  const roots = rows.filter(isRoot)
+  const at = selectedId ? roots.findIndex((r) => r.frame.id === selectedId) : -1
+  const dividers = new Set(at < 0 ? [] : [at > 0 ? roots[at]!.key : null, roots[at + 1]?.key ?? null])
   return (
     <Panel
       surface={surface}
@@ -554,68 +625,93 @@ export function LayersPanel({
       data-layers-panel=""
       className={cn(
         /* summoned (Abyss): glass over the canvas, in from the left */
-        surface === 'floating' && 'top-16 bottom-24 left-3 w-[264px] animate-enter',
+        surface === 'floating' && 'top-16 bottom-24 left-3 w-[264px] animate-enter rounded-[18px]',
         surface === 'docked' && 'left-0 w-[264px] border-r',
       )}
       style={style}
+      onKeyDown={onPanelKeyDown}
     >
-      {/* the panel's two faces as icon tabs, the collapse control at the far end */}
-      <PanelTabsRoot value={tab} onValueChange={(next) => setTab(next as typeof tab)} className="flex-none">
-        <PanelHeader className="h-auto border-b-0 px-1.5 pt-1.5 pb-0">
-          <PanelTabs
-            ref={measureStrip}
-            aria-label={t('panels.layersTabsAria')}
-            className="flex-1 [&>[role=tab]]:flex-1 [&>[role=tab]]:justify-center"
-          >
-            <PanelIconTab value="layers" compact={fold('layers')} icon={<LayersIcon />} title={t('panels.layersTitle')}>
-              {t('panels.layersTitle')}
-            </PanelIconTab>
-            <PanelIconTab
-              value="components"
-              compact={fold('components')}
-              icon={<ComponentIcon />}
-              title={t('panels.layersTabAssets')}
-            >
-              {t('panels.layersTabAssets')}
-            </PanelIconTab>
-            <PanelIconTab
-              value="tokens"
-              compact={fold('tokens')}
-              icon={<BracesIcon />}
-              title={t('panels.layersTabTokens')}
-            >
-              {t('panels.layersTabTokens')}
-            </PanelIconTab>
-            {hasLibraries && (
-              <PanelIconTab
-                value="library"
-                compact={fold('library')}
-                icon={<LibraryIcon />}
-                title={t('library.panelTab')}
+      <PanelHeader className="h-10 gap-1 border-b-0 pr-4 pl-2 font-medium max-md:h-12">
+        <span className="flex min-w-0 flex-1">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                data-layers-view={tab}
+                aria-label={t('panels.layersViewMenu', { view: t(viewLabel) })}
+                className="group/view -ml-1.5 flex h-[26px] min-w-0 items-center gap-1 rounded-tag px-1.5 text-body text-ink outline-none hover:bg-fill focus-visible:outline-2 focus-visible:outline-signal data-[state=open]:bg-fill max-md:h-10"
               >
-                {t('library.panelTab')}
-              </PanelIconTab>
-            )}
-          </PanelTabs>
-          {surface === 'inline' ? (
-            <PanelClose label={t('common.close')} onClick={onClose} />
-          ) : (
-            <Tooltip label={t('panels.layersCollapsePanel')} side="bottom" align="end">
-              <Button
-                variant="bare"
-                size="icon-sm"
-                className="size-7 shrink-0 rounded-control text-ink-3 hover:bg-well hover:text-ink"
-                aria-label={t('panels.layersCollapsePanel')}
-                onClick={() => setLayersOpen(false)}
-              >
-                <PanelCollapseIcon className="size-3.5" />
-              </Button>
-            </Tooltip>
-          )}
-        </PanelHeader>
-      </PanelTabsRoot>
+                <span className="truncate">{t(viewLabel)}</span>
+                <ChevronDownIcon className="size-3 flex-none text-ink-3 opacity-0 group-hover/view:opacity-100 group-focus-visible/view:opacity-100 group-data-[state=open]/view:opacity-100 max-md:opacity-100" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              width="md"
+              align="start"
+              /* the canvas listens on window: a letter that finds a row is not a
+                 tool, and Esc closes the menu without dropping the selection */
+              onKeyDown={(e) => e.stopPropagation()}
+              onEscapeKeyDown={(e) => e.stopPropagation()}
+            >
+              <DropdownMenuRadioGroup value={tab} onValueChange={(next) => show(next as View)}>
+                {VIEWS.filter(({ value }) => value !== 'library' || hasLibraries).map(({ value, label, Icon }) => (
+                  <DropdownMenuRadioItem key={value} value={value}>
+                    <Icon className="size-4 text-ink-3" />
+                    {t(label)}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+              {tab === 'layers' && (
+                <>
+                  <DropdownMenuSeparator />
+                  {!readOnly && (
+                    <DropdownMenuItem onSelect={onAddFrame}>
+                      <PlusIcon className="size-4 text-ink-3" />
+                      {t('panels.layersNewFrame')}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem onSelect={() => setExpanded(new Set())}>
+                    <CollapseAllIcon className="size-4 text-ink-3" />
+                    <span className="flex-1">{t('panels.layersCollapseAll')}</span>
+                    <MenuKeys>{chordHint({ code: 'KeyL', alt: true })}</MenuKeys>
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </span>
+        {tab === 'layers' && (
+          <Tooltip label={t('panels.layersSearch')} side="bottom">
+            <Button
+              variant="bare"
+              size="icon-sm"
+              className="rounded-pill text-ink-3 max-md:size-10"
+              aria-label={t('panels.layersSearch')}
+              aria-expanded={searching}
+              onClick={() => (searching ? closeSearch() : openSearch())}
+            >
+              <SearchIcon className="size-3.5" />
+            </Button>
+          </Tooltip>
+        )}
+        {surface === 'inline' ? (
+          <PanelClose label={t('common.close')} onClick={onClose} />
+        ) : (
+          <Tooltip label={t('panels.layersCollapsePanel')} side="bottom" align="end">
+            <Button
+              variant="bare"
+              size="icon-sm"
+              className="-mx-[5px] rounded-tag"
+              aria-label={t('panels.layersCollapsePanel')}
+              onClick={() => setLayersOpen(false)}
+            >
+              <Kbd>L</Kbd>
+            </Button>
+          </Tooltip>
+        )}
+      </PanelHeader>
       {tab === 'components' && <ComponentsPanel />}
-      {tab === 'library' && hasLibraries && <LibraryPanel />}
+      {tab === 'library' && <LibraryPanel />}
       {tab === 'tokens' && (
         <PanelBody className="flex flex-col pb-2">
           <TokensSection />
@@ -623,56 +719,36 @@ export function LayersPanel({
       )}
       {tab === 'layers' && (
         <>
-          {/* LayersIsland: the search sits at the top, under the tabs */}
-          <div className="flex-none px-1.5 pt-1.5 pb-0.5">
-            <label className="flex h-[30px] items-center gap-[7px] rounded-control px-[9px] text-ink-3 shadow-[inset_0_0_0_1px_var(--line)] transition-shadow duration-fast focus-within:shadow-[inset_0_0_0_1px_var(--signal),0_0_0_3px_var(--signal-wash)]">
-              <SearchIcon className="size-3.5 flex-none" />
-              <Input
-                variant="bare"
-                inputSize="auto"
-                className="h-full text-body placeholder:text-ink-3 md:text-body"
-                placeholder={t('panels.layersSearch')}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </label>
-          </div>
-          {/* the pages, then the frames of the active page */}
-          <PagesPanel />
-          <div className={cn('mt-1.5 flex h-6 flex-none items-center justify-between pr-2.5 pl-3.5', sectionHeading)}>
-            <span data-slot="frame-section-heading" className={sectionHeading}>
-              {t('panels.layersTitle')}
-            </span>
-            <span className="flex gap-1">
-              <Tooltip label={t('panels.layersCollapseAll')} side="bottom">
-                <Button
+          {searching && (
+            <div className="flex-none px-2 pb-2">
+              <label className="flex h-[30px] items-center gap-2 rounded-control bg-fill px-2.5 text-ink-3 focus-within:shadow-field-focus max-md:h-10">
+                <SearchIcon className="size-3.5 flex-none" />
+                <Input
+                  ref={searchField}
+                  autoFocus
                   variant="bare"
-                  size="icon-sm"
-                  className={sectionBtn}
-                  aria-label={t('panels.layersCollapseAll')}
-                  onClick={() => setExpanded(new Set())}
-                >
-                  <CollapseAllIcon className="size-3.5" />
-                </Button>
-              </Tooltip>
-              {!readOnly && (
-                <Tooltip label={t('panels.layersNewFrame')} side="bottom" align="end">
-                  <Button
-                    variant="bare"
-                    size="icon-sm"
-                    className={sectionBtn}
-                    aria-label={t('panels.layersNewFrame')}
-                    onClick={onAddFrame}
-                  >
-                    <PlusIcon className="size-3.5" />
-                  </Button>
-                </Tooltip>
-              )}
-            </span>
-          </div>
+                  inputSize="auto"
+                  className="h-full text-body placeholder:text-ink-3 md:text-body"
+                  aria-label={t('panels.layersSearch')}
+                  placeholder={t('panels.layersSearch')}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Escape' && e.key !== 'ArrowDown') return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (e.key === 'Escape') closeSearch()
+                    treeRef.current?.focus()
+                  }}
+                />
+              </label>
+            </div>
+          )}
           <PanelBody
-            className={cn('px-2 pb-2 outline-none', drag && 'cursor-grabbing')}
+            ref={treeRef}
+            className={cn('px-2 outline-none', drag && 'cursor-grabbing')}
             role="tree"
+            aria-label={t('panels.layersTitle')}
             tabIndex={0}
             onKeyDown={onKeyDown}
             onClickCapture={(e) => {
@@ -682,43 +758,51 @@ export function LayersPanel({
             }}
           >
             {frames.length === 0 && (
-              <div className="px-3 py-6 text-center text-[12px] text-ink-faint">{t('panels.layersEmpty')}</div>
+              <div className="px-3 py-6 text-center text-label text-ink-3">{t('panels.layersEmpty')}</div>
             )}
             {frames.length > 0 && rows.length === 0 && (
-              <div className="px-3 py-6 text-center text-[12px] text-ink-faint">
+              <div className="px-3 py-6 text-center text-label text-ink-3">
                 {t('panels.layersNoMatch', { query: query.trim() })}
               </div>
             )}
-            {rows.map((row) =>
-              row.kind === 'frame' ? (
-                <FrameRow
-                  key={row.key}
-                  row={row}
-                  selected={row.frame.id === selectedId && !selectedElement}
-                  current={row.frame.id === selectedId}
-                  dragging={drag?.key === row.key}
-                  drop={drop?.key === row.key ? drop.place : undefined}
-                  onToggle={() => setOpen(row.key, !row.open)}
-                  onActivate={() => activate(row)}
-                  onPointerDown={(e) => onRowPointerDown(e, row)}
-                />
-              ) : (
-                <NodeRow
-                  key={row.key}
-                  row={row}
-                  selected={pickedRows.has(row.key)}
-                  dragging={drag?.key === row.key}
-                  drop={drop?.key === row.key ? drop.place : undefined}
-                  onToggle={() => setOpen(row.key, !row.open)}
-                  onActivate={(toggle) => activate(row, toggle)}
-                  onPointerDown={(e) => onRowPointerDown(e, row)}
-                />
-              ),
-            )}
+            {rows.map((row) => (
+              <Fragment key={row.key}>
+                {dividers.has(row.key) && (
+                  <div aria-hidden data-row-divider={row.key} className="flex h-4 items-center px-1.5">
+                    <span className="h-px flex-1 bg-line-soft" />
+                  </div>
+                )}
+                {row.kind === 'frame' ? (
+                  <FrameRow
+                    row={row}
+                    selected={row.frame.id === selectedId && !selectedElement}
+                    current={row.frame.id === selectedId}
+                    quiet={at >= 0 && row.frame.id !== selectedId}
+                    dragging={drag?.key === row.key}
+                    drop={drop?.key === row.key ? drop.place : undefined}
+                    onToggle={() => setOpen(row.key, !row.open)}
+                    onActivate={() => activate(row)}
+                    onPointerDown={(e) => onRowPointerDown(e, row)}
+                  />
+                ) : (
+                  <NodeRow
+                    row={row}
+                    selected={pickedRows.has(row.key)}
+                    quiet={at >= 0 && row.frame.id !== selectedId}
+                    dragging={drag?.key === row.key}
+                    drop={drop?.key === row.key ? drop.place : undefined}
+                    onToggle={() => setOpen(row.key, !row.open)}
+                    onActivate={(toggle) => activate(row, toggle)}
+                    onPointerDown={(e) => onRowPointerDown(e, row)}
+                  />
+                )}
+              </Fragment>
+            ))}
             {drop?.key === ROOT_KEY && (
               <div aria-hidden className="pointer-events-none mx-1.5 h-0.5 rounded-full bg-brand" />
             )}
           </PanelBody>
+          <PagesFoot inSheet={surface === 'inline'} />
         </>
       )}
     </Panel>
@@ -807,6 +891,7 @@ function FrameRow({
   row,
   selected,
   current,
+  quiet,
   dragging,
   drop,
   onToggle,
@@ -817,6 +902,8 @@ function FrameRow({
   selected: boolean
   /** the frame is selected, whether or not an element inside it is */
   current: boolean
+  /** another frame is selected: this one steps back */
+  quiet: boolean
   dragging: boolean
   drop?: Drop['place']
   onToggle: () => void
@@ -831,9 +918,10 @@ function FrameRow({
   const stream = useStore((s) => s.streams[frame.id])
   const presences = useStore((s) => s.presences)
   const me = getIdentity().clientId
-  const editors = Object.values(presences).filter(
-    (p) => p.activeFrameId === frame.id && p.clientId !== me && p.name !== stream?.name,
-  )
+  const here = Object.values(presences).filter((p) => p.activeFrameId === frame.id && p.clientId !== me)
+  /* an agent in the frame turns its dot to life; a person is a dot of their own */
+  const agent = stream?.name ?? here.find((p) => p.kind === 'agent')?.name
+  const editors = here.filter((p) => p.kind !== 'agent' && p.name !== stream?.name)
   /* Paste from this menu lands mid-stage rather than under the rail */
   const pasteAt = useRef({ x: 0, y: 0 })
   const t = useT()
@@ -850,9 +938,10 @@ function FrameRow({
             drop={row.empty && drop === 'inside' ? undefined : drop}
             caret={<Caret open={row.open} present />}
             onCaret={onToggle}
-            icon={<FrameIcon className="size-3.5" />}
+            icon={<FrameIcon className="size-[15px]" />}
             label={label}
-            className={cn(current && !selected && 'text-ink', dragging && 'opacity-40')}
+            title={frame.name}
+            className={cn(current && 'text-ink', quiet && 'text-ink-3', dragging && 'opacity-40')}
             selected={selected}
             hidden={!!frame.hidden}
             dimmed={!!frame.hidden}
@@ -868,13 +957,7 @@ function FrameRow({
             onPointerDown={onPointerDown}
             trailing={
               <>
-                <FrameStatusMark frame={frame} />
-                {stream && (
-                  <span className={cn(editorChip, 'bg-life')}>
-                    <AgentIcon name={stream.name} size={8} color="currentColor" />
-                    {t('panels.layersDesigning')}
-                  </span>
-                )}
+                <FrameStatusMark frame={frame} agent={agent} />
                 {/* who else is in the frame right now: a colour dot each, no
                     names — the presence pill in the bar says who is who */}
                 {editors.map((p) => (
@@ -896,12 +979,12 @@ function FrameRow({
           drop is drawn as one line between the row and the caption, at the
           indent the layer will take */}
       {row.empty && (
-        <div data-row-key={row.key} className="relative rounded-[7px] py-1 pl-[46px] text-[11px] text-ink-faint">
+        <div data-row-key={row.key} className="relative rounded-[8px] py-1 pl-[46px] text-caption text-ink-3">
           {drop === 'inside' && (
             <span
               aria-hidden
               className="pointer-events-none absolute -top-px right-1 z-[1] h-0.5 rounded-full bg-brand"
-              style={{ left: 6 + INDENT }}
+              style={{ left: ROW_START + INDENT }}
             />
           )}
           {t('panels.layersEmptyFrame')}
@@ -914,6 +997,7 @@ function FrameRow({
 function NodeRow({
   row,
   selected,
+  quiet,
   dragging,
   drop,
   onToggle,
@@ -922,6 +1006,8 @@ function NodeRow({
 }: {
   row: NodeVisibleRow
   selected: boolean
+  /** another frame is selected: this one's layers step back with it */
+  quiet: boolean
   dragging: boolean
   drop?: Drop['place']
   onToggle: () => void
@@ -1009,7 +1095,8 @@ function NodeRow({
                   }
                 : () => setLayerLocked(frame, node.selector, !node.locked)
           }
-          className={cn(dragging && 'opacity-40')}
+          title={standalone ? frame.name : (componentName ?? node.label)}
+          className={cn(quiet && 'text-ink-3', dragging && 'opacity-40')}
           onClick={(e) => onActivate(e.shiftKey || e.metaKey || e.ctrlKey)}
           onDoubleClick={() => {
             if (!isLayerLocked(frame, node.selector)) startRename()
@@ -1055,7 +1142,7 @@ type RowProps = Omit<HTMLAttributes<HTMLDivElement>, 'onClick'> & {
   trailing?: ReactNode
   /** switched off by its own eye: the crossed eye stays, hover or not */
   hidden?: boolean
-  /** faded: this row, or something above it, is hidden */
+  /** quiet, its icon faded: this row, or something above it, is hidden */
   dimmed?: boolean
   /** the eye at the row's right end; it shows on hover, and stays while hidden */
   onToggleHidden?: () => void
@@ -1098,16 +1185,18 @@ function Row({
       role="treeitem"
       aria-selected={selected}
       className={cn(
-        'group relative flex h-7 cursor-default select-none items-center gap-[5px] whitespace-nowrap rounded-[7px] pr-1.5 text-[12px] text-ink-soft hover:bg-sub',
-        selected && 'bg-signal-wash font-medium text-ink hover:bg-signal-wash [&_[data-icon]]:text-ink',
+        /* 2px between two rows, which still belong to the upper one: a drop
+           dragged across them never lands on the list behind */
+        "group relative mb-0.5 flex h-[30px] cursor-default select-none items-center gap-2 whitespace-nowrap rounded-[8px] pr-2 text-body text-ink-2 after:absolute after:inset-x-0 after:top-full after:h-0.5 after:content-[''] hover:bg-fill max-md:h-10",
         /* room under the floating eye and lock, the strip's whole width, so
            neither the name nor a trailing badge runs beneath them */
         (onToggleHidden || onToggleLocked) &&
           (hidden || locked ? 'pr-[56px]' : 'focus-within:pr-[56px] hover:pr-[56px]'),
         drop === 'inside' && 'shadow-[inset_0_0_0_1.5px_var(--brand)]',
         className,
+        selected && 'bg-signal-wash text-ink hover:bg-signal-wash',
       )}
-      style={{ ...rest.style, paddingLeft: 6 + depth * INDENT }}
+      style={{ ...rest.style, paddingLeft: ROW_START + depth * INDENT }}
       onClick={onClick}
     >
       {(drop === 'before' || drop === 'after' || drop === 'root') && (
@@ -1117,12 +1206,12 @@ function Row({
             'pointer-events-none absolute right-1 z-[1] h-0.5 rounded-full bg-brand',
             drop === 'after' ? '-bottom-px' : '-top-px',
           )}
-          style={{ left: drop === 'root' ? 6 : 6 + depth * INDENT }}
+          style={{ left: drop === 'root' ? ROW_START : ROW_START + depth * INDENT }}
         />
       )}
       <span
         data-icon
-        className={cn('grid size-3 flex-none place-items-center text-ink-faint', onCaret && 'cursor-pointer')}
+        className={cn('grid size-3 flex-none place-items-center opacity-70', onCaret && 'cursor-pointer')}
         onDoubleClick={(e) => e.stopPropagation()}
         onClick={(e) => {
           if (!onCaret) return
@@ -1132,13 +1221,24 @@ function Row({
       >
         {caret}
       </span>
-      <span data-icon className={cn('grid size-4 flex-none place-items-center text-ink-faint', dimmed && 'opacity-50')}>
+      <span
+        data-icon
+        className={cn('grid size-[15px] flex-none place-items-center opacity-80', dimmed && 'opacity-50')}
+      >
         {icon}
       </span>
-      <span className={cn('min-w-0 flex-1 overflow-hidden text-ellipsis', dimmed && 'opacity-50')}>{label}</span>
+      {/* a hidden layer's name goes quiet, never faint: it still has to be read */}
+      <span
+        className={cn(
+          'min-w-0 flex-1 overflow-hidden text-ellipsis',
+          dimmed && (selected ? 'text-ink-2' : 'text-ink-3'),
+        )}
+      >
+        {label}
+      </span>
       {/* the class or id that names the element, as a quiet right-hand tag */}
       {detail && (
-        <span className="min-w-0 max-w-[45%] flex-none truncate text-[11px] font-normal text-ink-faint group-hover:hidden">
+        <span className="min-w-0 max-w-[45%] flex-none truncate text-caption text-ink-3 group-hover:hidden">
           {detail.replace(/^\./, '')}
         </span>
       )}
@@ -1152,7 +1252,7 @@ function Row({
         <span
           className={cn(
             /* 56px: 8 + 20 + 2 + 20 + 6, the row's reserved padding above */
-            'absolute top-0 right-0 flex h-full flex-none items-center gap-0.5 rounded-r-[7px] pr-1.5 pl-2',
+            'absolute top-0 right-0 flex h-full flex-none items-center gap-0.5 rounded-r-[8px] pr-1.5 pl-2',
             !hidden && !locked && 'invisible group-focus-within:visible group-hover:visible',
           )}
         >

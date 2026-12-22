@@ -1,12 +1,12 @@
 import { cn } from '@/lib/utils'
 import type { ItemFocus } from '../../lib/findPreviewRuntime'
 import type { FooterHint } from '../../lib/findInsert'
-import { MAX_INSIDE, rowItem, type ResultRow } from '../../lib/findRows'
+import { MAX_INSIDE, rowItem, unsaidKind, type ResultRow } from '../../lib/findRows'
 import { useT } from '../../lib/i18n'
-import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { ToggleChipGroup, ToggleChipItem } from '../ui/toggle-chip'
 import { FindPreview } from '../FindPreview'
+import { FlowingMeta } from '../FlowingMeta'
 import { variantName } from './FindResultList'
 
 /** Variants offered as chips over the preview; the rest stay in the list. */
@@ -70,13 +70,17 @@ export function FindPreviewPane({
         {...(staticNote ? { staticNote } : {})}
       />
       <div className="flex min-w-0 flex-col gap-1">
-        <span className="truncate text-copy font-medium text-ink">{title}</span>
-        <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-caption text-ink-faint">
-          {item && <Badge>{item.kind}</Badge>}
-          {ref && <span className="truncate font-mono">{ref}</span>}
-          {(item?.category ?? g.pageName) && <span className="truncate">· {item?.category ?? g.pageName}</span>}
-          {g.canvasName && <span className="truncate">· {g.canvasName}</span>}
+        <span className="truncate text-heading font-medium text-ink" title={title ?? undefined}>
+          {title}
         </span>
+        <div className="line-clamp-3">
+          <FlowingMeta>
+            {item && unsaidKind(item)}
+            {ref && <span className="font-mono">{ref}</span>}
+            {(item?.category ?? g.pageName) || null}
+            {g.canvasName}
+          </FlowingMeta>
+        </div>
       </div>
       {g.item && chips.length > 0 && (
         <ToggleChipGroup
@@ -89,23 +93,23 @@ export function FindPreviewPane({
             {t('actions.findVariantFamily')}
           </ToggleChipItem>
           {chips.map((x) => (
-            <ToggleChipItem key={x.label} size="sm" value={x.label} title={x.label}>
-              {variantName(g, x.label)}
+            <ToggleChipItem key={x.label} size="sm" value={x.label} title={x.label} className="max-w-full">
+              <span className="truncate">{variantName(g, x.label)}</span>
             </ToggleChipItem>
           ))}
         </ToggleChipGroup>
       )}
       <div className="mt-auto flex flex-wrap items-center gap-1.5">
         {hint.kind === 'insert' && (
-          <Button size="sm" variant="primary" disabled={busy} onClick={onInsert}>
-            {t('actions.findInsertInto', { frame: hint.frameName })}
+          <Button size="sm" variant="primary" className="max-w-full" disabled={busy} onClick={onInsert}>
+            <span className="truncate">{t('actions.findInsertInto', { frame: hint.frameName })}</span>
           </Button>
         )}
         <Button size="sm" onClick={onGo}>
           {t('actions.findGoTo')}
         </Button>
         {hint.kind === 'select' && (
-          <span className="text-caption text-ink-faint" aria-live="polite">
+          <span className="text-caption text-ink-2" aria-live="polite">
             {t('actions.findInsertSelect')}
           </span>
         )}

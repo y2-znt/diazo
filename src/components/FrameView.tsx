@@ -51,6 +51,7 @@ import { FrameContextMenu } from './FrameContextMenu'
 import { FrameApprovalBadge, FrameStatusDot } from './FrameApproval'
 import { FrameLintBadge } from './FrameLintBadge'
 import { DRAFTING_TITLE, FrameDraft, FrameRunLabel, LABELLED_NAME } from './FrameRunLabel'
+import { FrameNoteCounts } from './FrameNoteCounts'
 import { scheduleFrameLint } from '../lib/frameLint'
 import { FrameChecksBadge } from './FrameChecksBadge'
 import { scheduleFrameChecks } from '../lib/frameChecks'
@@ -151,7 +152,7 @@ const POPOVER_SCALE = '[transform:scale(calc(1/var(--zoom,1)))_translateY(calc(-
 const POPOVER_SCALE_CLEAR = '[transform:scale(calc(1/var(--zoom,1)))_translateY(calc(-100%_-_30px))]'
 
 /* screen px between a frame's name and its top edge, at every zoom */
-const LABEL_GAP = 6
+const LABEL_GAP = 5
 
 /** The world y of the lowest point a frame reaches, turned or not. */
 function badgeBottom(frame: Frame): number {
@@ -2050,7 +2051,7 @@ export const FrameView = memo(function FrameView({
                   /* under the box the turned frame covers, so a turn never
                      leaves the badge across the frame */
                   top: `calc(var(--vy, 0px) + ${badgeBottom(frame)}px * var(--zoom, 1))`,
-                  transform: `translate(-50%, ${LABEL_GAP + 4}px)`,
+                  transform: 'translate(-50%, 10px)',
                 }}
               >
                 {sizeLabel(frame)}
@@ -2073,7 +2074,7 @@ export const FrameView = memo(function FrameView({
                editor chips drop their words and move to the front, so on a
                zoomed-out canvas it is the name and badges that get cut off */
               className={cn(
-                '@container/title pointer-events-auto absolute bottom-full left-0 flex origin-bottom-left cursor-default select-none items-center gap-1.5 overflow-hidden whitespace-nowrap text-body text-ink-3 group-data-[selected]:text-signal',
+                '@container/title pointer-events-auto absolute bottom-full left-0 flex origin-bottom-left cursor-default select-none items-center gap-[7px] overflow-hidden whitespace-nowrap text-body text-ink-3 group-data-[selected]:text-signal',
                 drafting && DRAFTING_TITLE,
               )}
               style={{
@@ -2129,20 +2130,21 @@ export const FrameView = memo(function FrameView({
                 {frame.name}
               </span>
               <FrameRunLabel frameId={frame.id} />
-              {/* the status tag, lint and checks wait for a pointer, a
-                  selection or review mode, so the canvas reads as names */}
-              <span
-                data-frame-badges=""
-                className={cn(
+              <FrameNoteCounts frameId={frame.id} />
+              {/* the status tag, lint and checks wait for a pointer, so the
+                  canvas reads as names. A selected frame shows its name alone
+                  (they are in the Inspector), one under review its counts */}
+              {!selected && tool !== 'mark' && (
+                <span
+                  data-frame-badges=""
                   /* on a narrow frame the tags give way before the name */
-                  'min-w-0 shrink-[10] items-center gap-2 overflow-hidden group-focus-within:flex group-hover:flex group-data-[selected]:flex',
-                  tool === 'mark' ? 'flex' : 'hidden',
-                )}
-              >
-                <FrameApprovalBadge frame={frame} />
-                <FrameLintBadge frame={frame} />
-                <FrameChecksBadge frame={frame} />
-              </span>
+                  className="hidden min-w-0 shrink-[10] items-center gap-2 overflow-hidden group-focus-within:flex group-hover:flex"
+                >
+                  <FrameApprovalBadge frame={frame} />
+                  <FrameLintBadge frame={frame} />
+                  <FrameChecksBadge frame={frame} />
+                </span>
+              )}
               {editors.length > 0 && (
                 <span className="flex shrink-0 gap-1 @max-[180px]/title:order-first">
                   {editors.map((p) => (

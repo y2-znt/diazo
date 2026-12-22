@@ -1,13 +1,14 @@
 import { useState } from 'react'
 import { MAX_SKILL_CHARS, MAX_SKILL_DESCRIPTION_CHARS, skillSlug } from '../../shared/skills'
-import { api } from '../lib/api'
+import { api, errorMessage } from '../lib/api'
 import { canEditOpenCanvas, useStore } from '../lib/store'
 import { getLocale, useT } from '@/lib/i18n'
+import { FailureLine } from './FailureLine'
 import { ConfirmDialog } from './ui/alert-dialog'
 import { Button } from './ui/button'
 import { Field } from './ui/field'
 import { Input } from './ui/input'
-import { MarkdownBlock, Modal, ModalActions, ModalLede, ModalSpacer, ModalTitle } from './ui/modal'
+import { MarkdownBlock, Modal, ModalActions, ModalSpacer, ModalTitle } from './ui/modal'
 import { Textarea } from './ui/textarea'
 
 /**
@@ -44,7 +45,7 @@ export function SkillModal({
       await action()
       after()
     } catch (e) {
-      setError(e instanceof Error ? e.message.replace(/^\d+\s*/, '') : t('panels.skillSaveFailed'))
+      setError(errorMessage(e, t('panels.skillSaveFailed')))
     } finally {
       setBusy(false)
     }
@@ -99,9 +100,9 @@ export function SkillModal({
             />
           </Field>
         </div>
-        {error && <p className="mt-2.5 text-copy text-accent-ink">{error}</p>}
-        <ModalActions className="items-center">
-          <span className="text-caption text-ink-faint tabular-nums">
+        {error && <FailureLine className="mt-3">{error}</FailureLine>}
+        <ModalActions>
+          <span className="text-caption whitespace-nowrap text-ink-3 tabular-nums">
             {markdown.length.toLocaleString(getLocale())} / {MAX_SKILL_CHARS.toLocaleString(getLocale())}
           </span>
           <ModalSpacer />
@@ -124,8 +125,7 @@ export function SkillModal({
     <Modal size="xl" onClose={() => !busy && onClose()}>
       {!skill ? (
         <>
-          <ModalTitle className="sr-only">{t('panels.skills')}</ModalTitle>
-          <ModalLede>{t('panels.skillGone')}</ModalLede>
+          <ModalTitle>{t('panels.skillGone')}</ModalTitle>
           <ModalActions>
             <Button variant="ghost" onClick={onClose}>
               {t('common.close')}
@@ -143,7 +143,7 @@ export function SkillModal({
             })}
           </p>
           <MarkdownBlock>{skill.markdown}</MarkdownBlock>
-          {error && <p className="mt-2.5 text-copy text-accent-ink">{error}</p>}
+          {error && <FailureLine className="mt-3">{error}</FailureLine>}
           <ModalActions>
             {!readOnly && (
               <Button variant="ghost" disabled={busy} onClick={() => setConfirmDelete(true)}>
@@ -155,7 +155,7 @@ export function SkillModal({
               onOpenChange={setConfirmDelete}
               title={t('panels.skillDeleteTitle', { name: skill.name })}
               description={t('panels.skillDeleteDescription')}
-              confirmLabel={t('panels.memoryDeleteConfirm')}
+              confirmLabel={t('panels.skillDeleteConfirm')}
               destructive
               onConfirm={() => void run(() => api.deleteSkill(canvasId, skill.name), onClose)}
             />

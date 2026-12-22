@@ -3,6 +3,7 @@ import { authClient } from '../lib/auth'
 import { posthog } from '../lib/posthog'
 import { isDesktopShell } from '../lib/shell'
 import { useT } from '../lib/i18n'
+import { FailureLine } from './FailureLine'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Field } from './ui/field'
@@ -66,7 +67,7 @@ export function DeleteAccountCard() {
           </Button>
         }
       >
-        {error ? <Note tone="error">{error}</Note> : <Note>{t('account.deleteHint')}</Note>}
+        {error ? <FailureLine>{error}</FailureLine> : <Note>{t('account.deleteHint')}</Note>}
       </CardRow>
       {asking && <DeleteAccountDialog askPassword={asking.password} onClose={() => setAsking(null)} />}
     </SettingsCard>
@@ -130,16 +131,12 @@ function DeleteAccountDialog({ askPassword, onClose }: { askPassword: boolean; o
             />
           </Field>
         )}
-        {error && (
-          <Note tone="error" className="mt-3 block">
-            {error}
-          </Note>
-        )}
+        {error && <FailureLine className="mt-3">{error}</FailureLine>}
         <ModalActions>
           <Button type="button" variant="ghost" disabled={deleting} onClick={onClose}>
             {t('common.cancel')}
           </Button>
-          <Button type="submit" variant="danger-solid" disabled={deleting || (askPassword && !password)}>
+          <Button type="submit" variant="primary" disabled={deleting || (askPassword && !password)}>
             {deleting ? t('account.deleting') : t('account.deleteConfirm')}
           </Button>
         </ModalActions>

@@ -89,6 +89,7 @@ import {
   Puzzle,
   RadioTower,
   Route,
+  Scissors,
   Settings,
   Share2,
   SlidersHorizontal,
@@ -244,6 +245,8 @@ export const CopyIcon = drawn(
   </>,
 )
 export const ClipboardIcon = icon(Clipboard)
+/** Cut. */
+export const ScissorsIcon = icon(Scissors)
 export const TrashIcon = icon(Trash2)
 export const CheckIcon = icon(Check)
 /** something failed: the ring and its mark */

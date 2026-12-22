@@ -22,9 +22,10 @@ const ITEMS = [
   },
 ]
 const setLibraryItemsStatus = vi.fn(async () => ({ changed: 1 }))
+const libraryInbox = vi.fn(async () => ({ drafts: 1, items: ITEMS }))
 vi.mock('../src/lib/api', () => ({
   api: {
-    libraryInbox: async () => ({ drafts: 1, items: ITEMS }),
+    libraryInbox: () => libraryInbox(),
     setLibraryItemsStatus: (...args: unknown[]) => setLibraryItemsStatus(...(args as [])),
     reindexLibrary: async () => ({}),
   },
@@ -34,8 +35,7 @@ const { LibraryInbox } = await import('../src/components/library/LibraryInbox')
 
 let root: Root
 let host: HTMLDivElement
-beforeEach(async () => {
-  setLibraryItemsStatus.mockClear()
+async function mount() {
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -43,6 +43,10 @@ beforeEach(async () => {
   await act(async () => {
     await new Promise((r) => setTimeout(r, 0))
   })
+}
+beforeEach(async () => {
+  setLibraryItemsStatus.mockClear()
+  await mount()
 })
 afterEach(async () => {
   await act(async () => root.unmount())
@@ -63,5 +67,31 @@ describe('the inbox', () => {
   it('hides the other one of a duplicate', async () => {
     await act(async () => button('Keep this one').click())
     expect(setLibraryItemsStatus).toHaveBeenCalledWith('lib1', ['cp.a-original'], 'hidden')
+  })
+
+  it('picks an item from its picture', async () => {
+    const box = host.querySelector<HTMLInputElement>('input[aria-label="cp.a-draft"]')!
+    const label = box.closest('label')!
+    expect(
+      label.contains(host.querySelector('[data-inbox-item="cp.a-draft"] [data-thumb], [data-inbox-item] img')),
+    ).toBe(true)
+  })
+
+  it('keeps the item and says so when a change is not saved', async () => {
+    setLibraryItemsStatus.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => button('Keep this one').click())
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Not saved.')
+    expect(host.querySelector('[data-inbox-item="cp.a-copy"]')).not.toBeNull()
+  })
+
+  it('says it did not load, not that it is empty, and loads on Try again', async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    libraryInbox.mockRejectedValueOnce(new Error('offline'))
+    await mount()
+    expect(host.textContent).toContain('Could not load the inbox.')
+    expect(host.textContent).not.toContain('Nothing to review')
+    await act(async () => button('Try again').click())
+    expect(host.querySelectorAll('[data-inbox-item]')).toHaveLength(ITEMS.length)
   })
 })

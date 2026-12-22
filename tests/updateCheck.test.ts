@@ -220,7 +220,7 @@ describe('install type and visibility', () => {
   it('names the update command for each install type', () => {
     expect(updateCommand('local')).toBe('diazo-local update')
     expect(updateCommand('docker')).toBe('docker compose pull && docker compose up -d')
-    expect(updateCommand('kubernetes')).toBe('kubectl -n doop rollout restart deploy/doop')
+    expect(updateCommand('kubernetes')).toBe('kubectl -n doop rollout restart deploy')
     expect(updateCommand('source')).toContain('git pull')
   })
 })

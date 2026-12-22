@@ -5,6 +5,7 @@ export const account: Catalog['account'] = {
   nameSaved: 'Salvo — os agentes passam a usá-lo em até um minuto',
   passwordChangeFailed: 'Não foi possível alterar essa senha',
   passwordUpdated: 'Senha atualizada — todas as outras sessões foram encerradas',
+  notifyLoadFailed: 'Não foi possível carregar esta configuração.',
   notifySaveFailed: 'Não foi possível salvar — tente de novo',
   verificationSendFailed: 'Não foi possível enviar esse e-mail',
   verificationSent: 'E-mail de verificação enviado',

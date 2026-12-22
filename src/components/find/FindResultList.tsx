@@ -8,11 +8,11 @@ import {
   rowDomId,
   rowKey,
   sectionOf,
+  unsaidKind,
   type FindSection,
   type FrameGroup,
   type ResultRow,
 } from '../../lib/findRows'
-import { Badge } from '../ui/badge'
 import { IconButton } from '../ui/icon-button'
 import { ChevronRightIcon } from '../ui/icons'
 import { Pressable } from '../ui/pressable'
@@ -82,19 +82,17 @@ export function FindResultList({
         return (
           <li key={groupKey(g)} data-section={section}>
             {opensSection && (
-              <p className="px-2 pt-2 pb-1 text-caption text-ink-faint first:pt-0.5">
+              <p className="m-0 px-1.5 pt-2 pb-1 text-caption text-ink-3 first:pt-0.5">
                 {t(SECTION_LABEL[section])}
-                <span className="ml-1.5 font-mono tabular-nums">
-                  {shown.filter((x) => sectionOf(x) === section).length}
-                </span>
+                <span className="ml-1.5 tabular-nums">{shown.filter((x) => sectionOf(x) === section).length}</span>
               </p>
             )}
             <div
               id={rowDomId(rowKey(g))}
               data-on={on || undefined}
               className={cn(
-                'flex items-center gap-2.5 rounded-row px-1.5 py-1.5 transition-colors duration-100 motion-reduce:transition-none',
-                on ? 'bg-paper-deep' : 'hover:bg-sub',
+                'flex items-center gap-2.5 rounded-row px-1.5 py-1.5 transition-colors duration-fast hover:duration-instant motion-reduce:transition-none',
+                on ? 'bg-fill-3' : 'hover:bg-fill-2',
               )}
               onMouseEnter={() => onHover(rowKey(g))}
             >
@@ -104,14 +102,14 @@ export function FindResultList({
                 onClick={(e) => onActivate(row, e.shiftKey)}
                 className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
               >
-                <span className="h-10 w-14 flex-none overflow-hidden rounded-tag bg-sub ring-1 ring-line-soft">
+                <span className="h-10 w-14 flex-none overflow-hidden rounded-tag bg-fill-2 shadow-ring">
                   {g.item ? <ItemThumb item={g.item} /> : <FramePreview frameId={g.frameId} empty={null} />}
                 </span>
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="truncate text-body text-ink">{g.label || g.id}</span>
-                  <span className="flex min-w-0 items-center gap-1.5 text-caption text-ink-faint">
-                    {g.item && <Badge className="flex-none">{g.item.kind}</Badge>}
-                    {g.id && <span className="truncate font-mono">{g.id}</span>}
+                  <span className="flex min-w-0 items-center gap-1 text-caption text-ink-2">
+                    {g.item && unsaidKind(g.item) && <span className="flex-none">{unsaidKind(g.item)}</span>}
+                    {g.id && <span className="max-w-[70%] flex-none truncate font-mono">{g.id}</span>}
                     <span className="truncate">
                       {g.id ? '· ' : ''}
                       {showCanvas && g.canvasName ? `${g.canvasName} · ` : ''}
@@ -120,7 +118,7 @@ export function FindResultList({
                   </span>
                 </span>
               </Pressable>
-              <span className="flex-none text-caption text-ink-faint tabular-nums">
+              <span className="flex-none text-caption text-ink-2 tabular-nums">
                 {variants && g.item
                   ? t('actions.findVariants', { count: variants })
                   : g.item
@@ -160,16 +158,16 @@ export function FindResultList({
                         onPointerDown={(e) => onPress(e, variantRow)}
                         onClick={(e) => onActivate(variantRow, e.shiftKey)}
                         className={cn(
-                          'flex w-full items-center gap-2 rounded-row px-1.5 py-1 text-left transition-colors duration-100 motion-reduce:transition-none',
-                          pointed === variantRow.key ? 'bg-paper-deep' : 'hover:bg-sub',
+                          'flex w-full items-center gap-2 rounded-row px-1.5 py-1 text-left transition-colors duration-fast hover:duration-instant motion-reduce:transition-none',
+                          pointed === variantRow.key ? 'bg-fill-3' : 'hover:bg-fill-2',
                         )}
                       >
                         {x.item && (
-                          <span className="h-6 w-9 flex-none overflow-hidden rounded-tag bg-sub ring-1 ring-line-soft">
+                          <span className="h-6 w-9 flex-none overflow-hidden rounded-tag bg-fill-2 shadow-ring">
                             <ItemThumb item={x.item} />
                           </span>
                         )}
-                        <span className="min-w-0 flex-1 truncate font-mono text-caption text-ink-soft">{x.label}</span>
+                        <span className="min-w-0 flex-1 truncate font-mono text-caption text-ink-2">{x.label}</span>
                       </Pressable>
                     </li>
                   )

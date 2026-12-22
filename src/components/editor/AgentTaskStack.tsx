@@ -9,6 +9,7 @@ import { formatClock, reportLimit } from '../../lib/agentUi'
 import { useT } from '../../lib/i18n'
 import { cn } from '@/lib/utils'
 import { cardsWaiting } from '../../lib/runs'
+import { frameNote } from '../../lib/frameRuns'
 import { JellyGlyph } from '../abyss/JellyGlyph'
 import { Button } from '../ui/button'
 import { Pressable } from '../ui/pressable'
@@ -155,6 +156,16 @@ function cardTitle({ task, kind, frameName }: TaskCard, t: ReturnType<typeof use
   return task.status
 }
 
+/** The folded line has no second line to name the agent: while it draws a
+ *  frame, the title says who draws what. */
+function foldedTitle(s: State, card: TaskCard, t: ReturnType<typeof useT>): string {
+  const { kind, task, frameId, frameName } = card
+  const note = kind === 'working' && frameId ? frameNote(s, frameId) : undefined
+  if (frameName && note?.kind === 'drafting' && note.agent === task.agentName)
+    return t('editor.taskDrafting', { name: note.agent, frame: frameName })
+  return cardTitle(card, t)
+}
+
 export function AgentTaskStack({
   onShowAll,
   folded = false,
@@ -176,7 +187,8 @@ export function AgentTaskStack({
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set())
   const running = tasks.some((task) => task.agentName && !task.endedAt && !task.failedAt)
   const now = useNow(running)
-  const cards = taskCards({ ...useStore.getState(), tasks, canvas, presences, streams, runs }, now, dismissed)
+  const state = { ...useStore.getState(), tasks, canvas, presences, streams, runs }
+  const cards = taskCards(state, now, dismissed)
   if (!cards.length) return null
   const first = cards[0]!
   if (folded)
@@ -193,7 +205,7 @@ export function AgentTaskStack({
         )}
       >
         <CardTile card={first} small />
-        <span className="min-w-0 truncate text-ink">{cardTitle(first, t)}</span>
+        <span className="min-w-0 truncate text-ink">{foldedTitle(state, first, t)}</span>
         {cards.length > 1 && (
           <span className="flex-none tabular-nums">{t('editor.taskMore', { count: cards.length - 1 })}</span>
         )}

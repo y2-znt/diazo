@@ -88,6 +88,17 @@ function CheckboxDemo() {
         title="Pricing page"
         description="3 frames · edited 2d ago"
       />
+      {/* no label around it: the square takes the click by itself */}
+      <Checkbox aria-label="On its own" checked={on} onChange={(e) => setOn(e.target.checked)} />
+      <Checkbox aria-label="Not available" checked disabled readOnly />
+      <div className="w-[260px]">
+        <CheckboxCard
+          checked={on}
+          onChange={setOn}
+          title="Import every page of the website, including the ones behind a sign-in"
+          description="https://www.example.com/a/path/that/never/ends/and-cannot-break/index.html"
+        />
+      </div>
     </div>
   )
 }

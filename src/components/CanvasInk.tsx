@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react'
 import { useStore } from '../lib/store'
 import { api } from '../lib/api'
 import { authClient } from '../lib/auth'
@@ -47,9 +55,10 @@ import { Button } from './ui/button'
 import { IconButton } from './ui/icon-button'
 import { LinkIcon, TrashIcon } from './ui/icons'
 import { Segmented, SegmentedItem } from './ui/segmented'
-import { timeAgo } from '../lib/time'
+import { timeAgo, timeShort } from '../lib/time'
 import { cn } from '../lib/utils'
 import { MentionText, useMentionPicker } from './MentionPicker'
+import { NoteColumns } from './NoteColumns'
 import { copyCommentLink } from '../lib/commentLink'
 
 /**
@@ -321,6 +330,7 @@ export function useMarkTool(stage: RefObject<HTMLDivElement | null>) {
   const drafts = [...saving, ...(pending ? [pending] : [])]
   const layer = (
     <InkLayer
+      stage={stage}
       drafts={drafts}
       live={live}
       noteFor={noteFor}
@@ -376,16 +386,21 @@ function InkSvg({ color, strokes }: { color: MarkColor; strokes: readonly InkStr
   )
 }
 
-/* badges and the note keep their screen size at every zoom, like comment pins */
+/* badges keep their screen size at every zoom, like comment pins */
 const COUNTER_SCALE = 'origin-top-left [transform:scale(calc(1/var(--zoom,1)))]'
+/* an outline, since a badge and a note have a shadow of their own, which a ring would fight */
+const FOCUS_OUTLINE =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal focus-visible:outline-solid'
 
 function InkLayer({
+  stage,
   drafts,
   live,
   noteFor,
   onOpenNote,
   onCloseNote,
 }: {
+  stage: RefObject<HTMLElement | null>
   drafts: readonly Pending[]
   live: { color: MarkColor; stroke: InkStroke } | null
   noteFor: string | null
@@ -399,8 +414,18 @@ function InkLayer({
   const reviewing = useStore((s) => s.tool === 'mark')
   const { data: session } = authClient.useSession()
   const numbers = markNumbers(comments)
-  const marks = comments.filter((c): c is MarkComment => isMark(c) && c.pageId === pageId && !c.resolvedAt)
+  /* outside review the canvas shows the designs alone, but for the mark whose note is open: the
+     Comments panel or a link asked for it */
+  const marks = useMemo(
+    () =>
+      comments.filter(
+        (c): c is MarkComment => isMark(c) && c.pageId === pageId && !c.resolvedAt && (reviewing || c.id === noteFor),
+      ),
+    [comments, pageId, reviewing, noteFor],
+  )
   const open = noteFor ? marks.find((m) => m.id === noteFor) : undefined
+  /* in review mode every note shows, so the draft reads without opening one */
+  const noted = useMemo(() => marks.filter((m) => m.id === noteFor || m.text.trim()), [marks, noteFor])
   const editable =
     !!open && open.fromUserId === session?.user.id && reviews.find((r) => r.id === open.reviewId)?.status === 'draft'
   return (
@@ -419,10 +444,13 @@ function InkLayer({
             <Pressable
               data-ink-ui=""
               layout="inline"
-              focus="ring"
+              focus="none"
               aria-label={t('ink.markBadge', { n, intent: t(INTENT_LABEL[m.intent]) })}
               onClick={() => onOpenNote(m.id)}
-              className="pointer-events-auto -translate-x-3/4 -translate-y-3/4 justify-center rounded-pill text-caption font-semibold text-white"
+              className={cn(
+                'pointer-events-auto -translate-x-3/4 -translate-y-3/4 justify-center rounded-pill text-caption font-semibold text-white',
+                FOCUS_OUTLINE,
+              )}
               style={{
                 backgroundColor: MARK_FILL[m.ink.color],
                 boxShadow: `0 0 0 3px color-mix(in srgb, var(--ground) 80%, transparent), 0 0 18px ${MARK_FILL[m.ink.color]}`,
@@ -436,20 +464,16 @@ function InkLayer({
           </div>
         )
       })}
-      {/* in review mode each note sits beside its mark, so the draft reads
-          without opening one */}
-      {reviewing &&
-        marks
-          .filter((m) => m.id !== open?.id && m.text.trim())
-          .map((m) => (
-            <div key={`note-${m.id}`} className={`absolute ${COUNTER_SCALE}`} style={{ left: m.x, top: m.y }}>
+      {noted.length > 0 && (
+        <NoteColumns marks={noted} openId={open?.id} stage={stage}>
+          {(m) =>
+            m.id === open?.id ? (
+              <MarkNote mark={m} n={numbers.get(m.id) ?? 0} editable={editable} onClose={onCloseNote} />
+            ) : (
               <MarkNotePreview mark={m} onOpen={() => onOpenNote(m.id)} />
-            </div>
-          ))}
-      {open && (
-        <div className={`absolute ${COUNTER_SCALE}`} style={{ left: open.x, top: open.y }}>
-          <MarkNote key={open.id} mark={open} n={numbers.get(open.id) ?? 0} editable={editable} onClose={onCloseNote} />
-        </div>
+            )
+          }
+        </NoteColumns>
       )}
     </div>
   )
@@ -457,24 +481,37 @@ function InkLayer({
 
 const INTENT_LABEL = { fix: 'ink.intentFix', keep: 'ink.intentKeep', idea: 'ink.intentIdea' } as const
 const INTENT_DOT: Record<MarkIntent, string> = { fix: 'bg-fix', keep: 'bg-keep', idea: 'bg-idea' }
+/* the note being written wears a thin ring in its colour, over the glass's own shadow */
+const INTENT_RING: Record<MarkIntent, string> = {
+  fix: 'shadow-[var(--shadow-glass),0_0_0_1.5px_var(--fix)]',
+  keep: 'shadow-[var(--shadow-glass),0_0_0_1.5px_var(--keep)]',
+  idea: 'shadow-[var(--shadow-glass),0_0_0_1.5px_var(--idea)]',
+}
 
-/** A mark's note beside it in review mode: the intent, who and when, the words. */
+/** A mark's note in review mode: the intent, who and when, the words. */
 function MarkNotePreview({ mark, onOpen }: { mark: MarkComment; onOpen: () => void }) {
   const t = useT()
+  const meta = `${mark.from} · ${timeAgo(mark.at)}`
   return (
     <Pressable
       data-ink-ui=""
       data-mark-note-preview={mark.id}
       layout="inline"
-      focus="ring"
+      focus="none"
       onClick={onOpen}
-      className="pointer-events-auto mt-3 ml-4 flex w-[236px] glass flex-col items-stretch gap-1 rounded-card px-3 py-2.5 text-left"
+      className={cn(
+        'pointer-events-auto flex w-full glass flex-col items-stretch gap-1 rounded-menu px-3 py-2.5 text-left',
+        FOCUS_OUTLINE,
+      )}
     >
       <span className="flex items-center gap-[7px] text-label">
         <span className={cn('size-1.5 shrink-0 rounded-full', INTENT_DOT[mark.intent])} aria-hidden />
         <span className="font-medium text-ink">{t(INTENT_LABEL[mark.intent])}</span>
-        <span className="ml-auto truncate text-caption text-ink-3">
-          {mark.from} · {timeAgo(mark.at)}
+        <span className="ml-auto truncate font-mono text-caption text-ink-3" title={meta}>
+          <span className="sr-only">{meta}</span>
+          <span data-mark-note-meta="" aria-hidden>
+            {mark.from.trim().split(/\s+/)[0]} · {timeShort(mark.at)}
+          </span>
         </span>
       </span>
       <span className="line-clamp-3 text-copy text-ink-2">
@@ -547,7 +584,8 @@ function MarkNote({
     <div
       ref={root}
       data-ink-ui=""
-      className="pointer-events-auto ml-4 mt-3 glass flex w-64 flex-col gap-2 rounded-card p-2.5"
+      data-mark-note-open={mark.id}
+      className={cn('glass pointer-events-auto flex flex-col gap-2 rounded-menu p-2.5', INTENT_RING[mark.intent])}
     >
       <div className="flex items-center gap-2 text-label font-medium text-ink">
         <span

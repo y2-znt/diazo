@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { ApiError, api } from '../../lib/api'
+import { api, errorMessage } from '../../lib/api'
 import { navigate } from '../../lib/navigate'
 import { useT } from '../../lib/i18n'
 import { Button } from '../ui/button'
@@ -12,15 +12,8 @@ import { Textarea } from '../ui/textarea'
 
 export type NewLibraryPath = 'canvas' | 'curate'
 
-function errorOf(error: unknown): string {
-  if (error instanceof ApiError && typeof error.body.error === 'string') return error.body.error
-  return error instanceof Error ? error.message : String(error)
-}
-
 function Mark({ children }: { children: ReactNode }) {
-  return (
-    <span className="grid size-8 flex-none place-items-center rounded-control bg-paper-deep text-ink">{children}</span>
-  )
+  return <span className="grid size-8 flex-none place-items-center rounded-control bg-fill-2 text-ink">{children}</span>
 }
 
 /**
@@ -47,7 +40,7 @@ export function NewLibraryModal({ onClose, onPath }: { onClose: () => void; onPa
       setCategories(r.categories.join('\n'))
       if (!description.trim()) setDescription(brief)
     } catch (e) {
-      setError(t('library.newSuggestFailed', { error: errorOf(e) }))
+      setError(t('library.newSuggestFailed', { error: errorMessage(e, t('library.noAnswer')) }))
     } finally {
       setSuggesting(false)
     }
@@ -68,7 +61,7 @@ export function NewLibraryModal({ onClose, onPath }: { onClose: () => void; onPa
       onClose()
       navigate(`/l/${created.id}`)
     } catch (e) {
-      setError(t('library.newFailed', { error: errorOf(e) }))
+      setError(t('library.newFailed', { error: errorMessage(e, t('library.noAnswer')) }))
       setBusy(false)
     }
   }
@@ -123,32 +116,32 @@ export function NewLibraryModal({ onClose, onPath }: { onClose: () => void; onPa
       <ModalTitle>{t('library.newEmpty')}</ModalTitle>
       <ModalLede>{t('library.newEmptyHint')}</ModalLede>
       <div className="mt-4 flex flex-col gap-3">
-        <label className="flex flex-col gap-1">
-          <span className="text-label font-medium text-ink">{t('library.newName')}</span>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-label text-ink-2">{t('library.newName')}</span>
           <Input variant="well" value={name} autoFocus onChange={(e) => setName(e.target.value)} />
         </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-label font-medium text-ink">{t('library.newDescription')}</span>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-label text-ink-2">{t('library.newDescription')}</span>
           <Input variant="well" value={description} onChange={(e) => setDescription(e.target.value)} />
         </label>
-        <div className="flex flex-col gap-1">
-          <span className="text-label font-medium text-ink">{t('library.newBrief')}</span>
-          <div className="flex gap-2">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-label text-ink-2">{t('library.newBrief')}</span>
+          <div className="flex gap-2 max-xs:flex-col">
             <Input
               variant="well"
-              className="min-w-0 flex-1"
+              className="min-w-0 xs:flex-1"
               value={brief}
               placeholder={t('library.newBriefPlaceholder')}
               aria-label={t('library.newBrief')}
               onChange={(e) => setBrief(e.target.value)}
             />
-            <Button disabled={!brief.trim() || suggesting} onClick={() => void suggest()}>
+            <Button className="flex-none" disabled={!brief.trim() || suggesting} onClick={() => void suggest()}>
               <SparkIcon size="rail" /> {suggesting ? t('library.newSuggesting') : t('library.newSuggest')}
             </Button>
           </div>
         </div>
-        <label className="flex flex-col gap-1">
-          <span className="text-label font-medium text-ink">{t('library.newCategories')}</span>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-label text-ink-2">{t('library.newCategories')}</span>
           <Textarea
             variant="well"
             rows={6}
@@ -156,7 +149,7 @@ export function NewLibraryModal({ onClose, onPath }: { onClose: () => void; onPa
             data-testid="new-library-categories"
             onChange={(e) => setCategories(e.target.value)}
           />
-          <span className="text-caption text-ink-faint">{t('library.newCategoriesHint')}</span>
+          <span className="text-caption text-ink-3">{t('library.newCategoriesHint')}</span>
         </label>
         {error && <Callout tone="error">{error}</Callout>}
       </div>

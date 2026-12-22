@@ -46,20 +46,24 @@ afterEach(() => {
   container.remove()
 })
 
-async function render(kind: 'component' | 'frame', id: string) {
+async function render(kind: 'component' | 'frame', id: string, inSheet = false) {
   await act(async () => {
-    root.render(<CodeLinkSection canvasId="c1" canEdit target={{ kind, id, name: 'Button' }} />)
+    root.render(<CodeLinkSection canvasId="c1" canEdit inSheet={inSheet} target={{ kind, id, name: 'Button' }} />)
   })
 }
 
+/* the choices open in a popover, which is drawn at the end of the page, or under the line in a phone's sheet */
 const button = (label: string) =>
-  [...container.querySelectorAll('button')].find((b) => b.textContent === label) as HTMLButtonElement
+  [...document.querySelectorAll('button')].find((b) => b.textContent === label) as HTMLButtonElement
 
 it('shows the target’s mapping as path#export', async () => {
   calls.codeLinks.mockResolvedValue({ links: [LINK] })
   await render('component', 'btn')
   expect(container.textContent).toContain('src/ui/Button.tsx#Button')
-  expect(container.textContent).toContain('Component “Button”')
+  await act(async () => button('Edit').click())
+  const choices = document.querySelector('[data-testid="code-link-choices"]')!
+  expect([...choices.querySelectorAll('input')].map((i) => i.value)).toEqual(['src/ui/Button.tsx', 'Button'])
+  expect(button('Remove')).toBeDefined()
 })
 
 it('suggests from the repo and saves the pick as suggested', async () => {
@@ -73,7 +77,9 @@ it('suggests from the repo and saves the pick as suggested', async () => {
     link: { ...LINK, targetKind: 'frame', targetId: 'f1', path: 'src/pages/Home.tsx', exportName: 'Home' },
   })
   await render('frame', 'f1')
-  expect(container.textContent).toContain('Not mapped to a file yet')
+  expect(container.textContent).toContain('Not linked yet')
+  expect(button('Suggest from repo')).toBeUndefined()
+  await act(async () => button('Link').click())
   await act(async () => button('Suggest from repo').click())
   expect(calls.suggestCodeLinks).toHaveBeenCalledWith('c1', 'frame', 'f1')
   await act(async () => button('Use').click())
@@ -85,4 +91,20 @@ it('suggests from the repo and saves the pick as suggested', async () => {
     source: 'suggested',
   })
   expect(container.textContent).toContain('src/pages/Home.tsx#Home')
+})
+
+it('unfolds its choices in the sheet itself on a phone, and folds them once saved', async () => {
+  calls.codeLinks.mockResolvedValue({ links: [LINK] })
+  calls.putCodeLink.mockResolvedValue({ link: { ...LINK, path: 'src/ui/Pill.tsx' } })
+  await render('component', 'btn', true)
+  expect(button('Edit').getAttribute('aria-expanded')).toBe('false')
+  await act(async () => button('Edit').click())
+  /* inside the section: a popover would be at the end of the page, out of the sheet */
+  const choices = container.querySelector('[data-testid="code-link-choices"]')!
+  expect(button('Edit').getAttribute('aria-controls')).toBe(choices.id)
+  expect([...choices.querySelectorAll('input')].map((i) => i.value)).toEqual(['src/ui/Button.tsx', 'Button'])
+  await act(async () => button('Save').click())
+  expect(calls.putCodeLink).toHaveBeenCalledTimes(1)
+  expect(container.querySelector('[data-testid="code-link-choices"]')).toBeNull()
+  expect(container.textContent).toContain('src/ui/Pill.tsx#Button')
 })

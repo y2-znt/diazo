@@ -11,7 +11,7 @@ Diazo is a free, self-hosted design canvas for builders: people whose AI agents 
 
 Diazo started as a fork of doop, the open-source multiplayer design canvas by Kevin Goedecke, and is now its own project. The desktop app and the server are in this repository. The live instance runs on its owner's server, reachable over Tailscale only.
 
-**Status: alpha.** Expect missing features and breaking changes. Updated 2026-11-16.
+**Status: alpha.** Expect missing features and breaking changes. Updated 2026-12-22.
 
 ## Install
 
@@ -78,7 +78,7 @@ The canvas holds frames that render real HTML. People edit them in the browser o
 
 ### Canvas and editor
 
-- The interface follows the 2026-11 "Cyanotype bench" redesign: a graphite palette, one colour for people and one for agent work, self-hosted fonts and named motion tokens.
+- The interface follows Abyss, the design of December 2026: the canvas first, one bar at the bottom, panels on demand, dark by default with a light theme, and one colour kept for agent work.
 - Diazo has its own marks, wordmark and agent face; `@diazo` mentions reach the agent.
 - Sixteen upstream pull requests are merged ahead of doop, among them off-screen frame culling, level of detail when zoomed out, a self-healing renderer, frame cut and paste, image placement at native size and external stylesheets in frames.
 - Agents can add a font file to a font library over MCP.
@@ -111,7 +111,7 @@ The canvas holds frames that render real HTML. People edit them in the browser o
 ### Design to code
 
 - The desktop app links a canvas to a project folder; the agent reads and searches it, and any write waits for a native confirmation.
-- A frame marked ready for dev can be sent to an Orca dev task: the desktop app creates a worktree and starts a coding agent, which reads its brief — PNG export, design tokens, code links — over MCP.
+- Not usable yet: sending a frame marked ready for dev to a coding agent in an Orca worktree. The server and the desktop app each have their part, but the editor does not connect them and has no button for it.
 - Components and frames map to their files in the repo, and the Inspector suggests the file.
 - Token sync reads the repo's CSS variables and Tailwind theme, shows the diff and applies the ticked values in either direction as a reviewed patch.
 - A frame exports as a React or Astro component — token values become `var(--token)`, mapped components import from their files — previewed as a diff first.
@@ -147,10 +147,11 @@ The canvas holds frames that render real HTML. People edit them in the browser o
 
 ### Coming next
 
-- Motion Studio phases 2 to 5: element keyframes and code export, video and audio layers with transcription and voice-over, 3D and server-side renders. See [.workflow/changes/motion-studio/proposal.md](.workflow/changes/motion-studio/proposal.md).
-- Orca integration: a ready-for-dev frame opens a worktree with a coding agent, its status live on the frame. See [.workflow/changes/orca-integration/proposal.md](.workflow/changes/orca-integration/proposal.md).
-- Agent scripts: typed query and run tools that collapse routine agent work into one call, adopted only if a quality benchmark says they are at least as good.
-- Desktop 0.16.0, which ships the Local Server menu and the ACP and repo commands that need a shell release.
+- Ask v2: one place to ask an agent for work, follow it and review it.
+- A last pass on the new design, so every panel follows the same rules.
+- A release that brings both to `main`, the version the installers use.
+
+What is going on, what comes later and what is not decided: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 The full list of what Diazo adds on top of doop is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -166,7 +167,7 @@ A browser window asks you to approve; the agent then works as you. Headless agen
 
 ## Developer notes
 
-The web app is in `src/`, the server (Express, WebSocket room, MCP server) in `server/`, shared types in `shared/`, the Tauri desktop shell in `desktop/`, the CLI in `cli/`. `bun install && bun run dev` starts everything with an embedded Postgres. `scripts/seed-demo.ts` boots a seeded demo with a stand-in model, so the agent, library and repo features run without a provider. Work goes through pull requests into `dev`, then `staging`, then `main` ([CONTRIBUTING.md](CONTRIBUTING.md)); before a commit run `bun run typecheck && bun run lint && bun run test`. Details in [AGENTS.md](AGENTS.md), [docs/RELEASE.md](docs/RELEASE.md) and [docs/TECHSTACK.md](docs/TECHSTACK.md).
+The web app is in `src/`, the server (Express, WebSocket room, MCP server) in `server/`, shared types in `shared/`, the Tauri desktop shell in `desktop/`, the CLI in `cli/`. `bun install && bun run dev` starts everything with an embedded Postgres. `scripts/seed-demo.ts` boots a seeded demo with a stand-in model, so the agent, library and repo features run without a provider. Work goes through pull requests into `dev`, then `staging`, then `main` ([CONTRIBUTING.md](CONTRIBUTING.md)); before a commit run `bun run typecheck && bun run lint` and the tests you touched. Details in [AGENTS.md](AGENTS.md), [docs/RELEASE.md](docs/RELEASE.md) and [docs/TECHSTACK.md](docs/TECHSTACK.md).
 
 ## Credits
 

@@ -1,13 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { api, errorMessage, type McpConnectionInfo } from '../lib/api'
 import { posthog } from '../lib/posthog'
 import { timeAgo } from '../lib/time'
-import { t as translate, useT } from '../lib/i18n'
+import { useT } from '../lib/i18n'
+import { FailureLine } from './FailureLine'
 import { ConfirmDialog } from './ui/alert-dialog'
 import { Button } from './ui/button'
 import { Note } from './ui/note'
 import { CardDescription, CardHeader, CardRow, CardTitle, SettingsCard } from './ui/card'
 import { UnplugIcon } from './ui/icons'
+import { Skeleton } from './ui/skeleton'
 
 /** The "Connected agents" card of /settings?pane=keys: the MCP clients this
  *  person approved over OAuth that still hold a live token, each with a
@@ -15,18 +17,23 @@ import { UnplugIcon } from './ui/icons'
 export function ConnectedAgents() {
   const t = useT()
   const [connections, setConnections] = useState<McpConnectionInfo[] | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [error, setError] = useState('')
   /* an in-app dialog: window.confirm is a silent "cancel" in the desktop shell */
   const [confirming, setConfirming] = useState<McpConnectionInfo | null>(null)
 
-  useEffect(() => {
+  const load = useCallback(() => {
     api.listMcpConnections().then(setConnections, (e: unknown) => {
       console.error(e)
-      setConnections([])
-      /* the free translator: the effect runs once, and useT's `t` is new every render */
-      setError(errorMessage(e, translate('agentKeys.connectedLoadFailed')))
+      setLoadFailed(true)
     })
   }, [])
+  useEffect(load, [load])
+
+  function retry() {
+    setLoadFailed(false)
+    load()
+  }
 
   async function disconnect(connection: McpConnectionInfo) {
     setError('')
@@ -46,20 +53,31 @@ export function ConnectedAgents() {
         <CardDescription>{t('agentKeys.connectedDescription')}</CardDescription>
       </CardHeader>
 
+      {!connections && !loadFailed && <Skeleton shape="row" className="mt-2" aria-label={t('common.loading')} />}
+      {loadFailed && (
+        <CardRow>
+          <FailureLine onRetry={retry}>{t('agentKeys.connectedLoadFailed')}</FailureLine>
+        </CardRow>
+      )}
       {error && (
         <CardRow>
-          <Note tone="error">{error}</Note>
+          <FailureLine>{error}</FailureLine>
         </CardRow>
       )}
 
       {connections?.map((connection) => (
         <CardRow
           key={connection.clientId}
-          label={connection.name}
+          label={
+            <span className="line-clamp-2 break-words text-ink" title={connection.name}>
+              {connection.name}
+            </span>
+          }
           action={
             <Button
               size="sm"
               variant="ghost"
+              className="max-sm:-ml-[9px]"
               aria-label={t('agentKeys.disconnectAria', { name: connection.name })}
               onClick={() => setConfirming(connection)}
             >

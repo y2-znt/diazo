@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { FailureLine } from './FailureLine'
 import { NumberRoll } from './ui/number-roll'
 import { formatCost, formatTokens, type AgentRunRecord, type UsageReport } from '../../shared/agentRuns'
 import { api, errorMessage } from '../lib/api'
@@ -39,7 +40,12 @@ export function UsagePanel({ canvasId }: { canvasId: string }) {
     }
   }, [canvasId, nonce, t])
 
-  if (error) return <ListHint className="pt-3">{error}</ListHint>
+  if (error)
+    return (
+      <FailureLine className="px-4 pt-3" onRetry={() => setNonce((n) => n + 1)}>
+        {error}
+      </FailureLine>
+    )
   if (!report) return <ListHint className="pt-3">{t('usage.loading')}</ListHint>
   if (report.runs.length === 0) return <ListHint className="pt-3">{t('usage.empty')}</ListHint>
 
@@ -71,7 +77,7 @@ export function UsagePanel({ canvasId }: { canvasId: string }) {
         {notes.length > 0 && <ListMeta>{notes.join(' · ')}</ListMeta>}
       </ListItem>
       <ListSection>{t('usage.byModel')}</ListSection>
-      {/* per model: its name, its share of the spend as an agent-orange bar
+      {/* per model: its name, its share of the spend as a quiet bar
           and its cost, tokens and runs on the line under it (Usage frame) */}
       {report.byModel.map((m) => {
         const share = total.costUsd > 0 ? Math.min(1, m.costUsd / total.costUsd) : 0
@@ -82,7 +88,7 @@ export function UsagePanel({ canvasId }: { canvasId: string }) {
                 {modelNameForId(m.model)}
               </ListTitle>
               <span aria-hidden className="h-1.5 overflow-hidden rounded-full bg-fill-3">
-                <span className="block h-full rounded-full bg-agent" style={{ width: `${share * 100}%` }} />
+                <span className="block h-full rounded-full bg-ink-2" style={{ width: `${share * 100}%` }} />
               </span>
               <span className="font-mono text-label tabular-nums text-ink">
                 {formatCost(m.unpriced && m.costUsd === 0 ? undefined : m.costUsd)}

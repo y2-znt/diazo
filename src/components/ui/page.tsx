@@ -90,10 +90,12 @@ function PageBody({
 
 /** A page's panes as a row of quiet text tabs (Settings, Workspace, Admin):
  *  the lit one sits on the lifted fill, as a lit glyph does in the rail. It scrolls
- *  sideways on a phone rather than wrap. */
+ *  sideways on a phone rather than wrap, and brings its open tab into view. */
 function PageTabs({ className, ...props }: React.ComponentProps<'nav'>) {
+  const ref = useOpenTabInView()
   return (
     <nav
+      ref={ref}
       data-slot="page-tabs"
       className={cn(
         '-mx-2.5 flex items-center gap-0.5 overflow-x-auto px-0.5 [scrollbar-width:none] max-md:-mx-1 [&::-webkit-scrollbar]:hidden',
@@ -104,6 +106,28 @@ function PageTabs({ className, ...props }: React.ComponentProps<'nav'>) {
   )
 }
 
+/** Room kept past the open tab, so the next one shows there is more. */
+const TAB_PEEK_PX = 28
+
+/** Scrolls a row of tabs, and never the page, to the tab that just opened. */
+function useOpenTabInView() {
+  const ref = React.useRef<HTMLElement>(null)
+  const shown = React.useRef<Element | null>(null)
+  React.useLayoutEffect(() => {
+    const row = ref.current
+    const tab = row?.querySelector('[data-active]')
+    if (!row || !tab || tab === shown.current) return
+    shown.current = tab
+    const rowBox = row.getBoundingClientRect()
+    const tabBox = tab.getBoundingClientRect()
+    const past = tabBox.right + TAB_PEEK_PX - rowBox.right
+    const before = tabBox.left - TAB_PEEK_PX - rowBox.left
+    if (before < 0) row.scrollLeft += before
+    else if (past > 0) row.scrollLeft += past
+  })
+  return ref
+}
+
 function PageTab({
   active,
   count,
@@ -112,7 +136,7 @@ function PageTab({
   ...props
 }: React.ComponentProps<typeof Pressable> & {
   active?: boolean
-  /** a number after the label, in mono */
+  /** a number after the label */
   count?: React.ReactNode
 }) {
   return (
@@ -123,14 +147,14 @@ function PageTab({
       data-active={active || undefined}
       aria-current={active ? 'page' : undefined}
       className={cn(
-        'h-8 flex-none gap-2 whitespace-nowrap rounded-row px-2.5 text-body text-ink-2 transition-colors duration-fast hover:text-ink hover:duration-instant data-[active]:bg-fill-2 data-[active]:text-ink',
+        'group/tab h-8 flex-none gap-2 whitespace-nowrap rounded-row px-2.5 text-body text-ink-2 transition-colors duration-fast hover:text-ink hover:duration-instant data-[active]:bg-fill-2 data-[active]:text-ink',
         className,
       )}
       {...props}
     >
       {children}
       {count !== undefined && count !== null && count !== '' ? (
-        <span className="font-mono text-caption text-ink-3">{count}</span>
+        <span className="text-caption tabular-nums text-ink-3 group-data-[active]/tab:text-ink-2">{count}</span>
       ) : null}
     </Pressable>
   )

@@ -71,6 +71,12 @@ function Toast({
   )
 }
 
+/** For a dialog or a sheet a toast can show over: pressing the toast is not a
+ *  press outside, so it leaves the dialog open. */
+function keepOpenForToast(event: { target: EventTarget | null; preventDefault: () => void }) {
+  if (event.target instanceof Element && event.target.closest('[data-slot=toast-stack]')) event.preventDefault()
+}
+
 /** Several toasts at once (Sonner's stack): the newest in front, the
  *  older ones layered behind it. Falsy children are skipped, so callers can
  *  pass every toast they might show; the last one given is the newest. */
@@ -84,7 +90,11 @@ function ToastStack({ children, className }: { children: React.ReactNode; classN
     <div
       ref={stackRef}
       data-slot="toast-stack"
-      className={cn(TOAST_PLACE, 'h-[var(--toast-front-h,46px)] w-[min(360px,calc(100vw-24px))]', className)}
+      className={cn(
+        TOAST_PLACE,
+        'pointer-events-auto h-[var(--toast-front-h,46px)] w-[min(360px,calc(100vw-24px))]',
+        className,
+      )}
     >
       {toasts.map((toast, i) => React.cloneElement(toast, { depth: toasts.length - 1 - i }))}
     </div>
@@ -124,4 +134,4 @@ function ToastSpinner({ className, ...props }: React.ComponentProps<'span'>) {
   )
 }
 
-export { Toast, ToastAction, ToastSpinner, ToastStack }
+export { Toast, ToastAction, ToastSpinner, ToastStack, keepOpenForToast }

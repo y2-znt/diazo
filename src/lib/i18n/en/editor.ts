@@ -43,6 +43,7 @@ export const editor = {
   taskMore: { one: '{count} more', other: '{count} more' },
   taskMoreTitle: 'Open every task',
   taskWorking: '{name} is working',
+  taskDrafting: '{name} is drafting {frame}',
   /* a task's state in the Ask sheet's Recent tasks meta line */
   taskStateWorking: 'working',
   taskStateReview: 'needs review',

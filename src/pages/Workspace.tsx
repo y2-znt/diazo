@@ -204,21 +204,23 @@ export function Workspace({ workspaceId }: { workspaceId: string }) {
           </PageTabs>
 
           {ws && ws.billing.enabled && !ws.active && (
-            <Callout className="mt-6 flex flex-col gap-2 sm:flex-row sm:items-center">
-              <span className="flex-1">
-                <b className="font-medium">{t('workspace.noPlanYet')}</b> {t('workspace.noPlanBody')}
-                {ws.status === 'canceled' ? t('workspace.canceledBody') : ''}
-              </span>
-              {isOwner && (
-                <Button variant="action" size="sm" onClick={() => setUpgrade('')}>
-                  {ws.status === 'canceled' ? t('workspace.reactivate') : t('workspace.choosePlan')}
-                </Button>
-              )}
+            <Callout
+              className="mt-6"
+              action={
+                isOwner && (
+                  <Button variant="action" size="sm" onClick={() => setUpgrade('')}>
+                    {ws.status === 'canceled' ? t('workspace.reactivate') : t('workspace.choosePlan')}
+                  </Button>
+                )
+              }
+            >
+              <b>{t('workspace.noPlanYet')}</b> {t('workspace.noPlanBody')}
+              {ws.status === 'canceled' ? t('workspace.canceledBody') : ''}
             </Callout>
           )}
           {ws && ws.status === 'past_due' && (
             <Callout tone="error" className="mt-6">
-              <b className="font-medium">{t('workspace.paymentFailed')}</b> {t('workspace.paymentFailedBody')}
+              <b>{t('workspace.paymentFailed')}</b> {t('workspace.paymentFailedBody')}
             </Callout>
           )}
 

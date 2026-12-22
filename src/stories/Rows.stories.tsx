@@ -7,7 +7,16 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { AppIcon } from '@/components/ui/brand-mark'
 import { ChoiceList, ChoiceRow } from '@/components/ui/choice-list'
 import { BuildingIcon } from '@/components/ui/icons'
-import { PersonRow } from '@/components/ui/list'
+import {
+  ListHint,
+  ListItem,
+  ListMeta,
+  ListRow,
+  ListSection,
+  ListSummary,
+  ListTitle,
+  PersonRow,
+} from '@/components/ui/list'
 import { SelectionBar, SelectionBarAction } from '@/components/ui/selection-bar'
 import { Step, Steps } from '@/components/ui/steps'
 import { colorFor } from '../../shared/types'
@@ -18,6 +27,39 @@ const meta = { title: 'Primitives/Rows' } satisfies Meta
 export default meta
 
 type Story = StoryObj<typeof meta>
+
+/** The rows of a side panel, at a panel's width: buttons that take a fill under
+ *  the pointer, a row that only informs, and what an empty section says. */
+export const PanelList: Story = {
+  name: 'List',
+  render: () => (
+    <div className="flex w-[280px] flex-col rounded-panel bg-surface py-2 shadow-panel">
+      <ListSection>
+        References
+        <Button variant="ghost" size="sm" className="-my-1 -mr-[9px]">
+          Add
+        </Button>
+      </ListSection>
+      <ListHint>Pin a frame to show the agent what good looks like here.</ListHint>
+      <ListSection>Rules</ListSection>
+      <ListRow>
+        <ListTitle>Voice and tone</ListTitle>
+        <ListSummary>Short sentences, one idea each.</ListSummary>
+        <ListMeta>Mia Chen · 3d ago</ListMeta>
+      </ListRow>
+      <ListRow>
+        <ListTitle>A guide whose title is much longer than the panel it is listed in</ListTitle>
+        <ListSummary>Its first line runs on past the edge too, and is cut the same way on one line.</ListSummary>
+        <ListMeta>an-agent-with-a-name-that-never-ends-and-cannot-break · 12 months ago</ListMeta>
+      </ListRow>
+      <ListSection>Decisions</ListSection>
+      <ListItem>
+        <ListTitle>Prices show their currency first</ListTitle>
+        <ListMeta>From a comment · 2h ago</ListMeta>
+      </ListItem>
+    </div>
+  ),
+}
 
 /** The share list, the members table and the account menu. */
 export const People: Story = {

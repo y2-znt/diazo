@@ -92,8 +92,20 @@ describe('the rules editor', () => {
   it('shows a parser error under its field and disables Save', async () => {
     await mount(selectorRules())
     await type('Cell', 'x'.repeat(MAX_SELECTOR + 1))
-    expect(host.querySelector('[data-error-for="detect.variants.cell"]')).not.toBeNull()
+    expect(host.querySelector('[data-error-for="detect.variants.cell"]')?.textContent).toBe('200 characters at most.')
     expect(saveButton().disabled).toBe(true)
+  })
+
+  it.each([
+    { field: 'Default kind', typed: 'Not Valid', path: 'ids.defaultKind', says: 'Lowercase letters and digits only' },
+    { field: 'Read from', typed: 'marker, colour', path: 'categorise.by', says: 'marker, section, page, kind' },
+    { field: 'Otherwise', typed: '', path: 'categorise.fallback', says: 'A name is needed' },
+    { field: 'Minimum score', typed: '140', path: 'lint.minScore', says: 'A number from 0 to 100.' },
+  ])('says what $field takes instead of "Invalid"', async ({ field, typed, path, says }) => {
+    await mount()
+    await type(field, typed)
+    expect(host.querySelector(`[data-error-for="${path}"]`)?.textContent).toContain(says)
+    expect(host.querySelector(`[aria-label="${field}"]`)?.getAttribute('aria-invalid')).toBe('true')
   })
 
   it('saves the edited rules', async () => {
@@ -122,5 +134,14 @@ describe('the rules editor', () => {
       await Promise.resolve()
     })
     expect(host.querySelector('[data-testid="rules-preview"]')!.textContent).toContain('Variants: 2, now 0')
+  })
+
+  it('says so when the rules are not saved', async () => {
+    updateLibrary.mockRejectedValueOnce(new Error('offline'))
+    await mount()
+    await type('Default kind', 'cp')
+    await act(async () => saveButton().click())
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not save these rules.')
+    expect(saveButton().disabled).toBe(false)
   })
 })

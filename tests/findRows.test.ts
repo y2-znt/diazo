@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { CanvasFindHit } from '../shared/canvasFind'
-import { bySection, defaultFocus, focusOf, groupByFrame, resultRows, rowDomId, rowKey } from '../src/lib/findRows'
+import {
+  bySection,
+  defaultFocus,
+  focusOf,
+  groupByFrame,
+  resultRows,
+  rowDomId,
+  rowKey,
+  unsaidKind,
+} from '../src/lib/findRows'
 import { summary } from './libraryFindFixtures'
 
 const hit = (over: Partial<CanvasFindHit>): CanvasFindHit => ({
@@ -144,5 +153,13 @@ describe('library items in the everywhere scope', () => {
 
   it('lists the canvases first, then the library items', () => {
     expect(bySection(groups).map((g) => g.id ?? g.label)).toEqual(['Page', 'cp.a', 'cp.b'])
+  })
+})
+
+describe('unsaidKind', () => {
+  it('names a kind only when the id does not open with it', () => {
+    expect(unsaidKind({ id: 'cp.button', kind: 'cp' })).toBeNull()
+    expect(unsaidKind({ id: 'button-large', kind: 'cp' })).toBe('cp')
+    expect(unsaidKind({ id: 'button-large', kind: '' })).toBeNull()
   })
 })

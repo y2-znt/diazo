@@ -5,6 +5,7 @@ import { NON_INSERTABLE_KINDS } from '../../../shared/libraryRules'
 import { api } from '../../lib/api'
 import { navigate } from '../../lib/navigate'
 import { useT } from '../../lib/i18n'
+import { FailureLine } from '../FailureLine'
 import { Button } from '../ui/button'
 import { Modal, ModalActions, ModalLede, ModalTitle } from '../ui/modal'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
@@ -33,11 +34,14 @@ export function UseItemButton({
   item,
   origin,
   size = 'sm',
+  quiet = false,
 }: {
   libraryId: string
   item: LibraryItemSummary
   origin: GalleryOrigin | null
   size?: 'sm' | 'md'
+  /** the plain button and the short word, on a card among others */
+  quiet?: boolean
 }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
@@ -64,17 +68,15 @@ export function UseItemButton({
     <>
       <Button
         size={size}
-        variant="primary"
+        variant={quiet ? 'default' : 'primary'}
+        className="max-w-full"
+        aria-label={quiet ? label : undefined}
         disabled={busy}
         onClick={() => (origin?.frame ? void insert(origin.frame) : setPicking('canvas'))}
       >
-        {label}
+        <span className="truncate">{quiet ? t('library.use') : label}</span>
       </Button>
-      {error && (
-        <span role="alert" className="text-caption text-accent-ink">
-          {error}
-        </span>
-      )}
+      {error && <FailureLine className={quiet ? 'w-full' : undefined}>{error}</FailureLine>}
       {picking === 'canvas' && (
         <CanvasPick onClose={() => setPicking(null)} onPick={(canvas) => setPicking({ canvas })} />
       )}
@@ -114,19 +116,20 @@ function FramePick({
 }) {
   const t = useT()
   const [frames, setFrames] = useState<Frame[] | null>(null)
+  const [failed, setFailed] = useState(false)
   const [picked, setPicked] = useState('')
   useEffect(() => {
     api
       .getCanvas(canvas.id)
       .then((c) => setFrames(c.frames.filter((f) => !f.locked)))
-      .catch(() => setFrames([]))
+      .catch(() => setFailed(true))
   }, [canvas.id])
   return (
     <Modal size="sm" onClose={onClose}>
       <ModalTitle>{t('library.pickFrameTitle')}</ModalTitle>
       <ModalLede>{canvas.name}</ModalLede>
       <div className="mt-4">
-        <Select value={picked} onValueChange={setPicked}>
+        <Select value={picked} onValueChange={setPicked} disabled={!frames?.length}>
           <SelectTrigger className="w-full" aria-label={t('library.pickFrameTitle')}>
             <SelectValue placeholder={t('library.pickFramePlaceholder')} />
           </SelectTrigger>
@@ -138,6 +141,8 @@ function FramePick({
             ))}
           </SelectContent>
         </Select>
+        {frames && !frames.length && <p className="m-0 mt-2 text-caption text-ink-2">{t('library.pickFrameNone')}</p>}
+        {failed && <FailureLine className="mt-2">{t('library.previewFailed')}</FailureLine>}
       </div>
       <ModalActions>
         <Button onClick={onClose}>{t('library.cancel')}</Button>

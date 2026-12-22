@@ -12,3 +12,13 @@ export function timeAgo(ts: number): string {
   if (h < 24) return t('common.hoursAgo', { count: h })
   return t('common.daysAgo', { count: Math.floor(h / 24) })
 }
+
+/** The same age in as few characters as it takes, for a line of meta: "now", "1m", "3h", "2d". */
+export function timeShort(ts: number): string {
+  const m = Math.max(0, Math.floor((Date.now() - ts) / 60_000))
+  if (m < 1) return t('common.now')
+  if (m < 60) return t('common.minutesShort', { count: m })
+  const h = Math.floor(m / 60)
+  if (h < 24) return t('common.hoursShort', { count: h })
+  return t('common.daysShort', { count: Math.floor(h / 24) })
+}

@@ -39,6 +39,7 @@ import {
 } from '../lib/findLibrary'
 import { textFocus } from '../lib/findPreviewRuntime'
 import { cn } from '@/lib/utils'
+import { FailureLine } from './FailureLine'
 import { Button } from './ui/button'
 import { IconButton } from './ui/icon-button'
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, XIcon } from './ui/icons'
@@ -169,12 +170,23 @@ export function FindBar({
     setCursor(0)
     setPointed(null)
   }
-  const [remote, setRemote] = useState<{ q: string; hits: CanvasFindHit[]; total: number; frames: number } | null>(null)
+  const [remote, setRemote] = useState<{
+    q: string
+    hits: CanvasFindHit[]
+    total: number
+    frames: number
+    failed?: boolean
+  } | null>(null)
   const [searching, setSearching] = useState(false)
   const [kind, setKind] = useState('')
-  const [libraryResult, setLibraryResult] = useState<{ q: string; kind: string; result: LibrarySearchResult } | null>(
-    null,
-  )
+  const [libraryResult, setLibraryResult] = useState<{
+    q: string
+    kind: string
+    result: LibrarySearchResult
+    failed?: boolean
+  } | null>(null)
+  /* "Try again" after a search that got no answer */
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     if (scope !== 'library') return
@@ -189,7 +201,7 @@ export function FindBar({
           if (!stale) setLibraryResult({ q, kind, result })
         })
         .catch(() => {
-          if (!stale) setLibraryResult({ q, kind, result: { hits: [], total: 0, facets: emptyFacets() } })
+          if (!stale) setLibraryResult({ q, kind, result: { hits: [], total: 0, facets: emptyFacets() }, failed: true })
         })
         .finally(() => {
           if (!stale) setSearching(false)
@@ -199,7 +211,7 @@ export function FindBar({
       stale = true
       window.clearTimeout(timer)
     }
-  }, [scope, query, kind])
+  }, [scope, query, kind, attempt])
 
   useEffect(() => {
     if (!isRemote(scope) || scope === 'library' || (scope === 'canvas' && !canvasId)) return
@@ -213,7 +225,7 @@ export function FindBar({
           if (!stale) setRemote({ q, ...r })
         })
         .catch(() => {
-          if (!stale) setRemote({ q, hits: [], total: 0, frames: 0 })
+          if (!stale) setRemote({ q, hits: [], total: 0, frames: 0, failed: true })
         })
         .finally(() => {
           if (!stale) setSearching(false)
@@ -223,7 +235,7 @@ export function FindBar({
       stale = true
       window.clearTimeout(timer)
     }
-  }, [scope, canvasId, query, matchCase])
+  }, [scope, canvasId, query, matchCase, attempt])
 
   /* ⌘F again (or ⌥⌘F) while open puts the keyboard back in the field */
   const [seenMode, setSeenMode] = useState(mode)
@@ -514,16 +526,19 @@ export function FindBar({
 
   const q = query.trim()
   const waiting = isRemote(scope) && (searching || (scope === 'library' ? !libraryAnswer : remote?.q !== q))
+  const failed = isRemote(scope) && !waiting && !!(scope === 'library' ? libraryResult?.failed : remote?.failed)
   const count = !q
     ? ''
     : waiting
       ? '…'
-      : listLength
-        ? t('actions.findCount', {
-            current: active + 1,
-            total: listLength,
-          })
-        : t('actions.findNone')
+      : failed
+        ? ''
+        : listLength
+          ? t('actions.findCount', {
+              current: active + 1,
+              total: listLength,
+            })
+          : t('actions.findNone')
 
   /* the row the pane shows: the pointed one, else the active family */
   const shownIndex = Math.max(active, 0)
@@ -535,6 +550,8 @@ export function FindBar({
   const noLibrary = scope === 'library' && !isLibraryCanvas && !hasLibrary
   const wide = isRemote(scope) && !!q
   const results = isRemote(scope) ? groups.length : hits.length
+  /* the preview pane is there with something to point at, or on the way */
+  const split = wide && (results > 0 || waiting)
 
   return (
     <>
@@ -552,11 +569,11 @@ export function FindBar({
         aria-label={t('actions.findLabel')}
         onKeyDown={(e) => onPaletteKeyDown(e, paletteRef.current, onClose)}
         /* ⌘F 1: a palette centred over the stage, a paper sheet at elevation 4
-         that opens on the soft spring; it widens into list + live preview
-         once there is something to show */
+         that opens the way every dialog does; it widens into list + live preview
+         once there is something to show, and stops 8px above the bar */
         className={cn(
-          'absolute left-1/2 z-40 flex max-h-[calc(100vh-var(--chrome-top,0px)-64px)] -translate-x-1/2 flex-col overflow-hidden rounded-sheet glass-strong',
-          'animate-[modal-in_400ms_var(--spring-soft)] transition-[width] duration-slow ease-in-out',
+          'absolute left-1/2 z-40 flex max-h-[calc(100vh-var(--chrome-top,0px)-100px)] -translate-x-1/2 flex-col overflow-hidden rounded-sheet glass-strong',
+          'motion-safe:animate-[dialog-in_var(--dur-slow)_var(--ease-abyss)] transition-[width] duration-slow ease-in-out',
           wide ? 'w-[min(900px,calc(100vw-24px))]' : 'w-[min(600px,calc(100vw-24px))]',
         )}
         style={{ top: 'calc(var(--chrome-top, 0px) + 40px)' }}
@@ -594,7 +611,7 @@ export function FindBar({
               onKeyDown={onKeyDown}
               placeholder={t('actions.findPlaceholder')}
               aria-label={t('actions.findPlaceholder')}
-              trailing={<span className="flex-none font-mono text-caption text-ink-faint">{count}</span>}
+              trailing={<span className="flex-none text-caption text-ink-3 tabular-nums">{count}</span>}
             />
             <IconButton
               size="sm"
@@ -602,7 +619,7 @@ export function FindBar({
               on={matchCase}
               onClick={() => setMatchCase((v) => !v)}
             >
-              <span className="font-mono text-caption">Aa</span>
+              <span className="text-label">Aa</span>
             </IconButton>
             <IconButton
               size="sm"
@@ -687,7 +704,8 @@ export function FindBar({
               </ToggleChipItem>
               {libraryAnswer!.facets.kind.map((k) => (
                 <ToggleChipItem key={k.value} size="sm" value={k.value}>
-                  {k.label} <span className="font-mono text-ink-faint tabular-nums">{k.count}</span>
+                  <span className="truncate">{k.label}</span>
+                  <span className="text-ink-3 tabular-nums">{k.count}</span>
                 </ToggleChipItem>
               ))}
             </ToggleChipGroup>
@@ -698,11 +716,11 @@ export function FindBar({
           <div
             className={cn(
               'max-h-[min(440px,calc(100vh-240px))] min-w-0 overflow-y-auto',
-              wide && !mobile ? 'w-[360px] flex-none border-r border-line-soft' : 'w-full',
+              split && !mobile ? 'w-[360px] flex-none' : 'w-full',
             )}
           >
             {!q ? (
-              <p className="px-3 py-3 text-caption text-ink-faint">
+              <p className="m-0 px-4 py-3.5 text-caption text-ink-2">
                 {noLibrary ? t('library.noLibrary') : t(PLACES.find((p) => p.place === place)!.start)}
               </p>
             ) : waiting && !results ? (
@@ -711,10 +729,14 @@ export function FindBar({
                   <Skeleton key={i} index={i} className="h-12 rounded-row" />
                 ))}
               </div>
+            ) : failed ? (
+              <FailureLine className="px-4 py-3.5" onRetry={() => setAttempt((n) => n + 1)}>
+                {t('actions.findFailed')}
+              </FailureLine>
             ) : !results ? (
-              <div className="flex flex-col gap-1 px-3 py-4" aria-live="polite">
-                <p className="text-body text-ink">{t('actions.findNoneFor', { query: q })}</p>
-                <p className="text-caption text-ink-faint">
+              <div className="flex flex-col gap-1 px-4 py-3.5" aria-live="polite">
+                <p className="m-0 text-body break-words text-ink">{t('actions.findNoneFor', { query: q })}</p>
+                <p className="m-0 text-caption text-ink-2">
                   {noLibrary ? t('library.noLibrary') : t('actions.findNoneHint')}
                 </p>
               </div>
@@ -736,8 +758,8 @@ export function FindBar({
               <FindTextList hits={hits} active={active} onGo={go} />
             )}
           </div>
-          {wide && (
-            <div className={cn('flex min-w-0 flex-1', mobile && 'border-b border-line-soft')}>
+          {split && (
+            <div className={cn('flex min-w-0 flex-1 border-line-soft', mobile ? 'border-b' : 'border-l')}>
               {shownRow && shownSource ? (
                 <FindPreviewPane
                   compact={mobile}
@@ -755,7 +777,7 @@ export function FindBar({
                   onGo={() => goRow(shownRow)}
                 />
               ) : (
-                <p className="m-auto px-6 text-center text-caption text-ink-faint">
+                <p className="m-auto px-6 py-4 text-center text-caption text-ink-2">
                   {waiting ? t('actions.findSearching') : t('actions.findPreviewEmpty')}
                 </p>
               )}
@@ -763,7 +785,7 @@ export function FindBar({
           )}
         </div>
         {results > 0 && (
-          <div className="flex flex-none flex-wrap items-center gap-x-3 gap-y-1 border-t border-line-soft px-3 py-1.5 text-caption text-ink-faint">
+          <div className="flex flex-none flex-wrap items-center gap-x-3 gap-y-1 border-t border-line-soft px-4 py-2 text-caption text-ink-3">
             {isRemote(scope) ? (
               <>
                 <KeyHint
@@ -798,6 +820,7 @@ export function FindBar({
               {scope === 'library' && (
                 <Button
                   size="inline"
+                  variant="link"
                   onClick={() => {
                     const lib = shownGroup?.libraryId
                     const from = useStore.getState().canvas?.id

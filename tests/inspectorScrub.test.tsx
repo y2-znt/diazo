@@ -205,6 +205,17 @@ it('keeps a typed width at the frame floor and commits it at once', () => {
 
 it('scrubs rotation as one save, undoes to zero, and cancels without saving', async () => {
   const update = vi.spyOn(api, 'updateFrame').mockImplementation(async (id, patch) => ({ ...stored(), ...patch, id }))
+  expect(container.querySelector('input[aria-label="Rotation"]')).toBeNull()
+  await act(async () => {
+    container
+      .querySelector('button[aria-label="More actions"]')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+  })
+  await act(async () =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((el) => el.textContent === 'Rotate…')!
+      .click(),
+  )
   const unit = unitOf('Rotation')
   act(() => {
     unit.dispatchEvent(pointer('pointerdown', 100))

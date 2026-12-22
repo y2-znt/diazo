@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { ImportReport, LibraryListEntry } from '../../../shared/library'
-import { api } from '../../lib/api'
+import { api, errorMessage } from '../../lib/api'
 import { useT } from '../../lib/i18n'
 import { navigate } from '../../lib/navigate'
+import { FailureLine } from '../FailureLine'
 import { Button } from '../ui/button'
 import { Modal, ModalActions, ModalLede, ModalTitle } from '../ui/modal'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
@@ -25,6 +26,7 @@ export function AddToLibraryModal({
 }) {
   const t = useT()
   const [libraries, setLibraries] = useState<LibraryListEntry[] | null>(null)
+  const [listFailed, setListFailed] = useState(false)
   const [libraryId, setLibraryId] = useState('')
   const [report, setReport] = useState<{ libraryId: string; report: ImportReport } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -32,7 +34,7 @@ export function AddToLibraryModal({
   const [categories, setCategories] = useState<{ libraryId: string; paths: string[] } | null>(null)
   const [category, setCategory] = useState(BY_RULES)
 
-  useEffect(() => {
+  const loadLibraries = useCallback(() => {
     api
       .listLibraries()
       .then((r) => {
@@ -40,8 +42,9 @@ export function AddToLibraryModal({
         setLibraries(usable)
         setLibraryId((id) => id || usable[0]?.id || '')
       })
-      .catch(() => setLibraries([]))
+      .catch(() => setListFailed(true))
   }, [])
+  useEffect(loadLibraries, [loadLibraries])
 
   useEffect(() => {
     if (!libraryId) return
@@ -67,8 +70,8 @@ export function AddToLibraryModal({
       .then((r) => {
         if (!stale) setReport({ libraryId, report: r.report })
       })
-      .catch(() => {
-        if (!stale) setError(t('library.importFailed'))
+      .catch((e: unknown) => {
+        if (!stale) setError(errorMessage(e, t('library.importFailed')))
       })
     return () => {
       stale = true
@@ -88,8 +91,8 @@ export function AddToLibraryModal({
         onAdded?.(r.applied.length)
         onClose()
       }
-    } catch {
-      setError(t('library.importFailed'))
+    } catch (e) {
+      setError(errorMessage(e, t('library.importFailed')))
     } finally {
       setBusy(false)
     }
@@ -100,8 +103,17 @@ export function AddToLibraryModal({
       <ModalTitle>{t('library.addTitle', { count: frameIds.length })}</ModalTitle>
       <ModalLede>{t('library.addLede')}</ModalLede>
       <div className="mt-4 flex flex-col gap-3">
-        {libraries && !libraries.length ? (
-          <p className="text-copy text-ink-faint">{t('library.noLibraryToAdd')}</p>
+        {listFailed ? (
+          <FailureLine
+            onRetry={() => {
+              setListFailed(false)
+              loadLibraries()
+            }}
+          >
+            {t('library.listFailed')}
+          </FailureLine>
+        ) : libraries && !libraries.length ? (
+          <p className="text-copy text-ink-2">{t('library.noLibraryToAdd')}</p>
         ) : (
           <Select
             value={libraryId}
@@ -138,16 +150,16 @@ export function AddToLibraryModal({
           </Select>
         )}
         {shown?.duplicates?.length ? (
-          <div className="flex flex-col gap-2 rounded-card p-3 shadow-ring" data-testid="add-duplicates">
+          <div className="flex flex-col gap-2 rounded-control bg-fill p-3" data-testid="add-duplicates">
             <span className="text-label font-medium text-ink">{t('library.duplicateTitle')}</span>
             {shown.duplicates.map((d) => {
               const best = d.matches[0]!
               return (
                 <div key={d.frameId} className="flex flex-col gap-1.5">
-                  <p className="text-copy text-ink-soft">
+                  <p className="text-copy wrap-anywhere text-ink-2">
                     {d.name} ·{' '}
                     {t('library.alreadyIn', { library: best.libraryName, category: best.category, name: best.name })}{' '}
-                    <span className="text-caption text-ink-faint">
+                    <span className="text-caption">
                       (
                       {best.reason === 'same-url'
                         ? t('library.duplicateReason_same_url')
@@ -176,7 +188,7 @@ export function AddToLibraryModal({
           </div>
         ) : null}
         {shown && (
-          <ul className="flex flex-col gap-1.5 text-copy text-ink-soft" data-testid="add-report">
+          <ul className="flex flex-col gap-1.5 text-copy wrap-anywhere text-ink-2" data-testid="add-report">
             {shown.frames.map((f) => (
               <li key={f.frameId}>
                 <span className="font-mono text-caption text-ink">
@@ -186,7 +198,7 @@ export function AddToLibraryModal({
                 {f.item && ` · ${f.item.category}`}
                 {f.item?.status === 'draft' && ` · ${t('library.status_draft')}`}
                 {f.findings.map((finding, i) => (
-                  <span key={i} className="block text-caption text-ink-faint">
+                  <span key={i} className="block text-caption text-ink-3">
                     {finding.message}
                   </span>
                 ))}
@@ -194,11 +206,7 @@ export function AddToLibraryModal({
             ))}
           </ul>
         )}
-        {error && (
-          <p role="alert" className="text-caption text-accent-ink">
-            {error}
-          </p>
-        )}
+        {error && <FailureLine>{error}</FailureLine>}
       </div>
       <ModalActions>
         <Button onClick={onClose}>{t('library.cancel')}</Button>

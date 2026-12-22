@@ -31,7 +31,11 @@ interface ChoiceRowProps extends Omit<React.ComponentProps<'button'>, 'title'> {
 
 function ChoiceRow({ icon, title, description, trailing, disabled, className, ...props }: ChoiceRowProps) {
   return (
-    <div role="listitem" className="border-b border-line-soft last:border-b-0">
+    /* the box clips its rows: the first and the last take its corners, so a focus ring keeps its own */
+    <div
+      role="listitem"
+      className="border-b border-line-soft first:*:rounded-t-card last:border-b-0 last:*:rounded-b-card"
+    >
       <Pressable
         data-slot="choice-row"
         disabled={disabled}

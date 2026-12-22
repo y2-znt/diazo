@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import type { LibraryInfo, LibraryVisibility } from '../../../shared/library'
-import { api, ApiError } from '../../lib/api'
+import { api, errorMessage } from '../../lib/api'
 import { useT } from '../../lib/i18n'
+import { FailureLine } from '../FailureLine'
 import { Callout } from '../ui/callout'
 import { Segmented, SegmentedItem } from '../ui/segmented'
 
@@ -37,7 +38,7 @@ export function LibraryVisibilitySection({
       setVisibility(next)
       onChange?.(next)
     } catch (e) {
-      setError(e instanceof ApiError && typeof e.body.error === 'string' ? e.body.error : t('library.visibilityFailed'))
+      setError(errorMessage(e, t('library.visibilityFailed')))
     } finally {
       setBusy(false)
     }
@@ -55,14 +56,10 @@ export function LibraryVisibilitySection({
           <SegmentedItem value="public">{t('library.visibility_public')}</SegmentedItem>
         </Segmented>
       ) : (
-        <span className="text-label text-ink-faint">{t(`library.visibility_${visibility}`)}</span>
+        <span className="text-label text-ink-2">{t(`library.visibility_${visibility}`)}</span>
       )}
       {visibility === 'public' && <Callout>{t('library.publicWarning')}</Callout>}
-      {error && (
-        <p role="alert" className="text-caption text-accent-ink">
-          {error}
-        </p>
-      )}
+      {error && <FailureLine>{error}</FailureLine>}
     </div>
   )
 }

@@ -47,15 +47,30 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
     /* Layers is summoned, closed by default: these tests work in it */
     await page.evaluate(() => localStorage.setItem('doop:layers-open', '1'))
     await page.goto(`${origin}/c/${canvasId}`)
-    /* the Layers heading paints before the canvas's pages arrive; the first
-       assertion counts page rows, so wait for the list itself */
-    await page.waitForSelector('[data-slot="frame-section-heading"]')
-    await page.waitForSelector('[data-page-id]')
+    await page.waitForSelector('[data-testid="pages-foot"]')
   }, 60_000)
   afterAll(async () => {
     await web?.close()
     server?.stop()
   })
+
+  /** The pages open from the foot of the Layers panel, over it. */
+  async function openPages() {
+    if (await page.$('[data-page-id]')) return
+    await page.click('[data-testid="pages-foot"]')
+    await page.waitForSelector('[data-page-id]')
+  }
+  async function closePages() {
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('[data-page-id]'))
+  }
+  /** "New frame" sits in the menu of the panel's title. */
+  async function newFrame() {
+    await page.click('[data-layers-view]')
+    const item = await page.waitForSelector('::-p-xpath(//*[@role="menuitem"][.="New frame"])')
+    await item!.click()
+    await page.waitForFunction(() => !document.querySelector('[role="menu"]'))
+  }
 
   async function shortcut(redo = false) {
     // The WebSocket can paint the result before the HTTP response releases
@@ -85,19 +100,12 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
   it('drags pages, double-clicks to rename, and restores a deleted page and frame with Cmd+Z', async () => {
     // Exercise the ordering that made this test race on CI: broadcasts land first.
     await page.emulateNetworkConditions({ offline: false, download: -1, upload: -1, latency: 150 })
-    const framePlus = await page.$eval('button[aria-label="New frame"] svg', (el) => el.outerHTML)
-    const typography = (element: Element) => {
-      const style = getComputedStyle(element)
-      return [style.fontFamily, style.fontSize, style.fontWeight, style.letterSpacing, style.textTransform]
-    }
-    const frameTypography = await page.$eval('[data-slot="frame-section-heading"]', typography)
-    /* pages sit above the frames, Figma-style, with the search underneath both */
+    /* the foot names the current page; the list, with all it can do, opens from it */
+    expect(await page.$eval('[data-testid="pages-foot"]', (el) => el.textContent)).toBe('PagesPage 1')
+    expect(await page.$('[data-page-id]')).toBeNull()
+    await openPages()
     expect(await page.$$('[data-page-id]')).toHaveLength(1)
     await page.waitForSelector('button[aria-label="Add page"]')
-    expect(await page.$('input[placeholder="Search layers"]')).not.toBeNull()
-    expect(await page.$('[data-slot="frame-section-heading"]')).not.toBeNull()
-    expect(await page.$eval('button[aria-label="Add page"] svg', (el) => el.outerHTML)).toBe(framePlus)
-    expect(await page.$eval('[data-slot="page-section-heading"]', typography)).toEqual(frameTypography)
     await page.click('button[aria-label="Add page"]')
     await page.waitForFunction(() => document.querySelectorAll('[data-page-id]').length === 2)
     await page.waitForFunction(
@@ -133,31 +141,18 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
     await page.waitForFunction(
       () => !document.querySelector<HTMLButtonElement>('button[aria-label="Add page"]')!.disabled,
     )
-    const openPage = await page.$eval(
-      '[data-page-id] button[aria-current="page"]',
-      (button) => getComputedStyle(button.parentElement!).backgroundColor,
-    )
-    await page.click('button[aria-label="New frame"]')
+    await closePages()
+    expect(await page.$eval('[data-testid="pages-foot"]', (el) => el.textContent)).toBe('PagesIdeas')
+    await newFrame()
     await page.waitForSelector('iframe[data-doop-frame]')
     await page.waitForSelector('[role="treeitem"][aria-selected="true"]')
-    const selectedLayer = await page.$eval(
-      '[role="treeitem"][aria-selected="true"]',
-      (row) => getComputedStyle(row).backgroundColor,
-    )
-    /* the open page is grey, as anything that is on; blue is for what is selected */
-    expect([openPage, selectedLayer]).toEqual(
-      await page.evaluate(() =>
-        ['--fill-2', '--signal-wash'].map((token) => {
-          const probe = document.body.appendChild(document.createElement('i'))
-          probe.style.background = `var(${token})`
-          const { backgroundColor } = getComputedStyle(probe)
-          probe.remove()
-          return backgroundColor
-        }),
-      ),
-    )
+    /* Esc closes the list and nothing else: the frame stays selected */
+    await openPages()
+    await closePages()
+    expect(await page.$('[role="treeitem"][aria-selected="true"]')).not.toBeNull()
     await page.keyboard.press('Delete')
     await page.waitForFunction(() => document.querySelectorAll('iframe[data-doop-frame]').length === 0)
+    await openPages()
     await page.screenshot({ path: '/tmp/doop-pages-controls.png' })
     await page.click('[data-page-id] button[aria-current="page"]', { button: 'right' })
     await page.waitForSelector('[role="menuitem"]')
@@ -187,6 +182,7 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
   it('moves a selected frame through the page picker and undoes the move', async () => {
     /* the page names are the server's to choose, so the destination's is read
        rather than assumed */
+    await openPages()
     const pageCount = (await page.$$('[data-page-id]')).length
     await page.click('button[aria-label="Add page"]')
     await page.waitForFunction((n) => document.querySelectorAll('[data-page-id]').length === n + 1, {}, pageCount)
@@ -201,8 +197,10 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
       '[data-page-id] > button:first-of-type:not([aria-current="page"])',
       (button) => button.textContent!,
     )
-    await page.click('button[aria-label="New frame"]')
+    await closePages()
+    await newFrame()
     await page.waitForSelector('iframe[data-doop-frame]')
+    await openPages()
     /* the room's broadcast can paint the frame before the create response
        selects it, and the picker only shows for a selection */
     await page.waitForSelector('[aria-label="Move selection to page"]:not([disabled])')
@@ -258,7 +256,7 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
     expect(page.url()).toBe(url)
     expect(await page.evaluate(() => (window as unknown as { prevented: boolean[] }).prevented)).toEqual([true])
     /* a selected frame goes */
-    await page.click('button[aria-label="New frame"]')
+    await newFrame()
     /* the room's broadcast can paint the frame before the create response
        selects it; a canvas with one page has no page picker to wait on */
     await page.waitForSelector('[role="treeitem"][aria-selected="true"]')

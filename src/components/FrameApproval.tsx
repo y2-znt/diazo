@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react'
+import { Fragment, useState, type CSSProperties } from 'react'
 import type { Frame } from '../../shared/types'
 import {
   DEFAULT_FRAME_STATUSES,
@@ -10,7 +10,7 @@ import {
   type FrameStatus,
   type FrameStatusCategory,
 } from '../../shared/frameStatuses'
-import { setFramesApproval, setFramesStatus, useFrameStatuses } from '../lib/frameApproval'
+import { setFramesStatus, useFrameStatuses } from '../lib/frameApproval'
 import { useStore } from '../lib/store'
 import { getLocale, useT, type PlainMessageKey, type Translate } from '../lib/i18n'
 import { useFrameSaves } from '../lib/frameSaves'
@@ -18,17 +18,17 @@ import { cn } from '@/lib/utils'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Dot } from './ui/dot'
-import { CheckIcon, ClockIcon } from './ui/icons'
 import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectSeparator,
-  SelectTrigger,
-  SelectValue,
-} from './ui/select'
-import { Switch } from './ui/switch'
+  DropdownMenu,
+  DropdownMenuCaption,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/dropdown-menu'
+import { CheckIcon, ChevronDownIcon, ClockIcon } from './ui/icons'
 import { Tooltip } from './ui/tooltip'
 
 const CATEGORY_LABEL: Record<FrameStatusCategory, PlainMessageKey> = {
@@ -36,13 +36,6 @@ const CATEGORY_LABEL: Record<FrameStatusCategory, PlainMessageKey> = {
   review: 'stage.statusCategoryReview',
   approved: 'stage.statusCategoryApproved',
   done: 'stage.statusCategoryDone',
-}
-
-const CATEGORY_HINT: Record<FrameStatusCategory, PlainMessageKey> = {
-  draft: 'stage.statusHintDraft',
-  review: 'stage.statusHintReview',
-  approved: 'stage.approvalReady',
-  done: 'stage.statusHintDone',
 }
 
 /* the default statuses read in the viewer's language; a workspace's own names as written */
@@ -89,7 +82,7 @@ function statusMark(status: FrameStatus): { color: string; ink: string } {
   return (isDefault && DEFAULT_MARK.get(status.id)) || { color: status.color, ink: 'var(--ink)' }
 }
 
-/* the tint both the name's tag and the Inspector's picker sit on */
+/* the tint both the name's tag and the Inspector's chip sit on */
 const statusTint =
   'bg-[color-mix(in_srgb,var(--status)_13%,transparent)] text-(--status-ink) shadow-none [--status-ink:var(--ink)]'
 
@@ -144,11 +137,24 @@ export function FrameApprovalBadge({ frame }: { frame: Frame }) {
 }
 
 /** The frame's status at the end of its layer row: a dot, or a clock once an
- *  edit reopened a sign-off. */
-export function FrameStatusMark({ frame }: { frame: Frame }) {
+ *  edit reopened a sign-off. While an agent works on the frame, `agent` is its
+ *  name and the dot is the agent's life. */
+export function FrameStatusMark({ frame, agent }: { frame: Frame; agent?: string }) {
   const t = useT()
   const statuses = useFrameStatuses()
   const approval = frame.approval
+  if (agent)
+    return (
+      <span
+        role="img"
+        aria-label={t('panels.layersDesigning')}
+        title={`${agent} · ${t('panels.layersDesigning')}`}
+        data-status="drafting"
+        className="grid size-3 flex-none items-center justify-items-end"
+      >
+        <Dot size="sm" className="bg-life shadow-[0_0_8px_var(--life)]" />
+      </span>
+    )
   if (!approval) return null
   const status = frameStatusOf(approval, statuses)
   const reopened = isReopened(approval)
@@ -159,7 +165,7 @@ export function FrameStatusMark({ frame }: { frame: Frame }) {
       aria-label={label}
       title={`${label} · ${statusLine(t, approval)}`}
       data-status={status.id}
-      className="grid size-3 flex-none place-items-center"
+      className="grid size-3 flex-none items-center justify-items-end"
     >
       {reopened ? (
         <ClockIcon className="size-3 text-danger" aria-hidden />
@@ -170,67 +176,11 @@ export function FrameStatusMark({ frame }: { frame: Frame }) {
   )
 }
 
-/** The Inspector's status picker: every status of the canvas, grouped by category. */
-function FrameStatusPicker({ frame, awaitingChanges }: { frame: Frame; awaitingChanges: boolean }) {
-  const t = useT()
-  const statuses = useFrameStatuses()
-  const [saving, setSaving] = useState(false)
-  const current = frameStatusOf(frame.approval, statuses)
-  async function pick(id: string) {
-    const status = statuses.find((s) => s.id === id)
-    if (!status || status.id === current.id) return
-    setSaving(true)
-    try {
-      await setFramesStatus([frame], status)
-    } finally {
-      setSaving(false)
-    }
-  }
-  const groups = FRAME_STATUS_CATEGORIES.map((category) => ({
-    category,
-    items: statuses.filter((s) => s.category === category),
-  })).filter((g) => g.items.length)
-  return (
-    <div className="flex items-center justify-between gap-2">
-      <span className="text-label text-ink-faint">{t('stage.status')}</span>
-      <Select value={current.id} onValueChange={(id) => void pick(id)} disabled={saving}>
-        <SelectTrigger
-          size="sm"
-          className={cn(
-            'min-w-0 max-w-48 hover:bg-[color-mix(in_srgb,var(--status)_20%,transparent)] [&>svg]:text-current',
-            statusTint,
-          )}
-          style={statusVars(current)}
-          aria-label={t('stage.status')}
-          aria-busy={saving}
-        >
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent align="end">
-          {groups.map((group, index) => (
-            <SelectGroup key={group.category}>
-              {index > 0 && <SelectSeparator />}
-              <div className="px-2.5 pt-1.5 pb-1 text-caption text-ink-faint">{t(CATEGORY_LABEL[group.category])}</div>
-              {group.items.map((status) => (
-                <SelectItem
-                  key={status.id}
-                  value={status.id}
-                  disabled={isSignOff(status.category) && awaitingChanges && status.id !== current.id}
-                >
-                  <span className="flex items-center gap-2">
-                    <StatusDot status={status} />
-                    {statusName(t, status)}
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          ))}
-        </SelectContent>
-      </Select>
-    </div>
-  )
-}
-
+/** The frame's status in the Inspector: a chip on a tint of the status's
+ *  colour, whose menu holds every status of the canvas by category, who set
+ *  this one, and why a sign-off has to wait. An edit that reopened a sign-off
+ *  shows as its own state on the chip; any status then answers it, the review
+ *  one it already sits in included. */
 export function FrameApprovalControl({
   frame,
   hasUnsavedChanges = false,
@@ -244,62 +194,89 @@ export function FrameApprovalControl({
   const streaming = useStore((s) => !!s.streams[frame.id])
   const pendingSave = useFrameSaves((s) => !!s.pending[frame.id])
   const awaitingChanges = streaming || pendingSave || hasUnsavedChanges
-  const ready = isApproved(frame.approval)
+  const current = frameStatusOf(frame.approval, statuses)
   const reopened = isReopened(frame.approval)
-  const category = frameStatusOf(frame.approval, statuses).category
-  async function save(status: 'ready_for_dev' | 'draft') {
+  const name = reopened ? t('stage.needsReview') : statusName(t, current)
+  const setBy = frame.approval ? statusLine(t, frame.approval) : undefined
+  const groups = FRAME_STATUS_CATEGORIES.map((category) => ({
+    category,
+    items: statuses.filter((s) => s.category === category),
+  })).filter((g) => g.items.length)
+
+  async function pick(status: FrameStatus) {
+    if (status.id === current.id && !reopened) return
     setSaving(true)
     try {
-      await setFramesApproval([frame], status)
+      await setFramesStatus([frame], status)
     } finally {
       setSaving(false)
     }
   }
+
   return (
-    <div className="flex flex-col gap-2">
-      <FrameStatusPicker frame={frame} awaitingChanges={awaitingChanges} />
-      <Tooltip label={frame.approval ? statusLine(t, frame.approval) : undefined} side="left">
-        <label className="flex h-5 cursor-pointer items-center justify-between gap-2 text-label text-ink-faint">
-          {t('stage.markAsApproved')}
-          <Switch
-            size="sm"
-            aria-label={t('stage.markAsApproved')}
+    <DropdownMenu>
+      <Tooltip label={setBy} side="bottom" align="start">
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="bare"
+            className={cn(
+              'h-7 max-w-full min-w-0 gap-1.5 rounded-row px-2.5 font-normal max-md:h-10',
+              statusTint,
+              'hover:bg-[color-mix(in_srgb,var(--status)_20%,transparent)] hover:text-(--status-ink)',
+            )}
+            style={statusVars(current)}
+            disabled={saving}
             aria-busy={saving}
-            checked={ready}
-            disabled={saving || (!ready && awaitingChanges)}
-            onCheckedChange={(checked) => void save(checked ? 'ready_for_dev' : 'draft')}
-          />
-        </label>
+            aria-label={`${t('stage.status')}: ${name}`}
+            data-frame-status={current.id}
+          >
+            {reopened ? (
+              <ClockIcon className="size-3" aria-hidden />
+            ) : (
+              <Dot size="sm" style={{ color: statusMark(current).color }} />
+            )}
+            <span className="min-w-0 truncate">{name}</span>
+            <ChevronDownIcon className="size-3" aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
       </Tooltip>
-      {reopened && (
-        <div>
-          <FrameApprovalBadge frame={frame} />
-        </div>
-      )}
-      <p className="text-caption text-ink-faint">
-        {reopened
-          ? t('stage.approvalChanged')
-          : frame.approval
-            ? t(CATEGORY_HINT[category])
-            : t('stage.approvalPrompt')}
-      </p>
-      {saving && (
-        <p role="status" className="text-caption text-ink-faint">
-          {t('stage.saving')}
-        </p>
-      )}
-      {!ready && awaitingChanges && <p className="text-caption text-ink-faint">{t('stage.approvalWait')}</p>}
-      {reopened && (
-        <Button
-          size="inline"
-          variant="bare"
-          className="self-start"
-          disabled={saving}
-          onClick={() => void save('draft')}
-        >
-          {t('stage.moveToDraft')}
-        </Button>
-      )}
-    </div>
+      <DropdownMenuContent
+        align="start"
+        width="lg"
+        /* the canvas listens on window: a letter that finds a row in the menu
+           must not pick a tool as well, nor Esc drop the selection */
+        onKeyDown={(e) => e.stopPropagation()}
+        onEscapeKeyDown={(e) => e.stopPropagation()}
+      >
+        <DropdownMenuRadioGroup value={reopened ? '' : current.id}>
+          {groups.map((group, index) => (
+            <Fragment key={group.category}>
+              {index > 0 && <DropdownMenuSeparator />}
+              <DropdownMenuCaption>{t(CATEGORY_LABEL[group.category])}</DropdownMenuCaption>
+              {group.items.map((status) => (
+                <DropdownMenuRadioItem
+                  key={status.id}
+                  value={status.id}
+                  disabled={isSignOff(status.category) && awaitingChanges && status.id !== current.id}
+                  onSelect={() => void pick(status)}
+                >
+                  <StatusDot status={status} />
+                  <span className="min-w-0 truncate">{statusName(t, status)}</span>
+                </DropdownMenuRadioItem>
+              ))}
+            </Fragment>
+          ))}
+        </DropdownMenuRadioGroup>
+        {(setBy || awaitingChanges) && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel className="px-2.5 pt-1 pb-1.5 text-caption text-balance text-ink-3">
+              {setBy && <p>{setBy}</p>}
+              {awaitingChanges && <p>{t('stage.approvalWait')}</p>}
+            </DropdownMenuLabel>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

@@ -41,6 +41,9 @@ spec:
             # announce builds of the branch this instance runs
             - name: DOOP_UPDATE_BRANCH
               value: staging
+            # deploy/doop-worker runs the agent (worker.yaml, docs/runs.md); `inline` runs it here
+            - name: DOOP_AGENT_RUNNER
+              value: separate
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

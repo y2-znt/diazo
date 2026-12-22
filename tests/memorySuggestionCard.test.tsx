@@ -80,12 +80,21 @@ it('shows the rule, the reason and the guide it lands in', () => {
   expect(text).toContain('Brand voice')
 })
 
-it('dismisses with false and adds to the rules with true', () => {
+it('dismisses with false and adds to the rules with true', async () => {
   act(() => root.render(<MemoryPanel />))
-  act(() => button('Dismiss').click())
+  await act(async () => button('Dismiss').click())
   expect(calls.resolveProposal).toHaveBeenLastCalledWith('c', 'prop1', false)
-  act(() => button('Add to rules').click())
+  await act(async () => button('Add to rules').click())
   expect(calls.resolveProposal).toHaveBeenLastCalledWith('c', 'prop1', true)
+})
+
+it('keeps the card and says so when an answer is not saved', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  calls.resolveProposal.mockRejectedValueOnce(new Error('offline'))
+  act(() => root.render(<MemoryPanel />))
+  await act(async () => button('Dismiss').click())
+  expect(card()?.querySelector('[role="alert"]')?.textContent).toContain('That answer was not saved.')
+  expect(button('Dismiss').disabled).toBe(false)
 })
 
 it('shows no card to a view-only visitor', () => {
