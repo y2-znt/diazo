@@ -130,6 +130,12 @@ async function main() {
   const runs = Math.ceil(positive(values.runs, values.quick ? 1 : 5))
   const target = values.target === undefined ? null : localTarget(values.target)
 
+  /* read before the run: the checkout may change during it */
+  const root = path.dirname(fileURLToPath(import.meta.url))
+  const commit = execFileSync('git', ['describe', '--always', '--dirty', '--abbrev=40', '--exclude=*'], { cwd: root })
+    .toString()
+    .trim()
+
   const abort = new AbortController()
   const { signal } = abort
   for (const name of ['SIGINT', 'SIGTERM'] as const)
@@ -163,11 +169,9 @@ async function main() {
     await server?.stop()
   }
 
-  const root = path.dirname(fileURLToPath(import.meta.url))
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: root }).toString().trim()
   const meta = {
     date: new Date().toISOString(),
-    commit: git('rev-parse', 'HEAD'),
+    commit,
     node: process.version,
     machine: `${cpus()[0]?.model}, ${cpus().length} cores, ${Math.round(totalmem() / 1024 ** 3)} GB`,
     os: `${platform()} ${release()}`,

@@ -26,16 +26,20 @@ export interface Usage {
 }
 
 /** Probed like the server listens: no host, so both IP families. */
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
+const isFree = (port: number) =>
+  new Promise<boolean>((resolve) => {
     const probe = createServer()
-    probe.once('error', reject)
-    probe.listen(0, () => {
-      const address = probe.address()
-      const port = typeof address === 'object' && address ? address.port : 0
-      probe.close(() => resolve(port))
-    })
+    probe.once('error', () => resolve(false))
+    probe.listen(port, () => probe.close(() => resolve(true)))
   })
+
+/** Below the ports the system hands out, and below those of tests/harness.ts. */
+async function freePort(): Promise<number> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const port = 10_000 + Math.floor(Math.random() * 2_000)
+    if (await isFree(port)) return port
+  }
+  throw new Error('no free port between 10000 and 11999')
 }
 
 export async function startBenchServer(signal: AbortSignal): Promise<BenchServer> {
