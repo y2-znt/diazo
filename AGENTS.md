@@ -25,6 +25,7 @@ bun run format:check    # expected: no changes
 bun run doc-lint        # expected: "doc-lint passed"
 bunx vitest run tests/<file>.test.ts   # expected: that file passes
 bun run test            # expected: all pass; slow, CI shards it in four
+cargo test --workspace  # expected: exits 0; only for crates/ (ADR 0016, proposed)
 ```
 
 Before a commit: `bun run typecheck && bun run lint && bun run test`, plus `bun run doc-lint` when docs changed. Self-host with `docker compose up` (Postgres, port 4400).
