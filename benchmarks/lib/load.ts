@@ -38,10 +38,10 @@ export async function runLoad(
   const worker = async (index: number) => {
     while (!signal.aborted && performance.now() < deadline) {
       const before = performance.now()
+      const options = request(index)
       try {
-        const res = await pool.request({ ...request(index), signal })
+        const res = await pool.request({ ...options, signal })
         const body = await res.body.arrayBuffer()
-        /* a fast 401 or 429 is a failure, not throughput */
         if (res.statusCode < 200 || res.statusCode >= 300) errors++
         else {
           latenciesMs.push(performance.now() - before)

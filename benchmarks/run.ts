@@ -1,4 +1,3 @@
-/* HTTP benchmark of the backend. See benchmarks/README.md. */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { cpus, platform, release, totalmem } from 'node:os'
@@ -54,11 +53,11 @@ function apiScenarios({ cookie, canvases, frameIds }: Fixtures, origin: string):
   return [...reads, write]
 }
 
-/** An already running server is only ever a local one. */
 function localTarget(value: string): string {
   const url = new URL(value)
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('--target requires HTTP or HTTPS')
   if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-    throw new Error(`BENCH_TARGET must be a local server, got ${url.hostname}`)
+    throw new Error(`--target must be a local server, got ${url.hostname}`)
   return url.origin
 }
 
@@ -72,24 +71,29 @@ async function measure(
 ): Promise<RunMetrics> {
   const before = pid === null ? null : await readUsage(pid)
   let maxRss = before?.rssBytes ?? 0
+  let samplingError: unknown
   let sampling: Promise<void> = Promise.resolve()
   const sampler =
     pid === null
       ? undefined
       : setInterval(() => {
-          /* a failed sample means the server is gone, which aborts the run */
-          sampling = readUsage(pid).then(
-            (usage) => void (maxRss = Math.max(maxRss, usage.rssBytes)),
-            () => {},
-          )
+          sampling = sampling
+            .then(() => readUsage(pid))
+            .then(
+              (usage) => void (maxRss = Math.max(maxRss, usage.rssBytes)),
+              (error: unknown) => {
+                samplingError = error
+              },
+            )
         }, 1000)
   const cpuBefore = process.cpuUsage()
   const result = await runLoad(pool, concurrency, seconds, scenario.request, signal).finally(() =>
     clearInterval(sampler),
   )
   const cpu = process.cpuUsage(cpuBefore)
-  await sampling
   const after = pid === null ? null : await readUsage(pid)
+  await sampling
+  if (samplingError) throw samplingError
 
   const sorted = result.latenciesMs.sort((a, b) => a - b)
   const total = sorted.length + result.errors
@@ -110,6 +114,7 @@ async function main() {
   const { values } = parseArgs({
     options: {
       quick: { type: 'boolean', default: false },
+      target: { type: 'string' },
       warmup: { type: 'string' },
       duration: { type: 'string' },
       runs: { type: 'string' },
@@ -123,10 +128,8 @@ async function main() {
   const warmup = positive(values.warmup, values.quick ? 1 : 10)
   const duration = positive(values.duration, values.quick ? 2 : 30)
   const runs = Math.ceil(positive(values.runs, values.quick ? 1 : 5))
-  const target = process.env.BENCH_TARGET ? localTarget(process.env.BENCH_TARGET) : null
+  const target = values.target === undefined ? null : localTarget(values.target)
 
-  /* installed before anything exists, so Ctrl-C at any point unwinds through
-     the finally below and leaves no server or data directory behind */
   const abort = new AbortController()
   const { signal } = abort
   for (const name of ['SIGINT', 'SIGTERM'] as const)

@@ -1,5 +1,3 @@
-/* One throwaway server per benchmark run: embedded PGlite in a temp directory,
-   a minimal environment, and a single Node process so usage is its own. */
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -18,7 +16,6 @@ export interface BenchServer {
   base: string
   pid: number
   dir: string
-  /** resolves once the process is gone, asked for or not */
   exited: Promise<void>
   stop(): Promise<void>
 }
@@ -64,7 +61,6 @@ export async function startBenchServer(signal: AbortSignal): Promise<BenchServer
     /* Built from scratch: no DATABASE_URL, analytics key or API key from the
        developer's shell or home directory can reach the server under test. */
     const env = {
-      PATH: process.env.PATH,
       HOME: dir,
       NODE_ENV: 'production',
       PORT: String(port),
@@ -106,9 +102,11 @@ export async function startBenchServer(signal: AbortSignal): Promise<BenchServer
     while (!gone && Date.now() < deadline) {
       signal.throwIfAborted()
       if (listening) {
-        const res = await fetch(`${base}/healthz`, { redirect: 'error', signal: AbortSignal.timeout(2000) }).catch(
-          () => null,
-        )
+        const res = await fetch(`${base}/healthz`, {
+          redirect: 'error',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
+        }).catch(() => null)
+        signal.throwIfAborted()
         if (res?.ok && !gone) return { base, pid: proc.pid!, dir, exited, stop }
       }
       await new Promise((resolve) => setTimeout(resolve, 100))

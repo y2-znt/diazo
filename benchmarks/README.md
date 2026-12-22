@@ -3,7 +3,7 @@
 Measures what an HTTP request costs on the backend today, so a later change (or
 rewrite) can be compared with real numbers.
 
-Needs `bun install`, Node 22.19 or later, `git`, and `ps` (macOS) or `/proc`
+Needs `bun install`, Node 22.19 or later, `git`, and `ps` (macOS) or `getconf` and `/proc`
 (Linux).
 
 ```sh
@@ -18,7 +18,7 @@ a temporary directory, which is also its `HOME`, with a minimal environment:
 your `.env`, `DATABASE_URL` and API keys do not reach it. It signs up a
 throwaway account and creates two canvases (10 and 50 frames of 20 KB HTML).
 
-`BENCH_TARGET=http://localhost:4000 bun run bench:http` measures a server that
+`bun run bench:http --target http://localhost:4000` measures a server that
 is already running. Local addresses only, and only `GET /healthz`: nothing is
 written to it.
 
