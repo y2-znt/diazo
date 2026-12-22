@@ -6,7 +6,8 @@
 import type { NextFunction, Request, Response } from 'express'
 import { env } from './env.ts'
 
-const TIMEOUT_MS = 2_000
+/** Below the 1 s a Kubernetes probe waits by default (deploy/k3s/doop.yaml). */
+const TIMEOUT_MS = 500
 
 /** Express also matches /HEALTHZ, which the Rust server does not know. */
 const FORWARDED = new Set(['/healthz', '/healthz/'])
@@ -20,6 +21,8 @@ export async function forwardToRust(req: Request, res: Response, next: NextFunct
   try {
     answer = await fetch(origin + req.originalUrl, {
       method: req.method,
+      // fetch unpacks a compressed body, which the copied length would not match.
+      headers: { 'accept-encoding': 'identity' },
       redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })

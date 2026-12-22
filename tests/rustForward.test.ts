@@ -11,7 +11,9 @@ vi.setConfig({ testTimeout: 30_000 })
 
 describe('forwarding /healthz to the Rust server', () => {
   const seen: string[] = []
+  let encoding: string | undefined
   let status = 200
+  let hangs = false
   let standIn: HttpServer
   let off: Server
   let on: Server
@@ -22,6 +24,8 @@ describe('forwarding /healthz to the Rust server', () => {
   beforeAll(async () => {
     standIn = createServer((req, res) => {
       seen.push(`${req.method} ${req.url}`)
+      encoding = req.headers['accept-encoding']
+      if (hangs) return
       res.writeHead(status, { 'content-type': 'application/json' }).end('{"ok":true,"from":"rust"}')
     })
     await new Promise<void>((resolve) => standIn.listen(0, '127.0.0.1', resolve))
@@ -48,6 +52,7 @@ describe('forwarding /healthz to the Rust server', () => {
     expect(await health(on, '/healthz/')).toEqual({ ok: true, from: 'rust' })
     expect((await fetch(`${on.base}/healthz`, { method: 'HEAD' })).status).toBe(200)
     expect(seen).toEqual(['GET /healthz?probe=1', 'GET /healthz/', 'HEAD /healthz'])
+    expect(encoding).toBe('identity')
   })
 
   it('forwards no other route', async () => {
@@ -59,9 +64,26 @@ describe('forwarding /healthz to the Rust server', () => {
   })
 
   it('answers from Node when the other server fails', async () => {
+    seen.length = 0
     status = 500
-    expect((await health(on)).runner).toBeDefined()
-    status = 200
+    try {
+      expect((await health(on)).runner).toBeDefined()
+      expect(seen).toEqual(['GET /healthz'])
+    } finally {
+      status = 200
+    }
+  })
+
+  it('answers from Node before a one-second probe gives up when the other server hangs', async () => {
+    seen.length = 0
+    hangs = true
+    try {
+      const res = await fetch(`${on.base}/healthz`, { signal: AbortSignal.timeout(1_000) })
+      expect(((await res.json()) as { runner?: unknown }).runner).toBeDefined()
+      expect(seen).toEqual(['GET /healthz'])
+    } finally {
+      hangs = false
+    }
   })
 
   it('answers from Node when the other server is down', async () => {
