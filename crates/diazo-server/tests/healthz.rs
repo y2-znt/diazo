@@ -20,7 +20,10 @@ async fn send(method: Method, path: &str) -> Result<Response, Box<dyn Error>> {
 async fn get_says_ok_in_json() -> Result<(), Box<dyn Error>> {
     let response = send(Method::GET, "/healthz").await?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
     let body = response.into_body().collect().await?.to_bytes();
     assert_eq!(body.as_ref(), br#"{"ok":true}"#);
     Ok(())
@@ -29,6 +32,13 @@ async fn get_says_ok_in_json() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn a_query_string_changes_nothing() -> Result<(), Box<dyn Error>> {
     let response = send(Method::GET, "/healthz?probe=1").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_trailing_slash_answers_too() -> Result<(), Box<dyn Error>> {
+    let response = send(Method::GET, "/healthz/").await?;
     assert_eq!(response.status(), StatusCode::OK);
     Ok(())
 }
