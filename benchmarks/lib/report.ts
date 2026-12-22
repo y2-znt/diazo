@@ -1,6 +1,5 @@
 export interface RunMetrics {
   requestsPerSecond: number
-  /** null when no request succeeded */
   p50Ms: number | null
   p95Ms: number | null
   p99Ms: number | null
@@ -23,7 +22,7 @@ export interface ScenarioReport {
   runs: RunMetrics[]
 }
 
-/** Nearest-rank percentile; null when there is no sample. */
+/** Nearest-rank percentile. */
 export function percentile(sorted: number[], p: number): number | null {
   if (!sorted.length) return null
   return sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)]!
