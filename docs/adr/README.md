@@ -1,7 +1,7 @@
 # Architecture decision records
 
 Index of the architecture decisions for Diazo. Read by contributors and agents before changing an area.
-Status: current, updated 2026-11-16
+Status: current, updated 2026-12-22
 
 ## Rules
 
@@ -36,3 +36,4 @@ ADRs 0001 to 0012 record decisions Bryan made before this index existed; their d
 | [0013](0013-plan-work-with-stip.md)                                   | Plan and track work with Stip                                                      | Superseded — product dropped the Stip pack |
 | [0014](0014-run-speech-engines-on-the-desktop-or-the-server.md)       | Run speech engines on the desktop or the server, voice-over on ElevenLabs too      | Accepted, 2026-11-16                       |
 | [0015](0015-run-agent-scripts-in-a-quickjs-wasm-sandbox.md)           | Run agent scripts as TypeScript in a QuickJS WebAssembly sandbox                   | Accepted, 2026-11-16                       |
+| [0016](0016-try-rust-for-the-backend-one-route-at-a-time.md)          | Try Rust for the backend, one route at a time                                      | Proposed                                   |
