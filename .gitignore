@@ -31,3 +31,6 @@ storybook-static/
 .workflow/.runtime/
 .workflow/local.json
 .workflow/.native-agents.lock
+
+# raw benchmark output (benchmarks/README.md)
+benchmarks/results/
