@@ -14,6 +14,7 @@
     "worker": "tsx --env-file-if-exists=.env server/worker.ts",
     "typecheck": "tsgo --noEmit",
     "test": "vitest run",
+    "bench:http": "tsx benchmarks/run.ts",
     "test:linux": "sh scripts/test-linux.sh",
     "lint": "oxlint --type-aware --deny-warnings . && eslint . --max-warnings 0",
     "lint:fix": "oxlint --type-aware --deny-warnings --fix . && eslint . --fix",

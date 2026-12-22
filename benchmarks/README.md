@@ -1,0 +1,46 @@
+# Backend benchmarks
+
+Measures what an HTTP request costs on the backend today, so a later change (or
+rewrite) can be compared with real numbers.
+
+Needs `bun install`, Node 22.19 or later, `git`, and `ps` (macOS) or `/proc`
+(Linux).
+
+```sh
+bun run bench:http            # full run: 10 s warmup, 5 runs of 30 s, about 35 minutes
+bun run bench:http --quick    # smoke test, under two minutes
+```
+
+`--warmup`, `--duration` (seconds) and `--runs` override the defaults.
+
+Each run starts its own server in production mode on an empty embedded PGlite in
+a temporary directory, which is also its `HOME`, with a minimal environment:
+your `.env`, `DATABASE_URL` and API keys do not reach it. It signs up a
+throwaway account and creates two canvases (10 and 50 frames of 20 KB HTML).
+
+`BENCH_TARGET=http://localhost:4000 bun run bench:http` measures a server that
+is already running. Local addresses only, and only `GET /healthz`: nothing is
+written to it.
+
+## Reading the results
+
+The table shows the median of the runs; the JSON file in `benchmarks/results/`
+(ignored by git) holds every run.
+
+- `Errors` is the worst run. Any failure, warmup included, makes the command
+  exit with an error.
+- `Spread` is how far apart the runs are. Above 10%, close other applications and
+  run again.
+- `Load CPU %` near 100 means the load generator is the bottleneck, so `req/s` is
+  a floor, not the server's limit.
+- `CPU %` and memory are those of the server process (100% is one core). `Max
+RSS` is the highest of one sample per second, not a true peak.
+
+## Limits
+
+- Load is closed-loop: a slow server is sent fewer requests, which flatters its
+  high percentiles.
+- PGlite runs inside the Node process. A non-Node server cannot share it, so
+  comparing database routes needs a disposable Postgres.
+- One machine runs both the load and the server: compare results, do not read
+  them as capacity.
