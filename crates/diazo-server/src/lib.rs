@@ -1,6 +1,10 @@
 //! The part of the backend that answers from Rust (ADR 0017).
 
-use axum::{Json, Router, routing::get};
+use axum::{
+    Json, Router,
+    http::header::{self, HeaderName},
+    routing::get,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -10,11 +14,16 @@ struct Health {
 
 /// Every route this server answers. Express keeps all the others.
 pub fn app() -> Router {
-    Router::new().route("/healthz", get(healthz))
+    // Express matches with and without the trailing slash.
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/healthz/", get(healthz))
 }
 
 /// Liveness only: the `runner` counters the Node server adds belong to the
 /// process that runs the agent.
-async fn healthz() -> Json<Health> {
-    Json(Health { ok: true })
+async fn healthz() -> ([(HeaderName, &'static str); 1], Json<Health>) {
+    // The exact value Express sends.
+    let json = (header::CONTENT_TYPE, "application/json; charset=utf-8");
+    ([json], Json(Health { ok: true }))
 }
