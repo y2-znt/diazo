@@ -11,6 +11,7 @@ on:
       - '.github/workflows/rust.yml'
       # The comparison below also breaks when the Node side changes.
       - 'server/**'
+      - 'shared/**'
       - 'tests/harness.ts'
       - 'tests/rustParity.test.ts'
       - 'package.json'
