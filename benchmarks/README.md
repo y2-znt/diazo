@@ -44,6 +44,16 @@ from the object to the last byte. It first checks that the JSON and the `ETag` a
 Neither checks a session or access rights, which the real route does. Read the runs with 4 requests at once too: with 50, Rust fills every
 core, and each of its requests then costs more CPU.
 
+## Opening a canvas over and over, Node and Rust
+
+```sh
+bunx tsx benchmarks/canvases.ts    # about a minute, needs the Rust toolchain
+```
+
+The Node server as it is, a small Node that keeps its packed answer, and the Rust module that keeps
+it, first with nobody editing, then with ten edits a second. The two that keep it check no session
+and no access right. The CPU of the Rust rows includes what Node spends for them.
+
 ## Reading the results
 
 The table shows the median of the runs; the JSON file in `benchmarks/results/`

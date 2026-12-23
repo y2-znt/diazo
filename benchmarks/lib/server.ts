@@ -42,7 +42,11 @@ async function freePort(): Promise<number> {
   throw new Error('no free port between 10000 and 11999')
 }
 
-export async function startBenchServer(signal: AbortSignal): Promise<BenchServer> {
+/** `extra` gets the server's own directory, removed when it stops. */
+export async function startBenchServer(
+  signal: AbortSignal,
+  extra: (dir: string) => Record<string, string> = () => ({}),
+): Promise<BenchServer> {
   signal.throwIfAborted()
   const dir = mkdtempSync(path.join(tmpdir(), 'diazo-bench-'))
   let child: ChildProcess | undefined
@@ -71,6 +75,7 @@ export async function startBenchServer(signal: AbortSignal): Promise<BenchServer
       BETTER_AUTH_URL: base,
       BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
       DOOP_UPDATE_CHECK: 'false',
+      ...extra(dir),
     }
     const proc = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), ENTRY], {
       cwd: dir,
