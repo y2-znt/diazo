@@ -5,24 +5,12 @@
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
-import { request, type IncomingHttpHeaders } from 'node:http'
-import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { startServer, type Server } from './harness.ts'
+import { differences, POWERED_BY, rustBinary, send, startRust, type Answer, type RustServer } from './rustParityRig.ts'
 
-const binary = process.env.DIAZO_SERVER_BIN
+const binary = rustBinary()
 
-interface Answer {
-  status: number
-  headers: IncomingHttpHeaders
-  body: string
-}
-
-/** They describe the connection or the clock, not the answer. */
-const IGNORED_HEADERS = new Set(['date', 'connection', 'keep-alive'])
-
-const POWERED_BY = 'Express names itself; the Rust server does not'
 const ETAG = 'Express tags the body; nothing revalidates a health check'
 const RUNNER = 'the runner counters belong to the Node process that runs the agent'
 const METHOD = 'Express has no 405: only GET and HEAD would be forwarded'
@@ -88,55 +76,9 @@ const CASES: { method: string; url: string; rust: Answer; accepted: Record<strin
   },
 ]
 
-function send(port: number, method: string, url: string): Promise<Answer> {
-  return new Promise((resolve, reject) => {
-    request({ host: '127.0.0.1', port, method, path: url }, (res) => {
-      let body = ''
-      res.setEncoding('utf8')
-      res.on('data', (chunk: string) => (body += chunk))
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }))
-    })
-      .on('error', reject)
-      .end()
-  })
-}
-
-function differences(node: Answer, rust: Answer): string[] {
-  const names = new Set([...Object.keys(node.headers), ...Object.keys(rust.headers)])
-  const headers = [...names]
-    .filter((name) => !IGNORED_HEADERS.has(name))
-    .filter((name) => String(node.headers[name]) !== String(rust.headers[name]))
-    .map((name) => `header:${name}`)
-  return [
-    ...(node.status === rust.status ? [] : ['status']),
-    ...(node.body === rust.body ? [] : ['body']),
-    ...headers,
-  ].sort()
-}
-
-/** Starts the binary on a port the system picks, and reads which one it says. */
-function startRust(file: string): Promise<{ child: ChildProcess; port: number }> {
-  const child = spawn(path.resolve(file), { env: { PORT: '0' }, stdio: ['ignore', 'pipe', 'inherit'] })
-  return new Promise((resolve, reject) => {
-    child.once('error', reject)
-    child.once('exit', (code) => reject(new Error(`the Rust server exited with ${code}`)))
-    child.stdout?.once('data', (chunk: Buffer) => {
-      const port = /:(\d+)\s*$/.exec(chunk.toString())?.[1]
-      if (port) resolve({ child, port: Number(port) })
-      else {
-        child.kill()
-        reject(new Error(`unexpected first line: ${chunk.toString()}`))
-      }
-    })
-  })
-}
-
-// The CI job built to compare must not pass by skipping.
-if (!binary && process.env.GITHUB_JOB === 'parity') throw new Error('DIAZO_SERVER_BIN is not set')
-
 describe.skipIf(!binary)('Node and Rust answer the same', () => {
   let node: Server | undefined
-  let rust: { child: ChildProcess; port: number } | undefined
+  let rust: RustServer | undefined
 
   beforeAll(async () => {
     node = await startServer()
