@@ -132,7 +132,11 @@ export function EditorTopBar({
           </span>
         )}
       </div>
-      <div data-top-island="right" className={cn(island, 'flex-none gap-1', !docked && 'glass')}>
+      {/* a guest has neither Share nor a face: on a phone, nothing would be left in it */}
+      <div
+        data-top-island="right"
+        className={cn(island, 'flex-none gap-1', guest && 'max-sm:hidden', !docked && 'glass')}
+      >
         <span
           data-presence=""
           className="flex items-center px-1 max-sm:hidden"

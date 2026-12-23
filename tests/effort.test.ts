@@ -13,12 +13,21 @@ const mocks = vi.hoisted(() => ({
   plan: vi.fn(),
   acp: vi.fn(),
   start: vi.fn(async () => ({ success: true, text: '' })),
+  /* what the Devin on the desktop lists: one id per model and effort */
+  devin: [
+    ...['low', 'medium', 'high', 'xhigh', 'max'].map((effort) => ({ id: `claude-opus-5-5-${effort}`, name: '' })),
+    ...['medium', 'high', 'max'].map((effort) => ({ id: `swe-2-${effort}`, name: '' })),
+  ],
 }))
 vi.mock('../server/db/index.ts', () => ({ db: { select: () => ({ from: () => ({ where: async () => [] }) }) } }))
 vi.mock('../server/localAgentPreferences.ts', () => ({ getLocalAgentPreference: mocks.plan }))
 vi.mock('../server/acpAgentPreferences.ts', () => ({ getAcpPreferences: mocks.acp }))
 vi.mock('../server/localAgentRuns.ts', () => ({
-  localAgentRuns: { online: () => true, catalog: () => [], start: mocks.start },
+  localAgentRuns: {
+    online: () => true,
+    catalog: (_userId: string, agent: string) => (agent === 'devin' ? mocks.devin : undefined),
+    start: mocks.start,
+  },
 }))
 vi.mock('../server/customProviderFetch.ts', () => ({
   customProvidersEnabled: () => true,

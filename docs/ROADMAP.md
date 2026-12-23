@@ -14,15 +14,15 @@ One place to ask an agent for work, follow it and review it ([DIA-2]). A run is 
 | Issue    | Outcome                                                                                                | State |
 | -------- | ------------------------------------------------------------------------------------------------------ | ----- |
 | [DIA-3]  | A clear change asked in the chat is drawn at once, then you keep it or revert it.                      | done  |
-| [DIA-4]  | One menu picks the model and its effort.                                                               | now   |
-| [DIA-5]  | A Runs tab lists the work of every agent and opens each run.                                           | now   |
-| [DIA-6]  | Cards above the bar show the two runs that matter most.                                                | now   |
+| [DIA-4]  | One menu picks the model and its effort.                                                               | done  |
+| [DIA-5]  | Runs, a view of Ask, lists the work of every agent and opens each run.                                 | done  |
+| [DIA-6]  | Cards above the bar show the two runs that matter most.                                                | done  |
 | [DIA-9]  | The name of a frame says what the agent is doing with it.                                              | done  |
 | [DIA-11] | The agent runs outside the web server, so a restart no longer cuts its work.                           | done  |
 | [DIA-30] | The test instance runs the agent beside the web server.                                                | done  |
-| [DIA-23] | The mockups of the Ask screens are settled. DIA-7 and DIA-8 wait for them.                             | next  |
-| [DIA-7]  | One field replaces the two agent fields and carries what is selected.                                  | next  |
-| [DIA-8]  | You follow, answer and review a run in its thread.                                                     | next  |
+| [DIA-23] | The mockups of the other Ask screens are settled: the runs, their detail, the cards.                   | now   |
+| [DIA-7]  | One field replaces the two agent fields and carries what is selected.                                  | done  |
+| [DIA-8]  | You follow, answer and review a run in its thread.                                                     | done  |
 | [DIA-10] | We know how often each model picks the right answer to an ask: words, a drawing, a plan or a question. | later |
 | [DIA-12] | An outside agent can ask the person a question.                                                        | later |
 | [DIA-13] | A canvas job takes far fewer model turns, with a render at least as good.                              | later |
@@ -30,7 +30,7 @@ One place to ask an agent for work, follow it and review it ([DIA-2]). A run is 
 
 ## The new design
 
-Every screen follows the same rules, in dark and in light ([DIA-15]). The design is called Abyss and its rules are in [design/abyss.md](design/abyss.md). Home, sign-in, the editor, the dialogs and the secondary pages are done.
+Every screen follows the same rules, in dark and in light ([DIA-15]). The design is called Abyss and its rules are in [design/abyss.md](design/abyss.md). Home, sign-in, the editor, Ask, the dialogs and the secondary pages are done.
 
 | Issue    | Outcome                                                          | State |
 | -------- | ---------------------------------------------------------------- | ----- |

@@ -13,7 +13,6 @@ import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
 import {
-  catalogEntry,
   changeInstances,
   componentDetail,
   ComponentError,
@@ -24,6 +23,7 @@ import {
   findComponentCandidates,
   importComponent,
   insertInstance,
+  libraryEntry,
   restoreComponentVersion,
   syncComponent,
   updateComponent,
@@ -1859,9 +1859,9 @@ app.get('/api/model-account/models', async (req, res) => {
     if (!modelAccounts.isAccountKind(kind)) return res.status(400).json({ error: 'unknown account kind' })
     const account = await modelAccounts.getAccount(req.user!.id, kind)
     if (!account) return res.json({ models: [], live: false })
-    /* the same catalog merge the runners list serves (agentRunners.ts):
-       the provider's own list over the curated menu, a stale token
-       refreshed first where the account has one */
+    /* the same list the runners list serves (agentRunners.ts): the
+       provider's own, a stale token refreshed first where the account
+       has one */
     res.json(await catalogForAccount(account))
   } catch {
     res.status(500).json({ error: 'models unavailable' })
@@ -3584,7 +3584,7 @@ app.get('/api/canvases/:id/component-libraries', (req, res) => {
     workspaces.canvasesFor(req.user!.id).flatMap((meta) => {
       const other = store.getCanvas(meta.id)
       if (!other || other.id === canvas.id || !other.components?.length) return []
-      return [{ id: other.id, name: other.name, components: other.components.map((def) => catalogEntry(other, def)) }]
+      return [{ id: other.id, name: other.name, components: other.components.map(libraryEntry) }]
     }),
   )
 })
@@ -4238,7 +4238,7 @@ app.post('/api/chat/:messageId/launch', async (req, res) => {
     text:
       `Go design — queued ${cards.length} card${cards.length === 1 ? '' : 's'} on the board: ` +
       plan.screens.map((s) => `“${s.name}”`).join(', ') +
-      '. Watch them in the Agents tab.',
+      '. The plan above says where each one stands.',
   })
   res.json({ message, cards })
 })

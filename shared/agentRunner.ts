@@ -10,20 +10,25 @@
  */
 import {
   ACCOUNT_KIND_LABELS,
-  ANTHROPIC_MODELS,
   DEEPSEEK_MODELS,
-  GEMINI_MODELS,
   KIMI_CODE_MODELS,
   KIMI_MODELS,
   OPENROUTER_MODELS,
   openaiModelName,
   type AccountKindName,
 } from './modelMenu.ts'
-import { CLAUDE_PLAN_MODELS } from './localAgent.ts'
-import type { RunEffort } from './runs.ts'
+import { claudeModelName } from './localAgent.ts'
+import { effortLevels, effortNotches, resolveEffort } from './effort.ts'
+import { toRunEffort, type RunEffort } from './runs.ts'
 import type { FavoriteView, LastPick } from './modelPreferences.ts'
 import { isCustomProviderKind, type CustomProviderKind } from './customProvider.ts'
-import { ACP_AGENT_NAMES, ACP_RUNNER_PROVIDERS, GROK_MODELS, type AcpRunnerProvider } from './acpAgent.ts'
+import {
+  ACP_AGENT_NAMES,
+  ACP_RUNNER_PROVIDERS,
+  devinModelName,
+  grokModelName,
+  type AcpRunnerProvider,
+} from './acpAgent.ts'
 
 /** The connections that run on the person's own desktop: the Claude Plan,
  *  and the agents spoken to over ACP (shared/acpAgent.ts). */
@@ -40,7 +45,7 @@ export const RUNNER_PROVIDERS: readonly (LocalRunnerProvider | AccountKindName)[
 ]
 
 export const RUNNER_NAMES: Record<LocalRunnerProvider | AccountKindName, string> = {
-  'claude-local': 'Claude Plan',
+  'claude-local': 'Claude',
   'devin-local': ACP_AGENT_NAMES.devin,
   'grok-local': ACP_AGENT_NAMES.grok,
   ...ACCOUNT_KIND_LABELS,
@@ -92,47 +97,47 @@ export function runnerKey(pick: RunnerPick | undefined): string {
   return [pick.provider, pick.model ?? '', pick.effort ?? ''].join('|')
 }
 
-/** A model id as the menus name it, without asking a catalog: the Claude
- *  rosters for the Claude connections, the one OpenAI spelling for the
- *  OpenAI ones, the id itself for anything else. For lines written after
- *  the fact, such as a duel entry's label. */
-export function knownModelName(provider: RunnerProvider, id: string): string {
-  if (provider === 'claude-local' || provider === 'anthropic-key')
-    return (CLAUDE_PLAN_MODELS.find((m) => m.id === id) ?? ANTHROPIC_MODELS.find((m) => m.id === id))?.name ?? id
-  if (provider === 'chatgpt' || provider === 'openai-key') return openaiModelName(id)
-  return id
-}
-
-/** Every curated roster, for a model id whose provider is not known. */
+/** The rosters still written by hand (shared/modelMenu.ts). */
 const ROSTERS: readonly (readonly { id: string; name: string }[])[] = [
-  CLAUDE_PLAN_MODELS,
-  ANTHROPIC_MODELS,
   OPENROUTER_MODELS,
-  GEMINI_MODELS,
   DEEPSEEK_MODELS,
   KIMI_MODELS,
   KIMI_CODE_MODELS,
-  GROK_MODELS,
 ]
 
-/** A model id as the menus name it when the line carries no provider (a
- *  usage total, summed over runs): the first roster that lists it, the one
- *  OpenAI spelling for a GPT or o-series id, else the id itself. */
+/** A model id as its maker writes the name, read off the id: for a line with no
+ *  provider's list at hand (a usage total, a model no longer listed). An id of
+ *  no shape known here is its own name. */
 export function modelNameForId(id: string): string {
   for (const roster of ROSTERS) {
     const known = roster.find((m) => m.id === id)
     if (known) return known.name
   }
-  return /^(gpt|o)-?\d/i.test(id) ? openaiModelName(id) : id
+  if (/^(gpt|o)-?\d/i.test(id)) return openaiModelName(id)
+  if (id.startsWith('claude-')) return claudeModelName(id)
+  return /^(gemini|grok)-[a-z\d.-]+$/.test(id) ? grokModelName(id) : id
+}
+
+/** The same, for a connection whose ids have a shape of their own: Claude Code's
+ *  short names, Devin's dashes. */
+export function knownModelName(provider: RunnerProvider, id: string): string {
+  if (provider === 'claude-local') return claudeModelName(id)
+  if (provider === 'devin-local') return devinModelName(id)
+  if (provider === 'grok-local') return grokModelName(id)
+  /* what a person wrote for their own provider is theirs to name */
+  return isCustomProviderKind(provider) ? id : modelNameForId(id)
 }
 
 export interface RunnerOption {
   id: string
   name: string
   blurb: string
-  /** a curated or alias entry the menus show up front; unflagged rows fold
-   *  under "Older" once any row of the group is flagged */
+  /** what the connection itself puts first: Claude Code's current models, a
+   *  Devin model rather than one of its speeds. The menus open on these; a
+   *  connection that says nothing of the kind flags none (src/lib/modelLines.ts) */
   recommended?: boolean
+  /** the other ids this model answers to: the short name a pick was saved as */
+  aliases?: string[]
   /** a model entry of a connection: the effort notches it accepts, none for
    *  a model with no effort control (shared/effort.ts) */
   notches?: RunEffort[]
@@ -141,7 +146,7 @@ export interface RunnerOption {
 /** One connection the composer may send a task to, as the server lists it. */
 export interface AgentRunner {
   provider: RunnerProvider
-  /** 'Claude Plan', 'ChatGPT', 'OpenAI'… */
+  /** its provider's own name: 'Claude', 'ChatGPT', 'OpenAI'… */
   name: string
   email?: string
   /** a desktop connection: whether the desktop that runs it is polling right now */
@@ -150,8 +155,23 @@ export interface AgentRunner {
   model: string
   effort?: string
   models: RunnerOption[]
+  /** why a desktop connection's `models` is not its CLI's own list */
+  unlisted?: UnlistedReason
   /** the effort dial, where the provider has one */
   efforts?: RunnerOption[]
+}
+
+/** Why the models of a desktop CLI are not known: its desktop has not been seen
+ *  (`away`), runs an app from before it asked (`oldApp`), or the CLI did not
+ *  answer (`noAnswer`). */
+export type UnlistedReason = 'away' | 'oldApp' | 'noAnswer'
+
+/** The entry of a menu an id means: its own, else the one that answers to it. */
+export function modelOption<T extends { id: string; aliases?: string[] }>(
+  models: readonly T[],
+  id: string,
+): T | undefined {
+  return models.find((option) => option.id === id) ?? models.find((option) => option.aliases?.includes(id))
 }
 
 export interface AgentRunners {
@@ -166,23 +186,32 @@ export interface AgentRunners {
   lastPick?: LastPick
 }
 
+/** The effort notches one model of a connection accepts, lowest first; none
+ *  for a model with no effort control. An id its menu does not list (a pinned
+ *  one) is read from the table the server sends by. */
+export function modelNotches(runner: AgentRunner, model: string): RunEffort[] {
+  return modelOption(runner.models, model)?.notches ?? effortNotches(effortLevels(runner.provider, model))
+}
+
 /** The pick resolved against what is connected now: a stored pick names a
- *  connection that is gone, or a model its menu lost, and the default takes
- *  over. Nothing when there is nothing to pick from. */
+ *  connection that is gone, and the default takes over. Its effort is the
+ *  notch the model will really run at for the one chosen (Medium when nobody
+ *  chose), absent for a model with no effort control, so what the menu shows
+ *  is what a card carries. Nothing when there is nothing to pick from. */
 export function resolveRunnerPick(
   runners: AgentRunners | null,
   stored: RunnerPick | null,
-): { runner: AgentRunner; pick: RunnerPick } | undefined {
+): { runner: AgentRunner; pick: RunnerPick; notches: RunEffort[] } | undefined {
   if (!runners || runners.runners.length === 0) return undefined
   const runner =
     (stored && runners.runners.find((r) => r.provider === stored.provider)) ??
     runners.runners.find((r) => r.provider === runners.default) ??
     runners.runners[0]
   if (!runner) return undefined
-  const model = stored?.provider === runner.provider && stored.model ? stored.model : runner.model
-  const effort =
-    stored?.provider === runner.provider && stored.effort && runner.efforts?.some((e) => e.id === stored.effort)
-      ? stored.effort
-      : runner.effort
-  return { runner, pick: { provider: runner.provider, model, ...(effort ? { effort } : {}) } }
+  const asked = stored?.provider === runner.provider && stored.model ? stored.model : runner.model
+  /* a short name saved before exact ids is shown, and sent, as the model it is */
+  const model = modelOption(runner.models, asked)?.id ?? asked
+  const notches = modelNotches(runner, model)
+  const effort = resolveEffort(notches, toRunEffort(stored?.effort))?.notch
+  return { runner, notches, pick: { provider: runner.provider, model, ...(effort ? { effort } : {}) } }
 }

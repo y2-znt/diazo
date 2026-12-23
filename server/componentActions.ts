@@ -212,13 +212,19 @@ export function usageExample(def: ComponentDef): string {
 
 /** The one-line catalog entry: little to read, enough to use the component without another call. */
 export function catalogEntry(canvas: Canvas, def: ComponentDef) {
+  return { ...libraryEntry(def), instances: usageOf(canvas, def.id).instances }
+}
+
+/** The entry of a component on another canvas. That canvas may not be in
+ *  memory (store.load), so nothing here reads its frames: how often it is
+ *  used there is not counted. */
+export function libraryEntry(def: ComponentDef) {
   return {
     id: def.id,
     name: def.name,
     signature: componentSignature(def),
     ...(def.description ? { description: def.description } : {}),
     usage: usageExample(def),
-    instances: usageOf(canvas, def.id).instances,
     ...(def.mainFrameId ? {} : { main_missing: true }),
     ...(def.code ? { code: def.code } : {}),
     ...updateAvailable(def),

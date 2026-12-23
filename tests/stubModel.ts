@@ -23,6 +23,8 @@ export interface StubReply {
 }
 
 export interface StubTurn {
+  /** the model it was asked as */
+  model: string
   /** the system prompt */
   system: string
   /** the first user message: what the agent was asked, with its context */
@@ -77,13 +79,15 @@ interface Wire {
 
 const chatCompletions: Wire = {
   read(body) {
-    const { messages, tools, reasoning_effort } = JSON.parse(body) as {
+    const { model, messages, tools, reasoning_effort } = JSON.parse(body) as {
+      model: string
       messages: WireMessage[]
       tools?: { function: { name: string } }[]
       reasoning_effort?: string
     }
     const [system, kickoff, ...since] = messages.map(textOf)
     return {
+      model,
       system: system ?? '',
       kickoff: kickoff ?? '',
       since,
@@ -141,13 +145,15 @@ function wordsOf(content: string | MessagesBlock[] | undefined): string {
 
 const messagesApi: Wire = {
   read(body) {
-    const { system, messages, tools } = JSON.parse(body) as {
+    const { model, system, messages, tools } = JSON.parse(body) as {
+      model: string
       system?: string | MessagesBlock[]
       messages: { content: string | MessagesBlock[] }[]
       tools?: { name: string }[]
     }
     const [kickoff, ...since] = messages.map((message) => wordsOf(message.content))
     return {
+      model,
       system: wordsOf(system),
       kickoff: kickoff ?? '',
       since,
@@ -224,17 +230,22 @@ export class StubModel {
 
   /** Connect it to this person's account, as the provider their asks run on.
    *  Text only unless `vision`: a card then needs no screenshot (and no
-   *  Chrome) to finish. `efforts`: the levels it takes, none by default. */
+   *  Chrome) to finish. `efforts`: the levels its models take, none by default. */
   async connect(
     client: Client,
-    { vision = false, name = 'Stub model', efforts }: { vision?: boolean; name?: string; efforts?: string[] } = {},
+    {
+      vision = false,
+      name = 'Stub model',
+      models = ['stub-1'],
+      efforts,
+    }: { vision?: boolean; name?: string; models?: string[]; efforts?: string[] } = {},
   ): Promise<void> {
     const res = await client.post('/api/custom-providers', {
       name,
       apiType: 'openai-chat',
       baseUrl: `${this.origin}/v1`,
       apiKey: 'stub',
-      models: [{ id: 'stub-1', vision, ...(efforts ? { efforts } : {}) }],
+      models: models.map((id) => ({ id, vision, ...(efforts ? { efforts } : {}) })),
     })
     if (res.status !== 200) throw new Error(`could not connect the stub model: ${res.status} ${await res.text()}`)
   }

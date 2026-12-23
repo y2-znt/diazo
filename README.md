@@ -88,8 +88,8 @@ The canvas holds frames that render real HTML. People edit them in the browser o
 - Claude Code, Codex, Cursor or any MCP client connects over OAuth and works on the canvas as you; headless agents use an agent key.
 - The Diazo Agent answers a question in words, draws a clear change for you to keep or revert, and proposes a plan card to approve before larger work.
 - It runs on an account you connect: a Claude or OpenAI key, a ChatGPT subscription, Gemini, OpenRouter, DeepSeek, Kimi or a custom provider.
-- In the desktop app it also runs on subscriptions you already pay for: the Claude Plan (Claude Code), and the Devin and Grok CLIs over ACP.
-- The Chat tab holds threads, a composer with a model picker per ask, suggestion chips and a thinking row while the agent works.
+- In the desktop app it also runs on subscriptions you already pay for: Claude through Claude Code, and the Devin and Grok CLIs over ACP.
+- Ask is one conversation and one field above the bar: what you select attaches itself, `@` points at a frame or a page, and you follow the agent's steps, answer it, approve its plan and keep or revert its frames in the thread, live with everyone on the canvas.
 - Canvas skills give each canvas named know-how the agent loads on its own, or you load with `/name`.
 - A reference library pins design items to a plan card for the agent to follow.
 - A duel sends one brief to two or three models into sibling frames, then compares their renders, cost, time and lint score.
@@ -147,7 +147,7 @@ The canvas holds frames that render real HTML. People edit them in the browser o
 
 ### Coming next
 
-- Ask v2: one place to ask an agent for work, follow it and review it.
+- The rest of Ask v2: a list of every agent's runs, the detail of each one, and one menu for the model and its effort.
 - A last pass on the new design, so every panel follows the same rules.
 - A release that brings both to `main`, the version the installers use.
 

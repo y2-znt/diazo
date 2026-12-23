@@ -16,6 +16,7 @@ import { buildMcpServer } from '../server/mcp.ts'
 import { store } from '../server/store.ts'
 import { takeComponentIssues } from '../server/actions.ts'
 import { findComponent } from '../server/componentActions.ts'
+import { unloadHtml } from '../server/frameHtml.ts'
 
 const OWNER = 'owner-1'
 const AGENT = { agent_name: 'Tester' }
@@ -350,6 +351,23 @@ describe('an agent working with components', () => {
     expect(html).toContain('Stays')
     expect(html).not.toContain('data-doop-instance')
     expect(store.getComponents(canvas.id)).toEqual([])
+  })
+
+  it('lists a library nobody has open, whose frames are not in memory, and imports from it', async () => {
+    const library = newCanvas('Library')
+    await button(library.id)
+    for (const frame of store.getCanvas(library.id)!.frames) unloadHtml(frame)
+    const canvas = newCanvas('Product')
+    const listed = await call('list_components', { canvas_id: canvas.id, libraries: true })
+    expect(listed.data.libraries).toMatchObject([
+      { canvas_name: 'Library', components: [{ name: 'Button', usage: expect.stringContaining('<doop-use') }] },
+    ])
+    const imported = await call('import_component', {
+      canvas_id: canvas.id,
+      source_canvas_id: library.id,
+      component: 'Button',
+    })
+    expect(imported.isError).toBe(false)
   })
 
   it('imports from a library and pulls updates only on request', async () => {

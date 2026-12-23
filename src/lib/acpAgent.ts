@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { api, ApiError } from './api'
+import { catalogSender } from './catalogSender'
 import { useStore } from './store'
 import type { AcpRunOutput, LocalAgentJob, LocalAgentResult } from '../../shared/localAgent'
 import {
@@ -136,8 +137,7 @@ function startOne(userId: string, agent: AcpAgent): () => void {
   let polling = false
   let activeId: string | null = null
   let completed: { id: string; result: LocalAgentResult } | null = null
-  /* the CLI's model list rides on a poll now and then, not on every one */
-  let catalogSentAt = 0
+  const catalog = catalogSender<AcpCatalogModel>()
   let unlisten: (() => void) | undefined
   patch(agent, EMPTY)
   bridge
@@ -175,6 +175,8 @@ function startOne(userId: string, agent: AcpAgent): () => void {
         return
       }
       if (!native.enabled || !native.installed) return
+      /* the poll does not wait for it: the next one carries what changed */
+      if (catalog.due(native.models)) refreshAcpAgent(userId, agent).catch(() => {})
       if (completed) {
         try {
           await api.finishLocalAgent(completed.id, deviceId, completed.result)
@@ -184,9 +186,7 @@ function startOne(userId: string, agent: AcpAgent): () => void {
         completed = null
         activeId = null
       }
-      const sendCatalog = !!native.models?.length && Date.now() - catalogSentAt > 60_000
-      const { job, enabled } = await api.pollAcpAgent(agent, deviceId, sendCatalog ? native.models : undefined)
-      if (sendCatalog) catalogSentAt = Date.now()
+      const { job, enabled } = await catalog.poll(native.models, (list) => api.pollAcpAgent(agent, deviceId, list))
       if (disposed) return
       if ((!enabled || !job || job.id !== activeId) && activeId) {
         await invokeAcp('acp_stop', { agent })

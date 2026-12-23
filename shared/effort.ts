@@ -11,8 +11,9 @@
  *
  * The levels are the providers' own words, read in their documentation (the
  * sources are in docs/effort.md). A version newer than the ones listed is taken
- * to keep its family's current ladder. Nothing is asked of a provider at run
- * time: a catalogue that cannot be reached must not change what a run sends.
+ * to keep its family's current ladder. What a CLI on the person's desktop says
+ * of its own models comes first (`offered`). Nothing is asked of a provider at
+ * run time: a catalogue that cannot be reached must not change what a run sends.
  */
 import { fromRunEffort, RUN_EFFORTS, toRunEffort, type RunEffort } from './runs.ts'
 import type { RunnerProvider } from './agentRunner.ts'
@@ -167,13 +168,14 @@ export function isEffortKnown(provider: EffortConnection, model: string): boolea
 /**
  * The levels one model takes on one connection, lowest first; empty for a
  * model with no effort control. `offered` is what the connection says itself:
- * the variants a Devin CLI lists, the levels a person declared for a custom
- * provider's model. Without it those have no control.
+ * the variants a Devin CLI lists, the levels Claude Code gives its models, the
+ * ones a person declared for a custom provider's. Without it Claude Code's are
+ * read off the model, and the others have no control.
  */
 export function effortLevels(
   provider: EffortConnection,
   model: string,
-  offered: readonly EffortLevel[] = [],
+  offered?: readonly EffortLevel[],
 ): readonly EffortLevel[] {
   switch (provider) {
     case 'chatgpt':
@@ -183,7 +185,7 @@ export function effortLevels(
     case 'anthropic':
       return claudeLevels(model)
     case 'claude-local':
-      return claudeCliLevels(model)
+      return offered ?? claudeCliLevels(model)
     case 'grok-local':
       return grokLevels(model)
     case 'gemini-key':
@@ -202,7 +204,7 @@ export function effortLevels(
     /* a Devin model's variants, an Azure deployment of unknown make, a custom
        provider: only what the connection says about itself */
     default:
-      return offered
+      return offered ?? NO_CONTROL
   }
 }
 

@@ -36,4 +36,8 @@ const Textarea = React.forwardRef<
  *  home composer's ghost suggestion): the same size, line and tracking. */
 const heroTextClass = 'text-[22px]/[1.25] tracking-[-0.02em] md:text-display md:leading-[1.15] md:tracking-[-0.03em]'
 
-export { Textarea, textareaVariants, heroTextClass }
+/** A composer's type, for the same use (Ask's placeholder, with a key set in
+ *  it): 16px on a phone, where a smaller field makes the page zoom. */
+const composerTextClass = 'text-base md:text-body'
+
+export { Textarea, textareaVariants, heroTextClass, composerTextClass }

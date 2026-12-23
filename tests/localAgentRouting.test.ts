@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
-const mocks = vi.hoisted(() => ({ preference: vi.fn(), account: vi.fn(), online: vi.fn(), start: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  preference: vi.fn(),
+  account: vi.fn(),
+  online: vi.fn(),
+  catalog: vi.fn(),
+  start: vi.fn(),
+}))
 /* no default marked: the fallback order decides */
 vi.mock('../server/db/index.ts', () => ({ db: { select: () => ({ from: () => ({ where: async () => [] }) }) } }))
 vi.mock('../server/localAgentPreferences.ts', () => ({ getLocalAgentPreference: mocks.preference }))
@@ -18,11 +24,15 @@ vi.mock('../server/modelAccounts.ts', () => ({
   accountWithPick: (account: { kind: string }, pick?: { provider: string; model?: string }) =>
     pick && pick.provider === account.kind && pick.model ? { ...account, model: pick.model } : account,
 }))
-vi.mock('../server/localAgentRuns.ts', () => ({ localAgentRuns: { online: mocks.online, start: mocks.start } }))
+vi.mock('../server/localAgentRuns.ts', () => ({
+  localAgentRuns: { online: mocks.online, catalog: mocks.catalog, start: mocks.start },
+}))
 import { pickModel } from '../server/agentModel.ts'
+import { claudeCatalog } from '../shared/localAgent.ts'
+import { CLAUDE_CODE_LISTED } from './claudeCodeList.ts'
 
 afterEach(() => {
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   unstubAllEnvs()
 })
 describe('local provider routing', () => {
@@ -72,6 +82,17 @@ describe('a card with a runner pick', () => {
     expect(model?.label).toBe('Claude CLI (opus, max effort)')
     void model?.runHarness?.(harness)
     expect(mocks.start).toHaveBeenCalledWith('alice', { model: 'opus', effort: 'max' }, harness)
+  })
+  it('runs a listed model by its id, at an effort Claude Code says it has', async () => {
+    mocks.preference.mockResolvedValue({ enabled: true, model: 'sonnet' })
+    mocks.online.mockReturnValue(true)
+    mocks.catalog.mockReturnValue(claudeCatalog(CLAUDE_CODE_LISTED))
+    const ran = async (model: string, effort: string) =>
+      (await pickModel('alice', { provider: 'claude-local', model, effort }))?.label
+    expect(await ran('claude-opus-5-6', 'max')).toBe('Claude CLI (claude-opus-5-6, max effort)')
+    expect(await ran('claude-opus-4-6', 'max')).toBe('Claude CLI (claude-opus-4-6, max effort)')
+    /* Haiku 4.5 has none, and is sent none */
+    expect(await ran('claude-haiku-4-5-20251001', 'max')).toBe('Claude CLI (claude-haiku-4-5-20251001)')
   })
   it('keeps the preference model when the pick names one the Plan cannot run', async () => {
     mocks.preference.mockResolvedValue({ enabled: true, model: 'sonnet' })

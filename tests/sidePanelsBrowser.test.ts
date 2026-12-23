@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import type { Page } from 'puppeteer-core'
 import type { CanvasPageInfo, Frame } from '../shared/types'
 import { findBrowserPath } from '../server/screenshot'
-import { fixtureUrl, pagePerTest } from './browser'
+import { entered, fixtureUrl, pagePerTest } from './browser'
 
 /* The Layers panel and the Inspector as the editor shows them: glass islands as
    tall as their content, down to the bar, then scrolling inside. */
@@ -80,11 +80,13 @@ describe.skipIf(!findBrowserPath())('the side panels', { timeout: 30_000 }, () =
   })
 
   it('goes down to the bar with the pages at its foot, however many frames it lists', async () => {
-    const edges = (selector: string) =>
-      page.$eval(selector, (el) => {
+    const edges = async (selector: string) => {
+      await entered(page, selector)
+      return page.$eval(selector, (el) => {
         const { top, bottom } = el.getBoundingClientRect()
         return { top, bottom }
       })
+    }
     for (const count of [2, 60]) {
       await seed(Array.from({ length: count }, (_, i) => frame(`f${i}`)))
       await page.waitForFunction((n) => document.querySelectorAll('[data-row-key]').length === n, {}, count)

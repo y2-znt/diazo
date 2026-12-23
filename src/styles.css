@@ -187,7 +187,8 @@
   --ease-out-quint: var(--ease-out);
   --ease-in-out-quad: var(--ease-in-out);
   --ease-in-out-cubic: var(--ease-in-out);
-  --animate-enter: enter var(--dur-base) var(--ease-out) both;
+  --animate-enter: enter-up var(--dur-base) var(--ease-out) both;
+  --animate-exit: exit-down var(--dur-fast) var(--ease-exit) both;
   --animate-shimmer: shimmer 1.6s linear infinite;
   --breakpoint-xs: 30rem;
   /* Diazo's mobile boundary, in one place. `md:` is the switch between the
@@ -261,7 +262,7 @@
   --text-micro--line-height: 1.4;
   --text-caption: 11px;
   --text-caption--line-height: 1.45;
-  /* the editor chrome's meta line (a task card's agent and time, a frame's
+  /* the editor chrome's meta line (a run card's agent and time, a frame's
      name over the canvas, the zoom): one step over the caption, Geist sans */
   --text-meta: 12px;
   --text-meta--line-height: 1.4;
@@ -448,6 +449,8 @@
   --shadow-pop: var(--shadow-glass);
   --shadow-modal: var(--shadow-glass-strong);
   --scrim: rgba(12, 20, 32, 0.28);
+  /* the canvas steps back under the Ask sheet, still live */
+  --veil: rgba(12, 20, 32, 0.12);
   --shadow-float: var(--shadow-panel);
   --shadow-card: var(--shadow-ring);
   --shadow-elevation-1: var(--shadow-ring);
@@ -829,6 +832,7 @@
   --shadow-ring: 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-ring-hover: 0 0 0 1px rgba(255, 255, 255, 0.16);
   --scrim: rgba(2, 4, 8, 0.6);
+  --veil: rgba(5, 7, 11, 0.35);
   /* restated so a `.dark` island inside a light page (a story, a preview)
      resolves them against its own values, not the page's */
   --agent: var(--life);
@@ -1240,6 +1244,7 @@ body[data-panel-resizing] * {
 
 /* ---- Redesign 2026-11 motion ----
    Enter: opacity 0→1, 6px up, .98→1. Exit at 70% of the time on ease-exit.
+   Not called `enter` and `exit`: tw-animate-css has those two, and its own win.
    Stagger 30ms for the first eight items (`stagger-children`). AI states are
    agent orange: a 2s shimmer over a status label, streamed words fading in
    from a 4px blur, a 1px conic beam round a frame being written. */
@@ -1248,13 +1253,13 @@ body[data-panel-resizing] * {
   inherits: false;
   initial-value: 0deg;
 }
-@keyframes enter {
+@keyframes enter-up {
   from {
     opacity: 0;
     transform: translateY(6px) scale(0.98);
   }
 }
-@keyframes exit {
+@keyframes exit-down {
   to {
     opacity: 0;
     transform: translateY(4px) scale(0.98);
@@ -1345,7 +1350,7 @@ body[data-panel-resizing] * {
 /* children enter one after another, 30ms apart, the first eight only */
 @utility stagger-children {
   & > * {
-    animation: enter var(--dur-base) var(--ease-out) both;
+    animation: enter-up var(--dur-base) var(--ease-out) both;
   }
   & > :nth-child(2) {
     animation-delay: calc(var(--stagger) * 1);

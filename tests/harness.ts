@@ -122,6 +122,12 @@ export async function boot(
              and the lifecycle-email workflows act on those */
         POSTHOG_KEY: '',
         VITE_POSTHOG_KEY: '',
+        /* connecting a key asks its provider for its models: never the real
+             one with a test's made-up key. A closed port, refused at once */
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
+        OPENAI_MODELS_URL: 'http://127.0.0.1:9/models',
+        GEMINI_MODELS_URL: 'http://127.0.0.1:9/models',
+        CHATGPT_MODELS_URL: 'http://127.0.0.1:9/models',
         ...env,
       },
       stdio: ['ignore', 'pipe', 'ignore'],
