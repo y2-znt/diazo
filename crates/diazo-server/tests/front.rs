@@ -1,4 +1,4 @@
-use std::{error::Error, net::SocketAddr};
+use std::{error::Error, net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
@@ -9,7 +9,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
 use tower::ServiceExt;
 
 const LOCAL: &str = "127.0.0.1:50000";
@@ -40,6 +44,11 @@ async fn send(
     let peer: SocketAddr = peer.parse()?;
     request.extensions_mut().insert(ConnectInfo(peer));
     Ok(front.oneshot(request).await?)
+}
+
+fn hello() -> Result<Request<Body>, Box<dyn Error>> {
+    let request = Request::get("/").header(header::HOST, "diazo.example");
+    Ok(request.body(Body::empty())?)
 }
 
 async fn json(response: Response) -> Result<Value, Box<dyn Error>> {
@@ -75,6 +84,7 @@ async fn node_gets_the_request_as_it_was_sent() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn what_speaks_about_one_connection_stays_on_it() -> Result<(), Box<dyn Error>> {
     let request = Request::get("/")
+        .header(header::HOST, "diazo.example")
         .header(header::CONNECTION, "close, X-Mine")
         .header("keep-alive", "timeout=5")
         .header(header::TE, "trailers")
@@ -91,8 +101,31 @@ async fn what_speaks_about_one_connection_stays_on_it() -> Result<(), Box<dyn Er
 }
 
 #[tokio::test]
+async fn connection_cannot_hide_who_asks_from_node() -> Result<(), Box<dyn Error>> {
+    let request = Request::get("/")
+        .header(header::HOST, "diazo.example")
+        .header(header::CONNECTION, "Host, X-Forwarded-For, Forwarded")
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("forwarded", "for=203.0.113.9")
+        .body(Body::empty())?;
+    let seen = json(send(front().await?, LOCAL, request).await?).await?;
+    assert_eq!(values(&seen, "host"), ["diazo.example"]);
+    assert_eq!(values(&seen, "x-forwarded-for"), ["203.0.113.9"]);
+    assert_eq!(values(&seen, "forwarded"), ["for=203.0.113.9"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_names_its_site() -> Result<(), Box<dyn Error>> {
+    let nameless = Request::get("/").body(Body::empty())?;
+    let response = send(front().await?, LOCAL, nameless).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_learns_who_asks() -> Result<(), Box<dyn Error>> {
-    let cases: [(&str, Option<&str>, &[&str]); 5] = [
+    let cases: [(&str, Option<&str>, &[&str]); 8] = [
         ("203.0.113.9:4000", None, &["203.0.113.9"]),
         ("[::ffff:203.0.113.9]:4000", None, &["203.0.113.9"]),
         // Only these may be a person on this machine, for Node.
@@ -100,9 +133,13 @@ async fn node_learns_who_asks() -> Result<(), Box<dyn Error>> {
         ("[::ffff:127.0.0.1]:4000", None, &[]),
         // The proxy that names the client is the one that connects.
         ("10.0.0.2:4000", Some("203.0.113.9"), &["203.0.113.9"]),
+        // Empty, it names nobody: Node would see a caller on this machine.
+        ("203.0.113.9:4000", Some(""), &["203.0.113.9"]),
+        ("203.0.113.9:4000", Some(" , "), &["203.0.113.9"]),
+        (LOCAL, Some(""), &[""]),
     ];
     for (peer, named, expected) in cases {
-        let mut request = Request::get("/");
+        let mut request = Request::get("/").header(header::HOST, "diazo.example");
         if let Some(named) = named {
             request = request.header("x-forwarded-for", named);
         }
@@ -118,7 +155,7 @@ async fn without_node_the_client_is_told_to_try_again() -> Result<(), Box<dyn Er
     // Bound, then dropped: nobody listens there.
     let closed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
     let front = diazo_server::front::router(&format!("http://{closed}"))?;
-    let response = send(front, LOCAL, Request::get("/").body(Body::empty())?).await?;
+    let response = send(front, LOCAL, hello()?).await?;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let body = json(response).await?;
     assert_eq!(body["error"], "the server is not available, try again");
@@ -139,4 +176,77 @@ fn node_is_an_http_origin() {
     ] {
         assert!(diazo_server::front::router(bad).is_err(), "{bad}");
     }
+}
+
+const LIMIT: Duration = Duration::from_millis(200);
+
+async fn connect(app: Router) -> Result<TcpStream, Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(diazo_server::serve::serve(
+        listener,
+        app,
+        LIMIT,
+        std::future::pending(),
+    ));
+    Ok(TcpStream::connect(address).await?)
+}
+
+/// Everything until the server closes, which it must do.
+async fn until_closed(connection: &mut TcpStream) -> Result<String, Box<dyn Error>> {
+    let mut answer = Vec::new();
+    timeout(LIMIT * 20, connection.read_to_end(&mut answer)).await??;
+    Ok(String::from_utf8(answer)?)
+}
+
+#[tokio::test]
+async fn a_connection_without_a_whole_request_is_closed() -> Result<(), Box<dyn Error>> {
+    for (sent, answered) in [
+        ("", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nX-Slow: ", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", true),
+    ] {
+        let mut client = connect(front().await?).await?;
+        client.write_all(sent.as_bytes()).await?;
+        let answer = until_closed(&mut client).await?;
+        assert_eq!(answer.starts_with("HTTP/1.1 200"), answered, "{sent:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_body_may_take_longer_than_the_headers() -> Result<(), Box<dyn Error>> {
+    let mut client = connect(front().await?).await?;
+    let head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n";
+    client.write_all(head.as_bytes()).await?;
+    for byte in b"slow" {
+        sleep(LIMIT / 2).await;
+        client.write_all(&[*byte]).await?;
+    }
+    let answer = until_closed(&mut client).await?;
+    assert!(answer.contains(r#""body":"slow""#), "{answer}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_and_a_socket_may_stay_silent() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let node = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await?;
+        let _ = client.read(&mut [0; 1024]).await?;
+        sleep(LIMIT * 3).await;
+        let switched =
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+        client.write_all(switched.as_bytes()).await?;
+        sleep(LIMIT * 3).await;
+        client.write_all(b"late").await
+    });
+    let mut client = connect(diazo_server::front::router(&node)?).await?;
+    let head = "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+    client.write_all(head.as_bytes()).await?;
+    let answer = until_closed(&mut client).await?;
+    assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
+    assert!(answer.ends_with("late"), "{answer}");
+    Ok(())
 }

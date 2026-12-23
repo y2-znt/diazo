@@ -13,8 +13,8 @@ use axum::{
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
         header::{
-            CONNECTION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING,
-            UPGRADE, VIA,
+            CONNECTION, FORWARDED, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
+            TRANSFER_ENCODING, UPGRADE, VIA,
         },
         uri::Scheme,
     },
@@ -53,6 +53,10 @@ const HOP_BY_HOP: [HeaderName; 9] = [
     UPGRADE,
 ];
 
+/// Node decides who asks, and for which site, from these: a client may not have
+/// them removed by naming them in `Connection`.
+const NEVER_STRIPPED: [HeaderName; 3] = [HOST, FORWARDED, FORWARDED_FOR];
+
 #[derive(Clone)]
 struct Front {
     node: Uri,
@@ -65,7 +69,7 @@ struct Unavailable {
 }
 
 /// `node` is the origin of the Node server, `http://127.0.0.1:4400`.
-/// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`.
+/// It needs the `ConnectInfo` that [`crate::serve::serve`] adds.
 pub fn router(node: &str) -> Result<Router, String> {
     let refused = || format!("not an http origin: {node}");
     let origin: Uri = node.parse().map_err(|_| refused())?;
@@ -92,6 +96,10 @@ async fn pass(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut request: Request,
 ) -> Response {
+    // Our own request to Node always has one, which would hide its absence.
+    if request.version() == Version::HTTP_11 && !request.headers().contains_key(HOST) {
+        return (StatusCode::BAD_REQUEST, [(CONNECTION, "close")]).into_response();
+    }
     let Some(uri) = on_node(&front.node, request.uri()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -162,6 +170,7 @@ fn connection_names(headers: &HeaderMap) -> impl Iterator<Item = &str> {
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = connection_names(headers)
         .filter_map(|name| name.parse().ok())
+        .filter(|name| !NEVER_STRIPPED.contains(name))
         .collect();
     for name in HOP_BY_HOP.iter().chain(&named) {
         headers.remove(name);
@@ -174,7 +183,12 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 /// a direct local caller apart (`isSameMachine`), and nobody else may pass for it.
 fn name_the_client(headers: &mut HeaderMap, peer: IpAddr) {
     let peer = peer.to_canonical();
-    if headers.contains_key(FORWARDED_FOR) || peer.is_loopback() {
+    // For Node an empty one names nobody, and the caller is then our own address.
+    let named = headers
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .any(|value| !value.as_bytes().iter().all(|byte| b" \t,".contains(byte)));
+    if named || peer.is_loopback() {
         return;
     }
     if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
