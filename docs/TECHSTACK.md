@@ -450,7 +450,9 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   runs a health probe outside the gate and is retried once if the probe kills the browser; a
   browser is recycled after 500 pages or an hour. DevTools commands time out at 60s, not 180s.
   Screenshots are capped at 50M device px (`server/renderLimits.ts`; MCP says when it cropped).
-  A capture waits 120ms after load for late layout; a stored preview (`server/thumbs.ts`) goes as
+  Every render first waits up to 3s for the web fonts its page uses, which can arrive after the load
+  event (`server/renderFonts.ts`, `tests/renderFonts.test.ts`).
+  A capture then waits 120ms for late layout; a stored preview (`server/thumbs.ts`) goes as
   soon as its page is painted and still, and keeps the 120ms when its source has a script, an event
   handler, an embedded page, a template, an SVG or GIF image or an SVG animation, or when a CSS animation runs
   (`tests/previewSettle.test.ts`).
