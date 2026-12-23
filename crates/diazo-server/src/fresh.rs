@@ -34,12 +34,13 @@ pub fn is_fresh(request: &HeaderMap, etag: &str, modified: Option<SystemTime>) -
     same_tag && unmodified
 }
 
-/// Node joins a repeated header the same way.
+/// Node joins a repeated `If-None-Match` the same way. Bytes that are not text
+/// stay, as characters no tag or date contains.
 fn joined(headers: &HeaderMap, name: &HeaderName) -> String {
     headers
         .get_all(name)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -122,6 +123,18 @@ mod tests {
             axum::http::HeaderValue::from_static(DATE),
         );
         assert!(!is_fresh(&request, TAG, None));
+    }
+
+    #[test]
+    fn an_unreadable_tag_matches_nothing() {
+        let mut request = HeaderMap::new();
+        let tag = axum::http::HeaderValue::from_bytes(b"\"\xe9\"").expect("a valid header");
+        request.insert(IF_NONE_MATCH, tag);
+        request.insert(
+            IF_MODIFIED_SINCE,
+            axum::http::HeaderValue::from_static(DATE),
+        );
+        assert!(!is_fresh(&request, TAG, Some(UNIX_EPOCH + MODIFIED)));
     }
 
     #[test]
