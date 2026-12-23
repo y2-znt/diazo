@@ -165,6 +165,17 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
       }
     })
 
+    it.each([
+      ['with a body', { 'transfer-encoding': 'chunked' }],
+      ['for another protocol', { connection: 'upgrade', upgrade: 'other' }],
+    ])('a request %s, which is for Node', async (_name, headers) => {
+      const [a, b] = [
+        await fromNode(small, 'edit', undefined, headers),
+        await open(rust.port, small, 'edit', undefined, headers),
+      ]
+      expect(differences(a, b)).toEqual([])
+    })
+
     it('nothing when the browser has it already, and all of it after a change', async () => {
       const { etag } = (await fromNode(canvas)).headers
       const same = { 'if-none-match': etag! }
@@ -216,7 +227,7 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
     const other = (await made<{ id: string }>(people.comment.get('/api/me'))).id
     let reference = ''
     let copied = ''
-    let component = ''
+    let component = { id: '', mainFrameId: '' }
     const workspace = await made<{ id: string }>(owner.post('/api/workspaces', { name: 'Studio' }))
     const composition = { duration: 6, fps: 30, width: 1920, height: 1080, tracks: [] }
     const issues = { score: 80, errors: 1, warnings: 0, issues: [] }
@@ -231,12 +242,15 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
       'a guideline': () => made(owner.put(`${url}/guidelines/tone`, { markdown: '# tone' })),
       'a guideline moved': () => made(owner.put(`${url}/guidelines/tone`, { x: 40, y: 80 })),
       'a component': async () => {
-        const answer = made<{ component: { id: string } }>(
+        const answer = made<{ component: typeof component }>(
           owner.post(`${url}/components`, { name: 'Tag', html: '<b>tag</b>' }),
         )
-        component = (await answer).component.id
+        component = (await answer).component
       },
-      'a component gone': () => made(owner.delete(`${url}/components/${component}`)),
+      'a component, its frame as it was': () =>
+        made(owner.patch(`${url}/components/${component.id}`, { description: 'a tag' })),
+      'the frame of a component gone': () => made(owner.delete(`/api/frames/${component.mainFrameId}`)),
+      'a component gone': () => made(owner.delete(`${url}/components/${component.id}`)),
       'a composition': () => made(owner.put(`${url}/pages/${page}/composition`, composition)),
       'a composition gone': () => made(owner.delete(`${url}/pages/${page}/composition`)),
       'the checks of a frame': () => made(owner.put(`/api/frames/${frame.id}/lint`, { lint: issues })),

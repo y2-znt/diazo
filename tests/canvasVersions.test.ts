@@ -53,6 +53,7 @@ describe('canvas versions', () => {
   })
 
   it('takes new numbers and a new secret at each start', () => {
+    openCanvasVersions(file)
     const before = { number: canvasVersion('a'), secret: secret() }
     openCanvasVersions(file)
     expect(canvasVersion('a')).not.toBe(before.number)

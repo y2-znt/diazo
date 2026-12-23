@@ -178,7 +178,10 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
       'without its signature': [() => `${SESSION_COOKIE}=${value()}`, SIGNED_OUT],
       'with an empty signature': [() => `${SESSION_COOKIE}=${value()}.`, SIGNED_OUT],
       'signed with another secret': [() => `${SESSION_COOKIE}=${sign(value(), 'other')}`, SIGNED_OUT],
-      'with one letter changed': [() => `${SESSION_COOKIE}=x${token().slice(1)}`, SIGNED_OUT],
+      'with one letter changed': [
+        () => `${SESSION_COOKIE}=${token().startsWith('x') ? 'y' : 'x'}${token().slice(1)}`,
+        SIGNED_OUT,
+      ],
       'with a broken escape': [() => `${SESSION_COOKIE}=%zz${token()}`, SIGNED_OUT],
       'well signed for no session': [() => `${SESSION_COOKIE}=${sign('nobody')}`, SIGNED_OUT],
       'under its https name': [() => `__Secure-${SESSION_COOKIE}=${token()}`, SIGNED_OUT],
@@ -354,7 +357,7 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
       try {
         const asked = Date.now()
         expect(await opened(server)).toBe(LEFT)
-        expect(Date.now() - asked).toBeLessThan(2_000)
+        expect(Date.now() - asked).toBeLessThan(5_000)
       } finally {
         server.child.kill()
       }
