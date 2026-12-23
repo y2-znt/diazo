@@ -56,6 +56,16 @@ bunx tsx benchmarks/gzip.ts    # under a minute, needs the Rust toolchain
 Compresses the same canvases with Node's zlib and with `zlib-rs`, one thread each and no HTTP.
 Compare the sizes too: a level does not mean the same effort in both.
 
+## HTML parsing, Node and Rust
+
+```sh
+bunx tsx benchmarks/html.ts    # about a minute, needs the Rust toolchain
+```
+
+Parses the same pages with parse5 and with `html5ever`, one thread each and no HTTP, and names any
+page the two write back differently. The Rust tree is the simple one `html5ever` uses in its own
+tests: a tree of our own could be faster.
+
 ## Limits
 
 - Load is closed-loop: a slow server is sent fewer requests, which flatters its
