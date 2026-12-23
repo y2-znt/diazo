@@ -12,6 +12,7 @@ import { wireLibraryDescribe } from './libraryDescribe.ts'
 import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
+import { forwardToRust } from './rustForward.ts'
 import {
   catalogEntry,
   changeInstances,
@@ -600,7 +601,7 @@ const app = express()
 app.set('trust proxy', 1)
 
 /* `runner`: who executes the agent's runs here and how many it holds now */
-app.get('/healthz', (_req, res) => {
+app.get('/healthz', forwardToRust, (_req, res) => {
   const { cap, executing, waiting, held, draining } = agentRunner.stats()
   const workers = runnerMode === 'separate' ? { onWorkers: liveJobs() } : {}
   res.json({ ok: true, runner: { mode: runnerMode, cap, executing, waiting, held, draining, ...workers } })

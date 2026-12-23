@@ -391,6 +391,8 @@ is a new owner) and `lease_until` says until when.
 One log line marks each move: `[runner] claim`, `settle`, `release`, `resume`, `fail`,
 `timeout`, `lost` and `skip`, with the run and canvas ids. `GET /healthz` reports
 `runner: { mode, cap, executing, waiting, held, draining }`, and in separate mode `onWorkers`.
+With `RUST_SERVER_URL` set ([ADR 0017](adr/0017-try-rust-for-the-backend-one-route-at-a-time.md)),
+`/healthz` omits `runner` while the Rust server answers.
 
 ## Resume
 

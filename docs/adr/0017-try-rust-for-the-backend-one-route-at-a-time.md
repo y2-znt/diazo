@@ -14,9 +14,9 @@ On 2026-12-22, `bun run bench:http` showed that gzip costs 2.5 to 3.3 times more
 
 ## Decision
 
-We try Rust in an experimental server, `crates/diazo-server`, built from a Cargo workspace at the repository root. The Node server stays the default and serves every route.
+We try Rust in an experimental server, `crates/diazo-server`, built from a Cargo workspace at the repository root. The Node server stays the default and can serve every route.
 
-A route moves only when the same requests give the same results on both servers and a measurement shows what it gains. Database, auth and realtime are out of scope here.
+A route moves only when the same requests give the same results on both servers and a measurement shows what it gains. `RUST_SERVER_URL` makes Node pass a route to Rust. It is unset by default, and Node answers when Rust cannot. Database, auth and realtime are out of scope here.
 
 The desktop and iOS crates stay outside the workspace.
 
