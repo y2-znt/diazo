@@ -1,6 +1,6 @@
 /*
  * One GET for a route that may move to Rust (ADR 0017): answered by Node, by
- * Rust, and by Rust through Node's relay. In turn, over the same files.
+ * Rust, and by Rust through Node's relay. One after the other, over the same files.
  */
 import { cpSync } from 'node:fs'
 import { parseArgs } from 'node:util'
@@ -31,14 +31,22 @@ let relay: typeof node | undefined
 try {
   if (values.files) cpSync(values.files, node.dir, { recursive: true })
   rust = await startRust(values.bin, { cwd: node.dir, env: { NODE_ENV: 'production' } })
+  const rustPid = rust.child.pid!
   const rustBase = `http://127.0.0.1:${rust.port}`
-  /* its own folder holds none of the files: an answer can only come from Rust */
-  relay = await startBenchServer(abort.signal, { RUST_SERVER_URL: rustBase })
+  /* one server at a time, each started for its turn: after a few seconds
+     without a request, Node spends twice the CPU on a large body */
   const servers = [
-    { name: 'Node', base: node.base, pids: [node.pid] },
-    { name: 'Rust', base: rustBase, pids: [rust.child.pid!] },
-    { name: 'Rust through Node', base: relay.base, pids: [relay.pid, rust.child.pid!] },
-  ].map((server) => ({ ...server, pool: createPool(server.base, CONCURRENCY), runs: [] as Record<string, number>[] }))
+    { name: 'Node', start: async () => ({ base: node.base, pids: [node.pid] }) },
+    { name: 'Rust', start: async () => ({ base: rustBase, pids: [rustPid] }) },
+    {
+      name: 'Rust through Node',
+      /* its own folder holds none of the files: an answer can only come from Rust */
+      start: async () => {
+        relay = await startBenchServer(abort.signal, { RUST_SERVER_URL: rustBase })
+        return { base: relay.base, pids: [relay.pid, rustPid] }
+      },
+    },
+  ].map((server) => ({ ...server, runs: [] as Record<string, number>[] }))
 
   const usage = async (pids: number[]) => {
     const all = await Promise.all(pids.map(readUsage))
@@ -47,12 +55,14 @@ try {
       rssBytes: all.reduce((sum, one) => sum + one.rssBytes, 0),
     }
   }
-  const load = (pool: (typeof servers)[number]['pool'], seconds: number) =>
+  const load = (pool: ReturnType<typeof createPool>, seconds: number) =>
     runLoad(pool, CONCURRENCY, seconds, () => ({ method: 'GET', path: route }), abort.signal)
 
-  for (const { pool } of servers) await load(pool, WARMUP_SECONDS)
-  for (let round = 0; round < ROUNDS; round++) {
-    for (const { name, pids, pool, runs } of servers) {
+  for (const { name, start, runs } of servers) {
+    const { base, pids } = await start()
+    const pool = createPool(base, CONCURRENCY)
+    await load(pool, WARMUP_SECONDS)
+    for (let round = 0; round < ROUNDS; round++) {
       const before = await usage(pids)
       const result = await load(pool, RUN_SECONDS)
       const after = await usage(pids)
@@ -68,6 +78,7 @@ try {
         'KB/res': result.bytes / served / 1024,
       })
     }
+    await pool.destroy()
   }
   console.log(`GET ${route}, ${CONCURRENCY} at once, median of ${ROUNDS} runs of ${RUN_SECONDS} s`)
   console.table(
@@ -80,7 +91,6 @@ try {
       ]),
     ),
   )
-  await Promise.all(servers.map(({ pool }) => pool.destroy()))
 } finally {
   rust?.child.kill()
   await relay?.stop()

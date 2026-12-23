@@ -32,7 +32,10 @@ describe('forwarding to the Rust server', () => {
         res.writeHead(status === 200 && cached ? 304 : status, { etag: '"rust"', 'x-internal': 'yes' })
         return res.end(cached ? undefined : 'image')
       }
-      res.writeHead(status, { 'content-type': 'application/json' }).end('{"ok":true,"from":"rust"}')
+      const location = status === 302 ? { location: '/elsewhere' } : {}
+      res
+        .writeHead(req.url === '/elsewhere' ? 200 : status, { 'content-type': 'application/json', ...location })
+        .end('{"ok":true,"from":"rust"}')
     })
     await new Promise<void>((resolve) => standIn.listen(0, '127.0.0.1', resolve))
     url = `http://127.0.0.1:${(standIn.address() as AddressInfo).port}`
@@ -96,9 +99,9 @@ describe('forwarding to the Rust server', () => {
     expect(seen).toEqual([])
   })
 
-  it('answers from Node when the other server fails', async () => {
+  it.each([500, 302, 404])('answers from Node when the other server answers %i', async (failure) => {
     seen.length = 0
-    status = 500
+    status = failure
     try {
       expect((await health(on)).runner).toBeDefined()
       expect(seen).toEqual(['GET /healthz'])

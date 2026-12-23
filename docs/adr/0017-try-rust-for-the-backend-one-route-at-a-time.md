@@ -29,7 +29,7 @@ The desktop and iOS crates stay outside the workspace.
 
 - Good: work on TypeScript needs no Rust toolchain.
 - Good: removing `crates/`, the root Cargo files and the `Rust` workflow ends the experiment.
-- Bad: Node's relay costs more CPU than it saves. On `/bg/<file>` (2026-12-23, `benchmarks/rustRoute.ts`), Rust alone uses half of Node's CPU for a 200 KB image and as much for a 20 KB one; through the relay, the two servers together use 1.3 and 2.6 times Node's. The relay proves that a route is the same, and a gain needs Rust to receive the request itself.
+- Bad: Node's relay costs more CPU than it saves. On `/bg/<file>` (2026-12-23, `benchmarks/rustRoute.ts`), under steady load Rust alone uses about as much CPU as Node, for 20 KB and 200 KB images; through the relay, the two servers together use 2.5 and 2.9 times Node's. The relay proves that a route is the same. A gain needs a route that costs less in Rust, and Rust to receive the request itself.
 - Bad: a second toolchain and a second CI workflow to keep up to date.
 
 ## Confidence (optional — delete if unused)

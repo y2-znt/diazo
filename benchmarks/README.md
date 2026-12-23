@@ -29,7 +29,7 @@ cargo build --release -p diazo-server
 bunx tsx benchmarks/rustRoute.ts /healthz    # about a minute
 ```
 
-Sends the same GET to the Node server, to the Rust one, and to a Node server that passes it to Rust ([ADR 0017](../docs/adr/0017-try-rust-for-the-backend-one-route-at-a-time.md)), in turn.
+Sends the same GET to the Node server, to the Rust one, and to a Node server that passes it to Rust ([ADR 0017](../docs/adr/0017-try-rust-for-the-backend-one-route-at-a-time.md)), one after the other.
 `--files <folder>` copies a folder into the one both servers run in, for a route that reads files.
 The last line adds up the CPU and the memory of both processes.
 Compare the CPU per request: at full speed the load generator may be the bottleneck.

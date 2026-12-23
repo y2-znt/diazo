@@ -38,6 +38,8 @@ export async function forwardToRust<P>(req: Request<P>, res: Response, next: Nex
       redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
+    // An image Rust does not have: anyone can ask for one, so it is not logged.
+    if (answer.status === 404) return next()
     if (!answer.ok && answer.status !== 304) throw new Error(`status ${answer.status}`)
     body = Buffer.from(await answer.arrayBuffer())
   } catch (error) {

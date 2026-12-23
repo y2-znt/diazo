@@ -41,6 +41,8 @@ describe.skipIf(!binary)('a background is the same with and without the Rust ser
     expect((await compare('HEAD', '/bg/dawn.webp', tag)).status).toBe(304)
     expect((await compare('GET', '/bg/dawn.webp', { ...tag, 'cache-control': 'no-cache' })).status).toBe(200)
     expect((await compare('GET', '/bg/dawn.webp', { 'if-none-match': '"old"' })).status).toBe(200)
+    const dated = { ...tag, 'if-modified-since': new Date().toUTCString() }
+    expect((await compare('GET', '/bg/dawn.webp', dated)).status).toBe(200)
     expect((await compare('GET', '/bg/dawn.webp', { range: 'bytes=0-9' })).status).toBe(200)
   }
 
@@ -77,8 +79,8 @@ describe.skipIf(!binary)('a background is the same with and without the Rust ser
       if (i === 100) rust!.child.kill('SIGKILL')
       return send(relay!.port, 'GET', '/bg/dawn.webp')
     })
-    for (const { status, body } of await Promise.all(answers))
-      expect([status, body.length]).toEqual([200, IMAGE.length])
+    const whole = IMAGE.toString('latin1')
+    for (const { status, body } of await Promise.all(answers)) expect([status, body === whole]).toEqual([200, true])
     expect((await send(relay!.port, 'GET', '/bg/only-rust.webp')).status).toBe(404)
     await compareAll()
   })
