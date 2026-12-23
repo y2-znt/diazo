@@ -19,7 +19,8 @@ const { values, positionals } = parseArgs({
   options: { bin: { type: 'string', default: 'target/release/diazo-server' }, files: { type: 'string' } },
 })
 const route = positionals[0]
-if (!route?.startsWith('/')) throw new Error('usage: rustRoute.ts /path [--files <folder>] [--bin <diazo-server>]')
+if (!route || !/^\/[!-~]*$/.test(route))
+  throw new Error('usage: rustRoute.ts /path [--files <folder>] [--bin <diazo-server>]')
 
 const abort = new AbortController()
 for (const name of ['SIGINT', 'SIGTERM'] as const) process.on(name, () => abort.abort(new Error(`stopped by ${name}`)))
