@@ -29,6 +29,7 @@ import type { CurationJob } from '../../shared/libraryCuration.ts'
 import { cleanPlanReferences } from '../../shared/chat.ts'
 import { byStack } from '../../shared/frameStack.ts'
 import { isMarkIntent, isReviewStatus, type Review } from '../../shared/reviewInk.ts'
+import { canvasChanged } from '../canvasVersions.ts'
 import { unloadHtml } from '../frameHtml.ts'
 import type {
   ActivityItem,
@@ -77,6 +78,7 @@ function canvasColumns(c: Canvas) {
 }
 
 export function saveCanvas(c: Canvas) {
+  canvasChanged(c.id)
   swallow(
     db
       .insert(t.canvases)
@@ -169,10 +171,12 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
 }
 
 export function saveMember(canvasId: string, userId: string, addedBy: string, addedAt: number) {
+  canvasChanged(canvasId)
   swallow(db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing())
 }
 
 export function deleteMember(canvasId: string, userId: string) {
+  canvasChanged(canvasId)
   swallow(
     db.delete(t.canvasMembers).where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId))),
   )
@@ -203,6 +207,7 @@ function componentRow(canvasId: string, def: ComponentDef) {
 }
 
 export function saveComponent(canvasId: string, def: ComponentDef) {
+  canvasChanged(canvasId)
   const row = componentRow(canvasId, def)
   const { canvasId: _canvasId, id: _id, createdAt: _createdAt, ...set } = row
   swallow(
@@ -214,10 +219,12 @@ export function saveComponent(canvasId: string, def: ComponentDef) {
 }
 
 export function deleteComponent(canvasId: string, id: string) {
+  canvasChanged(canvasId)
   swallow(db.delete(t.components).where(and(eq(t.components.canvasId, canvasId), eq(t.components.id, id))))
 }
 
 export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
+  canvasChanged(canvasId)
   const row = {
     canvasId,
     name: doc.name,
@@ -291,6 +298,7 @@ function compositionRow(c: Composition) {
 }
 
 export function saveComposition(c: Composition) {
+  canvasChanged(c.canvasId)
   swallow(
     db
       .insert(t.compositions)
@@ -315,6 +323,7 @@ export function saveComposition(c: Composition) {
 }
 
 export function deleteComposition(canvasId: string, pageId: string) {
+  canvasChanged(canvasId)
   /* versions and jobs go with the composition they belong to — the version
      delete reads the composition id, so it runs before the row delete */
   swallow(
@@ -659,6 +668,7 @@ export function listGuidelineVersions(canvasId: string, name: string) {
 
 /* Design memory: single-shot writes, like guidelines. */
 export function saveReference(canvasId: string, ref: MemoryReference) {
+  canvasChanged(canvasId)
   swallow(
     db
       .insert(t.memoryReferences)
@@ -788,6 +798,7 @@ function markDirty(frameId: string) {
 }
 
 export async function saveFrameNow(f: Frame): Promise<void> {
+  canvasChanged(f.canvasId)
   markDirty(f.id)
   const existing = frameTimers.get(f.id)
   if (existing) clearTimeout(existing)
@@ -796,6 +807,7 @@ export async function saveFrameNow(f: Frame): Promise<void> {
 }
 
 export function saveFrame(f: Frame, immediate = false) {
+  canvasChanged(f.canvasId)
   markDirty(f.id)
   const existing = frameTimers.get(f.id)
   if (existing) clearTimeout(existing)
@@ -1118,6 +1130,7 @@ async function syncAssetRefs(frameId: string, html: string) {
 }
 
 export function deleteCanvas(canvasId: string) {
+  canvasChanged(canvasId)
   /* refs must go before the frames rows the subquery reads */
   swallow(
     db
