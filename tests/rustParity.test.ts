@@ -148,6 +148,15 @@ describe.skipIf(!binary)('Node and Rust answer the same', () => {
     node?.stop()
   })
 
+  it('answers /healthz through Express when the setting points at it', async () => {
+    const front = await startServer({ RUST_SERVER_URL: `http://127.0.0.1:${rust!.port}` })
+    try {
+      expect(await (await fetch(`${front.base}/healthz`)).text()).toBe(OK.body)
+    } finally {
+      front.stop()
+    }
+  })
+
   it.each(CASES)('$method $url', async ({ method, url, rust: expected, accepted }) => {
     const [fromNode, fromRust] = await Promise.all([send(node!.port, method, url), send(rust!.port, method, url)])
     expect(differences(fromNode, fromRust)).toEqual(Object.keys(accepted).sort())
