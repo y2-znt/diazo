@@ -35,7 +35,8 @@ vi.mock('../server/publicUrl.ts', async (importOriginal) => {
   }
 })
 
-const { findBrowserPath, getBrowser, inspectFrame, renderFrame } = await import('../server/screenshot.ts')
+const { findBrowserPath, getBrowser, inspectFrame, renderFrame, renderLayerSvg } =
+  await import('../server/screenshot.ts')
 const { renderFramePdfPage } = await import('../server/pdfExport.ts')
 
 const page = (head: string, css = 'body{font:40px Late,serif}') =>
@@ -44,7 +45,7 @@ const page = (head: string, css = 'body{font:40px Late,serif}') =>
     width: 400,
     height: 200,
     updatedAt: 1,
-    html: `<!doctype html><html><head>${head}<style>${css}</style></head><body><h1>Pricing</h1></body></html>`,
+    html: `<!doctype html><html><head>${head}<style>${css}</style></head><body><h1><span>Pricing</span></h1></body></html>`,
   }) as Frame
 
 const linked = (name: string) => `<link rel="stylesheet" href="https://fonts.example.com/${name}.css">`
@@ -66,14 +67,25 @@ describe.skipIf(!findBrowserPath())('web fonts in server renders', { timeout: 60
     expect(late.equals(inline)).toBe(true)
   })
 
-  it('draws a font first needed at the final frame height', async () => {
+  describe('a font first needed at the final frame height', () => {
     const tall = (frame: Frame) => ({ ...frame, height: 5000 })
-    const css = 'body{font:40px serif}@media (min-height:4500px){body{font-family:Late}}'
-    const [late, inline] = await Promise.all([
-      renderFrame(tall(page(linked('late'), css)), 1),
-      renderFrame(tall(INLINE), 1),
-    ])
-    expect(late.equals(inline)).toBe(true)
+    const LATE = tall(page(linked('late'), 'body{font:40px serif}@media (min-height:4500px){body{font-family:Late}}'))
+
+    it('is drawn', async () => {
+      const [late, inline] = await Promise.all([renderFrame(LATE, 1), renderFrame(tall(INLINE), 1)])
+      expect(late.equals(inline)).toBe(true)
+    })
+
+    it('sizes a layer SVG', async () => {
+      const box = async (frame: Frame) => {
+        const svg = (await renderLayerSvg(frame, 'span')).toString()
+        return ['width', 'height', 'viewBox'].map((name) => svg.match(new RegExp(`^<svg[^>]* ${name}="([^"]+)"`))?.[1])
+      }
+      const [late, inline, fallback] = await Promise.all([box(LATE), box(tall(INLINE)), box(tall(FALLBACK))])
+      expect(inline).not.toContain(undefined)
+      expect(inline).not.toEqual(fallback)
+      expect(late).toEqual(inline)
+    })
   })
 
   it('measures and prints with the font', async () => {
