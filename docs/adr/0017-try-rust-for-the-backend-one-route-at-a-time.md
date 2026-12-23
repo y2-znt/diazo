@@ -23,7 +23,9 @@ A route moves only when the same requests give the same results on both servers 
 
 The first route is `GET /api/canvases/<id>`, opening a canvas, with Rust in front. Rust reads the session in Postgres, asks Node for the rights and the canvas, and keeps both until Node notes a change in `CANVAS_VERSIONS_FILE`. It only ever answers with a canvas the person may open: every refusal, and every doubt, is passed to Node.
 
-Rust may read the database, and check a session and the rights on a canvas. Node writes everything, sessions included, and serves realtime: both are out of scope here.
+With Rust in front and `CANVAS_VERSIONS_FILE` set, Rust also holds the WebSocket connections of the rooms. Node still decides everything: who enters, what a message changes, who hears it. The two speak over one connection, `GET /internal/rooms`, that Rust opens with the secret of the file. A message for a whole room crosses it once, with the list of who hears it, and Rust packs it once for all of them. While that connection is down, Node serves the rooms itself.
+
+Rust may read the database, and check a session and the rights on a canvas. Node writes everything, sessions included: saving a frame costs little more than the database and the session check, so moving it would gain almost nothing.
 
 The desktop and iOS crates stay outside the workspace.
 
@@ -36,6 +38,9 @@ The desktop and iOS crates stay outside the workspace.
 
 - Good: work on TypeScript needs no Rust toolchain.
 - Good: removing `crates/`, the root Cargo files and the `Rust` workflow ends the experiment.
+- Good: in a room of 50 people, an edit takes Node about half as long, so it has more time for the rest ([measurements](../../benchmarks/README.md#a-room-node-and-rust)).
+- Bad: small messages, such as cursors, cost more CPU in total with Rust.
+- Bad: when Rust stops, everyone in a room is cut and comes back through a new connection.
 - Bad: a second toolchain and a second CI workflow to keep up to date.
 
 ## Confidence (optional — delete if unused)

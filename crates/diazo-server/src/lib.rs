@@ -5,8 +5,10 @@ pub mod canvas_route;
 pub mod canvases;
 pub mod fresh;
 pub mod front;
+pub mod rooms;
 pub mod serve;
 pub mod session;
+mod websocket;
 
 use axum::{
     Json, Router,

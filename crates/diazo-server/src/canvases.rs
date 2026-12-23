@@ -42,7 +42,7 @@ use crate::fresh::is_fresh;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-const SECRET: HeaderName = HeaderName::from_static("x-diazo-secret");
+pub(crate) const SECRET: HeaderName = HeaderName::from_static("x-diazo-secret");
 const VERSION: HeaderName = HeaderName::from_static("x-canvas-version");
 const ROLE: HeaderName = HeaderName::from_static("x-canvas-role");
 
@@ -444,7 +444,7 @@ fn read_at(file: &Path, at: u64, bytes: &mut [u8]) -> io::Result<()> {
 }
 
 /// Node takes a new secret each time it starts.
-fn secret_in(file: &Path) -> Result<HeaderValue, Failure> {
+pub(crate) fn secret_in(file: &Path) -> Result<HeaderValue, Failure> {
     let mut head = [0; MAGIC.len() + SECRET_LENGTH];
     read_at(file, 0, &mut head)?;
     let secret = head
@@ -465,7 +465,7 @@ fn number_of(canvas: &str) -> u32 {
 
 /// Every change under these locks is a single step, so a panic elsewhere
 /// leaves nothing half done.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

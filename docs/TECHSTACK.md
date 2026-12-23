@@ -304,7 +304,11 @@ Status: current, updated 2026-12-22
   run whose only work was arranging counts as delivered (`arrangeWrites`). Tests: the page cases
   in `mcp-tools.test.ts`, `residentPageTools.test.ts`.
 - `ws` 8.18.0 - WebSocket server for realtime multiplayer (cursors, presence, frame edits,
-  activity feed) over one room per canvas.
+  activity feed) over one room per canvas. A broadcast is written once per variant (a member, a
+  member who may not see costs, a guest), not once per person. The Rust server in front can hold the
+  connections instead (ADR 0017, off by default): `server/roomLink.ts` gives the room a
+  `RoomSocket` for each, `crates/diazo-server/src/rooms.rs` is the other end. Tests:
+  `rustParityRooms.test.ts`.
 - Big canvases (`shared/frameHtml.ts`, `server/index.ts`, `src/lib/ws.ts`): a canvas opens on one
   page. The web client's `join` carries `deferHtml: true` plus the page it is on (a reconnect) or
   the `?page=` / `?frame=` its link names, and `init` answers with `pageId` and the HTML of that

@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, Uri, header},
     response::Response,
 };
+use diazo_server::front::Parts;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::{
@@ -33,7 +34,7 @@ async fn front() -> Result<Router, Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let node = format!("http://{}", listener.local_addr()?);
     tokio::spawn(axum::serve(listener, Router::new().fallback(echo)).into_future());
-    Ok(diazo_server::front::router(&node, None)?)
+    Ok(diazo_server::front::router(&node, Parts::default())?)
 }
 
 async fn send(
@@ -154,7 +155,7 @@ async fn node_learns_who_asks() -> Result<(), Box<dyn Error>> {
 async fn without_node_the_client_is_told_to_try_again() -> Result<(), Box<dyn Error>> {
     // Bound, then dropped: nobody listens there.
     let closed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
-    let front = diazo_server::front::router(&format!("http://{closed}"), None)?;
+    let front = diazo_server::front::router(&format!("http://{closed}"), Parts::default())?;
     let response = send(front, LOCAL, hello()?).await?;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let body = json(response).await?;
@@ -165,7 +166,10 @@ async fn without_node_the_client_is_told_to_try_again() -> Result<(), Box<dyn Er
 #[test]
 fn node_is_an_http_origin() {
     for good in ["http://127.0.0.1:4400", "http://localhost:4400/"] {
-        assert!(diazo_server::front::router(good, None).is_ok(), "{good}");
+        assert!(
+            diazo_server::front::router(good, Parts::default()).is_ok(),
+            "{good}"
+        );
     }
     for bad in [
         "",
@@ -174,7 +178,10 @@ fn node_is_an_http_origin() {
         "http://127.0.0.1:4400/api",
         "http://127.0.0.1:4400/?a",
     ] {
-        assert!(diazo_server::front::router(bad, None).is_err(), "{bad}");
+        assert!(
+            diazo_server::front::router(bad, Parts::default()).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -242,7 +249,7 @@ async fn an_answer_and_a_socket_may_stay_silent() -> Result<(), Box<dyn Error>> 
         sleep(LIMIT * 3).await;
         client.write_all(b"late").await
     });
-    let mut client = connect(diazo_server::front::router(&node, None)?).await?;
+    let mut client = connect(diazo_server::front::router(&node, Parts::default())?).await?;
     let head = "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
     client.write_all(head.as_bytes()).await?;
     let answer = until_closed(&mut client).await?;

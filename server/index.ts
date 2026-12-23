@@ -104,6 +104,7 @@ import { eq, inArray } from 'drizzle-orm'
 import { toNodeHandler, fromNodeHeaders } from 'better-auth/node'
 import { oAuthDiscoveryMetadata } from 'better-auth/plugins'
 import { WebSocketServer, WebSocket } from 'ws'
+import { RoomLink, sendToAll, sendWithCanvas, type RoomSocket } from './roomLink.ts'
 import { GuideLimitError, maxPages, PageLimitError, store } from './store.ts'
 import { parseGuide } from '../shared/guides.ts'
 import { getImage, getLayerSvg } from './previews.ts'
@@ -395,7 +396,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 /* ------------------------------------------------- realtime rooms */
 
 interface Conn {
-  ws: WebSocket
+  ws: RoomSocket
   canvasId: string
   /** the session's user — the role is re-read from it on every message, so
    *  a link changed mid-visit takes effect without a reconnect. Unset for a
@@ -443,7 +444,7 @@ function forGuest(msg: ServerMessage): ServerMessage | null {
   return msg.type === 'presence:join' ? { ...msg, presence: guestPresence(msg.presence) } : msg
 }
 
-const conns = new Map<WebSocket, Conn>()
+const conns = new Map<RoomSocket, Conn>()
 
 function room(canvasId: string): Conn[] {
   return [...conns.values()].filter((c) => c.canvasId === canvasId)
@@ -492,8 +493,8 @@ function refreshRoomRoles(canvasId: string) {
   }
 }
 
-function send(ws: WebSocket, msg: ServerMessage) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
+function send(ws: RoomSocket, msg: ServerMessage) {
+  if (ws.readyState === WebSocket.OPEN) sendToAll([ws], JSON.stringify(msg))
 }
 
 /** A room message as this member may see it: what a run cost is for editors.
@@ -504,11 +505,18 @@ function forMember(conn: Conn, msg: ServerMessage, priceless: ServerMessage): Se
 
 function broadcast(canvasId: string, msg: ServerMessage, excludeClientId?: string) {
   const priceless = messageWithoutCost(msg)
+  const guest = forGuest(msg)
+  /* a message is written once, however many see the same */
+  const readers = new Map<ServerMessage, RoomSocket[]>()
   for (const c of room(canvasId)) {
     if (excludeClientId && c.presence.clientId === excludeClientId) continue
-    const shown = c.userId ? forMember(c, msg, priceless) : forGuest(msg)
-    if (shown) send(c.ws, shown)
+    const shown = c.userId ? forMember(c, msg, priceless) : guest
+    if (!shown) continue
+    const sockets = readers.get(shown)
+    if (sockets) sockets.push(c.ws)
+    else readers.set(shown, [c.ws])
   }
+  for (const [shown, sockets] of readers) sendToAll(sockets, JSON.stringify(shown))
 }
 
 /* Agents show up in presence while they are actively calling tools. */
@@ -5019,7 +5027,7 @@ const server = http.createServer(app)
    per socket for the life of the connection, and the messages worth
    compressing are big enough to fill a window on their own. */
 const wss = new WebSocketServer({
-  server,
+  noServer: true,
   path: '/ws',
   perMessageDeflate: {
     threshold: 1024,
@@ -5028,13 +5036,33 @@ const wss = new WebSocketServer({
     zlibDeflateOptions: { level: 3 },
   },
 })
+wss.on('connection', (ws, req) => serveRoom(ws, fromNodeHeaders(req.headers)))
+server.on('upgrade', (req, socket, head) => {
+  const secret = req.headers['x-diazo-secret']
+  if (req.url !== '/internal/rooms' || typeof secret !== 'string' || !readsVersions(secret)) {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
+    return
+  }
+  /* the Rust server, for the connections it holds (ADR 0017) */
+  req.socket.setTimeout(0).setNoDelay(true)
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: diazo-rooms\r\n\r\n')
+  if (head.length) socket.unshift(head)
+  new RoomLink(socket, serveRoom)
+})
+
+/** The canvas shown depends on who opens it and where, and on nothing else but
+ *  what moves its version, as for `GET /internal/canvases/:id`. */
+function sendInit(ws: RoomSocket, who: 'guest' | 'member', msg: Extract<ServerMessage, { type: 'init' }>) {
+  const { id, role } = msg.canvas
+  sendWithCanvas(ws, msg, { key: JSON.stringify([id, who, role, msg.pageId]), version: canvasVersion(id) })
+}
 
 /* A signed-out visitor on a link-shared canvas watches it as a guest
    (guestCanvasRole): view only, silent like a view-as session (no presence,
    no cursor, nothing it sends is relayed) and without the team's
    conversation (GUEST_HIDDEN). Anything else — a private canvas, a missing
    one — is the same 4401, so the sign-in screen does not reveal which. */
-function joinAsGuest(ws: WebSocket, canvasId: string, clientId: string, canvas: Canvas | undefined) {
+function joinAsGuest(ws: RoomSocket, canvasId: string, clientId: string, canvas: Canvas | undefined) {
   const role = canvas && guestCanvasRole(canvas)
   if (!canvas || !role) {
     ws.close(4401, 'unauthorized')
@@ -5043,7 +5071,7 @@ function joinAsGuest(ws: WebSocket, canvasId: string, clientId: string, canvas: 
   const presence: Presence = { clientId, name: '', color: colorFor(clientId), kind: 'user', activeFrameId: null }
   conns.set(ws, { ws, canvasId, presence, silent: true })
   const { guidelines: _guidelines, skills: _skills, references: _references, memberIds: _memberIds, ...shown } = canvas
-  send(ws, {
+  sendInit(ws, 'guest', {
     type: 'init',
     canvas: { ...shown, role, frameStatuses: actions.frameStatusesFor(canvasId) },
     presences: [
@@ -5084,10 +5112,10 @@ function sendFrameHtml(conn: Conn, msg: Extract<ClientMessage, { type: 'frames:l
   for (const batch of frameHtmlBatches(frames)) send(conn.ws, { type: 'frames:html', frames: batch })
 }
 
-wss.on('connection', (ws, upgradeReq) => {
+function serveRoom(ws: RoomSocket, headers: Headers) {
   ws.on('error', () => {})
   /* the session cookie rides the upgrade request; resolve it once */
-  const sessionPromise = auth.api.getSession({ headers: fromNodeHeaders(upgradeReq.headers) }).catch(() => null)
+  const sessionPromise = auth.api.getSession({ headers }).catch(() => null)
 
   ws.on('message', async (raw) => {
     let msg: ClientMessage
@@ -5162,7 +5190,7 @@ wss.on('connection', (ws, upgradeReq) => {
         .map((c) => c.presence)
       const agents = [...(agentPresences.get(msg.canvasId)?.values() ?? [])]
       const pageId = msg.deferHtml === true ? openingPageId(canvas, msg) : undefined
-      send(ws, {
+      sendInit(ws, 'member', {
         type: 'init',
         ...(pageId === undefined ? {} : { pageId }),
         canvas: {
@@ -5278,7 +5306,7 @@ wss.on('connection', (ws, upgradeReq) => {
     if (conn.silent) return // never announced a join, so nothing to leave
     broadcast(conn.canvasId, { type: 'presence:leave', clientId: conn.presence.clientId })
   })
-})
+}
 
 server.listen(PORT, () => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
