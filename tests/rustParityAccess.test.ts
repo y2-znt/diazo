@@ -293,33 +293,37 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
     })
 
     it('while many read, never the rights from before one already confirmed', async () => {
-      const end = Date.now() + 3000
-      const checked = { view: 0, none: 0 }
-      let link: 'view' | 'none' = 'none'
+      const CHANGES = 100
+      const READS_OF_EACH = 5
       let changes = 0
+      let checked = 0
       let changing = false
+      let over = false
+      const link = () => (changes % 2 ? 'view' : 'none')
       const write = async () => {
-        while (Date.now() < end) {
+        while (changes < CHANGES && !over) {
           changing = true
           changes++
-          link = link === 'none' ? 'view' : 'none'
-          await done(people.owner.patch('/api/canvases/team', { linkAccess: link }))
+          await done(people.owner.patch('/api/canvases/team', { linkAccess: link() }))
           changing = false
-          await new Promise((resolve) => setTimeout(resolve, 15))
+          checked = 0
+          while (checked < READS_OF_EACH && !over) await new Promise((resolve) => setTimeout(resolve, 1))
         }
       }
       const read = async () => {
-        while (Date.now() < end) {
-          const [seen, expected, settled] = [changes, link, !changing]
+        while (!over) {
+          const [seen, settled] = [changes, !changing]
           const { by, said } = await ask(rust.port, 'team', people.stranger.header())
           if (!settled || seen !== changes) continue
-          expect(`${by}: ${said}`).toBe(expected === 'view' ? 'rust: view' : PRIVATE)
-          checked[expected]++
+          expect(`${by}: ${said}`).toBe(link() === 'view' ? 'rust: view' : PRIVATE)
+          checked++
         }
       }
-      await Promise.all([write(), read(), read(), read(), read()])
-      expect(Math.min(checked.view, checked.none)).toBeGreaterThan(50)
-    })
+      const readers = [read(), read(), read(), read()]
+      await Promise.race([write(), ...readers]).finally(() => (over = true))
+      await Promise.all(readers)
+      expect(changes).toBe(CHANGES)
+    }, 60_000)
 
     it('a sign-out', async () => {
       const cookie = people.stranger.header()
