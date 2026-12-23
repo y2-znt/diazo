@@ -1,6 +1,12 @@
-use std::{env, error::Error, io, net::Ipv4Addr, time::Duration};
+use std::{
+    env,
+    error::Error,
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
-use axum::Router;
+use axum::{Router, serve::ListenerExt};
 use tokio::{net::TcpListener, sync::oneshot, time::sleep};
 
 /// Next to the Node server (4400) and the Gemini cloud worker (4401).
@@ -18,12 +24,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(env::VarError::NotPresent) => DEFAULT_PORT,
         Err(error) => return Err(error.into()),
     };
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let node = match env::var("NODE_SERVER_URL") {
+        Ok(url) if !url.is_empty() => Some(url),
+        Ok(_) | Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    // In front it takes the place of Node, which listens on every address.
+    let (listener, app) = match node {
+        Some(url) => {
+            let app = diazo_server::front::router(&url)
+                .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
+            (bind_everywhere(port).await?, app)
+        }
+        None => (TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?, app()),
+    };
     // Before the line below: whoever reads it may stop the server at once.
     let shutdown = shutdown_signal()?;
     println!("diazo-server http://{}", listener.local_addr()?);
     let (stop, stopped) = oneshot::channel::<()>();
-    let server = axum::serve(listener, app()).with_graceful_shutdown(async {
+    // Small answers leave at once, as Node sends them.
+    let listener = listener.tap_io(|connection| {
+        let _ = connection.set_nodelay(true);
+    });
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
         let _ = stopped.await;
     });
     let drained = async {
@@ -36,6 +60,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
     }
     Ok(())
+}
+
+/// IPv6 and IPv4 at once, or IPv4 alone where there is no IPv6.
+async fn bind_everywhere(port: u16) -> io::Result<TcpListener> {
+    match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
+        Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+        }
+        bound => bound,
+    }
 }
 
 fn app() -> Router {
