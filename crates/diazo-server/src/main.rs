@@ -2,11 +2,12 @@ use std::{
     env,
     error::Error,
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
-use axum::{Router, serve::ListenerExt};
+use axum::Router;
+use diazo_server::serve::{HEADERS_TIMEOUT, serve};
 use tokio::{net::TcpListener, sync::oneshot, time::sleep};
 
 /// Next to the Node server (4400) and the Gemini cloud worker (4401).
@@ -42,12 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let shutdown = shutdown_signal()?;
     println!("diazo-server http://{}", listener.local_addr()?);
     let (stop, stopped) = oneshot::channel::<()>();
-    // Small answers leave at once, as Node sends them.
-    let listener = listener.tap_io(|connection| {
-        let _ = connection.set_nodelay(true);
-    });
-    let app = app.into_make_service_with_connect_info::<SocketAddr>();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+    let server = serve(listener, app, HEADERS_TIMEOUT, async {
         let _ = stopped.await;
     });
     let drained = async {
@@ -56,7 +52,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         sleep(DRAIN).await;
     };
     tokio::select! {
-        result = server.into_future() => result?,
+        () = server => {},
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
     }
     Ok(())

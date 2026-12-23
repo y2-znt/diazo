@@ -3,6 +3,7 @@
 pub mod backgrounds;
 pub mod fresh;
 pub mod front;
+pub mod serve;
 
 use axum::{
     Json, Router,
