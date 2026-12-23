@@ -11,10 +11,13 @@ import { agentKeys } from './agentKeys'
 import { webhooks } from './webhooks'
 import { fonts } from './fonts'
 import { models } from './models'
+import { modelMenu } from './modelMenu'
 import { canvas } from './canvas'
 import { stage } from './stage'
 import { inspector } from './inspector'
 import { panels } from './panels'
+import { ask } from './ask'
+import { runs } from './runs'
 import { automations } from './automations'
 import { workspace } from './workspace'
 import { community } from './community'
@@ -47,10 +50,13 @@ export const ptBR: Catalog = {
   webhooks,
   fonts,
   models,
+  modelMenu,
   canvas,
   stage,
   inspector,
   panels,
+  ask,
+  runs,
   automations,
   workspace,
   community,

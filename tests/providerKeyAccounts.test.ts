@@ -19,7 +19,8 @@ it('stores an OpenRouter key privately, validates its roster, and serves the per
   const before = await (await alice.get('/api/model-account')).json()
   expect(before.menus['openrouter-key'].length).toBeGreaterThan(5)
   expect(before.menus['openrouter-key'].some((m: { vision: boolean }) => m.vision === false)).toBe(true)
-  expect(before.menus['gemini-key'].every((m: { vision: boolean }) => m.vision === true)).toBe(true)
+  /* none for a kind whose provider is asked: its models come from there */
+  expect(Object.keys(before.menus).sort()).toEqual(['deepseek-key', 'kimi-code', 'kimi-key', 'openrouter-key'])
 
   expect((await alice.post('/api/model-account/openrouter-key', { apiKey: 'sk-wrong-prefix' })).status).toBe(400)
   const key = 'sk-or-test-only-never-sent-anywhere'
@@ -33,7 +34,7 @@ it('stores an OpenRouter key privately, validates its roster, and serves the per
   expect(await (await alice.get('/api/local-agent')).json()).toMatchObject({ enabled: true })
   expect(await (await bob.get('/api/model-account')).json()).toMatchObject({ accounts: [] })
 
-  /* the picker only accepts this kind's curated ids */
+  /* the picker only accepts the ids of this kind's roster */
   expect((await alice.patch('/api/model-account/openrouter-key', { model: 'gpt-5.6-sol' })).status).toBe(400)
   expect((await alice.patch('/api/model-account/openrouter-key', { model: 'claude-opus-5' })).status).toBe(400)
   expect((await alice.patch('/api/model-account/openrouter-key', { model: 'z-ai/glm-5.3' })).status).toBe(200)

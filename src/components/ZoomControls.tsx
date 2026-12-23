@@ -71,7 +71,7 @@ export function ZoomControls({
            the floating Inspector, which stops above the bar, and beside the
            docked one (--zoom-right), all set by the page. A phone has no room
            beside the bar, so there it sits 8px above the bar's right end, and
-           the task cards leave it room (AgentTaskStack). */
+           the run cards leave it room (RunCardStack). */
         'absolute z-[35] transition-[right,bottom] duration-slow ease-abyss',
         isMobile
           ? 'right-3 bottom-[calc(60px+env(safe-area-inset-bottom))]'

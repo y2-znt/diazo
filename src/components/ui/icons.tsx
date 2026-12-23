@@ -51,6 +51,7 @@ import {
   Rows3,
   Crosshair,
   ChevronsDownUp,
+  CircleDot,
   CircleHelp,
   CirclePlus,
   Clipboard,
@@ -70,7 +71,6 @@ import {
   LockOpen,
   Menu,
   Minus,
-  MessageSquare,
   Monitor,
   Moon,
   PanelLeft,
@@ -99,7 +99,6 @@ import {
   GapVertical,
   SquareDashed,
   Shield,
-  Swords,
   Trash2,
   Unlink,
   Unplug,
@@ -365,8 +364,19 @@ export const SparkIcon = drawn(
     <path d="M18.5 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z" />
   </>,
 )
-/** the model duel: two models compared on one brief */
-export const DuelIcon = icon(Swords)
+/** the model duel: two models side by side on one brief */
+export const DuelIcon = drawn(
+  'duel',
+  <>
+    <rect x="3.5" y="5" width="7.3" height="14" rx="2" />
+    <rect x="13.2" y="5" width="7.3" height="14" rx="2" />
+  </>,
+)
+/** a favourite: outlined, filled (`fill-current`) once it is one */
+export const StarIcon = drawn(
+  'star',
+  <path d="M12 4l2.45 5.05 5.55.78-4.03 3.9.97 5.52L12 16.62l-4.94 2.63.97-5.52-4.03-3.9 5.55-.78z" />,
+)
 export const SearchIcon = drawn(
   'search',
   <>
@@ -555,8 +565,6 @@ export const CursorIcon = drawn('select', <path d="M5 3.8l13.6 6.3-6 1.9-2 6z" /
 export const PointerIcon = CursorIcon
 /** comments: the round bubble, as on the side panel's Comments tab in the design */
 export const CommentIcon = drawn('comment', <path d="M4.5 19.5l1-3.8A8.5 8.5 0 1 1 8.3 18.5z" />)
-/** Reply to a message: a speech bubble, not the curved arrow (Abyss rule 4). */
-export const ReplyIcon = CommentIcon
 export const CodeIcon = icon(CodeXml)
 export const EditIcon = icon(Pencil)
 export const EyeIcon = icon(Eye)
@@ -605,6 +613,7 @@ export const BlocksIcon = icon(Blocks)
 export const ComponentIcon = icon(LucideComponent)
 /** connect an agent: a plus in a ring */
 export const CirclePlusIcon = icon(CirclePlus)
+export const CircleDotIcon = icon(CircleDot)
 /** add an image from disk: the picture with a plus (no upload arrow) */
 export const ImagePlusIcon = icon(ImagePlus)
 export const CalendarIcon = icon(Calendar)
@@ -616,7 +625,6 @@ export const PrototypeModeIcon = icon(Route)
 export const FlowStartIcon = icon(Flag)
 export const HotspotIcon = icon(SquareMousePointer)
 /** review comments: the square bubble */
-export const MessageSquareIcon = icon(MessageSquare)
 /** draft a page: a page skeleton */
 export const LayoutTemplateIcon = icon(LayoutTemplate)
 /** the ⌘ key, in shortcut hints */

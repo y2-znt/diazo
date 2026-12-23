@@ -285,7 +285,7 @@ fn short_output(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<String
             break false;
         }
         match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) if lines.len() < 2_000 => lines.push(line),
+            Ok(line) if lines.len() < 5_000 => lines.push(line),
             Ok(_) => {}
             Err(RecvTimeoutError::Disconnected) => match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
@@ -311,12 +311,20 @@ pub(crate) fn parse_version(line: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The most models one agent reports; the server refuses a longer list
+/// (`ACP_CATALOG_MAX` in shared/acpAgent.ts).
+const MAX_MODELS: usize = 400;
+
 /// `devin models`: a family header (`SWE-2 (swe-2)`) then its variants, each
 /// `  <id>   <name>  [context, price]`. Returns every variant with its
 /// family's display name; the server turns them into a menu with efforts.
+/// Fusion pairs two models at every effort of each, over a thousand lines in
+/// the middle of the list: they come after every other model, as far as they
+/// fit, so that none is cut off behind them.
 pub(crate) fn parse_devin_models(lines: &[String]) -> Vec<Value> {
     let mut family = String::new();
     let mut models = Vec::new();
+    let mut pairs = Vec::new();
     for line in lines {
         if line.trim().is_empty() || line.starts_with("Available models") {
             continue;
@@ -334,11 +342,15 @@ pub(crate) fn parse_devin_models(lines: &[String]) -> Vec<Value> {
             continue;
         }
         let name = rest.split_once('[').map_or(rest, |(name, _)| name).trim();
-        models.push(json!({"id": id, "name": if name.is_empty() { id } else { name }, "family": family}));
-        if models.len() >= 400 {
-            break;
+        let model = json!({"id": id, "name": if name.is_empty() { id } else { name }, "family": family});
+        if id.starts_with("fusion-") {
+            pairs.push(model);
+        } else {
+            models.push(model);
         }
     }
+    models.extend(pairs);
+    models.truncate(MAX_MODELS);
     models
 }
 
@@ -1046,6 +1058,13 @@ mod tests {
         assert_eq!(models.len(), 3);
         assert_eq!(models[0], json!({"id": "swe-2-high", "name": "SWE-2 High", "family": "SWE-2"}));
         assert_eq!(models[2]["family"], "Claude Opus 5.5");
+        // Fusion's pairs fill whatever room the other models leave, wherever the CLI lists them.
+        let mut long = vec!["Fusion (fusion)".to_string()];
+        long.extend((0..MAX_MODELS + 50).map(|i| format!("  fusion-a-{i}-sidekick-b   Fusion (A + B)")));
+        long.extend(["GPT-5.5 (gpt-5.5)".to_string(), "  gpt-5-5-high   GPT-5.5 High".to_string()]);
+        let models = parse_devin_models(&long);
+        assert_eq!(models.len(), MAX_MODELS);
+        assert_eq!(models[0]["id"], "gpt-5-5-high");
         let grok: Vec<String> = ["You are logged in with grok.com.", "", "Available models:", "  * grok-4.7 (default)", "  - grok-4.6"]
             .map(String::from)
             .to_vec();

@@ -4,6 +4,8 @@ import { cn } from '@/lib/utils'
 
 const Popover = PopoverPrimitive.Root
 const PopoverTrigger = PopoverPrimitive.Trigger
+/** Places the content by something other than its trigger. */
+const PopoverAnchor = PopoverPrimitive.Anchor
 const PopoverClose = PopoverPrimitive.Close
 
 /** A floating editor anchored to its trigger, with keyboard dismissal,
@@ -31,4 +33,4 @@ function PopoverContent({
   )
 }
 
-export { Popover, PopoverTrigger, PopoverContent, PopoverClose }
+export { Popover, PopoverAnchor, PopoverTrigger, PopoverContent, PopoverClose }

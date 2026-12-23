@@ -1,6 +1,6 @@
 # TECHSTACK - Diazo
 
-Status: current, updated 2026-12-21
+Status: current, updated 2026-12-22
 
 ## 1. Language and Runtime
 
@@ -83,17 +83,23 @@ Status: current, updated 2026-12-21
   `/name` gets its text in the resident's `# Canvas skills` block (`actions.skillsBrief`). REST
   `GET`/`PUT`/`DELETE /api/canvases/:id/skills/:name`, MCP `list_skills` / `get_skill` /
   `set_skill`, the resident's `get_skill` (chat too) and `set_skill`; writes by agents follow
-  `AGENT_GUIDELINE_WRITES`. Memory panel section and `SkillModal.tsx`; the chat composer's `/`
-  menu writes `/name` into the ask. Tests: `canvasSkills.test.ts`, `residentSkills.test.ts`,
+  `AGENT_GUIDELINE_WRITES`. Memory panel section and `SkillModal.tsx`; the `/` list of Ask's field
+  writes `/name` into the ask. Tests: `canvasSkills.test.ts`, `residentSkills.test.ts`,
   `skillsUi.test.tsx`.
 - Claude Code on the desktop (`shared/localAgent.ts`, `server/localAgent.ts`,
-  `desktop/src-tauri/src/claude.rs`): the model menu (`CLAUDE_PLAN_MODELS`) is the CLI's aliases
-  (`CLAUDE_MODEL_ALIASES`, named "Latest Opus" and so on), which `claude --model` resolves to the
-  newest model the installed CLI knows, then every pinned id Anthropic still serves
-  (`CLAUDE_PINNED_MODELS`: Fable 5.2 to Haiku 4.5, by name and version; a release adds a line),
-  served by `/api/agent-runners` and listed in Settings' dropdown, plus any other
-  `claude-*` id accepted by shape (`isClaudeModel`, mirrored by `valid_model` in the shell before the
-  value becomes an argument); `effort` (`CLAUDE_EFFORTS`, `local_agent_preferences.effort`) rides the
+  `desktop/src-tauri/src/claude.rs`): the model menu is what that Claude Code lists itself. The shell
+  asks it (`ask_models`: the `initialize` request of its stream-json input, which its SDK sends too;
+  no prompt, so no turn and no usage), leaves out the account that comes with the answer and keeps
+  the lines for 10 minutes. The page reads them (`claudeCatalog`: exact id, name, efforts, the short
+  names each model answers to today) when it opens, in Settings and every half hour, and sends them
+  with a poll when they changed or when the server's answer says `wantsCatalog`
+  (`src/lib/catalogSender.ts`, Devin and Grok alike). The server keeps them in memory
+  per person (`localAgentRuns.catalog`), up to a week after the desktop's last poll. A pick is an
+  exact id; a short name saved before (`opus`) still runs, and shows as the model it is. With no
+  list, the menu has the four families without a version, and `unlisted` says why (`away`, `oldApp`,
+  `noAnswer`). Any other `claude-*` id typed in Settings is accepted by shape (`isClaudeModel`,
+  mirrored by `valid_model` in the shell before the value becomes an argument); `effort`
+  (`CLAUDE_EFFORTS`, `local_agent_preferences.effort`) rides the
   job and becomes `--effort`. A pre-alias shell's "Invalid model" is reworded by
   `localAgentRuns` into an update prompt. Which `claude` runs: the one picked in Settings
   (`claude_choose_cli`, a native file panel, never a page-supplied path; `cli.json` in the app's
@@ -119,9 +125,14 @@ Status: current, updated 2026-12-21
   (`claude::login_shell_path`), the app's PATH and Homebrew; the page passes a model id
   (`valid_model`, the shape of `ACP_MODEL_ID`) and a Grok effort, nothing else. `acp_status` runs
   `--version`, `devin auth status` + `devin models` or `grok models` (cached 10 min, Refresh asks
-  again) and the page sends the model list along with a poll every minute; the server keeps it in
-  memory per desktop (`localAgentRuns.catalog`) to widen the curated menus (`acpMenu`). Devin's
-  menu is model families, its effort the variant suffix (`devinModelId`); Grok's effort is
+  again), and the list goes to the server as Claude Code's does. The menu is that list and nothing
+  else (`acpMenu`). Devin's CLI lists every model once per effort and per speed: `devinFamilies` folds
+  the efforts, so the menu has one entry per model and speed, `main` on the model its heading is
+  about, and `devinModelId` sends back the id the CLI gave that step. Its pairs of models on one task
+  (Fusion) are most of its 1,700 lines: the shell sends 400 at most, the pairs last; a pair takes the
+  effort of its first model. As a Devin id at an effort exists in the list alone, its work waits for
+  the list: a Devin desktop is online from the poll after the server's first (`localAgentRuns.online`).
+  Grok's effort is
   `--reasoning-effort`. Both follow [effort.md](effort.md). The relay
   is `localAgentRuns`, keyed by agent: jobs carry `agent` and `tools` (absent for the Plan, so old
   shells read Claude jobs unchanged), devices and the online check are per agent,
@@ -133,20 +144,22 @@ Status: current, updated 2026-12-21
   `accept-edits` mode (edits land in the empty run directory). Tests: the Rust tests in `acp.rs`
   (a fake agent in sh), `acpAgents.test.ts`, `acpAgentRow.test.tsx`, `acpAgentRunners.test.tsx`.
 - Model menus (`server/modelCatalog.ts`, `catalogForAccount` in `server/agentRunners.ts`,
-  `GET /api/model-account/models`): a connected account's menus list what the account can
-  actually run — the provider's catalog asked with the user's own key, the curated entries of
-  `shared/modelMenu.ts` / `shared/localAgent.ts` merged on top as `recommended`; a provider
-  without a loader, or one that cannot be reached, gets the curated menu with `live: false`.
-  `GET /api/agent-runners` serves the same merged list per enabled account (`listRunners`), so
+  `GET /api/model-account/models`): a connected account's menus are its provider's catalog, asked
+  with the user's own key: its ids, its names, its order, and nothing it did not list. When it does
+  not answer, the last list this process received is served with `live: false` and the reason; with
+  none, the model in use alone. A new connection starts on the newest listed model of the line its
+  default names (`startOnListed` in `server/modelAccounts.ts`: `gpt-5.6-terra` says Terra).
+  `GET /api/agent-runners` serves the same list per enabled account (`listRunners`), so
   the composer's `ModelPicker`, the model duel's choices and Settings' dropdowns agree; the
   picker and Settings still fetch `?kind=` per account on open/mount for a fresh list and its
   error caption. Anthropic and OpenAI (`/v1/models`), Gemini (`/v1beta/models`) and ChatGPT
   subscriptions (the Codex backend's catalog, `CHATGPT_MODELS_URL`, asked with the account's
   token as Codex CLI `CHATGPT_CODEX_CLIENT_VERSION`; the call refreshes the token first) have
   loaders, each with a family filter for reasoning chat models with tools, images and a 16k
-  output window; a picked id only has to be shaped like the provider's, and the run is the
-  final check. OpenRouter, DeepSeek, Kimi and Kimi Code stay on their curated rosters (the
-  run-time vision check knows only the roster's flags).
+  output window, which leaves out the names that move (`…-latest`) too; a picked id only has to be
+  shaped like the provider's, and the run is the final check. OpenRouter, DeepSeek, Kimi and Kimi
+  Code are not asked yet: they stay on the rosters of `shared/modelMenu.ts` (the run-time vision
+  check knows only the roster's flags).
 - DeepSeek and Kimi keys (`deepseek-key`, `kimi-key`) and the Kimi Code plan (`kimi-code`, a
   Kimi membership's key, sent with a `Diazo/<version>` User-Agent as Kimi Code's terms require)
   run on the Chat Completions transport (`server/chatCompletionsAgent.ts`) against fixed URLs
@@ -176,18 +189,18 @@ Status: current, updated 2026-12-21
   model really ran at. Tests: `effort.test.ts`.
 - Model preferences (`server/agentPreferences.ts`, `shared/modelPreferences.ts`, table
   `agent_preferences`, migration 0088): a person's starred models, in order, and their last pick,
-  read with the model menu in `GET /api/agent-runners`. The composer still keeps its own pick in
-  the browser until the Ask v2 screens. Tests: `agentPreferences.test.ts`.
+  read with the model menu in `GET /api/agent-runners`. Client: `src/lib/runnerPick.ts` holds them and
+  saves each change in order (`src/lib/latestSave.ts`), putting back what the server has when a save
+  fails; `doop:agent-runner` is only this browser's copy, shown until the server answers and sent up
+  once when it has none. Tests: `agentPreferences.test.ts`, `runnerPickSync.test.ts`.
 - The effort set in Settings on a user's OpenAI account (ChatGPT subscription or OpenAI key): the pick lives
   in `model_accounts.reasoning_effort` (`REASONING_EFFORTS` in `shared/modelMenu.ts`: low / medium /
   high / xhigh), set through `PATCH /api/model-account/:kind { effort }`, read by `effortFor` in
   `server/openaiAgent.ts` for every turn, with `DOOP_AGENT_OPENAI_EFFORT` as the default until a
   user picks. The status reports the resolved `effort` for the OpenAI kinds only, which is what
-  shows the `Segmented` switch in Settings and the effort pill's radio list in the composer's
-  `ModelPicker`. A `RunnerPick` may carry its own `effort` for one run, on any connection — the
-  composer's picker sets it in the `EffortMenu` popover (a "Default" row, where the connection has
-  none configured, runs at Medium) — and `pickModel` honours it (`accountWithPick`); the localized
-  names and blurbs for the dials live in `src/lib/effortLabels.ts`.
+  shows the effort `StepSlider` in Settings. A `RunnerPick` may carry its own `effort` for one run, on
+  any connection — the model menu's slider sets it — and `pickModel` honours it (`accountWithPick`);
+  the localized names and blurbs for the dials live in `src/lib/effortLabels.ts`.
 - Image descriptions (`.workflow/specs/image-descriptions.md`, `server/imageDescriptions.ts`,
   `shared/imageDescriptions.ts`): raster uploads emit `asset.stored` and get an asynchronous
   description. Billing resolves uploader → eligible canvas owner → server; Off on either
@@ -224,38 +237,36 @@ Status: current, updated 2026-12-21
   someone who connected none (switching every account off does not count). Tests: `anthropicAccount.test.ts` (end to end), `defaultRouting.test.ts`,
   `agentRunners.test.ts`, `chatgptProviderSwitch.test.tsx`, `localClaudeConnection.test.tsx`.
 - Which connection runs a task (`shared/agentRunner.ts`, `server/agentRunners.ts`):
-  `GET /api/agent-runners` lists every connection that is on, each with its merged model
-  catalog (above), plus `default`. The composer's `ModelPicker` offers each one and its models;
-  the pick is this browser's (`src/lib/runnerPick.ts`, `doop:agent-runner`), rides on the card
-  as `runner` (a `RunnerPick`: provider, model, effort; `tasks.runner` JSON, migration 0045)
-  and the send button's meter names it. The model duel (`server/duels.ts`,
-  `DuelDialog.tsx`/`DuelCards.tsx`, `shared/duel.ts`) builds one `RunnerPick` per filled slot
-  into one scoped card each. The dialog is the brief alone with three slot cards in its foot
-  ("Model 1", "Model 2", "Model 3 (optional)"), each a model button with an effort pill under
-  it (the pill only where the slot's connection has a dial). Both pills open the composer's
-  menus from `src/components/ModelMenu.tsx`: `ModelMenu` leads with a search field that
-  filters as it types (↑/↓/↩ work), then the connections under their names ("· Desktop app
-  not running" when `online` is false), each listing its `recommended` entries — the "Latest …"
-  aliases and live-confirmed curated rows, or all of them when none is flagged — with the
-  rest folded under "Older (N)", the pick checked and Model settings at the foot; `EffortMenu`
-  is the radio list of the connection's levels with their `effortLabels` blurbs, a "Default"
-  row where none is configured, a Faster/Smarter caption and a quarter→full dial on the pill.
-  The search keeps the keyboard: a character or Backspace typed with focus anywhere in the menu
-  goes to the field rather than Radix's typeahead, ↑ on the first row returns to it, Enter with
-  an empty query changes nothing, and the field is not focused on a coarse pointer. A query
-  matches a model's name or id, or a connection's name (all its rows). In a narrow composer
-  foot (`@container/foot` in `PromptBar` and `ChatPanel`) the model pill shrinks and truncates
-  while the effort pill drops to its dial below 330px.
-  A slot adds Clear (or Delete/Backspace on its model button). A slot's effort starts at its
-  connection's own (`runner.effort`, else Default) and stays with the slot across that
-  connection's models.
+  `GET /api/agent-runners` lists every connection that is on, each with the models it lists
+  (above), plus `default`. The `ModelPicker` of Ask and of Home offers each one and its
+  models; the pick rides on the card as `runner` (a `RunnerPick`: provider, model, effort;
+  `tasks.runner` JSON, migration 0045) and the send button's meter names it.
+  Its menu is `ModelMenu` (`src/components/ModelMenu.tsx`, its lines in `ModelRows.tsx`): Favourites,
+  the model in use always among them, then the connections ("Not running" when `online` is false),
+  each opening its models beside the menu, or in its place on a phone and in a dialog. A mouse that
+  rests on a connection opens it, as does →. A list leads with the newest model of each line
+  (`src/lib/modelLines.ts`: "GPT-6.3 Astra" for Astra), eight at most, among the ones the connection
+  puts first itself where it says so (`recommended`: Claude Code's current models, a Devin model
+  rather than its other speeds), so a release takes the front without a list to edit; the pick is
+  always there, the rest is under "More models (N)", and a custom provider's list, which its person
+  wrote, folds nothing. More than 12
+  models get a search field, which takes what is typed on any line; Enter takes its first match. The
+  menu is placed by the whole field (`over`, a virtual anchor), so it never covers what is written,
+  and the models keep their height while a search runs. ↑ ↓ go from line to line, ← → between a line's
+  star and its name, Esc closes one level. What the menu holds under the lists is its `footer`: the
+  picker puts the effort slider, Compare two models and Model settings there. Tests:
+  `modelPickerRunners.test.tsx`, `modelLines.test.ts`, `modelMenuBrowser.test.ts`.
+  The model duel (`server/duels.ts`, `DuelDialog.tsx`/`DuelCards.tsx`, `shared/duel.ts`) builds one
+  `RunnerPick` per filled slot into one scoped card each. The dialog is the brief alone with three slot
+  cards in its foot ("Model 1", "Model 2", "Model 3 (optional)") and one effort slider for all of
+  them. A slot opens the same menu's panel (`ModelPanel`) under the slots, and adds Clear (or
+  Delete/Backspace on the slot).
   The server runs every pick at one effort (`evenPicks` in `shared/duel.ts`: the request's, else the
-  first a pick names, else Medium) and refuses the same model twice. The dialog still shows an
-  effort per slot and only holds Start back for two slots with the same model and effort
-  (`duelRepeats`, by `runnerKey`), until the Ask v2 screens replace it. Start needs two filled slots ("Start duel · 2
+  first a pick names, else Medium) and refuses the same model twice. The dialog says so under the
+  slots and holds Start back (`duelRepeats`). Start needs two filled slots ("Start duel · 2
   models"). `duelGroups` groups the choices by connection, drops a `default` meta-entry (not a
   model to compare) and keeps a configured model the menu does not list. Entry labels use
-  `knownModelName` ("Claude Plan · Opus 5.5", "ChatGPT · GPT-6.1 Sol"), and the comparison card
+  `knownModelName` ("Claude · Opus 5.5", "ChatGPT · GPT-6.1 Sol"), and the comparison card
   names each entry's effort. OpenAI names are written one way by `openaiModelName`
   (`shared/modelMenu.ts`) in every catalog. Tests: `duelDialog.test.tsx`, `duel.test.ts`,
   `claudeModels.test.ts`, `modelNames.test.ts`. `pickModel(payerId, pick)` honours it for that run when the named connection is on, a
@@ -450,6 +461,12 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   runs a health probe outside the gate and is retried once if the probe kills the browser; a
   browser is recycled after 500 pages or an hour. DevTools commands time out at 60s, not 180s.
   Screenshots are capped at 50M device px (`server/renderLimits.ts`; MCP says when it cropped).
+  Previews, screenshots, layer SVGs and PDFs first wait up to 3s per pass for the web fonts of the
+  page itself, which can arrive after the load event (`server/renderFonts.ts`, `tests/renderFonts.test.ts`).
+  A capture then waits 120ms for late layout; a stored preview (`server/thumbs.ts`) goes as
+  soon as its page is painted and still, and keeps the 120ms when its source has a script, an event
+  handler, an embedded page, a template, an SVG or GIF image or an SVG animation, or when a CSS animation runs
+  (`tests/previewSettle.test.ts`).
   `GET /healthz/renderer` reports the counters (`kills`, `lastOpenedAt`, `failedOpensInARow`,
   queue depth) for an uptime check. Context: the 2026-11-05 wedge, where one browser stopped
   making pages for two hours. Tests: `renderBrowser.test.ts`.
@@ -523,18 +540,31 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   `askContextHttp.test.ts`, `askContextMigration.test.ts`, `askDesignHttp.test.ts`,
   `askDesignStagesHttp.test.ts`, `chatActions.test.ts`; `tests/stubModel.ts` plays the model over
   HTTP, as a person's own provider or as the server's tier.
+- Ask on the client (`src/components/ask/`, on the sheet of `src/components/editor/AskSheet.tsx`):
+  `src/lib/askThreads.ts` cuts the chat log into threads, `askRun.ts` a run's events into steps, words
+  and time, `askMenu.ts` finds the `@` or the `/` being typed and `askText.ts` reads the agent's words
+  (never as HTML); all four are pure. `askField.ts` holds what the next ask carries and sends it.
+  `use-stick-to-end.ts` follows the end of a thread, `use-keep-focus.ts` gives the keyboard back to the
+  field when the control it was on goes away. Tests: one file for each of these in `tests/`,
+  `askField.test.tsx`, `askPanel.test.tsx`, and `askPanelBrowser.test.ts` on the real server and a stub
+  model (the keyboard alone, two people, a guest).
 - Questions, plans and review (`server/runAnswers.ts`, `server/runFrames.ts`, `server/runReview.ts`,
   migration 0089: `run_frames`, `runs.outcome`): a run waits in `needs_input` for an answer and in
   `needs_review` for a decision on each frame it wrote. A write names its execution
   (`actor.runId`), and the first one to a frame files the state a revert puts back. Client:
-  `src/hooks/use-run-review.ts`, `RunQuestion`, `RunFrames`, `WaitingRuns`. Tests:
+  `src/hooks/use-run-review.ts`, `RunQuestion`, `RunFrames`. Tests:
   `runPipeline.test.ts` (the whole path on a real server and a stub model, a SIGKILL included),
   `runAnswersHttp.test.ts`, `runCardQuestionHttp.test.ts`, `runReview.test.ts`,
   `runReviewHttp.test.ts`, `runReviewMigration.test.ts`, `runWaiting.test.tsx`,
   `runReviewBrowser.test.ts`.
 - The runs list (`server/runList.ts`, `GET /api/canvases/:id/run-list`): filters, counts, totals and
-  key-cut pages; a run's cost reaches editors only (`server/runCost.ts`). Tests: `runList.test.ts`,
-  `runListHttp.test.ts`.
+  key-cut pages; a run's cost reaches editors only (`server/runCost.ts`). Client:
+  `src/lib/runList.ts` (one list per canvas), `runsView.ts` (the filters, the scroll and the open run,
+  kept while Ask is closed), `runStory.ts` and `runLines.ts` (a run's events, then its lines),
+  `runWords.ts` (what a row and a run's page both say). Rows have a fixed height and use
+  `content-visibility`, so a thousand scroll without a virtual list. Tests: `runList.test.ts` and
+  `runListHttp.test.ts` (the server's), `runListView.test.ts`, `runLines.test.ts`,
+  `askRuns.test.tsx`, `runWaiting.test.tsx`.
 - Who takes a card (`shared/cardRoute.ts`, `server/cardRouting.ts`, `tasks.route` and `runs.route`,
   migration 0088): anyone, or an outside agent the resident leaves it to. Tests:
   `cardRoute.test.ts`, `runListHttp.test.ts`.
@@ -707,7 +737,7 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   label key in the `actions` catalog, menu and section, chords, `edit`, `enabled`, `checked`,
   `run`), and the keyboard (`dispatchActionKey`, called first by `CanvasPage`'s keydown), the ⌘K
   palette (`CommandPalette.tsx`, cmdk through `ui/command.tsx`; text that names no command goes to
-  the agent's composer as a prompt), the main menu off the bar's Doop mark (`MainMenu.tsx`: Go to files, then File,
+  Ask's field), the main menu off the bar's Doop mark (`MainMenu.tsx`: Go to files, then File,
   Edit, View, Object, Text, Arrange, Help) and the ⌃⇧? sheet (`ShortcutsSheet.tsx`) all read it.
   `CanvasPage` lends the registry its modals and panels as the `ActionHost`. Chords (`chords.ts`)
   are `mod` (⌘ on a Mac, Ctrl elsewhere), ⌥ chords by `code`, `macOnly` / `notMac` per platform (⌘Y
@@ -1472,7 +1502,7 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   a hero over the brand's gradient wave: the hopping Disc-D, a greeting, a strip of suggestion chips
   (the "on" chip wears the drifting colour beam from `src/styles.css`) and a composer. A prompt makes
   a canvas named after it (`src/lib/homePrompt.ts`), queues it as the first board card asking for N
-  drafts, and opens the canvas; a card that cannot queue rides along as the canvas composer's draft.
+  drafts, and opens the canvas; a card that cannot queue rides along as the draft of Ask's field.
   The hero's top-right close button asks to "Hide Prompt Box" before hiding the whole prompt area.
   `src/lib/homePreferences.ts` remembers the choice in this browser under `doop.home.prompt-box-hidden`;
   Settings → General → Show Prompt Box restores it. The preference also updates other open tabs.

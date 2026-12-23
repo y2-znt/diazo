@@ -21,7 +21,7 @@ export function withEditorBar(stage: ReactElement): ReactElement {
         askOpen: false,
         onToggleAsk: noop,
         onDictate: noop,
-        menu: { onOpenTab: noop, onCopy: noop },
+        menu: { onOpenView: noop, onCopy: noop },
       }),
     ),
   )

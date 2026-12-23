@@ -306,8 +306,30 @@ const EFFORTS = [
 function StepSliderDemo() {
   const [effort, setEffort] = useState('high')
   return (
-    <div className="w-[300px]">
-      <StepSlider label="Reasoning effort" steps={EFFORTS} value={effort} onValueChange={setEffort} />
+    <div className="flex items-start gap-10">
+      <div className="w-[300px]">
+        <StepSlider label="Reasoning effort" steps={EFFORTS} value={effort} onValueChange={setEffort} />
+      </div>
+      {/* `rail`: a section of a menu, as in the composer's model menu */}
+      <div className="flex w-[280px] flex-col gap-6">
+        <StepSlider
+          variant="rail"
+          label="Effort"
+          steps={EFFORTS.map((step) => ({ ...step, hint: `What ${step.name} changes, in a line.` }))}
+          value={effort}
+          onValueChange={setEffort}
+          ends={['Faster', 'Smarter']}
+        />
+        <StepSlider
+          variant="rail"
+          label="Effort"
+          steps={[]}
+          value={undefined}
+          onValueChange={() => {}}
+          ends={['Faster', 'Smarter']}
+          note="This model has no effort setting."
+        />
+      </div>
     </div>
   )
 }

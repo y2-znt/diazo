@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from 'react'
 import { roleOf, useStore, type Viewport } from '../lib/store'
 import { usePaper, type Paper } from '../lib/paper'
 import { roleAllows } from '../../shared/canvasRole'
@@ -47,7 +56,7 @@ import { FrameLabelLayer } from './FrameLabelLayer'
 import { pixelGridLines } from './PixelGrid'
 import { CAMERA_SETTLE_MS, settledLayoutZoom } from '../lib/layoutZoom'
 import { useT } from '../lib/i18n'
-import { NO_INSETS, fitBox, type StageInsets } from '../lib/viewFit'
+import { NO_INSETS, fitBeside, fitBox, type Camera, type StageInsets } from '../lib/viewFit'
 import { spaceWouldScroll } from '../lib/spaceScroll'
 import { ZOOM_DRAG_MIN, ZOOM_TOOL_STEP, zoomAtPoint, zoomToBox } from '../lib/zoomTool'
 
@@ -173,6 +182,7 @@ export function Stage({
   onAddFrame,
   insets = NO_INSETS,
   bounds,
+  cover,
 }: {
   onAddFrame: () => void
   /** px the top bar, floating panels and islands cover at each of the
@@ -182,6 +192,9 @@ export function Stage({
   /** where the stage sits inside the page when it is not the whole of it:
    *  docked panels leave it the gap between their columns */
   bounds?: StageInsets
+  /** what lies over the middle of the stage while it is open (the Ask
+   *  sheet): a frame the camera flies to lands beside it */
+  cover?: RefObject<HTMLElement | null>
 }) {
   const ref = useRef<HTMLDivElement>(null)
   /* read by the fit callbacks, which outlive a render */
@@ -465,13 +478,28 @@ export function Stage({
     }
   }, [fitView])
 
+  const flyTo = useStore((s) => s.flyTo)
+  /* the last flight that landed beside the cover, and where */
+  const besideRef = useRef<{ request: NonNullable<typeof flyTo>; camera: Camera } | null>(null)
+
+  /** the camera on a frame beside what covers the stage, when something does
+   *  and leaves the room */
+  function fitBesideCover(el: HTMLDivElement, frame: Frame): Camera | undefined {
+    const over = cover?.current?.getBoundingClientRect()
+    if (!over) return undefined
+    const { left, top } = el.getBoundingClientRect()
+    return fitBeside(
+      frame,
+      { width: el.clientWidth, height: el.clientHeight },
+      insetsRef.current,
+      { min: MIN_ZOOM, max: 1 },
+      { left: over.left - left, top: over.top - top, right: over.right - left },
+    )
+  }
+
   /** where a fly-to lands: a frame fitted with padding, or a bare world
    *  point centred at the zoom we already have (a peer's cursor) */
-  function flyTargetFor(
-    req: NonNullable<typeof flyTo>,
-    el: HTMLDivElement,
-    from: { x: number; y: number; zoom: number },
-  ): { x: number; y: number; zoom: number } | undefined {
+  function flyTargetFor(req: NonNullable<typeof flyTo>, el: HTMLDivElement, from: Camera): Camera | undefined {
     if ('point' in req) {
       return {
         x: el.clientWidth / 2 - req.point.x * from.zoom,
@@ -481,19 +509,16 @@ export function Stage({
     }
     const f = currentPageCanvas()?.frames.find((x) => x.id === req.frameId)
     if (!f) return undefined
-    return fitView(el, f, 1)
+    const beside = fitBesideCover(el, f)
+    besideRef.current = beside ? { request: req, camera: beside } : null
+    return beside ?? fitView(el, f, 1)
   }
 
-  /* a fly-to request (prompt bar): glide the camera to the frame instead of
-     snapping, so the new design streams in on-screen with a bit of drama.
-     The request object stays in the store; only a NEW request re-runs this. */
-  const flyTo = useStore((s) => s.flyTo)
-  useEffect(() => {
-    if (!flyTo) return
+  function fly(request: NonNullable<typeof flyTo>) {
     const el = ref.current
     if (!el) return
     const from = useStore.getState().viewport
-    const target = flyTargetFor(flyTo, el, from)
+    const target = flyTargetFor(request, el, from)
     if (!target) return
     const start = performance.now()
     const DURATION = 700
@@ -508,7 +533,26 @@ export function Stage({
       if (now - start < DURATION) raf = requestAnimationFrame(step)
     })
     return () => cancelAnimationFrame(raf)
+  }
+
+  /* a fly-to request (Ask, a list's row): glide the camera to the frame
+     instead of snapping, so the new design streams in on-screen with a bit of
+     drama. The request object stays in the store; only a NEW request re-runs
+     this. */
+  useEffect(() => {
+    if (flyTo) return fly(flyTo)
   }, [flyTo]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* the cover is gone: a frame still where its flight left it takes the room */
+  useEffect(() => {
+    const landed = besideRef.current
+    if (cover || !landed) return
+    besideRef.current = null
+    const { x, y, zoom } = useStore.getState().viewport
+    const { camera, request } = landed
+    if (Math.abs(x - camera.x) < 1 && Math.abs(y - camera.y) < 1 && Math.abs(zoom - camera.zoom) < 0.001)
+      return fly(request)
+  }, [cover]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /* center one frame in the viewport and select it (shared frame links) */
   const focusFrame = useCallback(

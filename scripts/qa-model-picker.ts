@@ -35,7 +35,16 @@ function startPollers(c: Client): () => void {
   const devices = { claude: randomUUID(), grok: randomUUID(), devin: randomUUID() }
   const fail = (e: unknown) => console.warn('poll failed:', e instanceof Error ? e.message : e)
   const poll = async () => {
-    await c.json('POST', '/api/local-agent/poll', { deviceId: devices.claude }).catch(fail)
+    await c
+      .json('POST', '/api/local-agent/poll', {
+        deviceId: devices.claude,
+        catalog: [
+          { id: 'claude-opus-5-6', name: 'Opus 5.6', aliases: ['opus', 'default'] },
+          { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6', aliases: ['sonnet'] },
+          { id: 'claude-opus-5-5', name: 'Opus 5.5', older: true },
+        ],
+      })
+      .catch(fail)
     await c
       .json('POST', '/api/local-agent/acp/grok/poll', {
         deviceId: devices.grok,
@@ -143,7 +152,7 @@ async function run(page: Page, canvasId: string, theme: 'light' | 'dark'): Promi
       await pause(500)
       return pickedIt
     }
-    if ((await fillSlot(1, /^Latest Opus/)) && (await fillSlot(2, /^Grok 4.7/))) {
+    if ((await fillSlot(1, /^Opus 5.6/)) && (await fillSlot(2, /^Grok 4.7/))) {
       await shot(page, `duel-filled-${theme}`)
       /* the same model and effort twice: the slot warns and Start holds back */
       if (await fillSlot(3, /^Grok 4.7/)) await shot(page, `duel-repeat-${theme}`)

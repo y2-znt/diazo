@@ -280,6 +280,23 @@ export function nextFrames(page: Page): Promise<void> {
   )
 }
 
+/** Resolves once the element at `selector` has come in: a panel or a card eases
+ *  into place, and one measured on the way is a few pixels off. A busy page can
+ *  hold an entrance on its first frame, so the ones the element is in, its own
+ *  and its parents', are waited for by name. What loops never ends, and is let
+ *  be. */
+export async function entered(page: Page, selector: string): Promise<void> {
+  await page.waitForSelector(selector)
+  await page.evaluate(async (wanted) => {
+    const el = document.querySelector(wanted)
+    const entrances = document.getAnimations().filter(({ effect }) => {
+      const { target } = effect as KeyframeEffect
+      return target?.contains(el) && Number.isFinite(effect!.getComputedTiming().endTime)
+    })
+    await Promise.allSettled(entrances.map((one) => one.finished))
+  }, selector)
+}
+
 /**
  * Resolves once the frame document in `iframe` (a CSS selector) has answered a
  * read-only request, with two animation frames on either side: the ones before

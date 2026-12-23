@@ -30,6 +30,8 @@ const actions = await import('../server/actions.ts')
 const { store } = await import('../server/store.ts')
 const { execChatTool, chatTools, CHAT_READ_TOOL_NAMES, REPO_TOOLS } = await import('../server/resident.ts')
 const { DEFAULT_ROLE_ID, roleName } = await import('../shared/agents.ts')
+const { CHAT_LOG_CAP, chatThreadId } = await import('../shared/chat.ts')
+const { postLastLine } = await import('../server/agentChat.ts')
 
 const AGENT = roleName(DEFAULT_ROLE_ID)
 const actor = () => actions.resolveActor({ name: AGENT, kind: 'agent' })
@@ -239,6 +241,51 @@ describe('the plan card lifecycle', () => {
     actions.reviseChatPlans(canvasId, first.id, second.id)
     expect(actions.findChatMessage(first.id)?.plan?.status).toBe('revised')
     expect(actions.findChatMessage(second.id)?.plan?.status).toBe('proposed')
+  })
+})
+
+describe('a conversation longer than the log', () => {
+  /** Lines said in the conversation, by people who ask the agent nothing. */
+  const talk = (threadId: string, lines: number) =>
+    Array.from({ length: lines }, (_, n) =>
+      actions.postChatMessage(canvasId, { from: 'Ben', fromUserId: 'ben', text: `Line ${n + 1}`, threadId }),
+    ).at(-1)!
+
+  it('is still read by its last lines once its first one has left', () => {
+    const first = ask('Start here', 'alice', false)
+    const last = talk(first.id, CHAT_LOG_CAP)
+    expect(actions.findChatMessage(first.id)).toBeUndefined()
+    const lines = actions.chatThread(canvasId, chatThreadId(last))
+    expect(lines).toHaveLength(CHAT_LOG_CAP)
+    expect([lines[0]!.text, lines.at(-1)!.text]).toEqual(['Line 1', `Line ${CHAT_LOG_CAP}`])
+    /* and nothing of another canvas, nor of another conversation */
+    const other = ask('Something else', 'alice', false)
+    expect(actions.chatThread(canvasId, other.id)).toEqual([other])
+    expect(actions.chatThread(store.createCanvas('elsewhere', 'owner').id, chatThreadId(last))).toEqual([])
+  })
+
+  it('has its open plan replaced by the next one', () => {
+    const first = ask('Start here', 'alice', false)
+    const last = talk(first.id, CHAT_LOG_CAP)
+    const plans = [last, last].map((line) =>
+      actions.postChatMessage(canvasId, {
+        from: AGENT,
+        agent: true,
+        text: PLAN.summary,
+        plan: PLAN,
+        threadId: line.id,
+      })!,
+    )
+    actions.reviseChatPlans(canvasId, chatThreadId(plans[1]!), plans[1]!.id)
+    expect(plans.map(({ id }) => actions.findChatMessage(id)?.plan?.status)).toEqual(['revised', 'proposed'])
+  })
+
+  it('does not hear the last word of a run twice when a restart cut it off', () => {
+    const first = ask('Start here', 'alice', false)
+    const asked = talk(first.id, CHAT_LOG_CAP)
+    postLastLine(canvasId, actor(), asked, 'All done.', false)
+    postLastLine(canvasId, actor(), asked, 'All done.', true)
+    expect(actions.getChat(canvasId).filter((line) => line.text === 'All done.')).toHaveLength(1)
   })
 })
 

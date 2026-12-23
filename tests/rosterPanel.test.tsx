@@ -2,12 +2,12 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { GEMINI_MODELS, OPENROUTER_MODELS } from '../shared/modelMenu'
+import { OPENROUTER_MODELS } from '../shared/modelMenu'
 
 /**
- * The two roster providers in the Settings panel: the OpenRouter section
- * renders a dropdown picker (the roster outgrows chips), text-only models are
- * labelled, and each section's key form posts to its own connect route.
+ * A roster provider in the Settings panel: the OpenRouter section renders a
+ * dropdown picker (the roster outgrows chips) and text-only models are
+ * labelled. Each section's key form posts to its own connect route.
  */
 
 const mocks = vi.hoisted(() => ({
@@ -21,7 +21,6 @@ const MENUS = {
   'openai-key': [],
   'anthropic-key': [],
   'openrouter-key': OPENROUTER_MODELS,
-  'gemini-key': GEMINI_MODELS,
 }
 vi.mock('../src/lib/auth', () => ({ authClient: { useSession: () => ({ data: { user: { id: 'alice' } } }) } }))
 vi.mock('../src/lib/api', () => ({

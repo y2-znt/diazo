@@ -1,7 +1,15 @@
 import { create } from 'zustand'
 import { api, ApiError } from './api'
 import { useStore } from './store'
-import type { ClaudeRunOutput, LocalAgentJob, LocalAgentPreference, LocalAgentResult } from '../../shared/localAgent'
+import { catalogSender } from './catalogSender'
+import {
+  claudeCatalog,
+  type ClaudeCatalogModel,
+  type ClaudeRunOutput,
+  type LocalAgentJob,
+  type LocalAgentPreference,
+  type LocalAgentResult,
+} from '../../shared/localAgent'
 import { fromClaudeCliResult } from '../../shared/usage'
 
 type NativeStatus = {
@@ -19,6 +27,9 @@ type NativeStatus = {
   cliSource?: 'chosen' | 'shell' | 'found'
   /** a Claude Code chosen in Settings whose file is gone; the default runs meanwhile */
   chosenMissing?: string
+  /** the models it lists; empty when it did not answer, absent from a shell that
+   *  does not ask */
+  models?: ClaudeCatalogModel[]
 }
 type Bridge = {
   __DOOP_CLAUDE_CLI__?: boolean
@@ -48,11 +59,22 @@ export const useLocalAgent = create<{
   error: string
 }>(() => ({ preference: null, native: null, running: false, progress: '', error: '' }))
 
-/** `fresh` asks the login shell again for the `claude` it runs (the Refresh button). */
+/** The shell passes Claude Code's own lines on: what they mean is read here, so
+ *  a new field needs no new desktop app. */
+async function claudeStatus(userId: string, fresh: boolean): Promise<NativeStatus> {
+  const { models, ...status } = await invokeClaude<Omit<NativeStatus, 'models'> & { models?: unknown }>(
+    'claude_status',
+    { userId, fresh },
+  )
+  return { ...status, ...(models === undefined ? {} : { models: claudeCatalog(models) }) }
+}
+
+/** `fresh` asks the login shell again for the `claude` it runs, and that one for
+ *  its models (the Refresh button). */
 export async function refreshLocalAgent(userId: string, fresh = false) {
   const [preference, native] = await Promise.all([
     api.localAgent(),
-    hasLocalClaude() ? invokeClaude<NativeStatus>('claude_status', { userId, fresh }) : Promise.resolve(null),
+    hasLocalClaude() ? claudeStatus(userId, fresh) : Promise.resolve(null),
   ])
   useLocalAgent.setState({ preference, native })
   return { preference, native }
@@ -88,6 +110,7 @@ export function startLocalAgent(userId: string): () => void {
   let polling = false
   let activeId: string | null = null
   let completed: { id: string; result: LocalAgentResult } | null = null
+  const catalog = catalogSender<ClaudeCatalogModel>()
   let unlisten: (() => void) | undefined
   useLocalAgent.setState({ preference: null, native: null, running: false, progress: '', error: '' })
   bridge
@@ -128,6 +151,8 @@ export function startLocalAgent(userId: string): () => void {
         return
       }
       if (!native.enabled || !native.connected) return
+      /* the poll does not wait for it: the next one carries what changed */
+      if (catalog.due(native.models)) refreshLocalAgent(userId).catch(() => {})
       if (completed) {
         try {
           await api.finishLocalAgent(completed.id, deviceId, completed.result)
@@ -137,7 +162,7 @@ export function startLocalAgent(userId: string): () => void {
         completed = null
         activeId = null
       }
-      const { job, enabled } = await api.pollLocalAgent(deviceId)
+      const { job, enabled } = await catalog.poll(native.models, (list) => api.pollLocalAgent(deviceId, list))
       if (disposed) return
       if ((!enabled || !job || job.id !== activeId) && activeId) {
         await invokeClaude('claude_stop')

@@ -40,7 +40,7 @@ interface RepoGrant {
   name: string
 }
 
-/** link status per canvas id, for the Agents panel row */
+/** link status per canvas id, for Ask and Memory */
 export const useLocalRepo = create<{ status: Record<string, RepoLinkStatus | undefined> }>(() => ({
   status: {},
 }))

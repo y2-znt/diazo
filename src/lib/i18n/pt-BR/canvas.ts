@@ -69,7 +69,6 @@ export const canvas: Catalog['canvas'] = {
   noAccessBody: 'Peça ao dono para compartilhá-lo com você.',
 
   resizeLayers: 'Redimensionar painel Camadas',
-  resizeAgents: 'Redimensionar painel Agentes',
   canvasActionsDescription:
     'Camadas, importar, exportar, compartilhar, modo Protótipo ou as configurações da sua conta.',
   layers: 'Camadas',
@@ -78,7 +77,6 @@ export const canvas: Catalog['canvas'] = {
   prototypeMode: 'Modo Protótipo',
   leavePrototypeMode: 'Sair do modo Protótipo',
   frameInspector: 'Inspetor do frame',
-  canvasActivity: 'Atividade do canvas',
 
   canvasPanels: 'Painéis do canvas',
   inspectFrame: 'Inspecionar frame',
@@ -128,7 +126,7 @@ export const canvas: Catalog['canvas'] = {
   copyStarterPrompt: 'copiar um prompt inicial',
   stepTaskHint: 'Cole no chat do seu agente e veja o frame surgir em tempo real.',
   loopDone:
-    'Esse é o ciclo. Mais um truque: passe o mouse sobre uma tarefa no painel e responda a ela — sua nota vira um pedido aberto que qualquer agente pega no meio do caminho.',
+    'Esse é o ciclo. Para ler o que seus agentes fizeram aqui, passo a passo, abra Perguntar e depois Execuções.',
   gotIt: 'Entendi',
   dismiss: 'Dispensar',
   dismissChecklist: 'Dispensar checklist',

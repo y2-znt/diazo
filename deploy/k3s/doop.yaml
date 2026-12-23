@@ -85,7 +85,8 @@ spec:
           resources:
             requests:
               memory: 256Mi
-              cpu: 100m
+              # kept for it when the machine is busy; no limit, so it can use what is free
+              cpu: 500m
             limits:
               memory: 2Gi
       volumes:

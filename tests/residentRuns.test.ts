@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentModel, AgentTurnRequest, AgentTurnResult } from '../server/agentModel.ts'
 import type { ServerMessage } from '../shared/types.ts'
 import type { Run, RunEvent } from '../shared/runs.ts'
+import type { FrameLint } from '../shared/slopRules.ts'
 
 /**
  * Runs written by the resident (docs/runs.md) with a scripted model standing
@@ -13,7 +14,10 @@ import type { Run, RunEvent } from '../shared/runs.ts'
  * without a gap or a duplicate.
  */
 
-const mocks = vi.hoisted(() => ({ pickModel: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  pickModel: vi.fn(),
+  lintAndStore: vi.fn(async (): Promise<FrameLint | undefined> => undefined),
+}))
 
 /* every write to the canvas tables is out of scope: the run registry has its
    own persistence, captured below */
@@ -23,11 +27,15 @@ vi.mock('../server/db/persist.ts', async (importOriginal) => {
     Object.entries(actual).map(([key, value]) => [key, typeof value === 'function' ? async () => undefined : value]),
   )
 })
-/* the anti-slop lint gate is out of scope too: with a renderer (CI) it flags
-   the bare fixture and asks the model for a turn the script does not have */
+/* the anti-slop lint says nothing unless a test has it speak: with a renderer
+   (CI) it flags the bare fixture and asks the model for a turn the script does
+   not have. A picture of a frame is a blank one, for the same reason */
 vi.mock('../server/lint.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/lint.ts')>()),
-  lintAndStore: async () => undefined,
+  lintAndStore: mocks.lintAndStore,
+}))
+vi.mock('../server/tools/frameImages.ts', () => ({
+  frameImageBlocks: async () => [{ type: 'image', mimeType: 'image/png', data: '' }],
 }))
 vi.mock('../server/agentModel.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/agentModel.ts')>()),
@@ -92,6 +100,7 @@ beforeEach(() => {
   runs.runDeps.saveEvent = async (event) => void savedEvents.push(event)
   agentRunDeps.insert = async (row) => void ledger.push(row)
   mocks.pickModel.mockReset()
+  mocks.lintAndStore.mockReset()
   canvasId = store.createCanvas('runs', 'ann').id
   const frame = actions.createFrame(
     canvasId,
@@ -339,6 +348,87 @@ describe('an ask that draws', () => {
       expect.arrayContaining(['Bonjour', 'The hero says Bonjour.']),
     )
     expect(actions.getChat(canvasId)).toHaveLength(2)
+  })
+})
+
+describe('work a check still has something to say about', () => {
+  const nested: FrameLint = {
+    score: 85,
+    errors: 1,
+    warnings: 0,
+    issues: [{ ruleId: 'AS-LAY-03', severity: 'error', message: 'a card sits inside a card' }],
+    checkedAt: 1,
+    version: 1,
+    engine: 'dom',
+  }
+  /** what each turn was sent last: the request, a tool's answer, or a word at the end */
+  let heard: string[] = []
+  beforeEach(() => void (heard = []))
+  const turn =
+    (block: AgentTurnResult['content'][number]): Turn =>
+    (req) => {
+      heard.push(JSON.stringify(req.messages.at(-1)))
+      return { content: [block], stop_reason: block.type === 'tool_use' ? 'tool_use' : 'end_turn', usage: USAGE }
+    }
+  const uses = (name: string, input: Record<string, unknown>) =>
+    turn({ type: 'tool_use', id: `call_${name}`, name, input })
+  const says = (text: string) => turn({ type: 'text', text })
+  const greeting = () => ({ frame_id: frameId, find: 'Hello', replace: 'Bonjour' })
+  const queue = (title: string) => {
+    const card = actions.addQueuedCard(canvasId, title, 'Ann', undefined, [], 'ann')!
+    return runs.runForTask(card.id)!
+  }
+
+  it('is for the person to review on a desktop harness, which ends when its CLI does', async () => {
+    mocks.lintAndStore.mockResolvedValue(nested)
+    const results: string[] = []
+    const runHarness: NonNullable<AgentModel['runHarness']> = async ({ execute }) => {
+      const edit = { type: 'tool_use' as const, id: 'call_1', name: 'edit_frame_html', input: greeting() }
+      results.push(String((await execute(edit)).content))
+      return { success: true, text: 'The hero says Bonjour.' }
+    }
+    mocks.pickModel.mockResolvedValue({ ...scripted([]), provider: 'claude-local', vision: true, runHarness })
+    const run = queue('Say Bonjour')
+    await settled(run.id, 'needs_review')
+    expect(results).toEqual([expect.stringContaining('AS-LAY-03')])
+    expect(runs.getRun(run.id)).toMatchObject({ frameIds: [frameId] })
+    expect(eventsOf(run.id).some((event) => event.type === 'error')).toBe(false)
+  })
+
+  it('is for the person to review in the loop too, once the agent was asked to look and to fix it', async () => {
+    mocks.lintAndStore.mockResolvedValue(nested)
+    const model = {
+      ...scripted([
+        uses('edit_frame_html', greeting()),
+        says('Done.'),
+        says('Still done.'),
+        says('The hero says Bonjour.'),
+      ]),
+      vision: true,
+    }
+    mocks.pickModel.mockResolvedValue(model)
+    const run = queue('Say Bonjour')
+    await settled(run.id, 'needs_review')
+    expect(heard.slice(2)).toEqual([
+      expect.stringContaining('You have not visually verified'),
+      expect.stringContaining('still reports error-level findings'),
+    ])
+    expect(eventsOf(run.id).some((event) => event.type === 'error')).toBe(false)
+  })
+
+  it('counts a look at a component as a look at the frame it is drawn on', async () => {
+    const model = {
+      ...scripted([
+        uses('create_component', { name: 'Badge', html: '<span>New</span>' }),
+        uses('screenshot_component', { component: 'Badge' }),
+        says('There is a badge.'),
+      ]),
+      vision: true,
+    }
+    mocks.pickModel.mockResolvedValue(model)
+    const run = queue('Make a badge')
+    await settled(run.id, 'needs_review')
+    expect(heard).toHaveLength(3)
   })
 })
 

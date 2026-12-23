@@ -63,7 +63,7 @@ The full feature list is in [FEATURES.md](FEATURES.md).
 
 ### Design with an agent
 
-1. The builder opens a canvas and connects their agent (`claude mcp add --transport http diazo <server>/mcp`) or types a brief in the Chat tab.
+1. The builder opens a canvas and connects their agent (`claude mcp add --transport http diazo <server>/mcp`) or writes a brief in Ask.
 2. The Diazo Agent answers with a plan card; the builder approves it.
 3. The agent streams frames onto the canvas while everyone watches; checks and lint run on each frame.
 4. The builder compares models with a duel when unsure, and keeps the pick.

@@ -94,29 +94,45 @@ describe('component routes', () => {
     expect(imported.status).toBe(403)
   })
 
-  it('survives a restart, instances still following their main', async () => {
-    server.stop({ keepData: true })
-    await server.stopped
-    const dir = server.dataDir
-    server = await startServer({}, dir)
-    const again = new Client(server)
-    again.cookies = owner.cookies
-    const list = (await (await again.get(`/api/canvases/${canvasId}/components`)).json()) as {
-      id: string
-      rev: number
-      instances: number
-    }[]
-    expect(list[0]).toMatchObject({ id: componentId, rev: 1, instances: 1 })
-    const res = await again.patch(`/api/canvases/${canvasId}/components/${componentId}`, {
-      find: 'class="tag"',
-      replace: 'class="tag after-restart"',
+  describe('after a restart', () => {
+    let productId: string
+    let again: Client
+
+    beforeAll(async () => {
+      productId = ((await (await owner.post('/api/canvases', { name: 'Product' })).json()) as { id: string }).id
+      server.stop({ keepData: true })
+      await server.stopped
+      server = await startServer({}, server.dataDir)
+      again = new Client(server)
+      again.cookies = owner.cookies
+    }, 60_000)
+
+    it('lists the components of a canvas nobody has opened since', async () => {
+      const res = await again.get(`/api/canvases/${productId}/component-libraries`)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject([
+        { id: canvasId, name: 'Routes', components: [{ id: componentId, name: 'Tag' }] },
+      ])
     })
-    expect(res.status).toBe(200)
-    const canvas = (await (await again.get(`/api/canvases/${canvasId}`)).json()) as {
-      frames: { id: string; html: string }[]
-    }
-    const html = canvas.frames.find((f) => f.id === frameId)!.html
-    expect(html.match(/after-restart/g)!.length).toBeGreaterThanOrEqual(2)
-    expect(html).toContain('Two')
-  }, 60_000)
+
+    it('keeps the components, their instances still following their main', async () => {
+      const list = (await (await again.get(`/api/canvases/${canvasId}/components`)).json()) as {
+        id: string
+        rev: number
+        instances: number
+      }[]
+      expect(list[0]).toMatchObject({ id: componentId, rev: 1, instances: 1 })
+      const res = await again.patch(`/api/canvases/${canvasId}/components/${componentId}`, {
+        find: 'class="tag"',
+        replace: 'class="tag after-restart"',
+      })
+      expect(res.status).toBe(200)
+      const canvas = (await (await again.get(`/api/canvases/${canvasId}`)).json()) as {
+        frames: { id: string; html: string }[]
+      }
+      const html = canvas.frames.find((f) => f.id === frameId)!.html
+      expect(html.match(/after-restart/g)!.length).toBeGreaterThanOrEqual(2)
+      expect(html).toContain('Two')
+    })
+  })
 })

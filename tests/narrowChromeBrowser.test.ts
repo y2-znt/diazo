@@ -3,8 +3,8 @@ import type { Page } from 'puppeteer-core'
 import { findBrowserPath } from '../server/screenshot'
 import { fixtureUrl, pagePerTest } from './browser'
 
-/* The canvas chrome where it is tightest: the Agents panel at its 260px
-   minimum and the longer pt-BR labels. Nothing may leave its box. */
+/* The canvas chrome where it is tightest: Ask narrower than the smallest phone
+   makes it, and the longer pt-BR labels. Nothing may leave its box. */
 describe.skipIf(!findBrowserPath())('the canvas chrome at its narrowest, in pt-BR', { timeout: 30_000 }, () => {
   const pages = pagePerTest()
   let page: Page
@@ -16,25 +16,44 @@ describe.skipIf(!findBrowserPath())('the canvas chrome at its narrowest, in pt-B
     await page.goto(fixtureUrl('narrowChrome.html'))
   }
 
+  /** The buttons and chips of `box` that stick out of it, or are cut short of
+   *  their own first letters. */
+  const escaped = (box: string) =>
+    page.evaluate((selector) => {
+      const within = document.querySelector(`#panel ${selector}`)
+      if (!within) return [`no ${selector}`]
+      const { left, right } = within.getBoundingClientRect()
+      return [...within.querySelectorAll('button, [data-ask-chip]')]
+        .filter((el) => {
+          const own = el.getBoundingClientRect()
+          return own.width < 12 || own.left < left - 0.5 || own.right > right + 0.5
+        })
+        .map((el) => el.textContent || (el.getAttribute('aria-label') ?? ''))
+    }, box)
+
   it("keeps the plan card's actions inside the card at 260px", async () => {
     await open()
     await page.waitForFunction(() =>
       [...document.querySelectorAll('#panel button')].some((b) => b.textContent === 'Cancelar'),
     )
-    const escaped = await page.evaluate(() => {
-      const cancel = [...document.querySelectorAll('#panel button')].find((b) => b.textContent === 'Cancelar')
-      const row = cancel?.parentElement
-      const card = row?.closest('[data-slot="card"]')
-      if (!row || !card) return ['no plan card']
-      const box = card.getBoundingClientRect()
-      return [...row.querySelectorAll('button')]
-        .filter((b) => {
-          const r = b.getBoundingClientRect()
-          return r.left < box.left - 0.5 || r.right > box.right + 0.5
-        })
-        .map((b) => b.textContent ?? '')
-    })
-    expect(escaped).toEqual([])
+    expect(await escaped('[data-ask-plan]')).toEqual([])
+  })
+
+  it('keeps the head and the foot of the field inside theirs', async () => {
+    await open()
+    await page.waitForSelector('#panel [data-ask-field] [data-ask-chip]')
+    expect(await escaped('header')).toEqual([])
+    expect(await escaped('[data-ask-field]')).toEqual([])
+  })
+
+  it('keeps the head of Runs, and of one run, inside theirs', async () => {
+    await open()
+    await page.locator('#panel [data-ask-runs]').click()
+    await page.waitForSelector('#panel [data-ask-back]')
+    expect(await escaped('header')).toEqual([])
+    await page.locator('#panel [data-run-row]').click()
+    await page.waitForSelector('#panel [data-run-back]')
+    expect(await escaped('header')).toEqual([])
   })
 
   it('lets the toast behind a two-line toast peek above it', async () => {
