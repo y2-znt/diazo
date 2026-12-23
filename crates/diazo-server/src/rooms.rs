@@ -12,10 +12,12 @@ use std::{
     error::Error,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     thread,
     time::Duration,
 };
@@ -40,7 +42,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, sink, split},
     runtime::{self, Handle},
     sync::{mpsc, oneshot},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -57,9 +59,11 @@ const RETRY: Duration = Duration::from_secs(1);
 /// For the other side to say goodbye too, as in `ws`.
 const GOODBYE: Duration = Duration::from_secs(30);
 
-/// Bytes waiting for one browser. Past it the browser is cut, and starts anew
-/// when it comes back.
+/// Bytes waiting for one browser. Past it a browser that took nothing for
+/// `STUCK` is cut, and starts anew when it comes back. One that still reads is
+/// not: a single page can be larger.
 const MOST_WAITING: usize = 64 * 1024 * 1024;
+const STUCK: Duration = Duration::from_secs(30);
 
 /// Messages waiting for Node. Past it browsers wait to be read.
 const FOR_NODE: usize = 256;
@@ -97,23 +101,73 @@ struct Person {
     _cut: oneshot::Sender<()>,
 }
 
-/// What waits for one browser, and how much it is.
+/// What waits for one browser.
 #[derive(Clone)]
 struct Mailbox {
     mail: mpsc::UnboundedSender<Mail>,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
+}
+
+struct Waiting {
+    bytes: AtomicUsize,
+    /// When the browser last took some of it, or when it began to wait.
+    since: Mutex<Instant>,
 }
 
 struct TooSlow;
 
+impl Waiting {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bytes: AtomicUsize::new(0),
+            since: Mutex::new(Instant::now()),
+        })
+    }
+
+    fn restart(&self) {
+        *lock(&self.since) = Instant::now();
+    }
+}
+
 impl Mailbox {
     fn post(&self, mail: Mail) -> Result<(), TooSlow> {
-        if self.waiting.fetch_add(mail.size(), Ordering::Relaxed) > MOST_WAITING {
+        let before = self.waiting.bytes.fetch_add(mail.size(), Ordering::Relaxed);
+        if before == 0 {
+            self.waiting.restart();
+        } else if before > MOST_WAITING && lock(&self.waiting.since).elapsed() > STUCK {
             return Err(TooSlow);
         }
         // Without a reader the browser is on its way out.
         let _ = self.mail.send(mail);
         Ok(())
+    }
+}
+
+/// Notes when the browser takes something.
+struct Noted<W> {
+    to: W,
+    waiting: Arc<Waiting>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Noted<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.to).poll_write(context, data);
+        if written.is_ready() {
+            self.waiting.restart();
+        }
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.to).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.to).poll_shutdown(context)
     }
 }
 
@@ -288,7 +342,7 @@ impl Link {
             from_node::CLOSE => {
                 let person = told.try_get_u32()?;
                 let goodbye = Goodbye::new(told.try_get_u16()?, &told);
-                self.post(&[person], || Mail::Goodbye(goodbye.clone()));
+                self.dismiss(person, goodbye);
             }
             kind => return Err(format!("node sent {kind}, which is not known").into()),
         }
@@ -311,6 +365,22 @@ impl Link {
                 eprintln!("a browser is cut: it reads too slowly");
                 people.remove(id);
             }
+        }
+    }
+
+    /// Nothing more is said to that person, who is cut if they do not leave.
+    fn dismiss(&self, person: u32, goodbye: Goodbye) {
+        let leaving = lock(&self.people)
+            .as_mut()
+            .and_then(|people| people.remove(&person));
+        let Some(person) = leaving else {
+            return;
+        };
+        if person.mailbox.post(Mail::Goodbye(goodbye)).is_ok() {
+            tokio::spawn(async move {
+                sleep(GOODBYE).await;
+                drop(person);
+            });
         }
     }
 
@@ -360,7 +430,7 @@ async fn attend(link: &Link, browser: Upgraded, packs: bool, headers: &[u8]) {
     let (cut, is_cut) = oneshot::channel();
     let mailbox = Mailbox {
         mail,
-        waiting: Arc::default(),
+        waiting: Waiting::new(),
     };
     let person = Person {
         mailbox: mailbox.clone(),
@@ -372,13 +442,16 @@ async fn attend(link: &Link, browser: Upgraded, packs: bool, headers: &[u8]) {
     };
     let (read, write) = split(TokioIo::new(browser));
     let mut reader = Reader::new(BufReader::new(read), packs);
-    let mut writer = BufWriter::new(write);
+    let mut writer = BufWriter::new(Noted {
+        to: write,
+        waiting: Arc::clone(&mailbox.waiting),
+    });
     let said_goodbye = tokio::select! {
         said = async {
             link.say(to_node::ENTERS, id, headers).await.ok()?;
             converse(
                 listen(link, id, &mut reader, &mailbox),
-                speak(letters, &mailbox.waiting, packs, &mut writer),
+                speak(letters, &mailbox.waiting.bytes, packs, &mut writer),
                 &mailbox,
             )
             .await
@@ -466,7 +539,11 @@ async fn speak(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::duplex;
+
     use super::*;
+
+    type Letters = mpsc::UnboundedReceiver<Mail>;
 
     fn link() -> Link {
         Link {
@@ -476,17 +553,10 @@ mod tests {
         }
     }
 
-    fn enter(
-        link: &Link,
-        id: u32,
-    ) -> (
-        mpsc::UnboundedReceiver<Mail>,
-        Arc<AtomicUsize>,
-        oneshot::Receiver<()>,
-    ) {
+    fn enter(link: &Link, id: u32) -> (Letters, Arc<Waiting>, oneshot::Receiver<()>) {
         let (mail, letters) = mpsc::unbounded_channel();
         let (cut, is_cut) = oneshot::channel();
-        let waiting = Arc::default();
+        let waiting = Waiting::new();
         let mailbox = Mailbox {
             mail,
             waiting: Arc::clone(&waiting),
@@ -494,6 +564,10 @@ mod tests {
         let person = Person { mailbox, _cut: cut };
         lock(&link.people).as_mut().map(|it| it.insert(id, person));
         (letters, waiting, is_cut)
+    }
+
+    fn is_cut(cut: &mut oneshot::Receiver<()>) -> bool {
+        cut.try_recv() == Err(oneshot::error::TryRecvError::Closed)
     }
 
     fn tell(people: &[u32], text: &[u8]) -> Bytes {
@@ -505,33 +579,52 @@ mod tests {
         message.into()
     }
 
-    #[tokio::test]
-    async fn only_who_does_not_read_is_cut() -> Result<(), Failure> {
+    #[tokio::test(start_paused = true)]
+    async fn only_who_stopped_reading_is_cut() -> Result<(), Failure> {
         let link = link();
-        let (_letters, _, mut slow) = enter(&link, 1);
-        let (mut letters, waiting, mut quick) = enter(&link, 2);
-        let text = vec![b' '; MOST_WAITING / 4];
-        for told in 1..=6 {
-            link.hear(tell(&[1, 2, 3], &text), &mut HashMap::new())?;
-            speak_once(&mut letters, &waiting).await?;
-            assert_eq!(waiting.load(Ordering::Relaxed), 0);
-            let is_cut = matches!(slow.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-            assert_eq!(is_cut, told > 4, "after {told}");
+        let (_letters, _, mut stuck) = enter(&link, 1);
+        let (letters, waiting, mut slow) = enter(&link, 2);
+        let (to, mut browser) = duplex(1024);
+        let mut to = Noted {
+            to,
+            waiting: Arc::clone(&waiting),
+        };
+        tokio::spawn(async move { speak(letters, &waiting.bytes, false, &mut to).await });
+        let page = vec![b' '; MOST_WAITING * 2];
+        let tell_both = || link.hear(tell(&[1, 2], &page), &mut HashMap::new());
+
+        sleep(STUCK * 2).await;
+        for _ in 0..3 {
+            tell_both()?;
         }
-        assert_eq!(quick.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(!is_cut(&mut stuck), "it had no time to read");
+        for _ in 0..3 {
+            sleep(STUCK / 2).await;
+            browser.read_exact(&mut [0; 2048]).await?;
+        }
+        tell_both()?;
+        assert!(is_cut(&mut stuck));
+        assert!(!is_cut(&mut slow));
         Ok(())
     }
 
-    async fn speak_once(
-        letters: &mut mpsc::UnboundedReceiver<Mail>,
-        waiting: &AtomicUsize,
-    ) -> io::Result<()> {
-        let (last, only) = mpsc::unbounded_channel();
-        if let Some(mail) = letters.recv().await {
-            let _ = last.send(mail);
-        }
-        drop(last);
-        speak(only, waiting, true, &mut sink()).await
+    #[tokio::test(start_paused = true)]
+    async fn who_does_not_leave_when_told_is_cut() -> Result<(), Failure> {
+        let link = link();
+        let (mut letters, _, mut cut) = enter(&link, 1);
+        let kept = &mut HashMap::new();
+        link.hear(tell(&[1], b"last"), kept)?;
+        let close = [&[from_node::CLOSE, 0, 0, 0, 1][..], &4403_u16.to_be_bytes()].concat();
+        link.hear(close.into(), kept)?;
+        link.hear(tell(&[1], b"too late"), kept)?;
+        assert!(matches!(letters.try_recv(), Ok(Mail::Message(_))));
+        assert!(matches!(letters.try_recv(), Ok(Mail::Goodbye(_))));
+        assert!(letters.try_recv().is_err());
+        sleep(GOODBYE - Duration::from_secs(1)).await;
+        assert!(!is_cut(&mut cut));
+        sleep(Duration::from_secs(2)).await;
+        assert!(is_cut(&mut cut));
+        Ok(())
     }
 
     #[test]

@@ -328,10 +328,12 @@ describe.skipIf(!binary)('the rooms on the Rust server', () => {
       )
       const bytes = Buffer.concat([...frames, frame(FIN | CLOSE)])
       const { direct, through } = await both(bytes)
-      /* a message in parts that is wrong twice: Node unpacks each part as it
-         comes, Rust the whole, so they may not name the same fault */
-      const refusal = /(03ea|03ef)$/
-      expect(through.frames.replace(refusal, 'no'), bytes.toString('hex')).toBe(direct.frames.replace(refusal, 'no'))
+      const [, before, refusal] = /^(.*)8802(03ea|03ef)$/.exec(direct.frames) ?? []
+      const inParts = frames.some((one) => (one[0]! & (FIN | PACKED)) === PACKED)
+      /* Node unpacks a message part by part and may refuse it early. Rust
+         unpacks it whole, so it can answer what follows in the meantime. */
+      if (refusal && inParts) expect(through.frames.startsWith(before!), bytes.toString('hex')).toBe(true)
+      else expect(through.frames, bytes.toString('hex')).toBe(direct.frames)
     }
     for (let round = 0; round < 40; round++) await Promise.all(Array.from({ length: 10 }, compare))
   })
@@ -350,6 +352,31 @@ describe.skipIf(!binary)('the rooms on the Rust server', () => {
           await until(() => through.closed, 'the second to leave')
         }
       }
+    }
+  })
+
+  it('shows a guest none of what a member opened just before', async () => {
+    const id = ((await (await owner.post('/api/canvases', { name: 'Shared' })).json()) as { id: string }).id
+    const viewer = await new Client(node).signUp('viewer@example.com', 'Viewer')
+    await new Client(node).signUp('invited@example.com', 'Invited')
+    const url = `/api/canvases/${id}`
+    const frame = (await (await owner.post(`${url}/frames`, { name: 'F', html: '<p>f</p>' })).json()) as { id: string }
+    for (const change of [
+      owner.patch(url, { linkAccess: 'view' }),
+      owner.put(`${url}/guidelines/tone`, { markdown: '# tone' }),
+      owner.put(`${url}/skills/review`, { description: 'how to review', markdown: '# review' }),
+      owner.post(`${url}/references`, { frameId: frame.id }),
+      owner.post(`${url}/members`, { email: 'invited@example.com' }),
+    ])
+      expect((await change).status).toBe(200)
+    const hidden = ['guidelines', 'skills', 'references', 'memberIds']
+    /* the same role on the same page: only who they are tells them apart */
+    for (const as of [viewer, undefined, viewer]) {
+      const visitor = await visit(rust.port, { id, as })
+      const { canvas } = visitor.messages[0] as unknown as { canvas: Record<string, unknown> }
+      expect(canvas.role).toBe('view')
+      expect(hidden.filter((name) => name in canvas)).toEqual(as ? hidden : [])
+      visitor.ws.close()
     }
   })
 
@@ -429,6 +456,26 @@ describe.skipIf(!binary)('the rooms on the Rust server', () => {
     expect((await owner.patch(`/api/canvases/${mine}`, { linkAccess: 'none' })).status).toBe(200)
     await until(() => visitor.closed, 'the end of the visit')
     expect(visitor.closed).toBe(4403)
+  })
+
+  it('sends a page larger than what may wait for a browser', async () => {
+    const id = ((await (await owner.post('/api/canvases', { name: 'Huge' })).json()) as { id: string }).id
+    const html = `<p>${'a long page '.repeat(700_000)}</p>`
+    for (let i = 0; i < 10; i++) {
+      expect((await owner.post(`/api/canvases/${id}/frames`, { name: `F${i}`, html })).status).toBe(200)
+    }
+    const visitor = await visit(rust.port, { id, as: owner, deferHtml: true, options: { perMessageDeflate: false } })
+    const { pages } = visitor.messages[0]!.canvas as { pages: { id: string }[] }
+    const before = wire.told
+    visitor.ws.pause()
+    visitor.ws.send(JSON.stringify({ type: 'frames:load', pageId: pages[0]!.id }))
+    await until(() => wire.told - before > 10 * html.length, 'all of it to wait')
+    visitor.ws.resume()
+    const loaded = () => heard(visitor, 'frames:html').flatMap((message) => message.frames as { html: string }[])
+    await until(() => visitor.closed || loaded().length === 10, 'the page')
+    expect(visitor.closed).toBeUndefined()
+    expect(loaded().every((frame) => frame.html === html)).toBe(true)
+    visitor.ws.close()
   })
 
   it('does not wait for one who stopped reading', async () => {
