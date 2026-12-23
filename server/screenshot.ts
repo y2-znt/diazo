@@ -209,7 +209,42 @@ export async function guardFramePageRequests(
   })
 }
 
-async function loadFrameInto(page: Page, frame: Frame): Promise<void> {
+const SETTLE_MS = 120
+
+/** Markup that can change the page after load. Read from the source: a script
+ *  can remove itself, a shadow root hides its content from the document, and
+ *  the page cannot see an animation inside an SVG or GIF image. */
+const MOVING_RE =
+  /<(?:script|iframe|frame|object|embed|animate\w*|set|template)\b|[\s"'/]on\w+\s*=|\.(?:svg|gif)\b|image\/(?:svg|gif)/i
+
+/** Resolves true two paints after the fonts and images are in, or false when
+ *  an animation runs or something is still loading. Fonts are only requested
+ *  by a layout, so one is forced before asking whether they are ready. */
+const PAINTED_EXPR = `(async () => {
+  document.documentElement.getBoundingClientRect()
+  await document.fonts.ready
+  await Promise.all([...document.images].map((img) => img.decode().catch(() => {})))
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+  return (
+    document.fonts.status === 'loaded' &&
+    !document.getAnimations().length &&
+    [...document.images].every((img) => img.complete)
+  )
+})()`
+
+/** Wait SETTLE_MS for late layout and scripts, or less when `early` and the
+ *  page is already painted and still. */
+async function settle(page: Page, early: boolean): Promise<void> {
+  const pause = new Promise<void>((resolve) => setTimeout(resolve, SETTLE_MS))
+  if (!early) return pause
+  const painted = page.evaluate(PAINTED_EXPR).then(
+    (still) => (still === true ? undefined : pause),
+    () => pause,
+  )
+  await Promise.race([pause, painted])
+}
+
+async function loadFrameInto(page: Page, frame: Frame, settleEarly = false): Promise<void> {
   await guardFramePageRequests(page)
   const assetOrigin = new URL(env.BETTER_AUTH_URL).origin
   await page.setViewport({
@@ -236,7 +271,7 @@ async function loadFrameInto(page: Page, frame: Frame): Promise<void> {
   } catch {
     /* Slow external resources: inspect whatever has rendered. */
   }
-  await new Promise((resolve) => setTimeout(resolve, 120))
+  await settle(page, settleEarly && !MOVING_RE.test(html))
 }
 
 export interface FrameInspection {
@@ -468,6 +503,8 @@ export interface RenderOptions extends PageOptions {
   type?: 'png' | 'jpeg'
   quality?: number
   maxHeight?: number
+  /** capture a page that is already painted and still without the full pause */
+  settleEarly?: boolean
   /** Keep the paper behind a standalone stage element visible. */
   omitBackground?: boolean
   /** capture this region of the frame only (frame px), e.g. a library item's box */
@@ -536,7 +573,7 @@ export function renderFrame(
     'rendering the frame',
     RENDER_TIMEOUT_MS,
     async (page) => {
-      await loadFrameInto(page, frame)
+      await loadFrameInto(page, frame, opts.settleEarly)
       return screenshotOn(page, frame, scale, opts)
     },
     { priority: opts.priority },
