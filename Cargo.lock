@@ -138,6 +138,7 @@ dependencies = [
  "httpdate",
  "markup5ever_rcdom",
  "serde",
+ "serde_json",
  "sha1",
  "tokio",
  "tower",
