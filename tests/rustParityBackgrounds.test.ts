@@ -99,6 +99,21 @@ describe.skipIf(!binary)('Node and Rust serve the same backgrounds', () => {
     expect(fromRust.body, ERROR_BODY).toBe('')
   })
 
+  it.each(['/BG/dawn_2-x.webp'])('does not know %s, which Express matches loosely', async (url) => {
+    const { fromNode, fromRust } = await both('GET', url)
+    expect([fromNode.status, fromRust.status]).toEqual([200, 404])
+  })
+
+  it.each([
+    ['POST', 404],
+    ['PUT', 404],
+    ['DELETE', 404],
+    ['OPTIONS', 200],
+  ])('refuses %s, which would never be forwarded', async (method, status) => {
+    const { fromNode, fromRust } = await both(method, '/bg/dawn_2-x.webp')
+    expect([fromNode.status, fromRust.status]).toEqual([status, 405])
+  })
+
   it('serves nothing for a malformed escape', async () => {
     const { fromNode, fromRust } = await both('GET', '/bg/%zz.webp')
     expect([fromNode.status, fromRust.status], BAD_ESCAPE).toEqual([400, 404])
