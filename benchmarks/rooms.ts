@@ -64,13 +64,13 @@ try {
   }
   const table: Record<string, Record<string, number>> = {}
   let x = 0
-  const edit = async () => {
-    const res = await fetch(`${node.base}/api/frames/${frameIds[0]}`, {
+  const patch = async (url: string, change: Record<string, unknown>) => {
+    const res = await fetch(node.base + url, {
       method: 'PATCH',
       headers: { cookie, origin: node.base, 'content-type': 'application/json' },
-      body: JSON.stringify({ x: ++x }),
+      body: JSON.stringify(change),
     })
-    if (!res.ok) throw new Error(`edit: ${res.status}`)
+    if (!res.ok) throw new Error(`PATCH ${url}: ${res.status}`)
     await res.arrayBuffer()
   }
   for (const people of PEOPLE) {
@@ -87,11 +87,17 @@ try {
           },
           'edit of a 20 KB frame': async () => {
             const heard = everyone('frame:updated', room)
-            await Promise.all([edit(), heard])
+            await Promise.all([patch(`/api/frames/${frameIds[0]}`, { x: ++x }), heard])
           },
         }
-        if (people === PEOPLE[0])
-          steps['opening 1 MB'] = async () => (await enter(base, cookie, canvases.large)).ws.terminate()
+        if (people === PEOPLE[0]) {
+          const open = async () => (await enter(base, cookie, canvases.large)).ws.terminate()
+          steps['opening 1 MB'] = open
+          steps['renaming, then opening 1 MB'] = async () => {
+            await patch(`/api/canvases/${canvases.large}`, { name: `Large ${++x}` })
+            await open()
+          }
+        }
         for (const [step, once] of Object.entries(steps)) {
           const cpu = () => Promise.all(pids.map(async (pid) => (await readUsage(pid)).cpuSeconds))
           const before = await cpu()

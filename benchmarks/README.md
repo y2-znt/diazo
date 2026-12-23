@@ -93,7 +93,8 @@ bunx tsx benchmarks/rooms.ts --bin target/release/diazo-server    # about a minu
 ```
 
 People on one canvas: one moves a cursor or edits a 20 KB frame, and the time is until the last one
-hears it. Then somebody opens that canvas, 1 MB, while they are there. Without `--bin`, Node alone.
+hears it. Then somebody opens another canvas, of 1 MB, again and again: unchanged, then renamed just
+before. Without `--bin`, Node alone.
 
 Median of 3 runs of 1 s on 2026-12-23, on an Apple laptop. CPU is per message, for everyone
 together. "Before" is the Node server when it still wrote a message once per person:
@@ -106,10 +107,14 @@ together. "Before" is the Node server when it still wrote a message once per per
 | edit, 2 people     | 1.70 ms, 1922 µs | 1.75 ms, 1792 µs | 1.60 ms, 1624 + 69 µs        |
 | edit, 10 people    | 2.20 ms, 2391 µs | 1.74 ms, 1780 µs | 1.60 ms, 1535 + 111 µs       |
 | edit, 50 people    | 5.29 ms, 6310 µs | 2.98 ms, 3735 µs | 2.45 ms, 1564 + 305 µs       |
-| opening the canvas | 7.59 ms, 6279 µs | 7.79 ms, 6532 µs | 2.03 ms, 966 + 202 µs        |
+| opening, unchanged | 7.59 ms, 6279 µs | 7.79 ms, 6532 µs | 2.03 ms, 966 + 202 µs        |
 
 Behind Rust the work left to Node hardly grows with the room. A cursor costs more CPU in all, though:
 it is too small for packing it once to make up for the second server.
+
+Opening is fast behind Rust because it kept the canvas. Right after a change Node has to write it
+again, and little is gained: renaming then opening takes 9.7 ms (8431 µs) on Node alone and 8.4 ms
+(5378 + 1901 µs) behind Rust, in a later run.
 
 ## Reading the results
 
