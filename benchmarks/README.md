@@ -33,6 +33,17 @@ Sends the same GET to the Node server and to the Rust one ([ADR 0017](../docs/ad
 `--files <folder>` copies a folder into the one both servers run in, for a route that reads files.
 Compare the CPU per request: at full speed the load generator may be the bottleneck.
 
+## Sending a canvas, Node and Rust
+
+```sh
+bunx tsx benchmarks/canvas.ts    # about 80 seconds, needs the Rust toolchain
+```
+
+Two small servers send the same canvas from memory, with Express and with Rust: the whole request,
+from the object to the last byte. It first checks that the JSON and the `ETag` are the same.
+Neither checks a session or access rights, which the real route does. Read the runs with 4 requests at once too: with 50, Rust fills every
+core, and each of its requests then costs more CPU.
+
 ## Reading the results
 
 The table shows the median of the runs; the JSON file in `benchmarks/results/`
