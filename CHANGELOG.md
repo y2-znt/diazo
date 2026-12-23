@@ -1,7 +1,7 @@
 # Changelog
 
 What changed in Diazo, newest first. Read by users, instance admins and contributors.
-Status: current through the fork's first changes, updated 2026-12-21
+Status: current through the fork's first changes, updated 2026-12-22
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/). Versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), 0.x, so a breaking change bumps the minor.
 
@@ -9,11 +9,58 @@ Diazo started on 2026-11-12 from doop 0.14.0. Versions up to 0.14.0 are doop's o
 
 ## [Unreleased]
 
+- Ask is rebuilt as one conversation with one field, in place of the Chat and Agents tabs. The same
+  field asks a question, asks for a change, answers the agent and changes its plan. What you select
+  on the canvas attaches itself, "@" points at a frame or a page, "/" names a skill or runs an
+  action, and images come by the paperclip, a paste or a drop. A send that fails keeps what you
+  wrote and attached.
+- In that conversation, everyone on the canvas follows the agent live: where it stands and for how
+  long, its steps, its words as they come. You answer its question, approve or change its plan, and
+  keep or revert its frames in the same place. Stop and Retry are on its line.
+- The agent remembers a long conversation. Past 200 lines on a canvas, or 100 after a restart, it
+  answered without knowing what was said before, and a reply to its question started another request.
+- The canvas stays in view behind Ask, and new frames land beside it. New thread starts another
+  conversation, with the recent ones listed under it. The runs, the agents' activity, Memory, the
+  usage and the comments open in the same sheet, from "…".
+- Runs, a word at the head of Ask, lists the work of every agent on the canvas, the Diazo Agent,
+  Claude Code or Codex: what needs you on top, then what is being worked on, then the rest by day.
+  Filter it by state or by agent, and scroll back as far as you like. A dot beside the word says that
+  one waits for you. People who can only view the canvas can read it too, without the costs.
+- Open a run to see what it did, line by line and live: the model, the time, the tokens, the cost (for
+  people who can edit) and the effort, and a way to each frame. Answer it, keep or revert its frames,
+  stop it, cancel it or retry it there. A card still in the queue can be left for an agent you connect
+  yourself, any or one by name.
+- The cards above the bar follow the same runs, one card for each, whichever agent works it. What
+  waits for you comes first: a question, a plan, frames to review, a failure and why. Those stay until
+  you deal with them or put them away. A finished or a stopped one leaves by itself after a few
+  seconds, and "n more" opens Runs. The cards wait while your pointer is on them.
+- Ask, Layers, the cards and the other panels that open over the canvas now ease into place, as their
+  design had it. They used to appear at once.
+- The model menu shows the models each connection has today, by name and version. They are asked of
+  your provider with your own key, or of Claude Code, Devin or Grok on your computer, so a new model
+  is there the day it comes out and one your account does not have is not offered. Nothing is called
+  "Latest Opus" any more. When a list cannot be read, the menu says why instead of showing an old
+  one. Seeing Claude's models by version needs the next desktop app. OpenRouter, DeepSeek and Kimi
+  still show a list written with each release.
+- In that menu every provider has its logo and its own name: Claude, Devin, ChatGPT. "Claude Plan" is
+  now Claude and "Devin (desktop)" is Devin, in Settings and on a run as well.
+- A new connection starts on the newest model of its kind that your account has. What you picked or
+  starred before keeps working, under its real name.
+- One control now picks the model and its effort, in Ask and on Home. Its menu opens on the models you
+  starred, then on each connection you have. A connection leads with its newest models and says what
+  each is for; the older ones are under "More models", or a search away. Your favourites and your last
+  choice follow you to any browser you sign in from.
+- The effort is one slider, with only the levels the model has, and what it shows is what is sent.
+  Compare two models is in the same menu, and a duel has one effort for all its models.
+- Devin on your computer now lists a model once for each speed it is sold at, and no longer once for
+  each effort.
+- Fix the note that asks a guest to sign in or sign up: it was hidden behind the bar. On a phone, an
+  empty pill no longer sits in the corner.
 - The app now looks like its approved design, in dark and in light. What is active or raised is
   lighter than its panel, not darker. A white frame behind a panel no longer leaves a grey stain
   on it. Icons are a little bolder, with the design's own drawings. Buttons are round-ended, and
   fields, menus, switches, tags, key caps, faces and review marks follow the design too.
-- In the editor, the agent's task cards show its jellyfish, and fold into one line while the
+- In the editor, the agent's cards show its jellyfish, and fold into one line while the
   properties are open: "Diazo is drafting Pricing", and how many more. The page switcher's menu
   ends with "Add page".
 - On Home, the menu under the prompt opens on "/" or the down arrow, no longer on its own, and
@@ -26,6 +73,10 @@ Diazo started on 2026-11-12 from doop 0.14.0. Versions up to 0.14.0 are doop's o
   "new, by Diazo" until you keep or revert it. Everyone signed in on the canvas sees it live. Zoomed
   out, the first word stays.
 - Fix a run that stayed "working" on the canvas after it had ended, when its page was slow to read it.
+- The first time you open a large canvas, the pictures of its simple frames arrive sooner. A frame with
+  a script, an animation or a linked SVG or GIF takes as long as before.
+- Fix pictures and image exports of a frame that sometimes came out in a fallback font, when its web
+  font was slow to arrive.
 - Review notes no longer cover the design: in review mode each one sits in the margin beside its
   frame, level with its mark, and the frame's name is followed by its counts (1 fix, 1 keep, 1 idea).
   A selected frame shows its name alone: status, lint and accessibility are in the Inspector.
@@ -76,7 +127,12 @@ Diazo started on 2026-11-12 from doop 0.14.0. Versions up to 0.14.0 are doop's o
   removes a new one, asks first if someone edited it since, and can be undone from the version
   history. It works for cards finished by the agents you connect yourself too, and for what a
   stopped or failed request left behind.
-- Ask, Agents opens on "Waiting for you": every question and review in one place.
+- Fix a request that ended as failed, "with unresolved lint errors", although its page was drawn.
+  The contrast check took every dark ground for white, so light text on a dark button or page
+  counted as unreadable. It now measures the ground the text is on, and each frame is checked again
+  the next time you open it. What a check still says no longer fails a request: you decide.
+- Fix the list of your other canvases' components, which the agent and the Components panel could
+  not read while one of those canvases had not been opened since a restart.
 - Fix an Ask request that was still in the queue when the server restarted: it was never picked
   up again.
 - Effort now does what it says on every model you connect: Low, Medium, High and Max

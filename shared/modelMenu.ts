@@ -1,11 +1,9 @@
 /**
- * Curated model menus for the BYO providers, shared by server and client the
- * same way CLAUDE_MODELS is (shared/localAgent.ts). Hand-picked rather than
- * fetched from provider catalogs: every entry here has been judged fit for
- * design work, and the `vision` flag is what gates degraded no-screenshot
- * runs, so it must be deliberate, not scraped. Where a provider publishes a
- * catalog (server/modelCatalog.ts) these entries become the recommendations
- * at the top of it rather than the whole menu.
+ * What the model menus share. A connection's models are what its provider lists
+ * (server/modelCatalog.ts) or what a CLI lists on the person's desktop
+ * (shared/localAgent.ts, shared/acpAgent.ts); the lists still written here are
+ * the ones of OpenRouter, DeepSeek and Kimi, whose `vision` flag is what gates
+ * a run without screenshots.
  */
 
 export interface ModelOption {
@@ -14,8 +12,6 @@ export interface ModelOption {
   blurb: string
   /** false = the model cannot see images: runs skip visual review entirely */
   vision: boolean
-  /** true on a curated entry the provider's live catalog confirmed */
-  recommended?: boolean
 }
 
 /**
@@ -81,22 +77,9 @@ export const OPENROUTER_MODELS: ModelOption[] = [
 
 export const DEFAULT_OPENROUTER_MODEL = 'moonshotai/kimi-k2.6'
 
-/** Gemini direct (Google AI Studio API key). */
-export const GEMINI_MODELS: ModelOption[] = [
-  {
-    id: 'gemini-3.1-pro-preview',
-    name: 'Gemini 3.1 Pro',
-    blurb: 'Google’s reasoning flagship — the most thorough.',
-    vision: true,
-  },
-  {
-    id: 'gemini-3.7-flash',
-    name: 'Gemini 3.7 Flash',
-    blurb: 'The everyday workhorse. A good default for design work.',
-    vision: true,
-  },
-]
-
+/* Gemini, Claude: the model a connection runs on until its person picks one, or
+   until its provider has said which is the newest of that line (`startOnListed`
+   in server/modelAccounts.ts) */
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.7-flash'
 
 /**
@@ -201,32 +184,6 @@ export const IMAGE_MODELS: ImageModelOption[] = [
   { id: 'seedream-5-0-lite', name: 'Seedream 5 Lite', blurb: 'Faster, cheaper Seedream tier.', provider: 'ark' },
 ]
 
-/** One place for "what do we call this account kind" — Settings, meter lines. */
-/** Claude API (a user's Anthropic key): full ids, which the Messages API
- *  wants; the aliases in shared/localAgent.ts are Claude Code's, not the
- *  API's. The live catalog (server/modelCatalog.ts) adds newer ones. */
-export const ANTHROPIC_MODELS: ModelOption[] = [
-  {
-    id: 'claude-fable-5-1',
-    name: 'Fable 5.1',
-    blurb: 'For the hardest problems and longer, multi-step design tasks.',
-    vision: true,
-  },
-  {
-    id: 'claude-opus-5',
-    name: 'Opus 5',
-    blurb: 'For complex layouts and demanding design or coding work.',
-    vision: true,
-  },
-  { id: 'claude-sonnet-5', name: 'Sonnet 5', blurb: 'A balanced default for everyday design work.', vision: true },
-  {
-    id: 'claude-haiku-4-5-20251001',
-    name: 'Haiku 4.5',
-    blurb: 'For quick edits and straightforward tasks.',
-    vision: true,
-  },
-]
-
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-5'
 
 /**
@@ -293,6 +250,7 @@ export function openaiModelName(id: string, displayName?: string): string {
   return [head, ...words].join(' ')
 }
 
+/** One place for "what do we call this account kind" — Settings, meter lines. */
 export const ACCOUNT_KIND_LABELS = {
   chatgpt: 'ChatGPT',
   'openai-key': 'OpenAI',

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type Anthropic from '@anthropic-ai/sdk'
-import type { LocalAgentJob, LocalAgentResult } from '../shared/localAgent.ts'
+import type { ClaudeCatalogModel, LocalAgentJob, LocalAgentResult } from '../shared/localAgent.ts'
 import type { AcpAgent, AcpCatalogModel } from '../shared/acpAgent.ts'
 
 /** Which desktop agent a run goes to: the Claude Plan, or an ACP agent. */
@@ -40,6 +40,17 @@ interface Run {
   resolve: (result: LocalAgentResult) => void
 }
 
+/** The models each desktop agent's CLI lists, as the page reports them. */
+export interface LocalCatalogs {
+  claude: ClaudeCatalogModel[]
+  devin: AcpCatalogModel[]
+  grok: AcpCatalogModel[]
+}
+
+/** A list outlives the desktop that gave it: the menu still reads while the
+ *  computer sleeps, and its next poll brings the list up to date. */
+const CATALOG_TTL_MS = 7 * 24 * 60 * 60_000
+
 /** Devices poll per agent, so a desktop running Devin is not the one
  *  holding the Claude Plan by accident. */
 const deviceKey = (userId: string, agent: LocalAgentKind) => (agent === 'claude' ? userId : `${agent}:${userId}`)
@@ -48,31 +59,51 @@ const deviceKey = (userId: string, agent: LocalAgentKind) => (agent === 'claude'
  * Tokens expire with the run. No CLI credentials pass through this relay. */
 export class LocalAgentRuns {
   private runs = new Map<string, Run>()
-  private devices = new Map<string, { id: string; at: number }>()
-  /** the models each desktop's ACP CLI lists, as it last reported them */
-  private catalogs = new Map<string, { models: AcpCatalogModel[]; at: number }>()
+  /** `heard`: it sent its list, or polled again after it was asked for one */
+  private devices = new Map<string, { id: string; at: number; heard: boolean }>()
+  /** what each desktop's CLI lists, as it last reported it */
+  private catalogs = new Map<string, { deviceId: string; models: LocalCatalogs[LocalAgentKind]; at: number }>()
 
-  online(userId: string, now = Date.now(), agent: LocalAgentKind = 'claude') {
+  private seen(userId: string, now: number, agent: LocalAgentKind) {
     return now - (this.devices.get(deviceKey(userId, agent))?.at ?? 0) < 30_000
   }
 
-  /** What the desktop's CLI listed, while that desktop is online. */
-  catalog(userId: string, agent: AcpAgent, now = Date.now()): AcpCatalogModel[] {
-    return this.online(userId, now, agent) ? (this.catalogs.get(deviceKey(userId, agent))?.models ?? []) : []
+  /** Whether work can be sent to the desktop now. Devin has an id per model and
+   *  effort, which its list alone gives: until that is in, one poll after this
+   *  process started, its work waits as it does for a desktop that is away. */
+  online(userId: string, now = Date.now(), agent: LocalAgentKind = 'claude') {
+    if (!this.seen(userId, now, agent)) return false
+    return agent !== 'devin' || !!this.devices.get(deviceKey(userId, agent))?.heard
   }
 
-  poll(
+  /** What the desktop's CLI listed last: empty when it answered nothing,
+   *  undefined when no desktop has said (none seen, or an app that never asks). */
+  catalog<A extends LocalAgentKind>(userId: string, agent: A): LocalCatalogs[A] | undefined {
+    return this.catalogs.get(deviceKey(userId, agent))?.models as LocalCatalogs[A] | undefined
+  }
+
+  /** Whether this device has a list to send: it runs the person's work now and
+   *  the server holds none of its own (a restart, another computer's). */
+  wantsCatalog(userId: string, deviceId: string, agent: LocalAgentKind = 'claude'): boolean {
+    const key = deviceKey(userId, agent)
+    return this.devices.get(key)?.id === deviceId && this.catalogs.get(key)?.deviceId !== deviceId
+  }
+
+  poll<A extends LocalAgentKind = 'claude'>(
     userId: string,
     deviceId: string,
     now = Date.now(),
-    agent: LocalAgentKind = 'claude',
-    catalog?: AcpCatalogModel[],
+    agent: A = 'claude' as A,
+    catalog?: LocalCatalogs[A],
   ): LocalAgentJob | null {
     const key = deviceKey(userId, agent)
     const device = this.devices.get(key)
-    if (device && device.id !== deviceId && this.online(userId, now, agent)) return null
-    this.devices.set(key, { id: deviceId, at: now })
-    if (catalog) this.catalogs.set(key, { models: catalog, at: now })
+    if (device && device.id !== deviceId && this.seen(userId, now, agent)) return null
+    const held = this.catalogs.get(key)
+    const heard = !!catalog || held?.deviceId === deviceId || device?.id === deviceId
+    this.devices.set(key, { id: deviceId, at: now, heard })
+    if (catalog) this.catalogs.set(key, { deviceId, models: catalog, at: now })
+    else if (held?.deviceId === deviceId) held.at = now
     const run = [...this.runs.values()].find(
       (r) => r.userId === userId && r.agent === agent && !r.closing && !r.request.isCanceled?.(),
     )
@@ -168,7 +199,7 @@ export class LocalAgentRuns {
           (r) =>
             !r.closing &&
             (r.request.isCanceled?.() ||
-              (r.deviceId ? now - r.lastSeen > 45_000 : !this.online(r.userId, now, r.agent)) ||
+              (r.deviceId ? now - r.lastSeen > 45_000 : !this.seen(r.userId, now, r.agent)) ||
               now - r.startedAt > 30 * 60_000),
         )
         .map((r) =>
@@ -180,21 +211,18 @@ export class LocalAgentRuns {
           }),
         ),
     )
-    for (const [key, device] of this.devices)
-      if (now - device.at > 60_000) {
-        this.devices.delete(key)
-        this.catalogs.delete(key)
-      }
+    for (const [key, device] of this.devices) if (now - device.at > 60_000) this.devices.delete(key)
+    for (const [key, held] of this.catalogs) if (now - held.at > CATALOG_TTL_MS) this.catalogs.delete(key)
   }
 }
 
-/** A desktop shell from before the model aliases refuses them with a bare
+/** A desktop shell from before the short model names refuses them with a bare
  *  "Invalid model"; say what the person can do about it. */
 function shellResult(result: LocalAgentResult): LocalAgentResult {
   if (result.success || !/^invalid model$/i.test(result.text.trim())) return result
   return {
     success: false,
-    text: 'The Diazo desktop app on this device is too old for that model. Update it, or pick a pinned model id in Settings.',
+    text: 'The Diazo desktop app on this device is too old for that model. Update it, or type an exact model id in Settings.',
   }
 }
 

@@ -1,5 +1,6 @@
 import type { CanvasSkill } from '../../shared/skills'
 import type { ReviewDecision, Run, RunEffort, RunFrames, RunPage } from '../../shared/runs'
+import type { AskContextInput } from '../../shared/askContext'
 import type { FavoriteModel, LastPick, ModelPreferences } from '../../shared/modelPreferences'
 import { useStore } from './store'
 import type { InstanceSettings, InstanceSettingsPatch } from '../../shared/instanceSettings'
@@ -8,7 +9,7 @@ import type { StackWrite } from '../../shared/frameStack'
 import type { UsageReport } from '../../shared/agentRuns'
 import type { RollbackResult, RunTimeline } from '../../shared/runReplay'
 import type { DuelView, ModelDuel } from '../../shared/duel'
-import type { LocalAgentPreference, LocalAgentJob, LocalAgentResult } from '../../shared/localAgent'
+import type { ClaudeCatalogModel, LocalAgentPreference, LocalAgentJob, LocalAgentResult } from '../../shared/localAgent'
 import type { AcpAgent, AcpAgentPreference, AcpCatalogModel } from '../../shared/acpAgent'
 import type { RepoLink, RepoLinkStatus, RepoRequest, RepoResult } from '../../shared/localRepo'
 import type { DriftComparison, DriftFetchRequest, DriftFetchResult } from '../../shared/drift'
@@ -100,7 +101,7 @@ export interface ComponentCandidate {
 export interface ComponentLibrary {
   id: string
   name: string
-  components: { id: string; name: string; signature: string; description?: string; instances: number }[]
+  components: { id: string; name: string; signature: string; description?: string }[]
 }
 
 export interface ComponentImpact {
@@ -327,12 +328,18 @@ export interface AgentModelOption {
   blurb: string
   /** false = the model cannot see screenshots; runs skip visual review */
   vision?: boolean
-  /** true on a curated entry the provider's live catalog confirmed */
-  recommended?: boolean
 }
 
-/** The connected provider's live model list, or the curated menu when the
- *  provider could not be asked (`live: false`, with the reason in `error`). */
+/** What a desktop's poll is answered. */
+interface LocalAgentPoll {
+  job: LocalAgentJob | null
+  enabled: boolean
+  /** the server holds no list of this desktop's CLI: the next poll carries it */
+  wantsCatalog?: boolean
+}
+
+/** What the connected provider lists now, or the last list it gave when it does
+ *  not answer (`live: false`, with the reason in `error`). */
 export interface AgentModelCatalog {
   models: AgentModelOption[]
   live: boolean
@@ -374,8 +381,8 @@ export interface ModelAccounts {
   default?: RunnerProvider
   /** false when the server has switched the ChatGPT flow off */
   chatgptEnabled: boolean
-  /** the menu each provider's picker offers: curated for the built-in
-   *  kinds, as listed for each connected custom provider */
+  /** the lists that need no provider: the rosters of OpenRouter, DeepSeek and
+   *  Kimi, and each connected custom provider's own */
   menus: Partial<Record<ModelAccountKind, AgentModelOption[]>>
   /** false when the server has switched custom providers off */
   customProviders?: boolean
@@ -522,10 +529,10 @@ export const api = {
   localAgent: () => req<LocalAgentPreference>('/api/local-agent'),
   setLocalAgent: (preference: LocalAgentPreference) =>
     req<LocalAgentPreference>('/api/local-agent', { method: 'PUT', body: JSON.stringify(preference) }),
-  pollLocalAgent: (deviceId: string) =>
-    req<{ job: LocalAgentJob | null; enabled: boolean }>('/api/local-agent/poll', {
+  pollLocalAgent: (deviceId: string, catalog?: readonly ClaudeCatalogModel[]) =>
+    req<LocalAgentPoll>('/api/local-agent/poll', {
       method: 'POST',
-      body: JSON.stringify({ deviceId }),
+      body: JSON.stringify({ deviceId, ...(catalog ? { catalog } : {}) }),
     }),
   finishLocalAgent: (id: string, deviceId: string, result: LocalAgentResult) =>
     req<{ ok: boolean }>(`/api/local-agent/finish/${id}`, {
@@ -537,8 +544,8 @@ export const api = {
   acpAgent: (agent: AcpAgent) => req<AcpAgentPreference>(`/api/local-agent/acp/${agent}`),
   setAcpAgent: (agent: AcpAgent, preference: AcpAgentPreference) =>
     req<AcpAgentPreference>(`/api/local-agent/acp/${agent}`, { method: 'PUT', body: JSON.stringify(preference) }),
-  pollAcpAgent: (agent: AcpAgent, deviceId: string, catalog?: AcpCatalogModel[]) =>
-    req<{ job: LocalAgentJob | null; enabled: boolean }>(`/api/local-agent/acp/${agent}/poll`, {
+  pollAcpAgent: (agent: AcpAgent, deviceId: string, catalog?: readonly AcpCatalogModel[]) =>
+    req<LocalAgentPoll>(`/api/local-agent/acp/${agent}/poll`, {
       method: 'POST',
       body: JSON.stringify({ deviceId, ...(catalog ? { catalog } : {}) }),
     }),
@@ -1260,8 +1267,10 @@ export const api = {
     }),
   findInCanvas: (canvasId: string, q: string, matchCase: boolean) =>
     req<CanvasFindResult>(`/api/canvases/${canvasId}/find?q=${encodeURIComponent(q)}${matchCase ? '&case=1' : ''}`),
-  sendChat: (canvasId: string, input: { text: string; threadId?: string; forAgent?: string; runner?: RunnerPick }) =>
-    req<ChatMessage>(`/api/canvases/${canvasId}/chat`, { method: 'POST', body: JSON.stringify(input) }),
+  sendChat: (
+    canvasId: string,
+    input: { text: string; threadId?: string; runner?: RunnerPick; context?: AskContextInput },
+  ) => req<ChatMessage>(`/api/canvases/${canvasId}/chat`, { method: 'POST', body: JSON.stringify(input) }),
   editChatPlan: (messageId: string, plan: Pick<ChatPlan, 'summary' | 'screens' | 'openQuestions'>) =>
     req<ChatMessage>(`/api/chat/${messageId}/plan`, { method: 'PATCH', body: JSON.stringify(plan) }),
   launchChatPlan: (messageId: string) => req<ChatMessage>(`/api/chat/${messageId}/launch`, { method: 'POST' }),

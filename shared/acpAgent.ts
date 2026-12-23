@@ -6,9 +6,9 @@
  * relay as the Plan (server/localAgentRuns.ts), keyed by agent.
  *
  * Each agent is a connection of its own (`devin-local`, `grok-local`) with
- * a model menu and, where the CLI has one, an effort dial. The menus are
- * curated here and widened by what the desktop's CLI lists (`devin models`,
- * `grok models`), which the desktop reports while it polls.
+ * a model menu and, where the CLI has one, an effort dial. The menu is what the
+ * desktop's CLI lists (`devin models`, `grok models`), which the desktop reports
+ * while it polls: no model is written down here.
  */
 import type { RunnerOption } from './agentRunner.ts'
 import { effortLevels, resolveEffort, type EffortLevel, type ResolvedEffort } from './effort.ts'
@@ -27,8 +27,8 @@ export const ACP_RUNNER_PROVIDERS: readonly AcpRunnerProvider[] = ACP_AGENTS.map
 
 /** What the composer, Settings and the meter call each one. */
 export const ACP_AGENT_NAMES: Record<AcpAgent, string> = {
-  devin: 'Devin (desktop)',
-  grok: 'Grok (desktop)',
+  devin: 'Devin',
+  grok: 'Grok',
 }
 
 /** What the person runs in a terminal to sign the CLI in; the shell says the same. */
@@ -91,7 +91,8 @@ export function isAcpEffort(agent: AcpAgent, value: unknown): value is AcpEffort
 
 export interface AcpAgentPreference {
   enabled: boolean
-  /** `default`, a menu id (a Devin family, a Grok model) or a pinned CLI id */
+  /** `default` (the CLI's own setting), a menu id (a Devin family, a Grok
+   *  model) or a pinned CLI id */
   model: string
   /** unset = Medium, or the model's step for it (shared/effort.ts) */
   effort?: AcpEffort
@@ -109,6 +110,8 @@ export interface AcpCatalogModel {
   name: string
   /** Devin: the family's display name the variant sits under */
   family?: string
+  /** Grok: the one its CLI is set to */
+  default?: boolean
 }
 
 export const ACP_CATALOG_MAX = 400
@@ -117,82 +120,87 @@ export const ACP_CATALOG_MAX = 400
 /* Devin: a family per menu entry, its effort a suffix               */
 /* ---------------------------------------------------------------- */
 
-/** A Devin model family: the menu entry. `efforts` are the variants that
- *  exist as `<id>-<effort>`; none means the id runs as is. */
+/** A Devin model family: the menu entry. `efforts` are the steps it has, each
+ *  a variant of its own in the CLI; none means the id runs as is. */
 export interface DevinFamily {
   id: string
   name: string
-  blurb: string
   efforts: readonly AcpEffort[]
+  /** the CLI's own id at each step */
+  variants: Partial<Record<AcpEffort, string>>
+  /** the model a heading of `devin models` is about, where the rest under it are
+   *  that model at another speed, or a pair of models */
+  main: boolean
 }
 
-/** The families worth a designer's pick, as `devin models` listed them
- *  (Devin 3000.12). Whatever else the desktop's CLI lists joins after them. */
-export const DEVIN_FAMILIES: readonly DevinFamily[] = [
-  { id: 'default', name: 'Devin default', blurb: 'Whatever model your Devin is set to.', efforts: [] },
-  {
-    id: 'swe-2',
-    name: 'SWE-2',
-    blurb: "Cognition's agent model — free on Devin plans.",
-    efforts: ['medium', 'high', 'max'],
-  },
-  {
-    id: 'swe-2-flash',
-    name: 'SWE-2 Flash',
-    blurb: 'The fast SWE-2, for quick edits.',
-    efforts: ['medium', 'high', 'max'],
-  },
-  {
-    id: 'claude-fable-5-2',
-    name: 'Claude Fable 5.2',
-    blurb: 'For the hardest, longest tasks, on your Devin usage.',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'claude-opus-5-5',
-    name: 'Claude Opus 5.5',
-    blurb: 'For complex layouts, on your Devin usage.',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-  {
-    id: 'gpt-6-astra',
-    name: 'GPT-6 Astra',
-    blurb: "OpenAI's frontier model, on your Devin usage.",
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  },
-]
+/* a variant's id: the model, its effort, then the speed or the context it is
+   sold at where it has one (`claude-opus-5-5-high-fast`, `glm-5-2-max-1m`) */
+const VARIANT_ID = new RegExp(`^(.+)-(${ACP_EFFORT_ORDER.join('|')})(-(?:fast|priority|lightning|1m))?$`)
+/* the same step in its name, wherever the CLI put it: "SWE-2.1 Ultrafast Low",
+   "GPT-6 Sol Low Thinking Fast" */
+const VARIANT_NAME = /^(.*)\b(Low|Medium|High|XHigh|Max)\b(?: Thinking\b)?(.*)$/
+/* a Fusion is two models on one task, `fusion-<lead>-sidekick-<helper>`. The
+   effort to turn is the lead's; the helper keeps its own, in its name */
+const FUSION_ID = /^(.+?)(-sidekick-.+)$/
+const FUSION_NAME = /^(.+?)( \+ .+)$/
 
-const EFFORT_SUFFIX = new RegExp(`^(.+)-(${ACP_EFFORT_ORDER.join('|')})$`)
+interface DevinVariant {
+  /** the family's id: the variant's without its effort */
+  family: string
+  /** the family's name, read from the variant's */
+  name: string
+  effort?: AcpEffort
+}
+
+function devinVariant({ id, name, family }: AcpCatalogModel): DevinVariant {
+  const [, leadId = id, helperId = ''] = FUSION_ID.exec(id) ?? []
+  const [, leadName = name, helperName = ''] = (helperId && FUSION_NAME.exec(name)) || []
+  const [, model, effort, speed = ''] = VARIANT_ID.exec(leadId) ?? []
+  const [, before = '', word, after = ''] = VARIANT_NAME.exec(leadName) ?? []
+  /* a bare id may name its step in its name alone ("GLM-5.2 High") */
+  const step = (effort ?? word?.toLowerCase()) as AcpEffort | undefined
+  return {
+    family: (model ? model + speed : leadId) + helperId,
+    name: (word ? `${before.trimEnd()}${after}`.trim() : leadName) + helperName || family || id,
+    ...(step ? { effort: step } : {}),
+  }
+}
 
 /** `devin models`' variants folded into families: `swe-2-high` is SWE-2 at
- *  high; a variant with another suffix (`-fast`, `-lightning`) or none is a
- *  model of its own with no dial. Curated families come first, keeping
- *  their names and blurbs and taking the effort steps the CLI really has. */
+ *  high, `swe-2-high-lightning` SWE-2 Ultrafast at high, and a Fusion is one
+ *  family per pair of models; a variant with no step (`adaptive`,
+ *  `gpt-6-sol-none`) is a model of its own with no dial. The CLI's order. */
 export function devinFamilies(catalog: readonly AcpCatalogModel[] = []): DevinFamily[] {
-  const found = new Map<string, { name: string; efforts: Set<AcpEffort> }>()
+  const found = new Map<
+    string,
+    { id: string; name: string; bare?: string; heading?: string; variants: Map<AcpEffort, string> }
+  >()
   for (const model of catalog) {
     if (!isAcpModel(model.id)) continue
-    const match = EFFORT_SUFFIX.exec(model.id)
-    const id = match?.[1] ?? model.id
-    const effort = match?.[2] as AcpEffort | undefined
-    const entry = found.get(id) ?? { name: (match ? model.family : model.name) || id, efforts: new Set<AcpEffort>() }
-    if (effort) entry.efforts.add(effort)
-    found.set(id, entry)
+    const { family, name, effort } = devinVariant(model)
+    const entry = found.get(family) ?? {
+      id: family,
+      name,
+      ...(model.family ? { heading: model.family } : {}),
+      variants: new Map<AcpEffort, string>(),
+    }
+    if (model.id === family) entry.bare = model.name || model.id
+    /* the id that spells its step wins over a bare one that only says it */
+    if (effort && (model.id !== family || !entry.variants.has(effort))) entry.variants.set(effort, model.id)
+    found.set(family, entry)
   }
-  const ordered = (efforts: Set<AcpEffort>) => ACP_EFFORT_ORDER.filter((effort) => efforts.has(effort))
-  const curated = DEVIN_FAMILIES.map((family) => {
-    const live = found.get(family.id)
-    return live && live.efforts.size > 0 ? { ...family, efforts: ordered(live.efforts) } : family
-  })
-  const extra = [...found.entries()]
-    .filter(([id]) => !DEVIN_FAMILIES.some((family) => family.id === id))
-    .map(([id, entry]) => ({
+  return [...found.values()].map(({ id, name, bare, heading, variants }) => {
+    /* an id alone under its name has no step to choose, whatever its name says */
+    const alone = [...variants.values()].every((variant) => variant === id)
+    const shown = alone && bare ? bare : name
+    return {
       id,
-      name: entry.name,
-      blurb: 'Listed by your Devin CLI.',
-      efforts: ordered(entry.efforts),
-    }))
-  return [...curated, ...extra]
+      name: shown,
+      efforts: alone ? [] : ACP_EFFORT_ORDER.filter((effort) => variants.has(effort)),
+      variants: alone ? {} : Object.fromEntries(variants),
+      main: !heading || heading === shown,
+    }
+  })
 }
 
 /** The effort steps one Devin model has: its family's, or the one a pinned
@@ -200,7 +208,8 @@ export function devinFamilies(catalog: readonly AcpCatalogModel[] = []): DevinFa
 function devinEfforts(model: string, families: readonly DevinFamily[]): readonly AcpEffort[] {
   const family = families.find((f) => f.id === model)
   if (family) return family.efforts
-  const pinned = EFFORT_SUFFIX.exec(model)?.[2] as AcpEffort | undefined
+  const lead = FUSION_ID.exec(model)?.[1] ?? model
+  const pinned = VARIANT_ID.exec(lead)?.[2] as AcpEffort | undefined
   return pinned ? [pinned] : []
 }
 
@@ -210,26 +219,50 @@ function devinEfforts(model: string, families: readonly DevinFamily[]): readonly
 export function devinModelId(model: string, effort: string | undefined, families: readonly DevinFamily[]): string {
   const family = families.find((f) => f.id === model)
   const step = family && resolveEffort(family.efforts, effort)
-  return step ? `${model}-${step.level}` : model
+  return (step && family.variants[step.level as AcpEffort]) ?? model
+}
+
+/** A Devin id as a person reads it, for the times its CLI is away and cannot
+ *  name it: `claude-opus-5-6` is Claude Opus 5.6, `swe-2-1` SWE-2.1. */
+export function devinModelName(id: string): string {
+  if (id === DEFAULT_ACP_MODEL) return 'Devin default'
+  const fusion = /^fusion-(.+?)-sidekick-(.+)$/.exec(id)
+  if (fusion) return `Fusion (${devinModelName(fusion[1]!)} + ${devinModelName(fusion[2]!)})`
+  const joined = id
+    /* the ids write a version with dashes; a longer number is a date */
+    .replace(/(\d)-(?=\d{1,2}(?:-|$))/g, '$1.')
+    .replace(/^(swe|gpt|glm)-/, (_, family: string) => `${family.toUpperCase()}~`)
+  return joined
+    .split('-')
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ')
+    .replace('~', '-')
 }
 
 /* ---------------------------------------------------------------- */
 /* Grok: models as listed, effort a flag                             */
 /* ---------------------------------------------------------------- */
 
-export const GROK_MODELS: readonly RunnerOption[] = [
-  { id: 'default', name: 'Grok default', blurb: 'Whatever model your Grok CLI is set to.' },
-  { id: 'grok-4.7', name: 'Grok 4.7', blurb: "xAI's latest frontier model." },
-  { id: 'grok-4.7-build-fast', name: 'Grok 4.7 Fast', blurb: 'The fast variant, at twice the price.' },
-  { id: 'grok-4.6', name: 'Grok 4.6', blurb: 'The previous generation.' },
-]
+/** A Grok id as xAI writes the model: its CLI lists ids alone. */
+export function grokModelName(id: string): string {
+  if (id === DEFAULT_ACP_MODEL) return 'Grok default'
+  return id
+    .split('-')
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ')
+}
 
-/** The curated Grok menu, then whatever else the desktop's CLI lists. */
+/** What the desktop's CLI lists, in its order; the one it is set to answers to
+ *  `default`, which a pick made before the list may still say. */
 export function grokModels(catalog: readonly AcpCatalogModel[] = []): RunnerOption[] {
-  const extra = catalog
-    .filter((model) => isAcpModel(model.id) && !GROK_MODELS.some((known) => known.id === model.id))
-    .map((model) => ({ id: model.id, name: model.name || model.id, blurb: 'Listed by your Grok CLI.' }))
-  return [...GROK_MODELS, ...extra]
+  return catalog
+    .filter((model) => isAcpModel(model.id))
+    .map(({ id, name, default: isDefault }) => ({
+      id,
+      name: name && name !== id ? name : grokModelName(id),
+      blurb: '',
+      ...(isDefault ? { aliases: [DEFAULT_ACP_MODEL] } : {}),
+    }))
 }
 
 /* ---------------------------------------------------------------- */
@@ -241,20 +274,17 @@ export interface AcpMenu {
   efforts: RunnerOption[]
 }
 
-/** The menu each agent's pickers show: the curated entries flagged as the
- *  recommendations, what the CLI lists beyond them folded under Older. */
+/** The menu each agent's pickers show: what its CLI lists, and nothing until it
+ *  has. A Devin model is up front, its other speeds and the pairs are not. */
 export function acpMenu(agent: AcpAgent, catalog: readonly AcpCatalogModel[] = []): AcpMenu {
-  const recommended =
-    (ids: readonly { id: string }[]) =>
-    (model: RunnerOption): RunnerOption =>
-      ids.some((known) => known.id === model.id) ? { ...model, recommended: true } : model
-  if (agent === 'grok')
-    return { models: grokModels(catalog).map(recommended(GROK_MODELS)), efforts: effortOptions(GROK_EFFORTS) }
+  if (agent === 'grok') return { models: grokModels(catalog), efforts: effortOptions(GROK_EFFORTS) }
   const families = devinFamilies(catalog)
   return {
-    models: families.map(({ id, name, blurb }) => ({ id, name, blurb })).map(recommended(DEVIN_FAMILIES)),
+    models: families.map(({ id, name, main }) => ({ id, name, blurb: '', ...(main ? { recommended: true } : {}) })),
     /* the dial covers every step some family has; each run snaps to its own */
-    efforts: effortOptions(ACP_EFFORT_ORDER.filter((e) => families.some((f) => f.efforts.includes(e)))),
+    efforts: effortOptions(
+      families.length ? ACP_EFFORT_ORDER.filter((e) => families.some((f) => f.efforts.includes(e))) : ACP_EFFORT_ORDER,
+    ),
   }
 }
 

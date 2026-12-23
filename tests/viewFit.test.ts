@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { FIT_PAD, NO_INSETS, fitBox } from '../src/lib/viewFit'
+import { CLEAR_PAD, FIT_PAD, NO_INSETS, fitBeside, fitBox } from '../src/lib/viewFit'
 
 const stage = { width: 1600, height: 1000 }
 const limits = { min: 0.08, max: 16 }
@@ -45,5 +45,39 @@ describe('fitBox', () => {
     const cam = fitBox(box, stage, insets, limits)
     const r = onScreen(cam)
     expect((r.left + r.right) / 2).toBeCloseTo(800)
+  })
+})
+
+describe('fitBeside', () => {
+  /* the Ask sheet over the middle of the stage */
+  const sheet = { left: 460, top: 400, right: 1140 }
+  const at = (shape: typeof box) => fitBeside(shape, stage, NO_INSETS, limits, sheet)!
+
+  it('puts a wide box above it', () => {
+    const wide = { x: 0, y: 0, width: 1280, height: 300 }
+    const cam = at(wide)
+    expect(cam.zoom).toBeCloseTo((400 - CLEAR_PAD * 2) / 300)
+    expect(cam.y).toBeCloseTo(CLEAR_PAD)
+    expect(cam.y + wide.height * cam.zoom).toBeCloseTo(400 - CLEAR_PAD)
+    expect(cam.x + (wide.width * cam.zoom) / 2).toBeCloseTo(800)
+  })
+
+  it('puts a tall box beside it', () => {
+    const tall = { x: 0, y: 0, width: 390, height: 844 }
+    const cam = at(tall)
+    expect(cam.zoom).toBeCloseTo((460 - CLEAR_PAD * 2) / 390)
+    expect(cam.x).toBeGreaterThanOrEqual(1140 + CLEAR_PAD - 0.001)
+    expect(cam.x + tall.width * cam.zoom).toBeLessThanOrEqual(1600 - CLEAR_PAD + 0.001)
+  })
+
+  it('stays clear of the panels at the edges', () => {
+    const tall = { x: 0, y: 0, width: 390, height: 844 }
+    const cam = fitBeside(tall, stage, { ...NO_INSETS, right: 420 }, limits, sheet)!
+    /* the right is taken: the left has the room */
+    expect(cam.x + tall.width * cam.zoom).toBeLessThanOrEqual(460 - CLEAR_PAD + 0.001)
+  })
+
+  it('has nowhere to put it once the sheet takes the whole stage', () => {
+    expect(fitBeside(box, stage, NO_INSETS, limits, { left: 100, top: 90, right: 1500 })).toBeUndefined()
   })
 })

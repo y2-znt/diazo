@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 /**
  * pickModel routing for the wide-roster keys: the right transport, the right
  * label, and — the part the resident loop keys off — a truthful vision flag,
- * resolved from the curated menu rather than assumed.
+ * resolved from the written roster rather than assumed.
  */
 
 const mocks = vi.hoisted(() => ({ account: vi.fn() }))

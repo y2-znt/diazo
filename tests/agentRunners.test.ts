@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   preference: vi.fn(),
   accounts: vi.fn(),
   online: vi.fn(),
+  catalog: vi.fn(),
   stored: vi.fn((): { provider: string }[] => []),
 }))
 /* the stored default is the only row read straight from the database here */
@@ -15,10 +16,14 @@ vi.mock('../server/modelAccounts.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/modelAccounts.ts')>()),
   getAccounts: mocks.accounts,
 }))
-vi.mock('../server/localAgentRuns.ts', () => ({ localAgentRuns: { online: mocks.online, start: vi.fn() } }))
+vi.mock('../server/localAgentRuns.ts', () => ({
+  localAgentRuns: { online: mocks.online, catalog: mocks.catalog, start: vi.fn() },
+}))
 import { accountsView, listRunners } from '../server/agentRunners.ts'
 import { accountWithPick, type ModelAccount } from '../server/modelAccounts.ts'
 import { resolveDefault } from '../server/agentDefaults.ts'
+import { claudeCatalog } from '../shared/localAgent.ts'
+import { CLAUDE_CODE_LISTED } from './claudeCodeList.ts'
 
 /* catalog loaders must never reach a real provider from a unit test: a stub
    key would otherwise be sent to api.openai.com / api.anthropic.com */
@@ -71,7 +76,7 @@ describe('listRunners', () => {
     expect(listed.default).toBe('claude-local')
     expect(listed.runners.map((r) => r.provider)).toEqual(['claude-local', 'chatgpt', 'anthropic-key'])
     const [plan, gpt, claude] = listed.runners
-    expect(plan).toMatchObject({ name: 'Claude Plan', online: false, model: 'opus', effort: 'high' })
+    expect(plan).toMatchObject({ name: 'Claude', online: false, model: 'opus', effort: 'high' })
     expect(plan?.models.map((m) => m.id)).toContain('sonnet')
     expect(plan?.efforts?.map((e) => e.id)).toContain('max')
     expect(gpt).toMatchObject({ name: 'ChatGPT', email: 'alice@example.com', model: 'gpt-5.6-sol', effort: 'low' })
@@ -80,13 +85,32 @@ describe('listRunners', () => {
     expect(claude).toMatchObject({ name: 'Claude API' })
     expect(claude?.efforts).toBeUndefined()
   })
+  it('names the Plan’s models as Claude Code lists them, or says why it cannot', async () => {
+    mocks.preference.mockResolvedValue({ enabled: true, model: 'opus' })
+    mocks.accounts.mockResolvedValue([])
+    const plan = async (online: boolean, catalog: unknown) => {
+      mocks.online.mockReturnValue(online)
+      mocks.catalog.mockReturnValue(catalog)
+      const [runner] = (await listRunners('alice')).runners
+      return { first: runner?.models[0]?.name, model: runner?.model, unlisted: runner?.unlisted }
+    }
+    const listed = claudeCatalog(CLAUDE_CODE_LISTED)
+    const known = { first: 'Opus 5.6', model: 'claude-opus-5-6', unlisted: undefined }
+    expect(await plan(true, listed)).toEqual(known)
+    /* the computer sleeps: the list it gave stands */
+    expect(await plan(false, listed)).toEqual(known)
+    const unnamed = { first: 'Fable', model: 'opus' }
+    expect(await plan(false, undefined)).toEqual({ ...unnamed, unlisted: 'away' })
+    expect(await plan(true, undefined)).toEqual({ ...unnamed, unlisted: 'oldApp' })
+    expect(await plan(true, [])).toEqual({ ...unnamed, unlisted: 'noAnswer' })
+  })
   it('names the marked default even while the Plan is on', async () => {
     mocks.preference.mockResolvedValue({ enabled: true, model: 'opus' })
     mocks.accounts.mockResolvedValue([chatgpt, claudeKey])
     mocks.stored.mockReturnValue([{ provider: 'anthropic-key' }])
     expect((await listRunners('alice')).default).toBe('anthropic-key')
   })
-  it('lists the models the provider says the account can run, not the stale curated roster', async () => {
+  it('lists the models the provider says the account can run, and no other', async () => {
     mocks.preference.mockResolvedValue({ enabled: false, model: 'default' })
     /* a ChatGPT subscription with a live token: the Codex backend's own
        catalog decides the menu, so a tier the plan no longer unlocks
@@ -122,13 +146,13 @@ describe('listRunners', () => {
     expect(gpt?.models.map((m) => m.id)).not.toContain('gpt-5.6-sol')
     expect(gpt?.models[2]).toMatchObject({ name: 'GPT-6.1 Sol' })
   })
-  it('keeps the curated menu for a kind without a catalog and when the provider is down', async () => {
+  it('shows the model in use alone when the provider does not answer', async () => {
     mocks.preference.mockResolvedValue({ enabled: false, model: 'default' })
-    mocks.accounts.mockResolvedValue([chatgpt, claudeKey])
+    mocks.accounts.mockResolvedValue([{ ...chatgpt, userId: 'nobody-asked-before' }, claudeKey])
     const [gpt, claude] = (await listRunners('alice')).runners
-    /* fetch rejects (beforeEach): the menu degrades to the built-in roster */
-    expect(gpt?.models.map((m) => m.id)).toEqual(['gpt-6-astra', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'])
-    expect(claude?.models.map((m) => m.id)).toContain('claude-sonnet-5')
+    /* fetch rejects (beforeEach) */
+    expect(gpt?.models.map((m) => [m.id, m.name])).toEqual([['gpt-5.6-sol', 'GPT-5.6 Sol']])
+    expect(claude?.models.map((m) => [m.id, m.name])).toEqual([['claude-sonnet-5', 'Sonnet 5']])
   })
   it('has nothing to offer with no connection, and names the operator pilot as the default', async () => {
     mocks.preference.mockResolvedValue({ enabled: false, model: 'default' })

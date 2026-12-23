@@ -144,7 +144,7 @@ describe('thumbs', () => {
     expect(mocks.renderFrame).toHaveBeenCalledWith(
       expect.anything(),
       0.2, // 256 / 1280
-      expect.objectContaining({ type: 'jpeg', priority: 'background' }),
+      expect.objectContaining({ type: 'jpeg', priority: 'background', settleEarly: true }),
     )
     /* the whole frame, clipped at the stage pixel cap rather than the card's slice */
     const opts = mocks.renderFrame.mock.calls[0]![2] as { maxHeight: number }

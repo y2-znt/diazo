@@ -16,7 +16,7 @@ Every command block ends with an `# Expect:` line. A result that differs means s
 
 `deploy/doop-worker → svc/doop :4400 and postgres-0`: the Diazo Agent's model loop, in a process of its own ([runs.md](../runs.md#modes)). It has no port and no volume.
 
-- Manifests: `deploy/k3s/namespace.yaml`, `postgres.yaml`, `doop.yaml` (image `ghcr.io/bryann2k/diazo:staging`, `imagePullPolicy: Always`, `DOOP_INSTALL=kubernetes`, `DOOP_UPDATE_BRANCH=staging`, `DOOP_AGENT_RUNNER=separate`, volume `doop-data` 5 Gi for `/app/data`, memory limit 2 Gi), `worker.yaml` (same image, memory limit 1 Gi).
+- Manifests: `deploy/k3s/namespace.yaml`, `postgres.yaml`, `doop.yaml` (image `ghcr.io/bryann2k/diazo:staging`, `imagePullPolicy: Always`, `DOOP_INSTALL=kubernetes`, `DOOP_UPDATE_BRANCH=staging`, `DOOP_AGENT_RUNNER=separate`, volume `doop-data` 5 Gi for `/app/data`, memory limit 2 Gi), `worker.yaml` (same image, memory limit 1 Gi). CPU kept for them when the machine is busy: 500m for the web server, 250m for the worker, 250m for Postgres, with no limit.
 - URL (tailnet only): `https://$HOST:8850`, MCP at `/mcp`. `HOST` is the host's full name on the tailnet.
 - No ingress, no cloudflared, no Funnel ([ADR 0004](../adr/0004-expose-the-instance-over-tailscale-only.md)).
 

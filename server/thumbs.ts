@@ -230,6 +230,7 @@ function render(frame: Frame, v: ThumbVariant): Promise<CreatedThumb> {
             quality: 70,
             maxHeight: PREVIEW_MAX_HEIGHT,
             priority: 'background',
+            settleEarly: true,
           })
         : await renderFrame(source, previewScale(source.width, v.width), {
             type: v.ext === 'png' ? 'png' : 'jpeg',
@@ -237,6 +238,7 @@ function render(frame: Frame, v: ThumbVariant): Promise<CreatedThumb> {
             omitBackground: v.ext === 'png' && CANVAS_ELEMENT_RE.test(source.html),
             maxHeight: Math.ceil(STAGE_PREVIEW_PIXELS / (v.width * previewScale(source.width, v.width))),
             priority: 'background',
+            settleEarly: true,
           })
     return { buf, renderedAt, design }
   })

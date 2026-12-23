@@ -8,9 +8,17 @@ import { eq } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import { agentPreferences } from './db/schema.ts'
 import { runnerMenu } from './agentRunners.ts'
-import { modelNameForId, RUNNER_NAMES, type AgentRunners, type RunnerProvider } from '../shared/agentRunner.ts'
+import {
+  knownModelName,
+  modelOption,
+  RUNNER_NAMES,
+  type AgentRunner,
+  type AgentRunners,
+  type RunnerProvider,
+} from '../shared/agentRunner.ts'
 import { isCustomProviderKind } from '../shared/customProvider.ts'
 import {
+  favoriteKey,
   parseFavorites,
   parseLastPick,
   readFavorites,
@@ -41,6 +49,14 @@ function connectionName(provider: RunnerProvider): string {
   return isCustomProviderKind(provider) ? 'Custom provider' : RUNNER_NAMES[provider]
 }
 
+/** A saved model as its connection lists it now: a short name saved before
+ *  exact ids (`haiku`) is the model it stands for. */
+function asListed<T extends FavoriteModel>(saved: T, runners: readonly AgentRunner[]): T {
+  const runner = runners.find((candidate) => candidate.provider === saved.provider)
+  const model = runner && modelOption(runner.models, saved.model)?.id
+  return model ? { ...saved, model } : saved
+}
+
 /**
  * Everything the model menu shows, in one read: the favourites, each marked
  * available or not, then the connections with their models and the effort
@@ -58,17 +74,22 @@ export async function modelMenu(userId: string): Promise<AgentRunners> {
   ])
   const { offers, ...runners } = menu
   if (!preferences) return runners
-  const favorites = preferences.favorites.map((favorite): FavoriteView => {
+  /* starred by its short name and by its id, a model is one favourite */
+  const starred = new Map(
+    preferences.favorites.map((favorite) => asListed(favorite, runners.runners)).map((f) => [favoriteKey(f), f]),
+  )
+  const favorites = [...starred.values()].map((favorite): FavoriteView => {
     const { provider, model } = favorite
     const runner = runners.runners.find((candidate) => candidate.provider === provider)
     return {
       ...favorite,
-      name: runner?.models.find((option) => option.id === model)?.name ?? modelNameForId(model),
+      name: runner?.models.find((option) => option.id === model)?.name ?? knownModelName(provider, model),
       connection: runner?.name ?? connectionName(provider),
       available: offers(provider, model),
     }
   })
-  return { ...runners, favorites, ...(preferences.lastPick ? { lastPick: preferences.lastPick } : {}) }
+  const { lastPick } = preferences
+  return { ...runners, favorites, ...(lastPick ? { lastPick: asListed(lastPick, runners.runners) } : {}) }
 }
 
 /** `/api/agent-preferences`: the signed-in person's own, never anyone else's. */

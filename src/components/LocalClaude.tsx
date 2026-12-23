@@ -14,15 +14,14 @@ import {
 } from '../lib/localAgent'
 import {
   CLAUDE_EFFORT_OPTIONS,
-  CLAUDE_MODELS,
-  CLAUDE_PLAN_MODELS,
-  CLAUDE_PINNED_MODELS,
+  claudeMenu,
+  claudeModelName,
   isClaudeModel,
   normalizeClaudeModel,
   type ClaudeEffort,
   type ClaudeModel,
-  type ClaudeModelAlias,
 } from '../../shared/localAgent'
+import { modelOption, RUNNER_NAMES } from '../../shared/agentRunner'
 import { useT, type PlainMessageKey } from '../lib/i18n'
 import { Button } from './ui/button'
 import { AvailableRow, ConnectionRow, ModelSelect } from './ConnectionTable'
@@ -45,16 +44,6 @@ const CLI_SOURCE_NOTE: Record<'chosen' | 'shell' | 'found', PlainMessageKey> = {
   found: 'models.cliSourceFound',
 }
 
-/** The shared model list's blurbs in the reader's language. The alias names
- *  (Fable, Opus…) are model names and stay; only the default gets a label. */
-const MODEL_BLURBS: Record<ClaudeModelAlias, PlainMessageKey> = {
-  fable: 'models.claudeFableBlurb',
-  opus: 'models.claudeOpusBlurb',
-  sonnet: 'models.claudeSonnetBlurb',
-  haiku: 'models.claudeHaikuBlurb',
-  default: 'models.claudeDefaultBlurb',
-}
-
 /** `--effort` labels; the ids are what the CLI is given. */
 const EFFORT_LABELS: Record<ClaudeEffort, { name: PlainMessageKey; blurb: PlainMessageKey }> = {
   low: { name: 'models.effortLow', blurb: 'models.claudeEffortLowBlurb' },
@@ -62,12 +51,6 @@ const EFFORT_LABELS: Record<ClaudeEffort, { name: PlainMessageKey; blurb: PlainM
   high: { name: 'models.effortHigh', blurb: 'models.claudeEffortHighBlurb' },
   xhigh: { name: 'models.effortXhigh', blurb: 'models.claudeEffortXhighBlurb' },
   max: { name: 'models.effortMax', blurb: 'models.claudeEffortMaxBlurb' },
-}
-
-/** A model chip's name: the alias as is, the CLI default in words. */
-function useModelName(): (model: (typeof CLAUDE_MODELS)[number]) => string {
-  const t = useT()
-  return (model) => (model.id === 'default' ? t('models.claudeDefaultModel') : model.name)
 }
 
 /** What the Settings pane tells the Plan's row: whether it is the default,
@@ -85,7 +68,7 @@ function DesktopOnlyClaudeRow({ active }: { active: boolean }) {
   return (
     <AvailableRow
       mark={<AppIcon brand="claude-code" />}
-      name={t('models.claudePlan')}
+      name={RUNNER_NAMES['claude-local']}
       sub={active ? t('models.waitingDesktop') : t('models.desktopOnly')}
       action={
         <a
@@ -104,7 +87,6 @@ function DesktopOnlyClaudeRow({ active }: { active: boolean }) {
 
 export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: PlanRowProps = {}) {
   const t = useT()
-  const modelName = useModelName()
   const { data: session } = authClient.useSession()
   const userId = session?.user.id
   const { preference, native, running, progress, error: runnerError } = useLocalAgent()
@@ -137,11 +119,12 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
   const active = preference?.enabled ?? false
   const connected = !!native?.connected && !!native?.enabled
   const supported = hasLocalClaude()
+  const listed = !!native?.models?.length
   const selectedModel = normalizeClaudeModel(preference?.model)
   const selectedEffort = preference?.effort
-  /* the menu holds the aliases and the known pinned ids; an id typed in the
-     Claude Code settings that neither knows gets an entry of its own */
-  const pinnedModel = CLAUDE_PLAN_MODELS.some((model) => model.id === selectedModel) ? undefined : selectedModel
+  /* what this Claude Code lists; an id typed in its settings may not be there */
+  const models = claudeMenu(native?.models ?? [])
+  const typedModel = modelOption(models, selectedModel) ? undefined : selectedModel
   const [pin, setPin] = useState('')
   /* Connecting turns the Plan on; once connected, a model or effort change
      keeps the switch where it is, and the switch alone turns it on or off. */
@@ -172,17 +155,11 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
       await refreshLocalAgent(userId!)
     })
 
-  /* the Claude Code settings (which CLI, a pinned model), from the row's menu */
+  /* the Claude Code settings (which CLI, a model by its id), from the row's menu */
   const [settingsOpen, setSettingsOpen] = useState(false)
 
   if (!isDesktopShell()) return <DesktopOnlyClaudeRow active={active} />
 
-  const models = [
-    ...CLAUDE_MODELS.map((model) => ({ id: model.id, name: modelName(model), blurb: t(MODEL_BLURBS[model.id]) })),
-    ...CLAUDE_PINNED_MODELS.map((model) => ({ id: model.id, name: model.name, blurb: t('models.pinnedBlurb') })),
-    /* a pinned id is a model of its own until an alias is picked again */
-    ...(pinnedModel ? [{ id: pinnedModel, name: pinnedModel, blurb: t('models.pinnedBlurb') }] : []),
-  ]
   const efforts = [
     { id: 'default', name: t('models.effortDefault'), blurb: t('models.effortDefaultBlurb') },
     ...CLAUDE_EFFORT_OPTIONS.map((effort) => ({
@@ -237,7 +214,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
       </div>
     ) : null
 
-  /* an exact model id in place of the alias */
+  /* an exact id, for a model the list does not show */
   const pinField = (
     <div className="flex items-center gap-2">
       <Input
@@ -284,6 +261,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
         </p>
       )}
       {active && !connected && <p>{t('models.waitingDesktop')}</p>}
+      {connected && !listed && <p>{t(native?.models ? 'models.claudeNoAnswer' : 'models.claudeOldApp')}</p>}
       {supported && (
         <div className="flex flex-wrap gap-2 empty:hidden max-md:[&>button]:flex-1">
           {native && !native.installed && canInstallClaude() && (
@@ -304,7 +282,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
               {installing ? t('models.installing') : t('models.installClaude')}
             </Button>
           )}
-          {!connected && (error || native?.outdated) && (
+          {((!connected && (error || native?.outdated)) || (connected && native?.models && !listed)) && (
             <Button variant="ghost" disabled={busy} onClick={() => act(() => refreshLocalAgent(userId!, true))}>
               {t('models.refresh')}
             </Button>
@@ -360,7 +338,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
     return (
       <AvailableRow
         mark={<AppIcon brand="claude-code" />}
-        name={t('models.claudePlan')}
+        name={RUNNER_NAMES['claude-local']}
         sub={t('models.claudePlanShort')}
         action={
           /* a shell without the CLI bridge can only point at an update, in the panel */
@@ -377,16 +355,16 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
     )
   }
 
-  /* under a connected row only while there is something to see: the pin
-     field, a task under way or failed, a warning */
-  const showPanel = running || !!runnerError || !!error || !!native?.outdated
+  /* under a connected row only while there is something to see: a task under
+     way or failed, a warning, why its models are missing */
+  const showPanel = running || !!runnerError || !!error || !!native?.outdated || !listed
   const menuItems = [{ label: t('models.claudeCodeSettings'), onSelect: () => setSettingsOpen(true) }]
 
   return (
     <>
       <ConnectionRow
         mark={<AppIcon brand="claude-code" />}
-        name={t('models.claudePlan')}
+        name={RUNNER_NAMES['claude-local']}
         sub={
           native?.plan
             ? `${t('models.thisMac')} · ${native.plan.charAt(0).toUpperCase()}${native.plan.slice(1)}`
@@ -397,7 +375,8 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
         busy={busy || running}
         model={
           <ModelSelect
-            name={t('models.claudePlan')}
+            provider="claude-local"
+            name={RUNNER_NAMES['claude-local']}
             models={models}
             model={selectedModel}
             onModel={(model) => void choose({ model })}
@@ -427,7 +406,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
             <section className={cn(cliChooser && 'pt-5')}>
               <h3 className="mb-1 text-caption font-medium text-ink-faint">{t('models.pinTitle')}</h3>
               <p className="mb-2.5 text-label">
-                {pinnedModel ? t('models.pinnedNow', { model: pinnedModel }) : t('models.pinLede')}
+                {typedModel ? t('models.pinnedNow', { model: claudeModelName(typedModel) }) : t('models.pinLede')}
               </p>
               {pinField}
             </section>

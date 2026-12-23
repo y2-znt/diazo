@@ -1704,13 +1704,12 @@ export function findChatMessage(id: string): ChatMessage | undefined {
   return chatById.get(id)
 }
 
-/** The thread's messages, oldest first — what a chat run reads back. */
-export function chatThread(rootId: string): ChatMessage[] {
-  const root = chatById.get(rootId)
-  if (!root) return []
-  return [...(chatLog.get(root.canvasId) ?? [])]
+/** The thread's messages, oldest first — what a chat run reads back. Of a long
+ *  conversation, the ones the log still has: its first line may have left. */
+export function chatThread(canvasId: string, rootId: string): ChatMessage[] {
+  return (chatLog.get(canvasId) ?? [])
+    .filter((m) => chatThreadId(m) === rootId)
     .reverse()
-    .filter((m) => m.id === rootId || m.threadId === rootId)
     .sort((a, b) => a.at - b.at)
 }
 
@@ -1741,7 +1740,7 @@ export function runsAnsweredBy(input: Pick<ChatPostInput, 'text' | 'threadId' | 
   const ref = input.threadId ? chatById.get(input.threadId) : undefined
   if (!ref || input.agent || !input.askAgent) return []
   const agent = mentionedRole(input.text)?.name
-  return runLifecycle.answerable(chatThread(chatThreadId(ref)), agent ? { agent } : {})
+  return runLifecycle.answerable(chatThread(ref.canvasId, chatThreadId(ref)), agent ? { agent } : {})
 }
 
 export interface RunAnswered {
@@ -1778,7 +1777,7 @@ export function answerRun(
     threadId: asked.id,
     ...(answer.context ? { context: answer.context } : {}),
     answers: {
-      runs: runLifecycle.answerable(chatThread(chatThreadId(asked)), { about: run }),
+      runs: runLifecycle.answerable(chatThread(asked.canvasId, chatThreadId(asked)), { about: run }),
       ...(answer.option ? { option: answer.option } : {}),
     },
   })
@@ -2048,7 +2047,7 @@ export function removeChatPlanReference(
 
 /** A new plan supersedes every still-open plan in its thread. */
 export function reviseChatPlans(canvasId: string, rootId: string, exceptId: string) {
-  for (const m of chatThread(rootId)) {
+  for (const m of chatThread(canvasId, rootId)) {
     if (m.id === exceptId || !isOpenPlan(m.plan)) continue
     m.plan = { ...m.plan, status: 'revised' }
     persist.saveChatMessage(m)
@@ -2064,7 +2063,7 @@ export function cancelChatPlan(messageId: string, by: string): ChatMessage | und
   m.plan = { ...m.plan, status: 'canceled' }
   persist.saveChatMessage(m)
   broadcast(m.canvasId, { type: 'chat', message: m })
-  runLifecycle.planDecided(m, chatThread(chatThreadId(m)), 'stopped', by)
+  runLifecycle.planDecided(m, chatThread(m.canvasId, chatThreadId(m)), 'stopped', by)
   return m
 }
 
@@ -2104,7 +2103,7 @@ export function launchChatPlan(
   }
   persist.saveChatMessage(message)
   broadcast(message.canvasId, { type: 'chat', message })
-  runLifecycle.planDecided(message, chatThread(chatThreadId(message)), 'done', launcher.name)
+  runLifecycle.planDecided(message, chatThread(message.canvasId, chatThreadId(message)), 'done', launcher.name)
   return cards
 }
 

@@ -11,8 +11,6 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { ANTHROPIC_MODELS } from '../shared/modelMenu.ts'
-import { CLAUDE_PINNED_MODELS } from '../shared/localAgent.ts'
 
 type Block = { type: string; text?: string; content?: unknown }
 type Message = { role: string; content: string | Block[] }
@@ -312,15 +310,22 @@ function sse(model: string, r: Reply): string {
   return events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join('')
 }
 
-/* what `/v1/models` lists: the curated rosters, as each API spells them */
-const ANTHROPIC_LIST = [...ANTHROPIC_MODELS, ...CLAUDE_PINNED_MODELS]
-  .filter((m, i, all) => all.findIndex((o) => o.id === m.id) === i)
-  .map((m, i) => ({
-    type: 'model',
-    id: m.id,
-    display_name: m.name,
-    created_at: new Date(Date.UTC(2026, 9, 1) - i * 86_400_000).toISOString(),
-  }))
+/* what `/v1/models` lists, as each API spells it, newest first */
+const ANTHROPIC_LIST = [
+  ['claude-fable-5-2', 'Claude Fable 5.2'],
+  ['claude-opus-5-6', 'Claude Opus 5.6'],
+  ['claude-sonnet-5-6', 'Claude Sonnet 5.6'],
+  ['claude-haiku-5-5', 'Claude Haiku 5.5'],
+  ['claude-opus-5-5', 'Claude Opus 5.5'],
+  ['claude-sonnet-5', 'Claude Sonnet 5'],
+  ['claude-opus-5', 'Claude Opus 5'],
+  ['claude-haiku-4-5-20251001', 'Claude Haiku 4.5'],
+].map(([id, name], i) => ({
+  type: 'model',
+  id,
+  display_name: name,
+  created_at: new Date(Date.UTC(2026, 11, 1) - i * 86_400_000).toISOString(),
+}))
 const OPENAI_LIST = ['gpt-6.1-sol', 'gpt-6.1', 'gpt-6-mini'].map((id, i) => ({
   id,
   object: 'model',

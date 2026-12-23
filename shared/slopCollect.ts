@@ -42,9 +42,11 @@ export const SLOP_COLLECTOR_SOURCE = `function collectSlopSnapshot() {
   function visible(el, st, rect) {
     return st.display !== 'none' && st.visibility !== 'hidden' && num(st.opacity, 1) > 0 && rect.width > 1 && rect.height > 1
   }
-  function hasAlpha(color) {
+  /* whether a computed colour paints anything: a browser writes an opaque one
+     as rgb(), with no alpha to read, and transparent as rgba(0, 0, 0, 0) */
+  function paints(color) {
     var m = /rgba\\([^)]*,\\s*([\\d.]+)%?\\s*\\)/.exec(color || '')
-    return m ? parseFloat(m[1]) > 0 : false
+    return m ? parseFloat(m[1]) > 0 : !!color && color !== 'transparent'
   }
   /* the first painted backdrop under this element: its own background, then
      each ancestor's, then body/html — plus whether a gradient or image sits
@@ -52,15 +54,13 @@ export const SLOP_COLLECTOR_SOURCE = `function collectSlopSnapshot() {
   function backdropOf(el) {
     var uncertain = false
     var node = el
-    var hops = 0
-    while (node && hops < 12) {
+    while (node) {
       var st = getComputedStyle(node)
       var img = st.backgroundImage || 'none'
       if (img !== 'none') uncertain = true
       var bg = st.backgroundColor || ''
-      if (bg && bg !== 'transparent' && hasAlpha(bg)) return { color: bg, uncertain: uncertain }
+      if (paints(bg)) return { color: bg, uncertain: uncertain }
       node = node.parentElement
-      hops++
     }
     return { color: 'rgb(255, 255, 255)', uncertain: uncertain }
   }

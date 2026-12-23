@@ -19,11 +19,11 @@ cancellation, installer download failure, and run ID validation.
 Use a test OS account or machine without an existing Claude login, and a rebuilt
 Doop desktop shell. Do not log out of a primary account just to perform this test.
 
-1. With the CLI installed, open Settings → Doop Agent → Claude Plan and sign in.
+1. With the CLI installed, open Settings → Doop Agent → Claude and sign in.
    Complete browser authorization. Verify the desktop returns to the connected
    state and displays the expected account. This verifies the actual non-TTY
    invocation, including its callback and exit status.
-2. Connect Claude Plan for a Doop account that has not granted local consent.
+2. Connect Claude for a Doop account that has not granted local consent.
    Cancel the native dialog first and confirm the provider is not enabled.
    Connect again and accept; confirm the app remains responsive and the provider
    becomes active.

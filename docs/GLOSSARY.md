@@ -1,7 +1,7 @@
 # Glossary
 
 Plain definitions of the terms used in Diazo's code, UI, docs and specs. Read by contributors, agents and curious users.
-Status: current, updated 2026-12-21
+Status: current, updated 2026-12-22
 
 ## How to use this glossary
 
@@ -75,7 +75,7 @@ Code: `data-doop-variant`.
 
 ## Agents
 
-**Diazo Agent.** The built-in agent that works on the canvas when asked in the Chat tab or by `@diazo`. It answers a question in words, draws a clear change at once, and proposes a plan for larger work.
+**Diazo Agent.** The built-in agent that works on the canvas when asked in Ask or by `@diazo`. It answers a question in words, draws a clear change at once, and proposes a plan for larger work.
 Code: `server/resident.ts` (the "resident agent"). Avoid: Doop Agent, assistant, bot.
 
 **Agent.** Any MCP client acting on the canvas as the person who connected it: Claude Code, Codex, Cursor, Devin, the Diazo Agent.
@@ -94,8 +94,11 @@ Code: `shared/cardRoute.ts`. Avoid: assignee.
 **Agent key.** A token from Settings → Agent keys that lets a headless agent or the CLI act as its owner.
 Code: `dpk_…`.
 
-**Ask.** One line sent to the Diazo Agent in the chat. It ends in words, a drawing to review, a plan card or a question.
-Code: `chat_messages`, kind `chat`. Avoid: prompt, query.
+**Ask.** One line sent to the Diazo Agent. It ends in words, a drawing to review, a plan or a question. The panel above the bar where it is written has the same name.
+Code: `chat_messages`, kind `chat`; the panel is `src/components/ask/`. Avoid: prompt, query, chat (for the panel).
+
+**Thread.** One conversation in Ask: a first line, the replies, the agent's answers and what its runs left to settle. The panel shows one at a time.
+Code: `chatThreadId`, `src/lib/askThreads.ts`. Avoid: chat, session.
 
 **Context.** What a person points at in an ask: frames, one element, pages, and attached images, which land on the canvas as reference frames.
 Code: `shared/askContext.ts`. Avoid: mention, selection (for what is sent).
@@ -107,8 +110,14 @@ Code: `RunProgress`, `set_steps`. Avoid: phase, stage.
 
 **Plan card.** The Diazo Agent's proposed plan for a brief, approved with Go before anything is designed.
 
-**Run.** One execution of an agent task, recorded with its tokens, time, cost and the frame versions it wrote.
-Code: `agent_runs`.
+**Run.** One request to an agent, from the moment it is asked to the moment it settles, with its state, its events and what it cost. **Runs** is the view of Ask that lists them. Each execution also leaves a line in the usage ledger (`agent_runs`).
+Code: `runs`, `run_events`. Avoid: job, recent task.
+
+**Run card.** A run above the bar, on one card with the one action that fits its state. Two show, then "n more". Not a **task**, which is what was asked for, nor a **plan card**.
+Code: `RunCardStack`, `RunCards`. Avoid: task card.
+
+**Favourite.** A model a person starred. It leads their model menu in every browser, and stays there, dimmed, when its connection is gone.
+Code: `FavoriteModel`, `agent_preferences`.
 
 **Run review.** The person's Keep or Revert on each frame a run created or changed. The last one ends the run with an **outcome**: kept, reverted or mixed. Not the frame's status, and not a review sent with Fix, Keep and Idea marks.
 Code: `run_frames`, `needs_review`.
