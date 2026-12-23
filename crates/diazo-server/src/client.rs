@@ -4,7 +4,7 @@
 use std::{
     io,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -80,14 +80,23 @@ async fn asset(
 async fn open(path: PathBuf) -> io::Result<Option<(File, u64, SystemTime)>> {
     let file = match File::open(path).await {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error),
     };
     let metadata = file.metadata().await?;
     if !metadata.is_file() {
         return Ok(None);
     }
-    Ok(Some((file, metadata.len(), metadata.modified()?)))
+    // Node rounds a file date to the nearest millisecond; the tag cuts it.
+    let modified = metadata.modified()? + Duration::from_micros(500);
+    Ok(Some((file, metadata.len(), modified)))
 }
 
 /// The value Express sends for the kinds of file a build contains. None for a

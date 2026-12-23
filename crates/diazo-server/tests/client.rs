@@ -13,9 +13,10 @@ fn build(test: &str) -> Result<PathBuf, Box<dyn Error>> {
     let dist = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("client-{test}"));
     let assets = dist.join("assets");
     fs::create_dir_all(assets.join("folder.js"))?;
-    fs::write(assets.join("index-Ab_1.js"), "x".repeat(200_000))?;
+    fs::write(assets.join("index-Ab_1.js"), "x".repeat(600_000))?;
     fs::write(assets.join(".hidden.js"), "hidden")?;
     fs::write(assets.join("notes.txt"), "not from Vite")?;
+    fs::create_dir_all(assets.join("sub"))?;
     fs::write(dist.join("private.js"), "private")?;
     Ok(assets)
 }
@@ -33,9 +34,9 @@ async fn get(test: &str, path: &str, tag: Option<&str>) -> Result<Response, Box<
 async fn a_file_larger_than_one_read_arrives_whole() -> Result<(), Box<dyn Error>> {
     let response = get("whole", "/assets/index-Ab_1.js", None).await?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_LENGTH], "200000");
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "600000");
     let body = response.into_body().collect().await?.to_bytes();
-    assert_eq!(body.as_ref(), "x".repeat(200_000).as_bytes());
+    assert_eq!(body.as_ref(), "x".repeat(600_000).as_bytes());
     Ok(())
 }
 
@@ -58,11 +59,16 @@ async fn only_files_of_the_build_are_readable() -> Result<(), Box<dyn Error>> {
         "/assets/../private.js",
         "/assets/..%2Fprivate.js",
         "/assets/..%5Cprivate.js",
+        // Does not start with a dot, and passes through a folder that exists.
+        "/assets/sub%2F..%2F..%2Fprivate.js",
         "/assets/index-Ab_1.js%00",
         "/private.js",
     ] {
         let response = get("outside", path, None).await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
+    let too_long = format!("/assets/{}.js", "x".repeat(300));
+    let response = get("outside", &too_long, None).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     Ok(())
 }
