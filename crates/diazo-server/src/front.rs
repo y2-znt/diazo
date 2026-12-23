@@ -1,6 +1,6 @@
 //! Standing in front of the Node server: every request goes to it, and its
-//! answer comes back as it is sent, WebSocket included. The canvas route, when
-//! there is one, answers what it can before that.
+//! answer comes back as it is sent, WebSocket included. The canvas route and
+//! the rooms, when they are there, take what they can before that.
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -30,7 +30,7 @@ use hyper_util::{
 use serde::Serialize;
 use tokio::io::copy_bidirectional;
 
-use crate::canvas_route::CanvasRoute;
+use crate::{canvas_route::CanvasRoute, rooms::Rooms};
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
@@ -65,7 +65,14 @@ const NEVER_STRIPPED: [HeaderName; 3] = [HOST, FORWARDED, FORWARDED_FOR];
 struct Front {
     node: Uri,
     client: Client<HttpConnector, Body>,
-    canvases: Option<Arc<CanvasRoute>>,
+    parts: Arc<Parts>,
+}
+
+/// What this server does itself. Without them, it is all for Node.
+#[derive(Default)]
+pub struct Parts {
+    pub canvases: Option<CanvasRoute>,
+    pub rooms: Option<Arc<Rooms>>,
 }
 
 #[derive(Serialize)]
@@ -75,7 +82,7 @@ struct Unavailable {
 
 /// `node` is the origin of the Node server, `http://127.0.0.1:4400`.
 /// It needs the `ConnectInfo` that [`crate::serve::serve`] adds.
-pub fn router(node: &str, canvases: Option<CanvasRoute>) -> Result<Router, String> {
+pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     let refused = || format!("not an http origin: {node}");
     let origin: Uri = node.parse().map_err(|_| refused())?;
     let bare = matches!(origin.path(), "" | "/") && origin.query().is_none();
@@ -92,7 +99,7 @@ pub fn router(node: &str, canvases: Option<CanvasRoute>) -> Result<Router, Strin
     let front = Front {
         node: origin,
         client,
-        canvases: canvases.map(Arc::new),
+        parts: Arc::new(parts),
     };
     Ok(Router::new().fallback(pass).with_state(front))
 }
@@ -110,7 +117,7 @@ async fn pass(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let protocol = asked_protocol(request.headers());
-    if let Some(canvases) = &front.canvases
+    if let Some(canvases) = &front.parts.canvases
         && protocol.is_none()
         && request.body().is_end_stream()
     {
@@ -119,6 +126,8 @@ async fn pass(
             return answer;
         }
     }
+    let rooms = front.parts.rooms.as_ref();
+    let entrance = rooms.and_then(|rooms| rooms.entrance(&request));
     let from_client = protocol.as_ref().map(|_| upgrade::on(&mut request));
 
     *request.uri_mut() = uri;
@@ -127,6 +136,10 @@ async fn pass(
     strip_hop_by_hop(headers);
     name_the_client(headers, peer.ip());
     headers.append(VIA, NAME);
+    let from_client = match (entrance, from_client) {
+        (Some(entrance), Some(browser)) => return entrance.open(browser, headers),
+        (_, from_client) => from_client,
+    };
     if let Some(protocol) = protocol {
         switch_to(headers, protocol);
     }

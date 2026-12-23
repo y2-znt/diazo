@@ -3,6 +3,7 @@ use std::{
     error::Error,
     io,
     net::{Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -10,6 +11,8 @@ use axum::Router;
 use diazo_server::{
     canvas_route::CanvasRoute,
     canvases::Canvases,
+    front::Parts,
+    rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
 };
@@ -38,7 +41,15 @@ async fn main() -> Result<(), Failure> {
     // In front it takes the place of Node, which listens on every address.
     let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
-            let app = diazo_server::front::router(&url, canvas_route(&url))
+            let versions = variable("CANVAS_VERSIONS_FILE")?.map(PathBuf::from);
+            let parts = match versions {
+                Some(versions) => Parts {
+                    rooms: Some(Rooms::new(&url, versions.clone())?),
+                    canvases: canvas_route(&url, versions),
+                },
+                None => Parts::default(),
+            };
+            let app = diazo_server::front::router(&url, parts)
                 .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
             (bind_everywhere(port).await?, app)
         }
@@ -72,13 +83,10 @@ fn variable(name: &str) -> Result<Option<String>, Failure> {
     }
 }
 
-/// Asked for with `CANVAS_VERSIONS_FILE`. What is wrong with the rest takes
-/// nothing away: Node answers this route too.
-fn canvas_route(node: &str) -> Option<CanvasRoute> {
+/// What is wrong with its settings takes nothing away: Node answers this route
+/// too.
+fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
     let build = || {
-        let Some(versions) = variable("CANVAS_VERSIONS_FILE")? else {
-            return Ok(None);
-        };
         let needed = |name| -> Result<String, Failure> {
             Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
         };
@@ -87,15 +95,14 @@ fn canvas_route(node: &str) -> Option<CanvasRoute> {
             secret: &needed("BETTER_AUTH_SECRET")?,
             origin: &needed("BETTER_AUTH_URL")?,
         })?;
-        Ok(Some(CanvasRoute {
+        Ok(CanvasRoute {
             sessions,
-            canvases: Canvases::new(node, versions.into(), CANVASES),
-        }))
+            canvases: Canvases::new(node, versions, CANVASES),
+        })
     };
-    build().unwrap_or_else(|error: Failure| {
-        eprintln!("every canvas is left to node: {error}");
-        None
-    })
+    build()
+        .inspect_err(|error: &Failure| eprintln!("every canvas is left to node: {error}"))
+        .ok()
 }
 
 /// IPv6 and IPv4 at once, or IPv4 alone where there is no IPv6.
