@@ -83,3 +83,15 @@ fn a_half_sent_request_does_not_hold_it() -> Result<(), Box<dyn Error>> {
     assert!(asked.elapsed() >= Duration::from_secs(4), "did not drain");
     Ok(())
 }
+
+#[test]
+fn an_unused_connection_does_not_hold_it() -> Result<(), Box<dyn Error>> {
+    let mut server = start()?;
+    let mut client = TcpStream::connect(&server.address)?;
+    client.write_all(b"GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n")?;
+    BufReader::new(client.try_clone()?).read_line(&mut String::new())?;
+    let asked = Instant::now();
+    assert!(stop(&mut server, "-TERM")?.success());
+    assert!(asked.elapsed() < Duration::from_secs(2), "waited for it");
+    Ok(())
+}
