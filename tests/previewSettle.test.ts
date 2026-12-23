@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import sharp from 'sharp'
 import { findBrowserPath, getBrowser, renderFrame } from '../server/screenshot.ts'
 import type { Frame } from '../shared/types.ts'
@@ -17,6 +17,31 @@ const page = (body: string, head = '') =>
     html: `<!doctype html><html><head><style>body{margin:0;background:#fff}</style>${head}</head>${body}</html>`,
   }) as Frame
 
+const GREEN = 'rgb(20,160,60)'
+const TURN_GREEN = `setTimeout(() => { document.body.style.background = '${GREEN}' }, 70)`
+const svg = (rect: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" style="display:block">${rect}</svg>`
+const LATE_RECT = `<rect width="200" height="200" fill="#fff"><set attributeName="fill" to="${GREEN}" begin="0.07s" fill="freeze"/></rect>`
+const FADE = `<style>@keyframes in{from{background:#fff}to{background:${GREEN}}}body,p{animation:in 70ms step-end forwards}</style>`
+
+/** Pages that are white at first and green within the pause. */
+const MOVING: Record<string, Frame> = {
+  'a script': page(`<body><script>${TURN_GREEN}</script></body>`),
+  'a script that removes itself': page(`<body><script>${TURN_GREEN};document.currentScript.remove()</script></body>`),
+  'an event handler': page(`<body onpageshow="${TURN_GREEN}"></body>`),
+  'an embedded page': page(
+    `<body><object type="text/html" width="200" height="200" data="data:text/html,${encodeURIComponent(`<body><script>${TURN_GREEN}</script>`)}"></object></body>`,
+  ),
+  'an animation': page('<body></body>', FADE),
+  'an animation in a shadow root': page(
+    `<body><div><template shadowrootmode="open">${FADE}<p style="margin:0;height:200px"></p></template></div></body>`,
+  ),
+  'an animated SVG': page(`<body>${svg(LATE_RECT)}</body>`),
+  'an animated SVG image': page(
+    `<body><img style="display:block" src="data:image/svg+xml,${encodeURIComponent(svg(LATE_RECT))}"></body>`,
+  ),
+}
+
 const STILL = page('<body><h1>Pricing</h1><p>Three plans, one page.</p></body>')
 
 async function corner(frame: Frame): Promise<number[]> {
@@ -24,48 +49,44 @@ async function corner(frame: Frame): Promise<number[]> {
   return [...(await sharp(png).removeAlpha().raw().toBuffer()).subarray(0, 3)]
 }
 
-async function fastest(settleEarly: boolean): Promise<number> {
-  const times: number[] = []
-  for (let i = 0; i < 4; i++) {
-    const start = performance.now()
-    await renderFrame(STILL, 1, { settleEarly })
-    times.push(performance.now() - start)
-  }
-  return Math.min(...times)
-}
-
 describe.skipIf(!findBrowserPath())('the pause before a preview capture', { timeout: 60_000 }, () => {
   afterAll(async () => (await getBrowser()).close())
 
-  it('draws a still page the same, sooner', async () => {
+  it('draws a still page the same, without the pause', async () => {
     const full = await renderFrame(STILL, 1)
-    expect((await renderFrame(STILL, 1, { settleEarly: true })).equals(full)).toBe(true)
-    expect(await fastest(true)).toBeLessThan(await fastest(false))
+    const realSetTimeout = globalThis.setTimeout
+    const timers = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation(((run: () => void, ms?: number) =>
+        realSetTimeout(run, ms === 120 ? 20_000 : ms)) as typeof setTimeout)
+    try {
+      const start = performance.now()
+      const early = await renderFrame(STILL, 1, { settleEarly: true })
+      expect(timers.mock.calls.some(([, ms]) => ms === 120)).toBe(true)
+      expect(performance.now() - start).toBeLessThan(15_000)
+      expect(early.equals(full)).toBe(true)
+    } finally {
+      timers.mockRestore()
+    }
   })
 
-  it('waits for a script that draws after load', async () => {
-    const late = page(
-      '<body><script>setTimeout(() => { document.body.style.background = "rgb(20,160,60)" }, 70)</script></body>',
-    )
-    expect(await corner(late)).toEqual([20, 160, 60])
+  it.each(Object.entries(MOVING))('waits for %s', async (_name, frame) => {
+    expect(await corner(frame)).toEqual([20, 160, 60])
   })
 
-  it('waits for an animation that starts the page hidden', async () => {
-    const animated = page(
-      '<body></body>',
-      '<style>@keyframes in{from{background:#fff}to{background:rgb(20,160,60)}}body{animation:in 70ms step-end forwards}</style>',
+  it('waits for a large image to be decoded', async () => {
+    const png = await sharp({ create: { width: 6000, height: 6000, channels: 3, background: GREEN } })
+      .png()
+      .toBuffer()
+    const frame = page(
+      `<body><img decoding="async" width="200" height="200" src="data:image/png;base64,${png.toString('base64')}"></body>`,
     )
-    expect(await corner(animated)).toEqual([20, 160, 60])
+    expect(await corner(frame)).toEqual([20, 160, 60])
   })
 
   it('still captures a page whose own elements hide document.fonts', async () => {
-    const png = await renderFrame(
-      page('<body style="background:rgb(20,160,60)"><form name="fonts"></form></body>'),
-      1,
-      {
-        settleEarly: true,
-      },
-    )
-    expect((await sharp(png).metadata()).width).toBe(200)
+    expect(await corner(page(`<body style="background:${GREEN}"><form name="fonts"></form></body>`))).toEqual([
+      20, 160, 60,
+    ])
   })
 })

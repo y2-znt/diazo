@@ -451,8 +451,9 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   browser is recycled after 500 pages or an hour. DevTools commands time out at 60s, not 180s.
   Screenshots are capped at 50M device px (`server/renderLimits.ts`; MCP says when it cropped).
   A capture waits 120ms after load for late layout; a stored preview (`server/thumbs.ts`) goes as
-  soon as its page is painted and still, and keeps the 120ms when it has a script, an embedded page
-  or an animation (`tests/previewSettle.test.ts`).
+  soon as its page is painted and still, and keeps the 120ms when its source has a script, an event
+  handler, an embedded page, a template or an SVG image or animation, or when a CSS animation runs
+  (`tests/previewSettle.test.ts`).
   `GET /healthz/renderer` reports the counters (`kills`, `lastOpenedAt`, `failedOpensInARow`,
   queue depth) for an uptime check. Context: the 2026-11-05 wedge, where one browser stopped
   making pages for two hours. Tests: `renderBrowser.test.ts`.
