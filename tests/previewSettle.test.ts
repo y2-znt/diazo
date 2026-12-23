@@ -74,6 +74,20 @@ describe.skipIf(!findBrowserPath())('the pause before a preview capture', { time
     expect(await corner(frame)).toEqual([20, 160, 60])
   })
 
+  it('waits for the second image of a GIF', async () => {
+    const pixels = Buffer.concat([
+      Buffer.alloc(200 * 200 * 3, 255),
+      Buffer.alloc(200 * 200 * 3, Buffer.from([20, 160, 60])),
+    ])
+    const gif = await sharp(pixels, { raw: { width: 200, height: 400, channels: 3, pageHeight: 200 } })
+      .gif({ delay: [70, 10_000], loop: 1 })
+      .toBuffer()
+    const [r, g, b] = await corner(
+      page(`<body><img style="display:block" src="data:image/gif;base64,${gif.toString('base64')}"></body>`),
+    )
+    expect(Math.abs(r! - 20) + Math.abs(g! - 160) + Math.abs(b! - 60)).toBeLessThan(15)
+  })
+
   it('waits for a large image to be decoded', async () => {
     const png = await sharp({ create: { width: 6000, height: 6000, channels: 3, background: GREEN } })
       .png()

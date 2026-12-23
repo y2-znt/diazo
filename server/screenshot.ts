@@ -213,8 +213,9 @@ const SETTLE_MS = 120
 
 /** Markup that can change the page after load. Read from the source: a script
  *  can remove itself, a shadow root hides its content from the document, and
- *  the page cannot see an animation inside an SVG image. */
-const MOVING_RE = /<(?:script|iframe|frame|object|embed|animate\w*|set|template)\b|[\s"'/]on\w+\s*=|\.svg\b|image\/svg/i
+ *  the page cannot see an animation inside an SVG or GIF image. */
+const MOVING_RE =
+  /<(?:script|iframe|frame|object|embed|animate\w*|set|template)\b|[\s"'/]on\w+\s*=|\.(?:svg|gif)\b|image\/(?:svg|gif)/i
 
 /** Resolves true two paints after the fonts and images are in, or false when
  *  an animation runs or something is still loading. Fonts are only requested
