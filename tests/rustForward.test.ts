@@ -1,20 +1,21 @@
 /*
- * RUST_SERVER_URL passes /healthz to another server (server/rustForward.ts).
+ * RUST_SERVER_URL passes some routes to another server (server/rustForward.ts).
  * A stand-in plays that server here, so no Rust toolchain is needed.
  */
-import { createServer, type Server as HttpServer } from 'node:http'
+import { createServer, type IncomingHttpHeaders, type Server as HttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { startServer, type Server } from './harness.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
 
-describe('forwarding /healthz to the Rust server', () => {
+describe('forwarding to the Rust server', () => {
   const seen: string[] = []
-  let encoding: string | undefined
+  let received: IncomingHttpHeaders = {}
   let status = 200
   let hangs = false
   let standIn: HttpServer
+  let url: string
   let off: Server
   let on: Server
 
@@ -24,12 +25,17 @@ describe('forwarding /healthz to the Rust server', () => {
   beforeAll(async () => {
     standIn = createServer((req, res) => {
       seen.push(`${req.method} ${req.url}`)
-      encoding = req.headers['accept-encoding']
+      received = req.headers
       if (hangs) return
+      if (req.url?.startsWith('/bg/')) {
+        const cached = req.headers['if-none-match'] === '"rust"'
+        res.writeHead(status === 200 && cached ? 304 : status, { etag: '"rust"', 'x-internal': 'yes' })
+        return res.end(cached ? undefined : 'image')
+      }
       res.writeHead(status, { 'content-type': 'application/json' }).end('{"ok":true,"from":"rust"}')
     })
     await new Promise<void>((resolve) => standIn.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${(standIn.address() as AddressInfo).port}`
+    url = `http://127.0.0.1:${(standIn.address() as AddressInfo).port}`
     off = await startServer()
     on = await startServer({ RUST_SERVER_URL: url })
   }, 120_000)
@@ -52,7 +58,32 @@ describe('forwarding /healthz to the Rust server', () => {
     expect(await health(on, '/healthz/')).toEqual({ ok: true, from: 'rust' })
     expect((await fetch(`${on.base}/healthz`, { method: 'HEAD' })).status).toBe(200)
     expect(seen).toEqual(['GET /healthz?probe=1', 'GET /healthz/', 'HEAD /healthz'])
-    expect(encoding).toBe('identity')
+    expect(received['accept-encoding']).toBe('identity')
+  })
+
+  it('forwards a background image, and the copy the browser already has', async () => {
+    seen.length = 0
+    const image = await fetch(`${on.base}/bg/dawn_2-x.webp`, { headers: { cookie: 'session=secret' } })
+    expect([image.status, image.headers.get('etag'), await image.text()]).toEqual([200, '"rust"', 'image'])
+    expect(image.headers.has('x-internal')).toBe(false)
+    expect(received.cookie).toBeUndefined()
+
+    const copy = { 'if-none-match': '"rust"', 'cache-control': 'max-age=0' }
+    expect((await fetch(`${on.base}/bg/dawn_2-x.webp`, { headers: copy })).status).toBe(304)
+    expect(received).toMatchObject(copy)
+    expect(seen).toEqual(['GET /bg/dawn_2-x.webp', 'GET /bg/dawn_2-x.webp'])
+  })
+
+  it('leaves the images to Node when they are in a bucket', async () => {
+    const inBucket = await startServer({ RUST_SERVER_URL: url, BUCKET: 'images', ENDPOINT: 'http://127.0.0.1:1' })
+    try {
+      seen.length = 0
+      await fetch(`${inBucket.base}/bg/dawn_2-x.webp`)
+      expect(seen).toEqual([])
+      expect(await health(inBucket)).toEqual({ ok: true, from: 'rust' })
+    } finally {
+      inBucket.stop()
+    }
   })
 
   it('forwards no other route', async () => {
@@ -60,6 +91,8 @@ describe('forwarding /healthz to the Rust server', () => {
     expect((await health(on, '/HEALTHZ')).runner).toBeDefined()
     expect((await fetch(`${on.base}/healthz/store`)).ok).toBe(true)
     expect((await fetch(`${on.base}/api/version`)).ok).toBe(true)
+    for (const name of ['dawn.png', '%64awn.webp', '..%2Fprivate.webp', '.webp', 'dawn%0A.webp'])
+      expect((await fetch(`${on.base}/bg/${name}`)).status, name).toBe(404)
     expect(seen).toEqual([])
   })
 

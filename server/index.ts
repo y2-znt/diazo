@@ -801,7 +801,7 @@ app.get('/a/:id.:ext', async (req, res) => {
 /* /bg/<id>-t.webp straight from object storage. Public and immutable —  */
 /* the catalog is checked in, the bytes are put there by the import      */
 /* script and never rewritten under the same id.                         */
-app.get('/bg/:file', async (req, res) => {
+app.get('/bg/:file', forwardToRust, async (req, res) => {
   const key = backgrounds.keyForFile(req.params.file)
   if (!key) return res.status(404).end()
   try {

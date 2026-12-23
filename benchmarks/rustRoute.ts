@@ -1,6 +1,6 @@
 /*
- * One GET on both servers, for a route that may move to Rust (ADR 0017).
- * They run in turn, in the same folder, so they read the same files.
+ * One GET for a route that may move to Rust (ADR 0017): answered by Node, by
+ * Rust, and by Rust through Node's relay. In turn, over the same files.
  */
 import { cpSync } from 'node:fs'
 import { parseArgs } from 'node:util'
@@ -27,23 +27,35 @@ for (const name of ['SIGINT', 'SIGTERM'] as const) process.on(name, () => abort.
 
 const node = await startBenchServer(abort.signal)
 let rust: Awaited<ReturnType<typeof startRust>> | undefined
+let relay: typeof node | undefined
 try {
   if (values.files) cpSync(values.files, node.dir, { recursive: true })
   rust = await startRust(values.bin, { cwd: node.dir, env: { NODE_ENV: 'production' } })
+  const rustBase = `http://127.0.0.1:${rust.port}`
+  /* its own folder holds none of the files: an answer can only come from Rust */
+  relay = await startBenchServer(abort.signal, { RUST_SERVER_URL: rustBase })
   const servers = [
-    { name: 'Node', base: node.base, pid: node.pid },
-    { name: 'Rust', base: `http://127.0.0.1:${rust.port}`, pid: rust.child.pid! },
+    { name: 'Node', base: node.base, pids: [node.pid] },
+    { name: 'Rust', base: rustBase, pids: [rust.child.pid!] },
+    { name: 'Rust through Node', base: relay.base, pids: [relay.pid, rust.child.pid!] },
   ].map((server) => ({ ...server, pool: createPool(server.base, CONCURRENCY), runs: [] as Record<string, number>[] }))
 
+  const usage = async (pids: number[]) => {
+    const all = await Promise.all(pids.map(readUsage))
+    return {
+      cpuSeconds: all.reduce((sum, one) => sum + one.cpuSeconds, 0),
+      rssBytes: all.reduce((sum, one) => sum + one.rssBytes, 0),
+    }
+  }
   const load = (pool: (typeof servers)[number]['pool'], seconds: number) =>
     runLoad(pool, CONCURRENCY, seconds, () => ({ method: 'GET', path: route }), abort.signal)
 
   for (const { pool } of servers) await load(pool, WARMUP_SECONDS)
   for (let round = 0; round < ROUNDS; round++) {
-    for (const { name, pid, pool, runs } of servers) {
-      const before = await readUsage(pid)
+    for (const { name, pids, pool, runs } of servers) {
+      const before = await usage(pids)
       const result = await load(pool, RUN_SECONDS)
-      const after = await readUsage(pid)
+      const after = await usage(pids)
       const served = result.latenciesMs.length
       if (result.errors || !served) throw new Error(`${name}: ${result.errors} errors, ${served} answers`)
       const sorted = result.latenciesMs.sort((a, b) => a - b)
@@ -71,5 +83,6 @@ try {
   await Promise.all(servers.map(({ pool }) => pool.destroy()))
 } finally {
   rust?.child.kill()
+  await relay?.stop()
   await node.stop()
 }

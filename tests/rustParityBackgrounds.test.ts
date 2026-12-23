@@ -93,6 +93,13 @@ describe.skipIf(!binary)('Node and Rust serve the same backgrounds', () => {
     expect(fromRust.status).toBe(status)
   })
 
+  it('gives the 304 of a HEAD a length, which the relay drops', async () => {
+    const tag = (await send(node!.port, 'GET', '/bg/dawn_2-x.webp')).headers.etag!
+    const { fromRust, differ } = await both('HEAD', '/bg/dawn_2-x.webp', { 'if-none-match': tag })
+    expect(fromRust.status).toBe(304)
+    expect(differ, POWERED_BY).toEqual(['header:content-length', 'header:x-powered-by'])
+  })
+
   it('fails on a file it cannot read, without naming it', async () => {
     const { fromNode, fromRust } = await both('GET', '/bg/folder.webp')
     expect([fromNode.status, fromRust.status]).toEqual([500, 500])
