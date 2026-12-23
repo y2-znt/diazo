@@ -85,6 +85,32 @@ Median of 3 runs of 2 s on 2026-12-23, 1 MB of JSON and 4 requests at once, on a
 
 The gain comes from keeping the answer, not from the language.
 
+## A room, Node and Rust
+
+```sh
+cargo build --release -p diazo-server
+bunx tsx benchmarks/rooms.ts --bin target/release/diazo-server    # about a minute
+```
+
+People on one canvas: one moves a cursor or edits a 20 KB frame, and the time is until the last one
+hears it. Then somebody opens that canvas, 1 MB, while they are there. Without `--bin`, Node alone.
+
+Median of 3 runs of 1 s on 2026-12-23, on an Apple laptop. CPU is per message, for everyone
+together. "Before" is the Node server when it still wrote a message once per person:
+
+| Message            | Before           | Node alone       | Behind Rust: Node, then Rust |
+| ------------------ | ---------------- | ---------------- | ---------------------------- |
+| cursor, 2 people   | 0.03 ms, 17 µs   | 0.03 ms, 16 µs   | 0.07 ms, 16 + 25 µs          |
+| cursor, 10 people  | 0.08 ms, 37 µs   | 0.08 ms, 33 µs   | 0.11 ms, 18 + 53 µs          |
+| cursor, 50 people  | 0.30 ms, 133 µs  | 0.27 ms, 112 µs  | 0.33 ms, 25 + 187 µs         |
+| edit, 2 people     | 1.70 ms, 1922 µs | 1.75 ms, 1792 µs | 1.60 ms, 1624 + 69 µs        |
+| edit, 10 people    | 2.20 ms, 2391 µs | 1.74 ms, 1780 µs | 1.60 ms, 1535 + 111 µs       |
+| edit, 50 people    | 5.29 ms, 6310 µs | 2.98 ms, 3735 µs | 2.45 ms, 1564 + 305 µs       |
+| opening the canvas | 7.59 ms, 6279 µs | 7.79 ms, 6532 µs | 2.03 ms, 966 + 202 µs        |
+
+Behind Rust the work left to Node hardly grows with the room. A cursor costs more CPU in all, though:
+it is too small for packing it once to make up for the second server.
+
 ## Reading the results
 
 The table shows the median of the runs; the JSON file in `benchmarks/results/`
