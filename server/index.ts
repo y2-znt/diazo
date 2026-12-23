@@ -42,6 +42,7 @@ import type { CommentAnchorInput } from '../shared/comments.ts'
 import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
 import { localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
+import { canvasChanged, canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
 import { FrameHtmlNotLoadedError } from './frameHtml.ts'
 import { deleteLink, linkFor, localRepo, localRepoRouter, putLink } from './localRepo.ts'
 import {
@@ -139,7 +140,7 @@ import {
   isAdmin,
   roomMessageNeeds,
 } from './access.ts'
-import { isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
+import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, isBanned, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
@@ -272,6 +273,7 @@ let data = await persist.hydrate()
 if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
   data = await persist.hydrate()
 }
+if (env.CANVAS_VERSIONS_FILE) openCanvasVersions(env.CANVAS_VERSIONS_FILE)
 store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await libraries.hydrateLibraries() // canvas.library, before the first canvas is sent
@@ -448,9 +450,10 @@ function room(canvasId: string): Conn[] {
 }
 
 /* a workspace changed its frame statuses: its open canvases hear the new list */
-workspaces.onFrameStatusesChanged((workspaceId) =>
-  actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId))),
-)
+workspaces.onFrameStatusesChanged((workspaceId) => {
+  for (const canvas of store.allCanvases()) if (canvas.workspaceId === workspaceId) canvasChanged(canvas.id)
+  actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId)))
+})
 
 /** A changed profile photo reaches every room the person is in: their
  *  presence is re-announced with the new face (a join for a known clientId
@@ -606,6 +609,24 @@ app.get('/healthz', forwardToRust, (_req, res) => {
   const workers = runnerMode === 'separate' ? { onWorkers: liveJobs() } : {}
   res.json({ ok: true, runner: { mode: runnerMode, cap, executing, waiting, held, draining, ...workers } })
 })
+
+/* A canvas for the Rust server, which decides who may have it (ADR 0017). The
+   version is read with the canvas, so the two always belong together. */
+if (env.CANVAS_VERSIONS_FILE) {
+  app.get('/internal/canvases/:id', async (req, res, next) => {
+    const { id } = req.params
+    const { role, pageId } = req.query
+    if (!readsVersions(req.get('x-diazo-secret')) || !isCanvasRole(role)) return res.status(404).end()
+    try {
+      const canvas = await store.load(id)
+      res.set('X-Canvas-Version', canvasVersion(id))
+      if (canvas) sendCanvas(res, canvas, role, pageId)
+      else res.status(404).json({ error: 'not found' })
+    } catch (err) {
+      next(err)
+    }
+  })
+}
 
 /* how many canvases have their frame HTML in memory (store.load / evictIdle) */
 app.get('/healthz/store', (_req, res) => {
@@ -2270,17 +2291,19 @@ app.post('/api/canvases/:id/duplicate', async (req, res) => {
 /* `?pageId=<id>` opens the canvas on one page: only its frames carry their HTML,
    the rest arrive `htmlDeferred` (GET /api/frames/:id has the HTML of any). With
    no `pageId` every frame is complete, as it always was. */
+function sendCanvas(res: express.Response, c: Canvas, role: CanvasRole | null, pageId: unknown) {
+  const frameStatuses = actions.frameStatusesFor(c.id)
+  if (pageId === undefined) return res.json({ ...c, role, frameStatuses })
+  if (typeof pageId !== 'string' || !canvasPages(c).some((page) => page.id === pageId))
+    return res.status(400).json({ error: 'page not found' })
+  res.json({ ...canvasOpenedOn(c, pageId), role, frameStatuses })
+}
 app.get('/api/canvases/:id', (req, res) => {
   const c = requireCanvasOrRenderGrant(req, res, req.params.id)
   if (!c) return
   /* the caller's own role rides along, so the editor knows to go read-only */
   const role = req.renderGrant ? ('view' as const) : canvasRole(req.user!.id, c)
-  const frameStatuses = actions.frameStatusesFor(c.id)
-  const { pageId } = req.query
-  if (pageId === undefined) return res.json({ ...c, role, frameStatuses })
-  if (typeof pageId !== 'string' || !canvasPages(c).some((page) => page.id === pageId))
-    return res.status(400).json({ error: 'page not found' })
-  res.json({ ...canvasOpenedOn(c, pageId), role, frameStatuses })
+  sendCanvas(res, c, role, req.query.pageId)
 })
 
 /* Community gallery listing — the owner's call alone, like link access.

@@ -12,6 +12,7 @@ workspace = true
 axum = "0.8.9"
 base64 = "0.23.1"
 deadpool-postgres = "0.15.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 hmac = "0.13.0"
 httpdate = "1.0.4"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
@@ -25,7 +26,6 @@ tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14.0", features = ["ring", "webpki-roots"] }
 
 [dev-dependencies]
-flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 html5ever = "0.40.1"
 http-body-util = "0.1.5"
 markup5ever_rcdom = "0.40.1"

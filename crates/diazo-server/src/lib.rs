@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod backgrounds;
+pub mod canvases;
 pub mod fresh;
 pub mod front;
 pub mod serve;
