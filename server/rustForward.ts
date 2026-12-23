@@ -12,9 +12,13 @@ const TIMEOUT_MS = 500
 /** Express also matches /HEALTHZ, which the Rust server does not know. */
 const FORWARDED = new Set(['/healthz', '/healthz/'])
 
+/** In front of Node, the Rust server signs what it passes. Sending that back
+ *  would go round until the timeout. */
+const cameFromRust = (req: Request) => req.headers.via?.includes('diazo-server') === true
+
 export async function forwardToRust(req: Request, res: Response, next: NextFunction): Promise<void> {
   const origin = env.RUST_SERVER_URL
-  if (!origin || !FORWARDED.has(req.path)) return next()
+  if (!origin || !FORWARDED.has(req.path) || cameFromRust(req)) return next()
 
   let answer: globalThis.Response
   let body: Buffer

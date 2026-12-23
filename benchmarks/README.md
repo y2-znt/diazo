@@ -33,6 +33,23 @@ Sends the same GET to the Node server and to the Rust one ([ADR 0017](../docs/ad
 `--files <folder>` copies a folder into the one both servers run in, for a route that reads files.
 Compare the CPU per request: at full speed the load generator may be the bottleneck.
 
+## Rust in front of Node
+
+```sh
+cargo build --release -p diazo-server
+bunx tsx benchmarks/front.ts    # about a minute
+```
+
+Sends the same requests to the Node server directly, then through the Rust one, and reads the CPU of
+each server. Median of 3 runs of 3 s on 2026-12-23, on an Apple laptop:
+
+| Request                | Node CPU direct | Node CPU behind Rust | Rust CPU added | Median time       |
+| ---------------------- | --------------- | -------------------- | -------------- | ----------------- |
+| `/healthz`, 1 at once  | 50 µs           | 55 µs                | 27 µs          | 0.08 then 0.11 ms |
+| `/healthz`, 50 at once | 42 µs           | 40 µs                | 27 µs          | 1.83 then 1.77 ms |
+| large canvas, gzip     | 8.5 ms          | 8.3 ms               | 0.2 ms         | 13.5 then 13.8 ms |
+| large canvas, plain    | 3.4 ms          | 3.4 ms               | 0.4 ms         | 13.2 then 13.1 ms |
+
 ## Sending a canvas, Node and Rust
 
 ```sh
