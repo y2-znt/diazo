@@ -51,7 +51,7 @@ export const Tags: Story = {
       <Badge tone="caution">A11y 4 · 375</Badge>
       <Badge tone="danger">Run failed</Badge>
       <Chip>Pricing page</Chip>
-      <Chip tone="agent">Latest Opus · high</Chip>
+      <Chip tone="agent">Opus 5.6 · high</Chip>
       <Chip on>Heroes</Chip>
     </div>
   ),

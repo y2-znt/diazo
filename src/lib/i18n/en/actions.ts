@@ -204,7 +204,7 @@ export const actions = {
   findAdaptClose: 'Keep as it is',
   findAdaptLabel: 'Adapt {ref}',
   findAdaptPlaceholder: 'How to adapt it (empty: to this frame’s tokens)',
-  findAdaptSent: 'Sent to the chat: the plan comes back there',
+  findAdaptSent: 'Sent to Ask: the plan comes back there',
   findAdaptFailed: 'Could not send it to the chat',
   matchCase: 'Match case',
   previousMatch: 'Previous match',

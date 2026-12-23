@@ -82,7 +82,7 @@ const render = async (native: Record<string, unknown>) => {
   mocks.native = native
   await act(async () => root.render(<LocalClaudeRow />))
   /* a Claude Code that is ready keeps its details folded until asked */
-  const disclosure = container.querySelector<HTMLElement>('[aria-label="Show Claude Plan details"]')
+  const disclosure = container.querySelector<HTMLElement>('[aria-label="Show Claude details"]')
   if (disclosure) await act(async () => disclosure.click())
 }
 const found = { installed: true, connected: true, enabled: false, cliVersion: '2.1.281' }

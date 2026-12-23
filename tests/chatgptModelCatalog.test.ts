@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { modelCatalogFor } from '../server/modelCatalog.ts'
-import { AGENT_MODELS } from '../server/openaiAgent.ts'
 import type { ModelAccount } from '../server/modelAccounts.ts'
 
 /**
@@ -10,8 +9,6 @@ import type { ModelAccount } from '../server/modelAccounts.ts'
  * change. A ChatGPT account cannot be connected over HTTP in a test (OAuth),
  * so this drives the catalog module directly with a stubbed fetch.
  */
-
-const CURATED = AGENT_MODELS.map((m) => ({ ...m, vision: true }))
 
 const account: ModelAccount = {
   userId: 'u1',
@@ -48,23 +45,19 @@ const CATALOG = {
 describe('ChatGPT model catalog', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('asks the Codex backend as the CLI would and offers what the plan unlocks, curated first', async () => {
+  it('asks the Codex backend as the CLI would and offers what the plan unlocks, in its order', async () => {
     let seen: { url?: string; headers?: Record<string, string> } = {}
     vi.stubGlobal('fetch', async (url: URL, init: RequestInit) => {
       seen = { url: String(url), headers: init.headers as Record<string, string> }
       return new Response(JSON.stringify(CATALOG), { status: 200, headers: { 'content-type': 'application/json' } })
     })
-    const catalog = await modelCatalogFor(account, CURATED)
+    const catalog = await modelCatalogFor(account, [])
     expect(catalog.live).toBe(true)
-    expect(catalog.models.map((m) => m.id)).toEqual([
-      /* curated tiers the backend confirmed, in curated order; Sol and Luna are not on this plan */
-      'gpt-6-astra',
-      'gpt-5.6-terra',
-      /* then the rest in the backend's order */
-      'gpt-6.1-sol',
+    expect(catalog.models).toEqual([
+      { id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', blurb: '', vision: true },
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', blurb: 'Newest flagship', vision: true },
+      { id: 'gpt-6-astra', name: 'GPT-6 Astra', blurb: '', vision: true },
     ])
-    expect(catalog.models[0]).toMatchObject({ name: 'GPT-6 Astra', recommended: true })
-    expect(catalog.models[2]).toMatchObject({ name: 'GPT-6.1 Sol', blurb: 'Newest flagship', vision: true })
     expect(seen.url).toBe('https://chatgpt.com/backend-api/codex/models?client_version=0.163.0')
     expect(seen.headers).toMatchObject({
       Authorization: 'Bearer tok-live',
@@ -75,7 +68,7 @@ describe('ChatGPT model catalog', () => {
     expect(JSON.stringify(catalog)).not.toContain('tok-live')
   })
 
-  it('keeps the curated four when the catalog lists nothing the agent can run', async () => {
+  it('offers nothing when the catalog lists nothing the agent can run, and says so', async () => {
     vi.stubGlobal('fetch', async () =>
       Response.json({
         models: [
@@ -85,23 +78,46 @@ describe('ChatGPT model catalog', () => {
         ],
       }),
     )
-    const empty = await modelCatalogFor(account, CURATED)
-    expect(empty).toMatchObject({ live: false, error: expect.stringMatching(/listed no models the agent can run/i) })
-    expect(empty.models).toEqual(CURATED)
+    expect(await modelCatalogFor({ ...account, userId: 'u2' }, [])).toEqual({
+      models: [],
+      live: false,
+      error: 'ChatGPT lists no model the agent can run on this account.',
+    })
   })
 
-  it('falls back to the curated four when the backend changes or refuses', async () => {
-    vi.stubGlobal('fetch', async () => new Response('{"detail":"unsupported client"}', { status: 400 }))
-    const down = await modelCatalogFor(account, CURATED)
-    expect(down).toMatchObject({ live: false, error: expect.stringMatching(/could not load models from ChatGPT/i) })
-    expect(down.models).toEqual(CURATED)
+  it('keeps the last list while the backend does not answer, and drops it with the credential', async () => {
+    const eve = { ...account, userId: 'u3' }
+    const answer = (body: unknown, status = 200) =>
+      vi.stubGlobal('fetch', async () => new Response(JSON.stringify(body), { status }))
+    answer({ detail: 'unsupported client' }, 400)
+    expect(await modelCatalogFor(eve, [])).toMatchObject({
+      models: [],
+      live: false,
+      error: 'ChatGPT did not answer, so its models are missing. Open this menu again in a moment.',
+    })
+    answer(CATALOG)
+    const { models } = await modelCatalogFor(eve, [])
+    expect(models).toHaveLength(3)
+    answer({ detail: 'unsupported client' }, 400)
+    expect(await modelCatalogFor(eve, [])).toEqual({
+      models,
+      live: false,
+      error: 'ChatGPT did not answer. These are the models it listed last.',
+    })
+    /* another person's list is their own */
+    expect((await modelCatalogFor({ ...account, userId: 'u4' }, [])).models).toEqual([])
 
-    vi.stubGlobal('fetch', async () => new Response('{}', { status: 401 }))
-    const refused = await modelCatalogFor(account, CURATED)
-    expect(refused).toMatchObject({ live: false, error: expect.stringMatching(/rejected the connected key/i) })
+    answer({}, 401)
+    const refused = await modelCatalogFor(eve, [])
+    expect(refused).toMatchObject({
+      models: [],
+      live: false,
+      error: expect.stringMatching(/rejected the connected key/i),
+    })
+    answer({}, 500)
+    expect((await modelCatalogFor(eve, [])).models).toEqual([])
 
-    const tokenless = await modelCatalogFor({ ...account, accessToken: undefined }, CURATED)
-    expect(tokenless.live).toBe(false)
-    expect(tokenless.models).toEqual(CURATED)
+    const tokenless = await modelCatalogFor({ ...eve, accessToken: undefined }, [])
+    expect(tokenless).toMatchObject({ models: [], live: false })
   })
 })

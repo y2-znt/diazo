@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Features
+
+* **desktop:** ask the installed Claude Code which models it has, so the menu shows each one by name and version and a new one as soon as Claude Code knows it
+
 ### Bug Fixes
 
+* **desktop:** pass on every Devin model — the list was cut at 400 lines, inside the pairs of models (Fusion), and the ten families listed after them never reached the menu
 * **desktop:** grant the page the `acp_*` commands it invokes — Connect on a Devin or Grok desktop agent was refused by the shell and looked dead
 
 ## 0.16.0 (diazo)

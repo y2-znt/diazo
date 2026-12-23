@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Client, startServer, type Server } from './harness.ts'
 import type { AgentRunners } from '../shared/agentRunner.ts'
+import { claudeCatalog } from '../shared/localAgent.ts'
+import { CLAUDE_CODE_LISTED } from './claudeCodeList.ts'
 import {
   MAX_FAVORITES,
   parseFavorites,
@@ -135,23 +137,67 @@ describe('the menu', () => {
     const { runners, favorites } = await menu(alice)
     expect(favorites?.length).toBeGreaterThan(0)
     const plan = runners.find((r) => r.provider === 'claude-local')
-    expect(plan?.models.find((m) => m.id === 'opus')).toMatchObject({
-      name: 'Latest Opus',
-      blurb: expect.any(String) as string,
-      notches: ['low', 'medium', 'high', 'max'],
-    })
-    expect(plan?.models.find((m) => m.id === 'claude-haiku-4-5')?.notches).toEqual([])
+    /* no desktop has said what its Claude Code lists: the families, no version */
+    expect(plan).toMatchObject({ model: 'opus', unlisted: 'away' })
+    expect(plan?.models.map((m) => m.name)).toEqual(['Fable', 'Opus', 'Sonnet', 'Haiku'])
+    expect(plan?.models[1]).toMatchObject({ id: 'opus', notches: ['low', 'medium', 'high', 'max'] })
     const deepseek = runners.find((r) => r.provider === 'deepseek-key')
     expect(deepseek?.models.map((m) => m.notches)).toEqual([
       ['low', 'high', 'max'],
       ['low', 'high', 'max'],
     ])
-    /* the aliases and any pinned Claude id are models the Plan runs */
+    /* the short names and any exact Claude id are models the Plan runs */
     await star(alice, [OPUS, { provider: 'claude-local', model: 'claude-opus-9' }])
     expect(await availability(alice)).toEqual([
       ['claude-local', 'opus', true],
       ['claude-local', 'claude-opus-9', true],
     ])
+  })
+})
+
+describe('the models a desktop lists', () => {
+  const deviceId = '7d1c3f6e-2f0b-4d55-9a53-0c8d6a1f3b21'
+  const poll = async (more: object = {}) =>
+    (await (await alice.post('/api/local-agent/poll', { deviceId, ...more })).json()) as { wantsCatalog?: boolean }
+
+  it('are the Plan’s menu, and what was saved by a short name is the model it is', async () => {
+    await alice.put('/api/local-agent', { enabled: true, model: 'sonnet' })
+    await star(alice, [OPUS, { provider: 'claude-local', model: 'claude-opus-5-6' }, FLASH])
+    await alice.put('/api/agent-preferences/last-pick', { pick: { provider: 'claude-local', model: 'haiku' } })
+    /* the page polls, and is asked for the list this server does not hold */
+    expect(await poll()).toMatchObject({ wantsCatalog: true })
+    expect((await menu(alice)).runners.find((r) => r.provider === 'claude-local')).toMatchObject({
+      online: true,
+      unlisted: 'oldApp',
+    })
+    expect(await poll({ catalog: claudeCatalog(CLAUDE_CODE_LISTED) })).toMatchObject({ wantsCatalog: false })
+    const { runners, favorites, lastPick } = await menu(alice)
+    const plan = runners.find((r) => r.provider === 'claude-local')!
+    expect(plan.models.map((m) => m.name)).toEqual([
+      'Opus 5.6',
+      'Fable 5.2',
+      'Sonnet 5.6',
+      'Haiku 5.5',
+      'Opus 5.5',
+      'Haiku 4.5',
+      'Opus 4.6',
+      'Mythos 5.2',
+    ])
+    expect(plan.models.find((m) => m.name === 'Haiku 4.5')?.notches).toEqual([])
+    expect(plan).toMatchObject({ model: 'claude-sonnet-5-6', online: true })
+    expect(plan).not.toHaveProperty('unlisted')
+    /* one favourite, though it was starred under both of its names */
+    expect(favorites?.map((f) => [f.model, f.name, f.available])).toEqual([
+      ['claude-opus-5-6', 'Opus 5.6', true],
+      ['deepseek-flash', 'DeepSeek V4.1 Flash', true],
+    ])
+    expect(lastPick).toEqual({ provider: 'claude-local', model: 'claude-haiku-5-5' })
+    /* a Claude Code that lists nothing leaves the families, and is said */
+    await poll({ catalog: [] })
+    expect((await menu(alice)).runners.find((r) => r.provider === 'claude-local')).toMatchObject({
+      model: 'sonnet',
+      unlisted: 'noAnswer',
+    })
   })
 })
 

@@ -55,7 +55,7 @@ afterEach(() => {
 describe('a desktop agent over ACP in Settings', () => {
   it('offers Connect under its name and turns it on after rechecking the CLI', async () => {
     await mount('grok')
-    expect(container.textContent).toContain('Grok (desktop)')
+    expect(container.textContent).toContain('Grok')
     expect(container.textContent).toContain('Your Grok login, on this computer')
     mocks.refresh.mockClear()
     await act(async () => button('Connect')!.click())
@@ -109,7 +109,7 @@ describe('a desktop agent over ACP in Settings', () => {
     mocks.refresh.mockResolvedValueOnce({ native: { installed: true, connected: false } })
     await act(async () => button('Connect')!.click())
     expect(mocks.select).not.toHaveBeenCalled()
-    expect(container.textContent).toContain('Sign in to the Devin (desktop) CLI to connect.')
+    expect(container.textContent).toContain('Sign in to the Devin CLI to connect.')
   })
   it('is not listed by a shell that cannot run it, nor in a browser while it is off', async () => {
     mocks.agents = ['devin']

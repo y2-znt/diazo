@@ -206,7 +206,7 @@ const RADII = [
   ['--radius-field', '12', 'rounded-field', '40px fields, the rail’s tiles'],
   ['--radius-menu', '14', 'rounded-menu', 'menus, notes, popovers'],
   ['--radius-cover', '14', 'rounded-cover', 'a canvas’s picture'],
-  ['--radius-card', '16', 'rounded-card', 'cards, task cards'],
+  ['--radius-card', '16', 'rounded-card', 'cards, run cards'],
   ['--radius-panel', '18', 'rounded-panel', 'the side panels'],
   ['--radius-sheet', '22', 'rounded-sheet', 'dialogs'],
   ['--radius-hero', '26', 'rounded-hero', 'Home’s composer'],
@@ -266,7 +266,7 @@ export const Glass: Story = {
       <AsciiJellyfish count={4} className="absolute inset-0" />
       <div className="absolute top-10 left-10 flex w-[300px] flex-col gap-2 rounded-card p-5 glass">
         <p className="text-heading font-medium text-ink">glass</p>
-        <p className="text-body text-ink-2">Bars, menus, task cards, notes. One surface, no borders.</p>
+        <p className="text-body text-ink-2">Bars, menus, run cards, notes. One surface, no borders.</p>
         <p className="font-mono text-micro text-ink-3">blur 24 · saturate 165% · inner 1px 7% · 0 16 44 -12</p>
       </div>
       <div className="absolute right-10 bottom-10 flex w-[300px] flex-col gap-2 rounded-sheet p-5 glass-strong">

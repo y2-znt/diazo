@@ -2,7 +2,6 @@
  *  modelo, com o custo do provedor ou da tabela de preços. */
 export const usage = {
   tab: 'Uso',
-  tabTitle: 'Uso — tokens, custo e tempo de cada execução de agente neste canvas',
   loading: 'Carregando o uso…',
   failed: 'Não foi possível carregar o uso.',
   empty:

@@ -8,7 +8,7 @@ beforeAll(async () => {
   server = await startServer({
     ANTHROPIC_API_KEY: '',
     /* /api/agent-runners now asks each connection's provider for its catalog;
-       a dead port keeps this suite off the real providers (curated fallback) */
+       a dead port keeps this suite off the real providers */
     ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
     OPENAI_API_KEY: '',
     OPENAI_MODELS_URL: 'http://127.0.0.1:9/models',

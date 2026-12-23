@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Canvas, Frame } from '../shared/types'
 
 const calls = vi.hoisted(() => ({
-  sendChat: vi.fn(() => Promise.resolve({})),
+  sendChat: vi.fn(() => Promise.resolve({ id: 'line', canvasId: 'c1' })),
   updateFrame: vi.fn(() => Promise.resolve({})),
 }))
 
@@ -18,6 +18,7 @@ vi.mock('../src/lib/api', async (importOriginal) => {
 
 const { InsertedBlockBox } = await import('../src/components/InsertedBlockBox')
 const { useInsertedBox } = await import('../src/lib/insertedBox')
+const { useAskField } = await import('../src/lib/askField')
 const { useStore } = await import('../src/lib/store')
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -79,7 +80,9 @@ it('Adapt sends the instruction to the chat with the block’s reference and lin
     text: 'Adapt [data-doop-ref=cp.btn] in the frame “Login” (/c/c1?frame=login&element=bbbbbb): more compact; keep the structure.',
   })
   expect(useInsertedBox.getState().item).toBeNull()
-  expect(useStore.getState().panelTab).toBe('chat')
+  /* Ask opens on the conversation that line started */
+  expect(useStore.getState().askView).toBe('ask')
+  expect(useAskField.getState()).toMatchObject({ canvasId: 'c1', threadId: 'line' })
 })
 
 it('an empty field asks for this frame’s tokens', async () => {

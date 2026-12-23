@@ -36,7 +36,8 @@ beforeEach(async () => {
 })
 
 const DARKER = startDesign('Make the hero darker, keep its words.')
-const darken = () => editFrame(hero.id, 'margin:0', 'margin:0;background:#111')
+/* its words turn light with it: dark on dark is a page the agent is asked to fix */
+const darken = () => editFrame(hero.id, 'margin:0', 'margin:0;background:#111;color:#fff')
 
 /** Hands every ask over at once, and draws with `design`. */
 const draws = (design: (turn: StubTurn) => StubReply | Promise<StubReply>) =>

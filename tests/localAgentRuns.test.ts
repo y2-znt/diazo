@@ -141,3 +141,75 @@ describe('local Claude job shape', () => {
     expect((await plain).text).toMatch(/desktop app .* too old/)
   })
 })
+
+describe('the models each desktop lists', () => {
+  const sonnet = { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6', aliases: ['sonnet' as const] }
+  const T0 = 1_000_000
+
+  it('are asked for once a process, kept while the desktop sleeps, and let go a week later', async () => {
+    const runs = new LocalAgentRuns()
+    expect(runs.catalog('alice', 'claude')).toBeUndefined()
+    runs.poll('alice', 'mac', T0)
+    expect(runs.wantsCatalog('alice', 'mac')).toBe(true)
+    runs.poll('alice', 'mac', T0 + 3_000, 'claude', [sonnet])
+    expect(runs.wantsCatalog('alice', 'mac')).toBe(false)
+    /* the polls that carry nothing leave it as it is */
+    runs.poll('alice', 'mac', T0 + 6_000)
+    expect(runs.catalog('alice', 'claude')).toEqual([sonnet])
+    expect(runs.catalog('bob', 'claude')).toBeUndefined()
+    expect(runs.catalog('alice', 'devin')).toBeUndefined()
+
+    const day = 24 * 60 * 60_000
+    await runs.expire(T0 + 3 * day)
+    expect(runs.online('alice', T0 + 3 * day)).toBe(false)
+    expect(runs.catalog('alice', 'claude')).toEqual([sonnet])
+    await runs.expire(T0 + 8 * day)
+    expect(runs.catalog('alice', 'claude')).toBeUndefined()
+  })
+
+  it('are those of the desktop that runs the work, and go with the connection', async () => {
+    const runs = new LocalAgentRuns()
+    runs.poll('alice', 'mac', T0, 'claude', [sonnet])
+    /* the second computer waits its turn, and is asked nothing */
+    const opus = { id: 'claude-opus-5-6', name: 'Opus 5.6' }
+    runs.poll('alice', 'studio', T0 + 1_000, 'claude', [opus])
+    expect(runs.wantsCatalog('alice', 'studio')).toBe(false)
+    expect(runs.catalog('alice', 'claude')).toEqual([sonnet])
+    /* its turn: the first one's list stands until its own is in */
+    runs.poll('alice', 'studio', T0 + 40_000)
+    expect(runs.wantsCatalog('alice', 'studio')).toBe(true)
+    expect(runs.catalog('alice', 'claude')).toEqual([sonnet])
+    runs.poll('alice', 'studio', T0 + 43_000, 'claude', [opus])
+    expect(runs.catalog('alice', 'claude')).toEqual([opus])
+    /* a CLI that answers nothing is not a desktop that never said */
+    runs.poll('alice', 'studio', T0 + 46_000, 'claude', [])
+    expect(runs.catalog('alice', 'claude')).toEqual([])
+    await runs.cancel('alice')
+    expect(runs.catalog('alice', 'claude')).toBeUndefined()
+  })
+
+  it('hold back Devin’s work until they are in, and not for ever', async () => {
+    const online = (runs: LocalAgentRuns, at: number, agent: 'claude' | 'devin' | 'grok' = 'devin') =>
+      runs.online('alice', at, agent)
+    const runs = new LocalAgentRuns()
+    /* the process restarted: the desktop does not know, and sends no list */
+    runs.poll('alice', 'mac', T0, 'devin')
+    expect(online(runs, T0)).toBe(false)
+    runs.poll('alice', 'mac', T0 + 3_000, 'devin', [{ id: 'swe-2-1', name: 'SWE-2.1' }])
+    expect(online(runs, T0 + 3_000)).toBe(true)
+    /* a desktop app with no list to give is not waited for twice */
+    const older = new LocalAgentRuns()
+    older.poll('alice', 'mac', T0, 'devin')
+    older.poll('alice', 'mac', T0 + 3_000, 'devin')
+    expect(online(older, T0 + 3_000)).toBe(true)
+    /* the other agents run a model by the id it has */
+    older.poll('alice', 'mac', T0, 'grok')
+    expect(online(older, T0, 'grok')).toBe(true)
+    /* and two computers do not take the turn from each other meanwhile */
+    const two = new LocalAgentRuns()
+    two.poll('alice', 'mac', T0, 'devin')
+    two.poll('alice', 'studio', T0 + 1_000, 'devin')
+    two.poll('alice', 'mac', T0 + 3_000, 'devin')
+    expect(online(two, T0 + 3_000)).toBe(true)
+  })
+})

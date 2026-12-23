@@ -4,12 +4,12 @@ import { afterAll, beforeAll, expect, it } from 'vitest'
 import { Client, startServer, type Server } from './harness'
 
 /**
- * A connected API key's model menu comes from the provider's own catalog,
- * asked with that key, so a model released after the curated list was
- * written is on the menu without a code change. One fake provider stands in
- * for all three catalogs and pins: pagination, the family filters, the
- * curated-first merge, that a discovered id can be chosen and then runs as
- * itself, and the curated fallback when a provider is down or rejects the key.
+ * A connected API key's model menu is the provider's own catalog, asked with
+ * that key: its models, its names, its order, and nothing it did not list. One
+ * fake provider stands in for all three catalogs and pins: pagination, the
+ * family filters, that a listed id can be chosen and then runs as itself, what a
+ * new connection starts on, and what is said when a provider is down or rejects
+ * the key.
  */
 
 const ANTHROPIC_PAGE_ONE = {
@@ -113,6 +113,13 @@ const GEMINI_PAGE_ONE = {
     },
     { name: 'models/gemini-embedding-2', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
     { name: 'models/gemini-3.7-flash-tts', displayName: 'TTS', supportedGenerationMethods: ['generateContent'] },
+    /* a name that moves; the model it is today is listed above: out */
+    {
+      name: 'models/gemini-flash-latest',
+      displayName: 'Gemini Flash Latest',
+      supportedGenerationMethods: ['generateContent'],
+      outputTokenLimit: 65536,
+    },
   ],
   nextPageToken: 'page-2',
 }
@@ -129,7 +136,17 @@ const GEMINI_PAGE_TWO = {
   ],
 }
 
-let mode: 'catalog' | 'down' | 'rejects' = 'catalog'
+/* the same provider after a release */
+const ANTHROPIC_NEWER = {
+  ...ANTHROPIC_PAGE_TWO,
+  data: [
+    ...ANTHROPIC_PAGE_ONE.data,
+    { ...ANTHROPIC_PAGE_ONE.data[0], id: 'claude-sonnet-5-6', display_name: 'Claude Sonnet 5.6' },
+    { ...ANTHROPIC_PAGE_ONE.data[0], id: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5' },
+  ],
+}
+
+let mode: 'catalog' | 'newer' | 'down' | 'rejects' = 'catalog'
 const seen: { path: string; auth: string; authorization: string | undefined }[] = []
 
 let provider: http.Server
@@ -152,6 +169,7 @@ beforeAll(async () => {
     if (mode === 'rejects') return json(401, { error: { type: 'authentication_error' } })
     switch (url.pathname) {
       case '/v1/models':
+        if (mode === 'newer') return json(200, ANTHROPIC_NEWER)
         return json(200, url.searchParams.get('after_id') ? ANTHROPIC_PAGE_TWO : ANTHROPIC_PAGE_ONE)
       case '/openai/v1/models':
         return json(200, OPENAI_PAGE)
@@ -193,27 +211,19 @@ it('serves nothing until an account is connected', async () => {
   })
 })
 
-it('Claude API: lists the models the key can run, curated first, and lets a discovered one be chosen', async () => {
+it('Claude API: lists the models the key can run, newest first, and lets each be chosen', async () => {
   const key = 'sk-ant-catalog-test-key'
   expect((await alice.post('/api/model-account/anthropic-key', { apiKey: key })).status).toBe(200)
 
   const catalog = await (await alice.get('/api/model-account/models?kind=anthropic-key')).json()
   expect(catalog.live).toBe(true)
   expect(catalog.error).toBeUndefined()
-  expect(ids(catalog)).toEqual([
-    /* curated entries the provider confirmed, in curated order */
-    'claude-fable-5-1',
-    'claude-sonnet-5',
-    /* then what the provider has that the curated list does not, newest first */
-    'claude-opus-5-20260901',
+  /* by the provider's release dates, under the provider's own names */
+  expect(catalog.models).toEqual([
+    { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', blurb: '', vision: true },
+    { id: 'claude-opus-5-20260901', name: 'Claude Opus 5 (September)', blurb: '', vision: true },
+    { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', blurb: '', vision: true },
   ])
-  const [fable, sonnet, opus] = catalog.models
-  /* a curated entry keeps its own name and blurb and is flagged recommended */
-  expect(fable).toMatchObject({ name: 'Fable 5.1', recommended: true, vision: true })
-  expect(sonnet.blurb).not.toBe('')
-  /* a discovered entry wears the provider's display name */
-  expect(opus).toMatchObject({ name: 'Claude Opus 5 (September)', blurb: '', vision: true })
-  expect(opus.recommended).toBeUndefined()
   /* the SDK paged through with the connected key, and the key never came back */
   expect(seen.some((r) => r.path.includes('after_id=claude-haiku-4-5-20251001'))).toBe(true)
   expect(seen.every((r) => r.auth === key)).toBe(true)
@@ -221,7 +231,7 @@ it('Claude API: lists the models the key can run, curated first, and lets a disc
   expect(seen.every((r) => r.authorization === undefined)).toBe(true)
   expect(JSON.stringify(catalog)).not.toContain(key)
 
-  /* choosing a discovered id runs as that id, not the curated default */
+  /* choosing one runs as that id, not the connection's default */
   expect((await alice.patch('/api/model-account/anthropic-key', { model: 'claude-opus-5-20260901' })).status).toBe(200)
   expect(accountIn(await (await alice.get('/api/model-account')).json(), 'anthropic-key')).toMatchObject({
     model: 'claude-opus-5-20260901',
@@ -231,31 +241,64 @@ it('Claude API: lists the models the key can run, curated first, and lets a disc
   expect((await alice.patch('/api/model-account/anthropic-key', { model: 'claude-' })).status).toBe(400)
 })
 
-it('falls back to the curated menu when the provider is down, and says so', async () => {
+it('keeps the list it had while the provider is down, and says so', async () => {
   mode = 'down'
   const catalog = await (await alice.get('/api/model-account/models?kind=anthropic-key')).json()
   expect(catalog.live).toBe(false)
-  expect(catalog.error).toMatch(/could not load models from Claude API/i)
-  expect(ids(catalog)).toContain('claude-sonnet-5')
-  expect(catalog.models.every((m: { recommended?: boolean }) => m.recommended === undefined)).toBe(true)
+  expect(catalog.error).toBe('Claude API did not answer. These are the models it listed last.')
+  expect(ids(catalog)).toEqual(['claude-fable-5-1', 'claude-opus-5-20260901', 'claude-sonnet-5'])
 })
 
-it('tells the user to reconnect when the provider rejects the key', async () => {
+it('tells the user to reconnect when the provider rejects the key, and shows the model in use alone', async () => {
   mode = 'rejects'
   const catalog = await (await alice.get('/api/model-account/models?kind=anthropic-key')).json()
-  expect(catalog.live).toBe(false)
-  expect(catalog.error).toMatch(/rejected the connected key/i)
+  expect(catalog).toEqual({
+    models: [{ id: 'claude-opus-5-20260901', name: 'Opus 5', blurb: '', vision: true }],
+    live: false,
+    error: 'Claude API rejected the connected key. Reconnect it to see its models.',
+  })
+  /* the list of a key that no longer works does not come back with the outage */
+  mode = 'down'
+  expect(ids(await (await alice.get('/api/model-account/models?kind=anthropic-key')).json())).toEqual([
+    'claude-opus-5-20260901',
+  ])
   mode = 'catalog'
 })
 
-it('OpenAI: lists the GPT and o-series chat families, newest first after the curated tiers', async () => {
+it('starts a new connection on the newest model of its line that the provider lists', async () => {
+  const bob = await new Client(server).signUp('catalog-bob@example.test', 'Bob')
+  mode = 'newer'
+  expect((await bob.post('/api/model-account/anthropic-key', { apiKey: 'sk-ant-bob-test-key' })).status).toBe(200)
+  const model = async () => accountIn(await (await bob.get('/api/model-account')).json(), 'anthropic-key')
+  expect(await model()).toMatchObject({ model: 'claude-sonnet-5-6' })
+  /* what the person picks then stays, a new key included */
+  await bob.patch('/api/model-account/anthropic-key', { model: 'claude-fable-5-1' })
+  await bob.post('/api/model-account/anthropic-key', { apiKey: 'sk-ant-bob-other-key' })
+  expect(await model()).toMatchObject({ model: 'claude-fable-5-1' })
+  mode = 'catalog'
+})
+
+it('connects while the provider is down, and makes up no list', async () => {
+  const carol = await new Client(server).signUp('catalog-carol@example.test', 'Carol')
+  mode = 'down'
+  expect((await carol.post('/api/model-account/anthropic-key', { apiKey: 'sk-ant-carol-test-key' })).status).toBe(200)
+  expect(await (await carol.get('/api/model-account/models?kind=anthropic-key')).json()).toEqual({
+    models: [{ id: 'claude-sonnet-5', name: 'Sonnet 5', blurb: '', vision: true }],
+    live: false,
+    error: 'Claude API did not answer, so its models are missing. Open this menu again in a moment.',
+  })
+  mode = 'catalog'
+})
+
+it('OpenAI: lists the GPT and o-series chat families, newest first', async () => {
   seen.length = 0
   await alice.post('/api/model-account/openai-key', { apiKey: 'sk-openai-test' })
   const catalog = await (await alice.get('/api/model-account/models?kind=openai-key')).json()
   expect(catalog.live).toBe(true)
-  expect(ids(catalog)).toEqual(['gpt-6-astra', 'gpt-5.6-terra', 'gpt-6.1-sol', 'o4-mini'])
-  expect(catalog.models[2]).toMatchObject({ name: 'GPT-6.1 Sol', vision: true })
-  expect(seen.map((r) => r.auth)).toEqual(['Bearer sk-openai-test'])
+  expect(ids(catalog)).toEqual(['gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-terra', 'o4-mini'])
+  expect(catalog.models[0]).toMatchObject({ name: 'GPT-6.1 Sol', vision: true })
+  /* asked when it was connected, then for the menu */
+  expect(seen.map((r) => r.auth)).toEqual(['Bearer sk-openai-test', 'Bearer sk-openai-test'])
   expect((await alice.patch('/api/model-account/openai-key', { model: 'gpt-6.1-sol' })).status).toBe(200)
   expect(accountIn(await (await alice.get('/api/model-account')).json(), 'openai-key')).toMatchObject({
     model: 'gpt-6.1-sol',
@@ -270,19 +313,16 @@ it('Gemini: pages through the catalog and keeps the generateContent models with 
   const catalog = await (await alice.get('/api/model-account/models?kind=gemini-key')).json()
   expect(catalog.live).toBe(true)
   expect(ids(catalog)).toEqual(['gemini-3.7-flash', 'gemini-4-argon'])
-  expect(catalog.models[0]).toMatchObject({ recommended: true, vision: true })
   expect(catalog.models[1]).toMatchObject({ name: 'Gemini 4 Argon', vision: true })
-  expect(seen.map((r) => r.path)).toEqual([
-    '/gemini/v1beta/models?pageSize=1000',
-    '/gemini/v1beta/models?pageSize=1000&pageToken=page-2',
-  ])
+  const pages = ['/gemini/v1beta/models?pageSize=1000', '/gemini/v1beta/models?pageSize=1000&pageToken=page-2']
+  expect(seen.map((r) => r.path)).toEqual([...pages, ...pages])
   expect((await alice.patch('/api/model-account/gemini-key', { model: 'gemini-4-argon' })).status).toBe(200)
   expect(accountIn(await (await alice.get('/api/model-account')).json(), 'gemini-key')).toMatchObject({
     model: 'gemini-4-argon',
   })
 })
 
-it('keeps the curated roster, and no catalog call, for OpenRouter', async () => {
+it('keeps the written roster, and no catalog call, for OpenRouter', async () => {
   seen.length = 0
   await alice.post('/api/model-account/openrouter-key', { apiKey: 'sk-or-v1-openroutertestkey' })
   const catalog = await (await alice.get('/api/model-account/models?kind=openrouter-key')).json()

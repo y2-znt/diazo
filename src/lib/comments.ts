@@ -65,7 +65,7 @@ export function pageThreads(
   return threads.sort((a, b) => b.lastAt - a.lastAt)
 }
 
-/** How many threads on the page are still open — the rail badge. */
+/** How many threads on the page are still open. */
 export function openThreadCount(
   comments: ElementComment[],
   canvas: Pick<Canvas, 'id' | 'pages' | 'frames'> | null,
@@ -75,7 +75,7 @@ export function openThreadCount(
   return pageThreads(comments, canvas, pageId, reviews).filter((t) => threadState(t) === 'open').length
 }
 
-/** Open threads on the page in view — the rail and tab badges. */
+/** Open threads on the page in view, told in the editor bar's menu. */
 export function useOpenThreadCount(): number {
   return useStore((s) => openThreadCount(s.comments, s.canvas, s.activePageId, s.reviews))
 }

@@ -55,8 +55,7 @@ export function useModelAccounts(): {
 /**
  * One account's live model list, asked for while `wanted` is true (the
  * composer's picker is open) and again whenever the kind changes. Null until
- * it arrives and whenever it belongs to another account, so callers fall back
- * to the curated menu.
+ * it arrives and whenever it belongs to another account.
  */
 export function useAgentModels(kind: ModelAccountKind | undefined, wanted: boolean): AgentModelCatalog | null {
   const [loaded, setLoaded] = useState<{ kind: ModelAccountKind; catalog: AgentModelCatalog }>()
@@ -81,7 +80,7 @@ export function useAgentModels(kind: ModelAccountKind | undefined, wanted: boole
  * again whenever the set of accounts changes or `generation` is bumped: the
  * pane bumps it on every connect, rotation and disconnect, since a rotated
  * key keeps the account's kind and would otherwise keep showing the old key's
- * models. A kind missing from the result shows its curated menu.
+ * models. A kind missing from the result shows the model in use alone.
  */
 export function useAgentCatalogs(
   kinds: readonly ModelAccountKind[],
@@ -398,11 +397,11 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
   }
 
   const accountOf = (kind: ModelAccountKind) => view.accounts.find((a) => a.kind === kind)
-  /* a connected row offers the provider's live list once it has arrived;
-     every other row advertises its curated menu */
+  /* what the provider lists, once it has arrived; the rosters and a custom
+     provider's own list are in the view already */
   const menuFor = (kind: ModelAccountKind): AgentModelOption[] => {
-    const catalog = catalogs[kind]
-    return (accountOf(kind) && catalog?.live ? catalog.models : undefined) ?? view.menus[kind] ?? []
+    const listed = accountOf(kind) ? catalogs[kind]?.models : undefined
+    return listed?.length ? listed : (view.menus[kind] ?? [])
   }
 
   /* the dropdown of a connected account: its models and, on the OpenAI
@@ -413,6 +412,7 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
     if (!account) return null
     return (
       <ModelSelect
+        provider={kind}
         name={title}
         models={models}
         model={account.model}

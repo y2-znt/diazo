@@ -2,13 +2,7 @@
    pointer, an ⌥-click zooms out from it, and a drag zooms onto the box it
    draws. Points here are stage px (the stage's top-left is 0, 0). */
 
-import type { StageInsets } from './viewFit'
-
-export interface Camera {
-  x: number
-  y: number
-  zoom: number
-}
+import type { Camera, StageInsets } from './viewFit'
 
 export interface ZoomLimits {
   min: number

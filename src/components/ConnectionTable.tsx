@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { useT } from '@/lib/i18n'
+import { isRunnerProvider, knownModelName, modelOption } from '../../shared/agentRunner'
 import { cn } from '@/lib/utils'
 import { Badge } from './ui/badge'
 import { IconButton } from './ui/icon-button'
@@ -238,6 +239,7 @@ export interface ModelChoice {
  * lighter tone, the effort.
  */
 export function ModelSelect({
+  provider,
   name,
   models,
   model,
@@ -247,7 +249,9 @@ export function ModelSelect({
   onEffort,
   disabled,
 }: {
-  /** the provider, for the trigger's label */
+  /** the connection, to name a model its list does not hold */
+  provider: string
+  /** what it is called, for the trigger's label */
   name: string
   models: ModelChoice[]
   model: string | undefined
@@ -258,8 +262,14 @@ export function ModelSelect({
   disabled?: boolean
 }) {
   const t = useT()
-  const current = models.find((m) => m.id === model)
-  const label = current?.name ?? model ?? t('models.pickModel')
+  /* an id typed by hand, a model no longer listed, a list still on its way: what
+     is in use shows all the same, under its name */
+  const listed = model ? modelOption(models, model) : undefined
+  const current: ModelChoice | undefined =
+    listed ??
+    (model ? { id: model, name: isRunnerProvider(provider) ? knownModelName(provider, model) : model } : undefined)
+  const choices = current && !listed ? [current, ...models] : models
+  const label = current?.name ?? t('models.pickModel')
   /* the CLI's own setting is no pick, so the closed dropdown names none */
   const effortName = effort === 'default' ? undefined : efforts?.find((e) => e.id === effort)?.name
   return (
@@ -277,8 +287,8 @@ export function ModelSelect({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" width="auto">
         <DropdownMenuCaption>{t('models.model')}</DropdownMenuCaption>
-        <DropdownMenuRadioGroup value={model ?? ''} onValueChange={onModel}>
-          {models.map((m) => (
+        <DropdownMenuRadioGroup value={current?.id ?? ''} onValueChange={onModel}>
+          {choices.map((m) => (
             <DropdownMenuRadioItem key={m.id} value={m.id} title={m.blurb}>
               <span className="flex items-center gap-2">
                 {m.name}
@@ -286,8 +296,6 @@ export function ModelSelect({
               </span>
             </DropdownMenuRadioItem>
           ))}
-          {/* a pinned id or server override outside the menu still has to show */}
-          {model && !current && <DropdownMenuRadioItem value={model}>{model}</DropdownMenuRadioItem>}
         </DropdownMenuRadioGroup>
         {efforts && efforts.length > 0 && onEffort && (
           <>

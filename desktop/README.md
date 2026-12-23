@@ -225,7 +225,7 @@ file the person did not pick.
 
 ## Local Claude CLI
 
-Settings → Doop Agent includes **Claude Plan** in shells built with the
+Settings → Doop Agent includes **Claude** in shells built with the
 local-runner capability. Install the native `claude` executable, sign in through
 `claude auth login` (or the row's **Sign in** button), then choose **Use instead**.
 No Claude Agent SDK is installed or used. The shell invokes `claude -p` directly
@@ -245,11 +245,14 @@ an API key. Claude's own login and usage limits determine account access.
   as `outdated` in the status, refused by sign-in and runs, and the row says to update or remove it
   instead of offering a sign-in. Raise the floor together with the flags `run_cli` passes.
 - The local-provider preference, model choice and reasoning effort are account-wide. The model
-  menu is the CLI's aliases (`fable`, `opus`, `sonnet`, `haiku`, or Claude Code's own default),
-  which `claude --model` resolves to the newest model the installed CLI knows, so a new release
-  needs no desktop update; a full `claude-*` id can be pinned instead, and ids saved before the
-  aliases keep running as pinned ids. The shell checks the same shape rule (`valid_model` in
-  `claude.rs`) before the value becomes an argument, and passes `--effort` only when one is set.
+  menu is what the installed Claude Code lists, by name and version, so a new release needs no
+  desktop update: `claude_status` asks it with an `initialize` request on its stream-json input
+  (`ask_models` in `claude.rs`: no prompt, so nothing is spent), at most every 10 minutes, or when
+  **Refresh** is pressed. The answer also names the account; the shell passes on the models only. A
+  model it does not list can be typed by its full `claude-*` id. The short names of earlier versions
+  (`fable`, `opus`, `sonnet`, `haiku`, `default`) keep running. The shell checks the same shape rule
+  (`valid_model` in `claude.rs`) before the value becomes an argument, and passes `--effort` only
+  when one is set.
   Shells from before the aliases refuse them with "Invalid model", which the server turns into an
   update prompt.
   Device consent remains local. A connected ChatGPT/OpenAI account
@@ -281,7 +284,7 @@ policy; an existing CLI login is not a promise of unlimited usage.
 
 ## Local ACP agents (Devin, Grok)
 
-Settings → Doop Agent lists **Devin (desktop)** and **Grok (desktop)** in shells that advertise
+Settings → Doop Agent lists **Devin** and **Grok** in shells that advertise
 `__DOOP_ACP_AGENTS__`. Install the CLI and sign it in from a terminal (`devin auth login`,
 `grok login`; the row's **Sign in** runs the same), then **Connect**. The first connection
 shows a native consent dialog per agent; the accounts allowed on this device are kept in
@@ -309,7 +312,7 @@ there.
 ## Local project
 
 A canvas can be linked to a folder on this machine so the resident agent reads real code while it
-plans in the canvas's Chat tab. The Agents panel holds the link row: pick a folder in the native
+plans in Ask. The canvas's Memory holds the link row: pick a folder in the native
 dialog and the shell remembers a per-device grant. The link is per canvas, per device — another
 install or browser can hold a link of its own, and only a device that is open can serve reads.
 

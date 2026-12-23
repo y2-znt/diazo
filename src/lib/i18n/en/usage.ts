@@ -2,7 +2,6 @@
  *  model, with cost from the provider or the price table. */
 export const usage = {
   tab: 'Usage',
-  tabTitle: 'Usage — tokens, cost and time of every agent run on this canvas',
   loading: 'Loading usage…',
   failed: 'Could not load usage.',
   empty: 'No agent runs on this canvas yet. Each run’s tokens and cost show here once it ends.',

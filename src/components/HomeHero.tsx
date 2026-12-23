@@ -168,6 +168,7 @@ export function HomeHero({
   const [drafts, setDrafts] = useState<DraftCount>(() =>
     readStoredDrafts(typeof localStorage === 'undefined' ? undefined : localStorage),
   )
+  const boxRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const t = useT()
   const id = useId()
@@ -317,6 +318,7 @@ export function HomeHero({
   return (
     <div data-slot="home-hero" className="group/composer relative w-full">
       <div
+        ref={boxRef}
         className={cn(
           'glass-strong relative rounded-hero px-4 pb-3 pt-4 transition-shadow duration-fast md:px-5 md:pb-3.5 md:pt-5',
           'focus-within:shadow-[var(--shadow-glass-strong),inset_0_0_0_1px_color-mix(in_srgb,var(--signal)_55%,transparent),0_0_0_4px_color-mix(in_srgb,var(--action)_14%,transparent)]',
@@ -442,7 +444,7 @@ export function HomeHero({
             </DropdownMenu>
           ) : null}
           <span className="flex min-w-0 items-center">
-            <ModelPicker plain disabled={busy} />
+            <ModelPicker disabled={busy} over={boxRef} />
           </span>
           {dictation.supported ? (
             <IconButton
