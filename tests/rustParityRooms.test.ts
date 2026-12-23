@@ -332,8 +332,10 @@ describe.skipIf(!binary)('the rooms on the Rust server', () => {
       const inParts = frames.some((one) => (one[0]! & (FIN | PACKED)) === PACKED)
       /* Node unpacks a message part by part and may refuse it early. Rust
          unpacks it whole, so it can answer what follows in the meantime. */
-      if (refusal && inParts) expect(through.frames.startsWith(before!), bytes.toString('hex')).toBe(true)
-      else expect(through.frames, bytes.toString('hex')).toBe(direct.frames)
+      if (refusal && inParts) {
+        expect(through.frames.startsWith(before!), bytes.toString('hex')).toBe(true)
+        expect(through.frames, bytes.toString('hex')).toMatch(/88(00|02.{4})$/)
+      } else expect(through.frames, bytes.toString('hex')).toBe(direct.frames)
     }
     for (let round = 0; round < 40; round++) await Promise.all(Array.from({ length: 10 }, compare))
   })
