@@ -1,5 +1,6 @@
 use std::{env, error::Error, io, net::Ipv4Addr, time::Duration};
 
+use axum::Router;
 use tokio::{net::TcpListener, sync::oneshot, time::sleep};
 
 /// Next to the Node server (4400) and the Gemini cloud worker (4401).
@@ -22,7 +23,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let shutdown = shutdown_signal()?;
     println!("diazo-server http://{}", listener.local_addr()?);
     let (stop, stopped) = oneshot::channel::<()>();
-    let server = axum::serve(listener, diazo_server::app()).with_graceful_shutdown(async {
+    let server = axum::serve(listener, app()).with_graceful_shutdown(async {
         let _ = stopped.await;
     });
     let drained = async {
@@ -35,6 +36,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
     }
     Ok(())
+}
+
+fn app() -> Router {
+    let app = diazo_server::app();
+    // Like Node: in development Vite serves the client.
+    if env::var_os("NODE_ENV").is_some_and(|mode| mode == "production") {
+        app.merge(diazo_server::client::router("dist/assets"))
+    } else {
+        app
+    }
 }
 
 /// Listens from the moment it is called, and resolves on Ctrl+C or on the

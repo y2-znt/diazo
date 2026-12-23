@@ -12,7 +12,8 @@ workspace = true
 axum = "0.8.9"
 httpdate = "1.0.4"
 serde = { version = "1.0.230", features = ["derive"] }
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
