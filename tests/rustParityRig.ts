@@ -2,8 +2,9 @@
  * What the Node/Rust comparisons share (ADR 0017): starting the Rust binary,
  * sending one request, and naming how two answers differ.
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { createServer, request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 
 export interface Answer {
@@ -26,25 +27,13 @@ export function rustBinary(): string | undefined {
   return file
 }
 
-/** Builds `examples/<name>.rs` and says where it is: for a comparison of
- *  something the server itself does not serve yet. */
-export function rustExample(name: string): string {
-  const built = execFileSync(
-    'cargo',
-    ['build', '--locked', '--quiet', '-p', 'diazo-server', '--example', name, '--message-format', 'json'],
-    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
-  )
-  for (const line of built.split('\n').filter(Boolean)) {
-    const { target, executable } = JSON.parse(line) as { target?: { name: string }; executable?: string | null }
-    if (target?.name === name && executable) return executable
-  }
-  throw new Error(`cargo built no example named ${name}`)
-}
-
 /** They describe the connection or the clock, not the answer. */
 const IGNORED_HEADERS = new Set(['date', 'connection', 'keep-alive'])
 
 export const POWERED_BY = 'Express names itself; the Rust server does not'
+
+/** Which of the two wrote this answer, Rust in front or not. */
+export const writtenBy = ({ headers }: Answer) => (headers['x-powered-by'] ? 'node' : 'rust')
 
 export function send(port: number, method: string, url: string, headers: OutgoingHttpHeaders = {}): Promise<Answer> {
   return new Promise((resolve, reject) => {
@@ -95,4 +84,46 @@ export function startRust(
       }
     })
   })
+}
+
+/** Between Rust in front and Node. */
+export interface Middle {
+  url: string
+  /** what Rust asks for itself, not what it passes on */
+  asked: string[]
+  /** answers with this in Node's place to what Rust asks for itself, */
+  failsWith?: number
+  /** and with this to what Rust leaves to Node */
+  standsInWith?: number
+  /** ms before an answer goes on */
+  delay: number
+  close(): void
+}
+
+export async function startMiddle(nodePort: () => number): Promise<Middle> {
+  const server = createServer((req, res) => {
+    const forRust = req.url!.startsWith('/internal/')
+    if (forRust) middle.asked.push(req.url!)
+    const instead = forRust ? middle.failsWith : middle.standsInWith
+    if (instead) return void res.writeHead(instead).end()
+    const { host: _host, ...headers } = req.headers
+    const passed = request(
+      { host: '127.0.0.1', port: nodePort(), method: req.method, path: req.url, headers },
+      (answer) =>
+        setTimeout(() => {
+          res.writeHead(answer.statusCode!, answer.headers)
+          answer.pipe(res)
+        }, middle.delay),
+    )
+    passed.on('error', () => res.destroy())
+    req.pipe(passed)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const middle: Middle = {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    asked: [],
+    delay: 0,
+    close: () => server.close(),
+  }
+  return middle
 }

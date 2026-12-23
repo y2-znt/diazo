@@ -1,40 +1,44 @@
 /*
- * Opening a canvas, from the Node server and from the copies the Rust module
- * keeps (ADR 0017): the same answer, and never one from before a change that
- * somebody already knows of.
+ * Opening a canvas, from the Node server and from the copies the Rust server
+ * in front of it keeps (ADR 0017): the same answer, and never one from before a
+ * change that somebody already knows of.
  *
- * Needs the Rust toolchain, and is skipped without DIAZO_SERVER_BIN.
+ * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
-import { createServer, request, type OutgoingHttpHeaders, type Server as HttpServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { OutgoingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest'
 import { DEFAULT_FRAME_STATUSES } from '../shared/frameStatuses.ts'
-import { Client, startServer, type Server } from './harness.ts'
-import { differences, POWERED_BY, rustBinary, rustExample, send, startRust, type RustServer } from './rustParityRig.ts'
+import { boot, Client, type Server } from './harness.ts'
+import {
+  differences,
+  POWERED_BY,
+  rustBinary,
+  send,
+  startMiddle,
+  startRust,
+  writtenBy,
+  type Middle,
+  type RustServer,
+} from './rustParityRig.ts'
+import { startDatabase } from './workerRig.ts'
 
+const binary = rustBinary()
 const ROLES = ['edit', 'comment', 'view'] as const
 type Role = (typeof ROLES)[number]
 const GZIP = { 'accept-encoding': 'gzip' }
 
-/** Between Rust and Node: counts what Rust asks, and can fail in Node's place. */
-interface Middle {
-  server: HttpServer
-  asked: string[]
-  /** wait this long before passing the answer on */
-  delay: number
-  status?: number
-}
-
-describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
+describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
   let dir: string
   let file: string
   let node: Server
   let rust: RustServer
-  const middle = { asked: [], delay: 0 } as unknown as Middle
+  let database: Awaited<ReturnType<typeof startDatabase>>
+  let env: Record<string, string>
+  let middle: Middle
   const people = {} as Record<Role, Client>
   let canvas: string
   let small: string
@@ -45,13 +49,20 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       ? gunzipSync(Buffer.from(answer.body, 'latin1')).toString()
       : Buffer.from(answer.body, 'latin1').toString()
 
-  const query = (parts: Record<string, string | undefined>) =>
-    new URLSearchParams(Object.entries(parts).filter((part): part is [string, string] => part[1] !== undefined))
-
-  const fromNode = (id: string, role: Role = 'edit', pageId?: string, headers: OutgoingHttpHeaders = {}) =>
-    send(node.port, 'GET', `/api/canvases/${id}?${query({ pageId })}`, { cookie: people[role].header(), ...headers })
-  const fromRust = (id: string, role: Role = 'edit', pageId?: string, headers: OutgoingHttpHeaders = {}) =>
-    send(rust.port, 'GET', `/api/canvases/${id}?${query({ as: role, pageId })}`, headers)
+  const open = (port: number, id: string, role: Role, pageId?: string, headers: OutgoingHttpHeaders = {}) =>
+    send(port, 'GET', `/api/canvases/${id}${pageId === undefined ? '' : `?pageId=${pageId}`}`, {
+      cookie: people[role].header(),
+      ...headers,
+    })
+  const fromNode = (id: string, role: Role = 'edit', pageId?: string, headers?: OutgoingHttpHeaders) =>
+    open(node.port, id, role, pageId, headers)
+  /** What Rust says itself. */
+  const fromRust = async (id: string, role: Role = 'edit', pageId?: string, headers?: OutgoingHttpHeaders) => {
+    const answer = await open(rust.port, id, role, pageId, headers)
+    expect(writtenBy(answer)).toBe('rust')
+    return answer
+  }
+  const canvasesAsked = () => middle.asked.filter((url) => !url.includes('/role?'))
 
   async function made<T>(response: Promise<Response>): Promise<T> {
     const res = await response
@@ -62,7 +73,13 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
   beforeAll(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'doop-test-canvases-'))
     file = path.join(dir, 'versions')
-    node = await startServer({ CANVAS_VERSIONS_FILE: file })
+    database = await startDatabase()
+    env = {
+      DATABASE_URL: database.pg.url,
+      BETTER_AUTH_SECRET: 'parity-secret-parity-secret-parity',
+      CANVAS_VERSIONS_FILE: file,
+    }
+    node = await boot(env, undefined, inject('templateDir'))
     for (const role of ROLES) people[role] = await new Client(node).signUp(`${role}@test.dev`, role)
 
     const owner = people.edit
@@ -79,40 +96,25 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
     page = first.pages?.[0]?.id ?? 'page-1'
     await made(owner.post(`/api/canvases/${canvas}/pages/${page}/duplicate`))
 
-    middle.server = createServer((req, res) => {
-      middle.asked.push(req.url!)
-      if (middle.status) return void res.writeHead(middle.status).end()
-      const { host: _host, ...headers } = req.headers
-      const passed = request({ host: '127.0.0.1', port: node.port, path: req.url, headers }, (answer) => {
-        setTimeout(() => {
-          res.writeHead(answer.statusCode!, answer.headers)
-          answer.pipe(res)
-        }, middle.delay)
-      })
-      passed.on('error', () => res.destroy())
-      passed.end()
-    })
-    await new Promise<void>((resolve) => middle.server.listen(0, '127.0.0.1', resolve))
-    rust = await startRust(rustExample('canvases'), {
-      env: {
-        NODE_SERVER_URL: `http://127.0.0.1:${(middle.server.address() as AddressInfo).port}`,
-        CANVAS_VERSIONS_FILE: file,
-      },
+    middle = await startMiddle(() => node.port)
+    rust = await startRust(binary as string, {
+      env: { ...env, BETTER_AUTH_URL: node.base, NODE_SERVER_URL: middle.url },
     })
   }, 240_000)
 
   afterAll(async () => {
     rust?.child.kill()
-    middle.server?.close()
+    middle?.close()
     node?.stop()
     await node?.stopped
+    await database?.remove()
     rmSync(dir, { recursive: true, force: true })
   })
 
   beforeEach(() => {
     middle.asked = []
     middle.delay = 0
-    middle.status = undefined
+    middle.failsWith = undefined
   })
 
   describe('answer for answer', () => {
@@ -126,28 +128,52 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       it.each(Object.entries(PAGES))('%s', async (_name, asked) => {
         const pageId = asked === 'PAGE' ? page : asked
         for (const headers of [{}, GZIP, { 'accept-encoding': 'gzip;q=0' }]) {
-          const [a, b] = [await fromNode(canvas, role, pageId, headers), await fromRust(canvas, role, pageId, headers)]
+          const a = await open(node.port, canvas, role, pageId, headers)
+          const b = await open(rust.port, canvas, role, pageId, headers)
           expect(b.headers['content-encoding']).toBe(a.headers['content-encoding'])
           const plain = (answer: typeof a) => {
             const { 'content-length': _length, 'transfer-encoding': _chunked, ...rest } = answer.headers
             return { ...answer, headers: rest, body: unpack(answer) }
           }
-          expect(differences(plain(a), plain(b)), POWERED_BY).toEqual(['header:x-powered-by'])
+          const byRust = pageId === undefined || pageId === page
+          expect(differences(plain(a), plain(b)), POWERED_BY).toEqual(byRust ? ['header:x-powered-by'] : [])
         }
       })
     })
 
     it('a canvas too small to pack, one that does not exist, and odd names', async () => {
-      const owner = people.edit
       for (const id of [small, 'missing', '%2e%2e%2fhealthz', '%C3%A9%3Fx', 'a%20b']) {
-        const a = await send(node.port, 'GET', `/api/canvases/${id}`, { cookie: owner.header(), ...GZIP })
-        const b = await fromRust(id, 'edit', undefined, GZIP)
-        expect([b.status, b.headers['content-encoding'], unpack(b)]).toEqual([
-          a.status,
-          a.headers['content-encoding'],
-          unpack(a),
-        ])
+        const [a, b] = [
+          await open(node.port, id, 'edit', undefined, GZIP),
+          await open(rust.port, id, 'edit', undefined, GZIP),
+        ]
+        expect(differences(a, b), POWERED_BY).toEqual(id === small ? ['header:x-powered-by'] : [])
       }
+    })
+
+    it('an address written another way, which is for Node', async () => {
+      const cookie = people.edit.header()
+      const encoded = `%${canvas.charCodeAt(0).toString(16)}${canvas.slice(1)}`
+      for (const url of [
+        `/api/canvases/${canvas}/`,
+        `/API/canvases/${canvas}`,
+        `/api/canvases/${encoded}`,
+        `/api/canvases/${canvas}?pageId=${page}&pageId=x`,
+      ]) {
+        const [a, b] = [await send(node.port, 'GET', url, { cookie }), await send(rust.port, 'GET', url, { cookie })]
+        expect(differences(a, b), url).toEqual([])
+      }
+    })
+
+    it.each([
+      ['with a body', { 'transfer-encoding': 'chunked' }],
+      ['for another protocol', { connection: 'upgrade', upgrade: 'other' }],
+    ])('a request %s, which is for Node', async (_name, headers) => {
+      const [a, b] = [
+        await fromNode(small, 'edit', undefined, headers),
+        await open(rust.port, small, 'edit', undefined, headers),
+      ]
+      expect(differences(a, b)).toEqual([])
     })
 
     it('nothing when the browser has it already, and all of it after a change', async () => {
@@ -168,7 +194,11 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       const together = await Promise.all(Array.from({ length: 40 }, () => fromRust(canvas, 'edit', undefined, GZIP)))
       expect(new Set(together.map((answer) => answer.body)).size).toBe(1)
       await fromRust(canvas)
-      expect(middle.asked).toHaveLength(1)
+      expect(canvasesAsked()).toHaveLength(1)
+      /* the rights too are kept once known */
+      middle.asked = []
+      await fromRust(canvas)
+      expect(middle.asked).toEqual([])
     })
 
     it('not again when another canvas changes', async () => {
@@ -180,6 +210,16 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
     })
   })
 
+  /** Its items are read in the background, and the canvas changes meanwhile. */
+  const libraryRead = async () => {
+    await made(people.edit.post('/api/libraries', { canvasId: canvas, preset: 'sheets' }))
+    const status = async () => {
+      const { library } = JSON.parse(unpack(await fromRust(canvas))) as { library?: { index?: { status: string } } }
+      return library?.index?.status
+    }
+    await vi.waitFor(async () => expect(await status()).toBe('done'), { timeout: 10_000 })
+  }
+
   it('has every kind of change', async () => {
     const owner = people.edit
     const url = `/api/canvases/${canvas}`
@@ -187,7 +227,7 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
     const other = (await made<{ id: string }>(people.comment.get('/api/me'))).id
     let reference = ''
     let copied = ''
-    let component = ''
+    let component = { id: '', mainFrameId: '' }
     const workspace = await made<{ id: string }>(owner.post('/api/workspaces', { name: 'Studio' }))
     const composition = { duration: 6, fps: 30, width: 1920, height: 1080, tracks: [] }
     const issues = { score: 80, errors: 1, warnings: 0, issues: [] }
@@ -202,12 +242,15 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       'a guideline': () => made(owner.put(`${url}/guidelines/tone`, { markdown: '# tone' })),
       'a guideline moved': () => made(owner.put(`${url}/guidelines/tone`, { x: 40, y: 80 })),
       'a component': async () => {
-        const answer = made<{ component: { id: string } }>(
+        const answer = made<{ component: typeof component }>(
           owner.post(`${url}/components`, { name: 'Tag', html: '<b>tag</b>' }),
         )
-        component = (await answer).component.id
+        component = (await answer).component
       },
-      'a component gone': () => made(owner.delete(`${url}/components/${component}`)),
+      'a component, its frame as it was': () =>
+        made(owner.patch(`${url}/components/${component.id}`, { description: 'a tag' })),
+      'the frame of a component gone': () => made(owner.delete(`/api/frames/${component.mainFrameId}`)),
+      'a component gone': () => made(owner.delete(`${url}/components/${component.id}`)),
       'a composition': () => made(owner.put(`${url}/pages/${page}/composition`, composition)),
       'a composition gone': () => made(owner.delete(`${url}/pages/${page}/composition`)),
       'the checks of a frame': () => made(owner.put(`/api/frames/${frame.id}/lint`, { lint: issues })),
@@ -218,7 +261,7 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
             statuses: DEFAULT_FRAME_STATUSES.map((status) => ({ ...status, name: `${status.name}!` })),
           }),
         ),
-      'a library': () => made(owner.post('/api/libraries', { canvasId: canvas, preset: 'sheets' })),
+      'a library': libraryRead,
       'a reference': async () => {
         reference = (await made<{ id: string }>(owner.post(`${url}/references`, { frameId: frame.id }))).id
       },
@@ -241,6 +284,7 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
 
   it('never answers from before a change already confirmed, whoever writes and reads', async () => {
     const owner = people.edit
+    await made(owner.patch(`/api/canvases/${canvas}`, { linkAccess: 'comment' }))
     const names = await Promise.all(
       [0, 1, 2].map(() => made<{ id: string }>(owner.post(`/api/canvases/${canvas}/frames`, { name: '0', html: '' }))),
     )
@@ -270,53 +314,64 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       [...names.keys()].map(write).concat(ROLES.flatMap((role) => [read(role), read(role), read(role)])),
     )
     expect(Math.min(...confirmed)).toBeGreaterThan(20)
-    expect(reads).toBeGreaterThan(middle.asked.length)
+    expect(reads).toBeGreaterThan(canvasesAsked().length)
   }, 30_000)
 
   describe('leaves it to Node', () => {
-    it('when Node fails, and keeps no trace of it', async () => {
+    const writer = async () => {
+      const answer = await open(rust.port, canvas, 'edit')
+      expect(answer.status).toBe(200)
+      return writtenBy(answer)
+    }
+
+    it('when Node does not give it a copy, and keeps no trace of it', async () => {
       await made(people.edit.patch(`/api/canvases/${canvas}`, { name: 'failing' }))
       for (const status of [500, 404]) {
-        middle.status = status
-        expect((await fromRust(canvas)).status).toBe(503)
+        middle.failsWith = status
+        expect(await writer()).toBe('node')
       }
-      middle.status = undefined
-      expect((await fromRust(canvas)).status).toBe(200)
+      middle.failsWith = undefined
+      expect(await writer()).toBe('rust')
     })
 
     it('when the file is gone', async () => {
-      expect((await fromRust(canvas)).status).toBe(200)
+      expect(await writer()).toBe('rust')
       renameSync(file, `${file}.gone`)
-      expect((await fromRust(canvas)).status).toBe(503)
+      expect(await writer()).toBe('node')
       renameSync(`${file}.gone`, file)
-      expect((await fromRust(canvas)).status).toBe(200)
+      expect(await writer()).toBe('rust')
     })
 
     it('when the file was emptied, as Node does when it cannot write a number', async () => {
-      expect((await fromRust(canvas)).status).toBe(200)
+      expect(await writer()).toBe('rust')
       const whole = readFileSync(file)
       truncateSync(file)
-      expect((await fromRust(canvas)).status).toBe(503)
+      expect(await writer()).toBe('node')
       writeFileSync(file, whole)
-      expect((await fromRust(canvas)).status).toBe(200)
+      expect(await writer()).toBe('rust')
     })
   })
 
-  it('gives nobody the internal route', async () => {
-    for (const headers of [{}, { cookie: people.edit.header() }, { 'x-diazo-secret': '0'.repeat(64) }])
-      expect((await send(node.port, 'GET', `/internal/canvases/${canvas}?role=edit`, headers)).status).toBe(404)
+  it('gives nobody the internal routes', async () => {
+    const { id: user } = await made<{ id: string }>(people.edit.get('/api/me'))
+    for (const { port } of [node, rust])
+      for (const url of [`/internal/canvases/${canvas}?role=edit`, `/internal/canvases/${canvas}/role?user=${user}`])
+        for (const headers of [{}, { cookie: people.edit.header() }, { 'x-diazo-secret': '0'.repeat(64) }]) {
+          const answer = await send(port, 'GET', url, headers)
+          expect([answer.status, answer.headers['x-canvas-role']]).toEqual([404, undefined])
+        }
   })
 
   it('forgets everything when Node starts again', async () => {
     await fromRust(canvas)
     node.stop({ keepData: true })
     await node.stopped
-    node = await startServer({ CANVAS_VERSIONS_FILE: file }, node.dataDir)
+    node = await boot(env, node.dataDir)
     middle.asked = []
     const [a, b] = [unpack(await fromNode(canvas)), unpack(await fromRust(canvas))]
     expect(b).toBe(a)
-    expect(middle.asked).toHaveLength(1)
-    await people.edit.delete(`/api/canvases/${canvas}`)
-    expect((await fromRust(canvas)).status).toBe(404)
+    expect(middle.asked).toHaveLength(2)
+    await made(people.edit.delete(`/api/canvases/${canvas}`))
+    expect((await open(rust.port, canvas, 'edit')).status).toBe(404)
   }, 60_000)
 })

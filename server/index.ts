@@ -42,7 +42,7 @@ import type { CommentAnchorInput } from '../shared/comments.ts'
 import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
 import { localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
-import { canvasChanged, canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
+import { canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
 import { FrameHtmlNotLoadedError } from './frameHtml.ts'
 import { deleteLink, linkFor, localRepo, localRepoRouter, putLink } from './localRepo.ts'
 import {
@@ -451,7 +451,6 @@ function room(canvasId: string): Conn[] {
 
 /* a workspace changed its frame statuses: its open canvases hear the new list */
 workspaces.onFrameStatusesChanged((workspaceId) => {
-  for (const canvas of store.allCanvases()) if (canvas.workspaceId === workspaceId) canvasChanged(canvas.id)
   actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId)))
 })
 
@@ -610,9 +609,19 @@ app.get('/healthz', forwardToRust, (_req, res) => {
   res.json({ ok: true, runner: { mode: runnerMode, cap, executing, waiting, held, draining, ...workers } })
 })
 
-/* A canvas for the Rust server, which decides who may have it (ADR 0017). The
-   version is read with the canvas, so the two always belong together. */
+/* For the Rust server (ADR 0017): what a person may do on a canvas, then the
+   canvas as that role sees it. The version is read with the answer, so the two
+   always belong together. */
 if (env.CANVAS_VERSIONS_FILE) {
+  app.get('/internal/canvases/:id/role', (req, res) => {
+    const { id } = req.params
+    const { user } = req.query
+    if (!readsVersions(req.get('x-diazo-secret')) || typeof user !== 'string') return res.status(404).end()
+    const canvas = store.getCanvas(id)
+    const role = canvas && canvasRole(user, canvas)
+    if (role) res.set('X-Canvas-Role', role)
+    res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
+  })
   app.get('/internal/canvases/:id', async (req, res, next) => {
     const { id } = req.params
     const { role, pageId } = req.query

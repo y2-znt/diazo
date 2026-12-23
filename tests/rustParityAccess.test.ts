@@ -1,23 +1,30 @@
 /*
- * Who may open a canvas, asked to the Node server and to the Rust module that
- * decides it from the same Postgres (ADR 0017). Rust must give the same role or
- * the same refusal, or say "ask Node" where this file says it does.
+ * Who may open a canvas, asked to the Node server and to the Rust server in
+ * front of it, which reads the session from the same Postgres and the rights
+ * from Node (ADR 0017). Both must say the same, and Rust must have written what
+ * it says itself: a canvas opened. Every refusal is Node's.
  *
- * Needs the Rust toolchain, and is skipped without DIAZO_SERVER_BIN.
+ * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { createHmac } from 'node:crypto'
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
 import { boot, Client, until, type Server } from './harness.ts'
-import { startPgServer, type PgServer } from './pgliteServer.ts'
-import { rustBinary, rustExample, send, startRust, type RustServer } from './rustParityRig.ts'
+import { rustBinary, send, startMiddle, startRust, writtenBy, type Middle, type RustServer } from './rustParityRig.ts'
+import { startDatabase } from './workerRig.ts'
 
+vi.setConfig({ testTimeout: 30_000 })
+
+const binary = rustBinary()
 const SECRET = 'parity-secret-parity-secret-parity'
 const SESSION_COOKIE = 'better-auth.session_token'
 const DAY = 24 * 60 * 60 * 1000
-const ASK_NODE = 'ask node'
+const SIGNED_OUT = 'node: 401 {"error":"unauthorized"}'
+const PRIVATE = 'node: 403 {"error":"this canvas is private — ask the owner for access"}'
+/** a stand-in's status: Rust left it to Node */
+const LEFT = 418
 
 const PEOPLE = ['owner', 'invited', 'member', 'admin', 'guest', 'stranger', 'boss'] as const
 type Person = (typeof PEOPLE)[number]
@@ -48,42 +55,54 @@ const ASKED = [...CANVASES.map(({ id }) => id), 'missing', 'Private', '%20privat
 const sign = (value: string, secret = SECRET) =>
   encodeURIComponent(`${value}.${createHmac('sha256', secret).update(value).digest('base64')}`)
 
-describe.skipIf(!rustBinary())('Node and Rust open a canvas to the same people', () => {
+describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () => {
   let dir: string
-  let pg: PgServer
+  let database: Awaited<ReturnType<typeof startDatabase>>
   let node: Server
   let rust: RustServer
+  let middle: Middle
   let env: Record<string, string>
   const people = {} as Record<Person, Client>
   const ids = {} as Record<Person, string>
 
-  /** The role, or the status and body of the refusal. */
+  /** The role, or the status and body of the refusal, and who wrote it. */
   async function ask(port: number, id: string, cookie?: string, method = 'GET', headers = {}) {
     const answer = await send(port, method, `/api/canvases/${id}`, { ...(cookie ? { cookie } : {}), ...headers })
-    if (port === rust.port && answer.status === 503) return ASK_NODE
-    if (answer.status !== 200) return `${answer.status} ${Buffer.from(answer.body, 'latin1').toString()}`
-    return method === 'HEAD' ? '200' : (JSON.parse(answer.body) as { role: string }).role
+    const text = Buffer.from(answer.body, 'latin1').toString()
+    const opened = answer.status === 200 && method !== 'HEAD'
+    return {
+      by: writtenBy(answer),
+      said: opened ? (JSON.parse(text) as { role: string }).role : `${answer.status} ${text}`,
+    }
   }
-  /** Rust first: Node may delete or renew the session it reads. */
+  /** What both say, after the name of who wrote it. Rust first: Node may delete
+   *  or renew the session it reads. */
   async function both(id: string, cookie?: string, method?: string, headers?: Record<string, string>) {
-    const fromRust = await ask(rust.port, id, cookie, method, headers)
-    return { rust: fromRust, node: await ask(node.port, id, cookie, method, headers) }
+    const { by, said } = await ask(rust.port, id, cookie, method, headers)
+    expect(said).toBe((await ask(node.port, id, cookie, method, headers)).said)
+    return `${by}: ${said}`
   }
-  const settled = (id: string, cookie: string, expected: string) =>
-    until(async () => {
-      const answers = await both(id, cookie)
-      return answers.rust === expected && answers.node === expected
-    }, `both to answer ${expected} for ${id}`)
+  const idOf = async (person: Client) => ((await (await person.get('/api/me')).json()) as { id: string }).id
+  const done = async (response: Promise<Response>) => {
+    const res = await response
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
+    return res.json()
+  }
 
   beforeAll(async () => {
-    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-pg-'))
-    cpSync(path.join(inject('templateDir'), 'data', 'pg'), dir, { recursive: true })
-    pg = await startPgServer(dir)
-    env = { DATABASE_URL: pg.url, BETTER_AUTH_SECRET: SECRET, ADMIN_EMAILS: 'boss@test.dev' }
+    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-access-'))
+    database = await startDatabase()
+    const { pg } = database
+    env = {
+      DATABASE_URL: pg.url,
+      BETTER_AUTH_SECRET: SECRET,
+      ADMIN_EMAILS: 'boss@test.dev',
+      CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+    }
     node = await boot(env, undefined, inject('templateDir'))
     for (const name of PEOPLE) {
       people[name] = await new Client(node).signUp(`${name}@test.dev`, name)
-      ids[name] = ((await (await people[name].get('/api/me')).json()) as { id: string }).id
+      ids[name] = await idOf(people[name])
     }
 
     for (const id of ['ws', 'other'])
@@ -115,70 +134,75 @@ describe.skipIf(!rustBinary())('Node and Rust open a canvas to the same people',
     /* Node reads canvases and members once, when it starts */
     node.stop({ keepData: true })
     node = await boot(env, node.dataDir)
-    rust = await startRust(rustExample('access'), { env: { ...env, BETTER_AUTH_URL: node.base } })
+    env.BETTER_AUTH_URL = node.base
+    middle = await startMiddle(() => node.port)
+    rust = await startRust(binary as string, { env: { ...env, NODE_SERVER_URL: middle.url } })
   }, 240_000)
 
   afterAll(async () => {
     rust?.child.kill()
     node?.stop()
     await node?.stopped
-    await pg?.stop()
+    middle?.close()
+    await database?.remove()
     rmSync(dir, { recursive: true, force: true })
   })
 
   describe.each([...PEOPLE, 'nobody'] as const)('%s', (person) => {
     it.each(ASKED)('on %s', async (id) => {
-      const answers = await both(id, person === 'nobody' ? undefined : people[person].header())
-      expect(answers.rust).toBe(answers.node)
+      const answer = await both(id, person === 'nobody' ? undefined : people[person].header())
+      expect(answer).toMatch(/^(rust: (view|comment|edit)$|node: 40[134] )/)
     })
   })
 
   it('covers every role and every refusal', async () => {
     const seen = new Set<string>()
-    for (const person of PEOPLE) for (const id of ASKED) seen.add(await ask(rust.port, id, people[person].header()))
-    seen.add(await ask(rust.port, 'private'))
-    expect([...seen].map((answer) => answer.slice(0, 7)).sort()).toEqual(
-      ['401 {"e', '403 {"e', '404 {"e', 'comment', 'edit', 'view'].sort(),
+    for (const person of PEOPLE) for (const id of ASKED) seen.add(await both(id, people[person].header()))
+    seen.add(await both('private'))
+    expect([...seen].map((answer) => answer.slice(0, 9)).sort()).toEqual(
+      ['node: 401', 'node: 403', 'node: 404', 'rust: comm', 'rust: edit', 'rust: view'].map((it) => it.slice(0, 9)),
     )
   })
 
   describe('reads the session cookie alike', () => {
     const token = () => decodeURIComponent(people.owner.cookies.get(SESSION_COOKIE)!)
     const value = () => token().slice(0, token().lastIndexOf('.'))
-    const IN = 'edit'
-    const OUT = '401 {"error":"unauthorized"}'
+    const IN = 'rust: edit'
     const cases: Record<string, [() => string, string]> = {
       'as a browser sends it': [() => `${SESSION_COOKIE}=${encodeURIComponent(token())}`, IN],
       'not encoded': [() => `${SESSION_COOKIE}=${token()}`, IN],
       'in quotes': [() => `${SESSION_COOKIE}="${encodeURIComponent(token())}"`, IN],
       'after other cookies': [() => `a=1; alone; b="x;${SESSION_COOKIE}=${token()}`, IN],
       'the first of two': [() => `${SESSION_COOKIE}=${token()}; ${SESSION_COOKIE}=x`, IN],
-      'the second of two': [() => `${SESSION_COOKIE}=x; ${SESSION_COOKIE}=${token()}`, OUT],
-      'without its signature': [() => `${SESSION_COOKIE}=${value()}`, OUT],
-      'with an empty signature': [() => `${SESSION_COOKIE}=${value()}.`, OUT],
-      'signed with another secret': [() => `${SESSION_COOKIE}=${sign(value(), 'other')}`, OUT],
-      'with one letter changed': [() => `${SESSION_COOKIE}=x${token().slice(1)}`, OUT],
-      'with a broken escape': [() => `${SESSION_COOKIE}=%zz${token()}`, OUT],
-      'well signed for no session': [() => `${SESSION_COOKIE}=${sign('nobody')}`, OUT],
-      'under its https name': [() => `__Secure-${SESSION_COOKIE}=${token()}`, OUT],
-      'in capitals': [() => `${SESSION_COOKIE.toUpperCase()}=${token()}`, OUT],
-      empty: [() => `${SESSION_COOKIE}=`, OUT],
+      'the second of two': [() => `${SESSION_COOKIE}=x; ${SESSION_COOKIE}=${token()}`, SIGNED_OUT],
+      'without its signature': [() => `${SESSION_COOKIE}=${value()}`, SIGNED_OUT],
+      'with an empty signature': [() => `${SESSION_COOKIE}=${value()}.`, SIGNED_OUT],
+      'signed with another secret': [() => `${SESSION_COOKIE}=${sign(value(), 'other')}`, SIGNED_OUT],
+      'with one letter changed': [
+        () => `${SESSION_COOKIE}=${token().startsWith('x') ? 'y' : 'x'}${token().slice(1)}`,
+        SIGNED_OUT,
+      ],
+      'with a broken escape': [() => `${SESSION_COOKIE}=%zz${token()}`, SIGNED_OUT],
+      'well signed for no session': [() => `${SESSION_COOKIE}=${sign('nobody')}`, SIGNED_OUT],
+      'under its https name': [() => `__Secure-${SESSION_COOKIE}=${token()}`, SIGNED_OUT],
+      'in capitals': [() => `${SESSION_COOKIE.toUpperCase()}=${token()}`, SIGNED_OUT],
+      empty: [() => `${SESSION_COOKIE}=`, SIGNED_OUT],
     }
     it.each(Object.keys(cases))('%s', async (name) => {
       const [cookie, expected] = cases[name]!
-      expect(await both('private', cookie())).toEqual({ rust: expected, node: expected })
+      expect(await both('private', cookie())).toBe(expected)
     })
 
     it('and takes nothing else for one', async () => {
       const headers = { authorization: `Bearer ${value()}`, 'x-user-id': ids.owner }
-      expect(await both('private', undefined, 'GET', headers)).toEqual({ rust: OUT, node: OUT })
+      expect(await both('private', undefined, 'GET', headers)).toBe(SIGNED_OUT)
     })
   })
 
   describe('leaves to Node', () => {
     /** a session of the owner's, written as a sign-in would */
     async function session(token: string, endsIn: number, impersonatedBy: string | null = null) {
-      await pg.query(
+      await database.pg.query(
         `insert into session (id, token, user_id, expires_at, impersonated_by) values ($1, $1, $2, $3::timestamp, $4)`,
         [token, ids.owner, new Date(Date.now() + endsIn).toISOString().replace('Z', ''), impersonatedBy],
       )
@@ -188,92 +212,168 @@ describe.skipIf(!rustBinary())('Node and Rust open a canvas to the same people',
 
     it('a session to renew, and not one that will not be', async () => {
       const cookie = await session('old', 5 * DAY)
-      expect(await ask(rust.port, 'private', `${cookie}; ${notRemembered}`)).toBe('edit')
-      expect(await both('private', `${cookie}; better-auth.dont_remember=true`)).toEqual({
-        rust: ASK_NODE,
-        node: 'edit',
-      })
-      expect(await both('private', cookie)).toEqual({ rust: 'edit', node: 'edit' }) // Node has renewed it
+      expect(await both('private', `${cookie}; ${notRemembered}`)).toBe('rust: edit')
+      expect(await both('private', `${cookie}; better-auth.dont_remember=true`)).toBe('node: edit')
+      expect(await both('private', cookie)).toBe('rust: edit') // Node has renewed it
     })
 
     it('an expired one, which Node deletes', async () => {
       const cookie = await session('expired', -1000)
-      expect(await both('private', cookie)).toEqual({ rust: ASK_NODE, node: '401 {"error":"unauthorized"}' })
-      expect(await pg.query('select id from session where id = $1', ['expired'])).toEqual([])
-      expect(await ask(rust.port, 'private', cookie)).toBe('401 {"error":"unauthorized"}')
+      expect(await both('private', cookie)).toBe(SIGNED_OUT)
+      expect(await database.pg.query('select id from session where id = $1', ['expired'])).toEqual([])
     })
 
     it('every method but GET, view-as included', async () => {
       const viewAs = `${await session('view-as', DAY / 96, ids.boss)}; ${notRemembered}`
-      expect(await both('private', viewAs)).toEqual({ rust: 'edit', node: 'edit' })
-      const refusal = '403 {"error":"viewing as another user — read only"}'
-      expect(await both('private', viewAs, 'PATCH')).toEqual({ rust: ASK_NODE, node: refusal })
-      expect(await ask(rust.port, 'private', viewAs, 'HEAD')).toBe(ASK_NODE)
+      expect(await both('private', viewAs)).toBe('rust: edit')
+      const refusal = 'node: 403 {"error":"viewing as another user — read only"}'
+      expect(await both('private', viewAs, 'PATCH')).toBe(refusal)
+      expect(await both('private', viewAs, 'HEAD')).toBe('node: 403 ')
     })
 
     it('a server render', async () => {
       for (const name of ['doop_render_token', '__Secure-doop_render_token'])
-        expect(await ask(rust.port, 'private', `${name}=x; ${people.owner.header()}`)).toBe(ASK_NODE)
+        expect(await both('private', `${name}=x; ${people.owner.header()}`)).toBe('node: edit')
     })
   })
 
   it('follows a real "view as", and a ban as Node does', async () => {
     expect((await people.boss.post('/api/auth/admin/impersonate-user', { userId: ids.owner })).status).toBe(200)
-    expect(await both('private', people.boss.header())).toEqual({ rust: 'edit', node: 'edit' })
+    expect(await both('private', people.boss.header())).toBe('rust: edit')
     expect((await people.boss.post('/api/auth/admin/stop-impersonating', {})).status).toBe(200)
+    expect(await both('link-edit', people.guest.header())).toBe('rust: edit')
     expect((await people.boss.post('/api/auth/admin/ban-user', { userId: ids.guest })).status).toBe(200)
-    const signedOut = '401 {"error":"unauthorized"}'
-    expect(await both('link-edit', people.guest.header())).toEqual({ rust: signedOut, node: signedOut })
+    expect(await both('link-edit', people.guest.header())).toBe(SIGNED_OUT)
   })
 
-  it('follows a change of rights made on Node', async () => {
-    const stranger = people.stranger.header()
-    const denied = await ask(node.port, 'private', stranger)
-    expect(denied).toMatch(/^403/)
-    const owner = people.owner
-    for (const link of ['view', 'comment', 'edit'] as const) {
-      expect((await owner.patch('/api/canvases/private', { linkAccess: link })).status).toBe(200)
-      await settled('private', stranger, link)
-    }
-    expect((await owner.patch('/api/canvases/private', { linkAccess: 'none' })).status).toBe(200)
-    await settled('private', stranger, denied)
+  describe('follows a change of rights at once', () => {
+    const asStranger = (id: string) => both(id, people.stranger.header())
 
-    expect((await owner.post('/api/canvases/private/members', { email: 'stranger@test.dev' })).ok).toBe(true)
-    await settled('private', stranger, 'edit')
-    expect((await owner.delete(`/api/canvases/private/members/${ids.stranger}`)).ok).toBe(true)
-    await settled('private', stranger, denied)
+    it('the link, an invitation, a canvas deleted', async () => {
+      const { owner } = people
+      expect(await asStranger('private')).toBe(PRIVATE)
+      for (const link of ['view', 'comment', 'edit'] as const) {
+        await done(owner.patch('/api/canvases/private', { linkAccess: link }))
+        expect(await asStranger('private')).toBe(`rust: ${link}`)
+      }
+      await done(owner.patch('/api/canvases/private', { linkAccess: 'none' }))
+      expect(await asStranger('private')).toBe(PRIVATE)
 
-    expect((await owner.delete('/api/canvases/link-view')).ok).toBe(true)
-    await settled('link-view', stranger, '404 {"error":"not found"}')
-    expect((await people.stranger.post('/api/auth/sign-out', {})).status).toBe(200)
-    await settled('ownerless', stranger, '401 {"error":"unauthorized"}')
-  })
+      await done(owner.post('/api/canvases/private/members', { email: 'stranger@test.dev' }))
+      expect(await asStranger('private')).toBe('rust: edit')
+      await done(owner.delete(`/api/canvases/private/members/${ids.stranger}`))
+      expect(await asStranger('private')).toBe(PRIVATE)
 
-  /* the last two: Node has no database after them */
-  it('opens a new connection when the database goes silent on the old ones', async () => {
-    const cookie = people.owner.header()
-    expect(await ask(rust.port, 'private', cookie)).toBe('edit')
-    pg.silence()
-    expect(await ask(rust.port, 'private', cookie)).toBe(ASK_NODE)
-    /* one wait per connection it had, never more than its five */
-    let waits = 1
-    while ((await ask(rust.port, 'private', cookie)) === ASK_NODE) expect(++waits).toBeLessThanOrEqual(5)
-    for (let again = 0; again < 5; again++) expect(await ask(rust.port, 'private', cookie)).toBe('edit')
-  })
-
-  it('leaves everything to Node when the database does not answer', async () => {
-    pg.cut()
-    await until(async () => (await ask(rust.port, 'private', people.owner.header())) === 'edit', 'a new connection')
-    const silent = await startRust(rustExample('access'), {
-      env: { ...env, DATABASE_URL: 'postgres://x@127.0.0.1:9/x', BETTER_AUTH_URL: node.base },
+      expect(await asStranger('link-view')).toBe('rust: view')
+      await done(owner.delete('/api/canvases/link-view'))
+      expect(await asStranger('link-view')).toBe('node: 404 {"error":"not found"}')
     })
-    try {
-      const asked = Date.now()
-      const answer = await send(silent.port, 'GET', '/api/canvases/private', { cookie: people.owner.header() })
-      expect(answer.status).toBe(503)
-      expect(Date.now() - asked).toBeLessThan(2_000)
-    } finally {
-      silent.child.kill()
-    }
+
+    it('a workspace: who joins, who leaves, what is in it', async () => {
+      const { owner } = people
+      const { id: workspaceId } = (await done(owner.post('/api/workspaces', { name: 'Studio' }))) as { id: string }
+      const workspace = `/api/workspaces/${workspaceId}`
+      const { id } = (await done(owner.post('/api/canvases', { name: 'shared', workspaceId }))) as { id: string }
+      expect(await asStranger(id)).toBe(PRIVATE)
+      await done(owner.patch(`/api/canvases/${id}`, { linkAccess: 'view' }))
+      expect(await asStranger(id)).toBe('rust: view')
+      await done(owner.post(`${workspace}/members`, { email: 'stranger@test.dev' }))
+      expect(await asStranger(id)).toBe('rust: edit')
+      await done(owner.delete(`${workspace}/members/${ids.stranger}`))
+      expect(await asStranger(id)).toBe('rust: view')
+      await done(owner.patch(`/api/canvases/${id}`, { linkAccess: 'none' }))
+      expect(await asStranger(id)).toBe(PRIVATE)
+
+      await done(owner.post(`${workspace}/members`, { email: 'late@test.dev' }))
+      const late = await new Client(node).signUp('late@test.dev', 'late')
+      expect(await both(id, late.header())).toBe('rust: edit')
+      await done(owner.put(`/api/canvases/${id}/workspace`, { workspaceId: null }))
+      expect(await both(id, late.header())).toBe(PRIVATE)
+      await done(owner.put(`/api/canvases/${id}/workspace`, { workspaceId }))
+      expect(await both(id, late.header())).toBe('rust: edit')
+      await done(owner.delete(workspace))
+      expect(await both(id, late.header())).toBe(PRIVATE)
+    })
+
+    it('while many read, never the rights from before one already confirmed', async () => {
+      const CHANGES = 100
+      const READS_OF_EACH = 5
+      let changes = 0
+      let checked = 0
+      let changing = false
+      let over = false
+      const link = () => (changes % 2 ? 'view' : 'none')
+      const write = async () => {
+        while (changes < CHANGES && !over) {
+          changing = true
+          changes++
+          await done(people.owner.patch('/api/canvases/team', { linkAccess: link() }))
+          changing = false
+          checked = 0
+          while (checked < READS_OF_EACH && !over) await new Promise((resolve) => setTimeout(resolve, 1))
+        }
+      }
+      const read = async () => {
+        while (!over) {
+          const [seen, settled] = [changes, !changing]
+          const { by, said } = await ask(rust.port, 'team', people.stranger.header())
+          if (!settled || seen !== changes) continue
+          expect(`${by}: ${said}`).toBe(link() === 'view' ? 'rust: view' : PRIVATE)
+          checked++
+        }
+      }
+      const readers = [read(), read(), read(), read()]
+      await Promise.race([write(), ...readers]).finally(() => (over = true))
+      await Promise.all(readers)
+      expect(changes).toBe(CHANGES)
+    }, 60_000)
+
+    it('a sign-out', async () => {
+      const cookie = people.stranger.header()
+      expect(await both('link-edit', cookie)).toBe('rust: edit')
+      expect((await people.stranger.post('/api/auth/sign-out', {})).status).toBe(200)
+      expect(await both('link-edit', cookie)).toBe(SIGNED_OUT)
+    })
+  })
+
+  describe('without what it needs', () => {
+    const opened = async (server: RustServer) =>
+      (await send(server.port, 'GET', '/api/canvases/private', { cookie: people.owner.header() })).status
+
+    /* what Rust leaves is counted here, and Node may not answer it either */
+    beforeAll(() => void (middle.standsInWith = LEFT))
+    afterAll(() => void (middle.standsInWith = undefined))
+
+    it.each<[string, Record<string, string>]>([
+      ['no secret', { BETTER_AUTH_SECRET: '' }],
+      ['no address', { BETTER_AUTH_URL: '' }],
+      ['no database', { DATABASE_URL: '' }],
+      ['a database it cannot read the address of', { DATABASE_URL: 'postgres://x@h/d?sslmode=no-verify' }],
+      ['a database that does not answer', { DATABASE_URL: 'postgres://x@127.0.0.1:9/x' }],
+      ['no file of versions', { CANVAS_VERSIONS_FILE: '' }],
+      ['the file of another server', { CANVAS_VERSIONS_FILE: '/dev/null' }],
+    ])('%s: it starts, and leaves all of them to Node', async (_name, wrong) => {
+      const server = await startRust(binary as string, { env: { ...env, NODE_SERVER_URL: middle.url, ...wrong } })
+      try {
+        const asked = Date.now()
+        expect(await opened(server)).toBe(LEFT)
+        expect(Date.now() - asked).toBeLessThan(5_000)
+      } finally {
+        server.child.kill()
+      }
+    })
+
+    /* the last one: Node has no database after it */
+    it('a database gone silent: new connections, one wait for each old one', async () => {
+      expect(await opened(rust)).toBe(200)
+      database.pg.silence()
+      expect(await opened(rust)).toBe(LEFT)
+      /* never more than its five */
+      let waits = 1
+      while ((await opened(rust)) === LEFT) expect(++waits).toBeLessThanOrEqual(5)
+      for (let again = 0; again < 5; again++) expect(await opened(rust)).toBe(200)
+      database.pg.cut()
+      await until(async () => (await opened(rust)) === 200, 'a new connection')
+    })
   })
 })

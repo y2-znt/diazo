@@ -4,7 +4,8 @@ import { closeSync, fchmodSync, fstatSync, ftruncateSync, openSync, readSync, wr
 /**
  * A number per canvas in a file, moved on whenever the canvas changes. The
  * Rust server (ADR 0017, crates/diazo-server/src/canvases.rs) keeps the
- * canvases it has read, and looks at this number before it sends one again.
+ * canvases it has read and who may open them, and looks at this number before
+ * it sends one again.
  * The number moves in the same turn of the event loop as the canvas, so
  * nobody can hear of a change from here and then get an older canvas there.
  *

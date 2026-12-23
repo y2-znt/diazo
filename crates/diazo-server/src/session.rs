@@ -1,8 +1,8 @@
-//! Who may open a canvas, decided as Node decides it (`server/access.ts` and
-//! the session gate of `server/index.ts`), from the same Postgres.
+//! Who sends a request, read as Node reads it (the session gate of
+//! `server/index.ts`), from the same Postgres.
 //!
-//! It only reads. Whatever Node would write on the way, or this module cannot
-//! settle, is `AskNode`: never a refusal, and never a right.
+//! It only reads. Whatever Node would refuse, write on the way or answer
+//! otherwise is `None`, and Node is asked.
 
 mod cookies;
 
@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use axum::http::{HeaderMap, Method, StatusCode, header::COOKIE};
+use axum::http::{HeaderMap, header::COOKIE};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{
@@ -35,52 +35,6 @@ const DATABASE_TIMEOUT: Duration = Duration::from_millis(500);
 
 const CONNECTIONS: usize = 5;
 
-/// What a person may do on a canvas (`shared/canvasRole.ts`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    View,
-    Comment,
-    Edit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    SignedOut,
-    NoSuchCanvas,
-    Private,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    Allowed(Role),
-    Refused(Refusal),
-    AskNode,
-}
-
-impl Role {
-    pub fn name(self) -> &'static str {
-        match self {
-            Role::View => "view",
-            Role::Comment => "comment",
-            Role::Edit => "edit",
-        }
-    }
-}
-
-impl Refusal {
-    /// The status and the message Node sends.
-    pub fn answer(self) -> (StatusCode, &'static str) {
-        match self {
-            Refusal::SignedOut => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Refusal::NoSuchCanvas => (StatusCode::NOT_FOUND, "not found"),
-            Refusal::Private => (
-                StatusCode::FORBIDDEN,
-                "this canvas is private — ask the owner for access",
-            ),
-        }
-    }
-}
-
 pub struct Settings<'a> {
     /// `DATABASE_URL`
     pub database: &'a str,
@@ -90,48 +44,27 @@ pub struct Settings<'a> {
     pub origin: &'a str,
 }
 
-pub struct Access {
+pub struct Sessions {
     pool: Pool,
     secret: Secret,
     session_cookie: String,
     dont_remember_cookie: String,
 }
 
-/// The session a token names, its user, and what ties that user to the canvas.
-struct Row {
+struct Session {
+    user_id: String,
     expires_at_ms: i64,
-    canvas_exists: bool,
-    owner_id: Option<String>,
-    link_access: Option<String>,
-    is_owner: bool,
-    is_member: bool,
-    is_workspace_member: bool,
 }
 
-/// A member row counts only as Node loads it: its workspace exists and its
-/// role is a known one.
 const QUERY: &str = r#"
-select
-  (extract(epoch from s.expires_at) * 1000)::bigint as expires_at_ms,
-  c.id is not null as canvas_exists,
-  c.owner_id,
-  c.link_access,
-  coalesce(c.owner_id = s.user_id, false) as is_owner,
-  exists (
-    select from canvas_members m where m.canvas_id = c.id and m.user_id = s.user_id
-  ) as is_member,
-  exists (
-    select from workspace_members m join workspaces w on w.id = m.workspace_id
-    where w.id = c.workspace_id and m.user_id = s.user_id and m.role in ('owner', 'admin', 'member')
-  ) as is_workspace_member
+select s.user_id, (extract(epoch from s.expires_at) * 1000)::bigint as expires_at_ms
 from "session" s
 join "user" u on u.id = s.user_id
-left join canvases c on c.id = $2
 where s.token = $1
 "#;
 
-impl Access {
-    /// Opens no connection yet: a database that is down is `AskNode`, per request.
+impl Sessions {
+    /// Opens no connection yet: a database that is down leaves each request to Node.
     pub fn new(settings: &Settings<'_>) -> Result<Self, Failure> {
         let manager = Manager::from_config(
             connection(settings.database)?,
@@ -156,44 +89,31 @@ impl Access {
         })
     }
 
-    /// May the sender of this request open the canvas?
-    pub async fn open(&self, method: &Method, headers: &HeaderMap, canvas_id: &str) -> Decision {
-        // Someone viewing as another user may only GET: Node refuses the rest.
-        if method != Method::GET {
-            return Decision::AskNode;
-        }
-        let Some(cookies) = Cookies::read(headers.get_all(COOKIE)) else {
-            return Decision::AskNode;
-        };
+    /// The id of the user a GET request comes from.
+    pub async fn user(&self, headers: &HeaderMap) -> Option<String> {
+        let cookies = Cookies::read(headers.get_all(COOKIE))?;
         // A server render's token lives in Node's memory (server/motionRender.ts).
         if cookies.names_render_token() {
-            return Decision::AskNode;
+            return None;
         }
-        let Some(token) = cookies.signed(&self.session_cookie, &self.secret) else {
-            return Decision::Refused(Refusal::SignedOut);
-        };
-        let row = match self.look_up(&token, canvas_id).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return Decision::Refused(Refusal::SignedOut),
+        let token = cookies.signed(&self.session_cookie, &self.secret)?;
+        let session = match self.look_up(&token).await {
+            Ok(session) => session?,
             Err(error) => {
-                eprintln!("access: Node decides, the database did not answer: {error:?}");
-                return Decision::AskNode;
+                eprintln!("session left to node, the database did not answer: {error:?}");
+                return None;
             }
         };
         let remembered = cookies
             .signed(&self.dont_remember_cookie, &self.secret)
             .is_none();
-        if node_would_write(row.expires_at_ms, now_ms(), remembered) {
-            return Decision::AskNode;
-        }
-        decide(&row)
+        (!node_would_write(session.expires_at_ms, now_ms(), remembered)).then_some(session.user_id)
     }
 
-    async fn look_up(&self, token: &str, canvas_id: &str) -> Result<Option<Row>, Failure> {
+    async fn look_up(&self, token: &str) -> Result<Option<Session>, Failure> {
         // Typed here, so one trip and no named statement: behind a shared
         // pooler, that name could be another client's.
-        let parameters: [(&(dyn ToSql + Sync), Type); 2] =
-            [(&token, Type::TEXT), (&canvas_id, Type::TEXT)];
+        let parameters: [(&(dyn ToSql + Sync), Type); 1] = [(&token, Type::TEXT)];
         let deadline = Instant::now() + DATABASE_TIMEOUT;
         let client = timeout_at(deadline, self.pool.get()).await??;
         let found = timeout_at(deadline, client.query_typed_opt(QUERY, &parameters)).await;
@@ -206,14 +126,9 @@ impl Access {
         let Some(row) = found? else {
             return Ok(None);
         };
-        Ok(Some(Row {
+        Ok(Some(Session {
+            user_id: row.try_get("user_id")?,
             expires_at_ms: row.try_get("expires_at_ms")?,
-            canvas_exists: row.try_get("canvas_exists")?,
-            owner_id: row.try_get("owner_id")?,
-            link_access: row.try_get("link_access")?,
-            is_owner: row.try_get("is_owner")?,
-            is_member: row.try_get("is_member")?,
-            is_workspace_member: row.try_get("is_workspace_member")?,
         }))
     }
 }
@@ -247,23 +162,6 @@ fn now_ms() -> i64 {
 /// Node deletes a session past its end, and moves the end of one older than a day.
 fn node_would_write(expires_at: i64, now: i64, remembered: bool) -> bool {
     expires_at < now || (remembered && expires_at - SESSION_LIFE_MS + REFRESH_AFTER_MS <= now)
-}
-
-/// `canvasRole` in `server/access.ts`.
-fn decide(row: &Row) -> Decision {
-    if !row.canvas_exists {
-        return Decision::Refused(Refusal::NoSuchCanvas);
-    }
-    let ownerless = row.owner_id.as_deref().unwrap_or_default().is_empty();
-    if ownerless || row.is_owner || row.is_member || row.is_workspace_member {
-        return Decision::Allowed(Role::Edit);
-    }
-    match row.link_access.as_deref() {
-        Some("view") => Decision::Allowed(Role::View),
-        Some("comment") => Decision::Allowed(Role::Comment),
-        Some("edit") => Decision::Allowed(Role::Edit),
-        _ => Decision::Refused(Refusal::Private),
-    }
 }
 
 #[cfg(test)]

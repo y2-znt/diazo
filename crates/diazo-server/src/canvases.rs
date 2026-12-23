@@ -3,7 +3,8 @@
 //! shared file at every change (`server/canvasVersions.ts`); a kept canvas is
 //! only sent while its number is still the one in the file.
 //!
-//! The caller decides beforehand who may open the canvas, and with what role.
+//! What a person may do on a canvas comes from Node too, and is kept the same
+//! way: their rights move that number on like any other change.
 
 use std::{
     collections::HashMap,
@@ -29,11 +30,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use flate2::{Compression, write::GzEncoder};
+use hyper::body::Incoming;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, PercentEncode, utf8_percent_encode};
 use tokio::sync::{Mutex as Turn, OnceCell};
 
 use crate::fresh::is_fresh;
@@ -42,6 +44,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 
 const SECRET: HeaderName = HeaderName::from_static("x-diazo-secret");
 const VERSION: HeaderName = HeaderName::from_static("x-canvas-version");
+const ROLE: HeaderName = HeaderName::from_static("x-canvas-role");
 
 /// The file, as `server/canvasVersions.ts` writes it.
 const MAGIC: &[u8] = b"DIAZOCV1";
@@ -60,6 +63,12 @@ const LARGEST_CANVAS: usize = 256 * 1024 * 1024;
 /// Like the `compression` package on Node.
 const SMALLEST_PACKED: usize = 1024;
 
+/// About 2 MB. Past it they are all asked again.
+const MOST_RIGHTS: usize = 10_000;
+
+/// `shared/canvasRole.ts`
+const ROLES: [&str; 3] = ["view", "comment", "edit"];
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     canvas: String,
@@ -67,9 +76,15 @@ struct Key {
     page: Option<String>,
 }
 
-/// What Node answered. Only a canvas is kept, never a refusal.
+/// What someone may do on a canvas, since that version of it at the latest.
+#[derive(Clone)]
+struct Right {
+    role: &'static str,
+    version: u64,
+}
+
+/// A canvas as Node sent it.
 struct Copy {
-    status: StatusCode,
     json: Bytes,
     etag: HeaderValue,
     version: u64,
@@ -91,6 +106,8 @@ pub struct Canvases {
     versions: PathBuf,
     client: Client<HttpConnector, Body>,
     places: Mutex<HashMap<Key, Arc<Place>>>,
+    /// By canvas and user. Only of those who may open it.
+    rights: Mutex<HashMap<(String, String), Right>>,
     /// Bytes to keep. A canvas larger than a quarter of it would push out too
     /// many others: it stays only for those already waiting for it.
     budget: usize,
@@ -111,27 +128,23 @@ impl Canvases {
                 .pool_idle_timeout(IDLE_TIMEOUT)
                 .build(connector),
             places: Mutex::default(),
+            rights: Mutex::default(),
             budget,
             clock: AtomicU64::new(0),
         }
     }
 
-    /// The answer to `GET /api/canvases/<canvas>?pageId=<page>` for a person
-    /// with this role, or `None` when Node has to give it.
+    /// The answer to `GET /api/canvases/<canvas>?pageId=<page>` for this user,
+    /// or `None` when Node has to give it, every refusal included.
     pub async fn open(
         &self,
         request: &HeaderMap,
         canvas: &str,
-        role: &'static str,
+        user: &str,
         page: Option<&str>,
     ) -> Option<Response> {
-        let key = Key {
-            canvas: canvas.to_owned(),
-            role,
-            page: page.map(str::to_owned),
-        };
-        match tokio::time::timeout(TIMEOUT, self.latest(&key)).await {
-            Ok(Ok(copy)) => Some(answer(request, &copy).await),
+        match tokio::time::timeout(TIMEOUT, self.copy_for(canvas, user, page)).await {
+            Ok(Ok(copy)) => Some(answer(request, &*copy?).await),
             Ok(Err(error)) => {
                 eprintln!("canvas left to node: {error}");
                 None
@@ -143,14 +156,57 @@ impl Canvases {
         }
     }
 
-    /// A copy that holds every change made before this call.
-    async fn latest(&self, key: &Key) -> Result<Arc<Copy>, Failure> {
+    async fn copy_for(
+        &self,
+        canvas: &str,
+        user: &str,
+        page: Option<&str>,
+    ) -> Result<Option<Arc<Copy>>, Failure> {
+        let Some(role) = self.role(canvas, user).await? else {
+            return Ok(None);
+        };
+        let key = Key {
+            canvas: canvas.to_owned(),
+            role,
+            page: page.map(str::to_owned),
+        };
+        self.latest(&key).await
+    }
+
+    /// What this user may do on the canvas now, or `None` when they may not
+    /// open it or it does not exist.
+    async fn role(&self, canvas: &str, user: &str) -> Result<Option<&'static str>, Failure> {
+        let name = (canvas.to_owned(), user.to_owned());
+        let kept = lock(&self.rights).get(&name).cloned();
+        if let Some(Right { role, version }) = kept
+            && version == version_in(&self.versions, canvas)?
+        {
+            return Ok(Some(role));
+        }
+        let path = format!("{}/role?user={}", encoded(canvas), encoded(user));
+        let (response, version) = self.ask_node(&path).await?;
+        let given = response.headers().get(ROLE);
+        let role = given.and_then(|given| ROLES.into_iter().find(|role| given == role));
+        let mut rights = lock(&self.rights);
+        if rights.len() >= MOST_RIGHTS {
+            rights.clear();
+        }
+        match role {
+            Some(role) => rights.insert(name, Right { role, version }),
+            None => rights.remove(&name),
+        };
+        Ok(role)
+    }
+
+    /// A copy that holds every change made before this call, or `None` when Node
+    /// refuses it: no such page, or no such canvas any more.
+    async fn latest(&self, key: &Key) -> Result<Option<Arc<Copy>>, Failure> {
         let arrived = Instant::now();
         let place = self.visit(key);
         if let Some(copy) = place.kept()
             && copy.version == version_in(&self.versions, &key.canvas)?
         {
-            return Ok(copy);
+            return Ok(Some(copy));
         }
         let _turn = place.turn.lock().await;
         // On a canvas that never stops changing no copy stays the latest, but
@@ -158,10 +214,10 @@ impl Canvases {
         if let Some(copy) = place.kept()
             && (copy.asked >= arrived || copy.version == version_in(&self.versions, &key.canvas)?)
         {
-            return Ok(copy);
+            return Ok(Some(copy));
         }
-        let copy = Arc::new(self.ask_node(key).await?);
-        *lock(&place.copy) = (copy.status == StatusCode::OK).then(|| Arc::clone(&copy));
+        let copy = self.read(key).await?.map(Arc::new);
+        lock(&place.copy).clone_from(&copy);
         self.make_room();
         Ok(copy)
     }
@@ -181,23 +237,34 @@ impl Canvases {
         }
     }
 
-    async fn ask_node(&self, key: &Key) -> Result<Copy, Failure> {
+    async fn read(&self, key: &Key) -> Result<Option<Copy>, Failure> {
         let asked = Instant::now();
-        let mut uri = format!(
-            "{}/internal/canvases/{}?role={}",
-            self.node,
-            utf8_percent_encode(&key.canvas, NON_ALPHANUMERIC),
-            key.role
-        );
+        let mut path = format!("{}?role={}", encoded(&key.canvas), key.role);
         if let Some(page) = &key.page {
-            uri.push_str("&pageId=");
-            uri.extend(utf8_percent_encode(page, NON_ALPHANUMERIC));
+            path.push_str("&pageId=");
+            path.extend(encoded(page));
         }
-        let request = Request::get(uri)
+        let (response, version) = self.ask_node(&path).await?;
+        if response.status() != StatusCode::OK {
+            return Ok(None);
+        }
+        let etag = response.headers().get(ETAG).ok_or("no etag")?.clone();
+        let json = to_bytes(Body::new(response.into_body()), LARGEST_CANVAS).await?;
+        Ok(Some(Copy {
+            json,
+            etag,
+            version,
+            asked,
+            packed: OnceCell::new(),
+        }))
+    }
+
+    /// What Node says under `/internal/canvases/`, and the version it says it at.
+    async fn ask_node(&self, path: &str) -> Result<(Response<Incoming>, u64), Failure> {
+        let request = Request::get(format!("{}/internal/canvases/{path}", self.node))
             .header(SECRET, secret_in(&self.versions)?)
             .body(Body::empty())?;
         let response = self.client.request(request).await?;
-
         let status = response.status();
         // Without a version it is not the route that answered.
         let version = response.headers().get(VERSION);
@@ -205,16 +272,7 @@ impl Canvases {
             return Err(format!("node answered {status}").into());
         };
         let version = version.to_str()?.parse()?;
-        let etag = response.headers().get(ETAG).ok_or("no etag")?.clone();
-        let json = to_bytes(Body::new(response.into_body()), LARGEST_CANVAS).await?;
-        Ok(Copy {
-            status,
-            json,
-            etag,
-            version,
-            asked,
-            packed: OnceCell::new(),
-        })
+        Ok((response, version))
     }
 
     /// Over budget, the copies unused for longest go, down to three quarters:
@@ -318,15 +376,14 @@ fn gzip(json: &[u8]) -> io::Result<Bytes> {
 
 async fn answer(request: &HeaderMap, copy: &Copy) -> Response {
     let etag = (ETAG, copy.etag.clone());
-    if copy.status == StatusCode::OK
-        && copy
-            .etag
-            .to_str()
-            .is_ok_and(|etag| is_fresh(request, etag, None))
+    if copy
+        .etag
+        .to_str()
+        .is_ok_and(|etag| is_fresh(request, etag, None))
     {
         return (StatusCode::NOT_MODIFIED, [etag]).into_response();
     }
-    let mut response = (copy.status, [etag], Body::empty()).into_response();
+    let mut response = ([etag], Body::empty()).into_response();
     let headers = response.headers_mut();
     let json = HeaderValue::from_static("application/json; charset=utf-8");
     headers.insert(CONTENT_TYPE, json);
@@ -365,6 +422,10 @@ fn takes_gzip(request: &HeaderMap) -> bool {
     }
     let gzip: f32 = gzip.or(any).unwrap_or(0.0);
     gzip > 0.0 && gzip >= plain
+}
+
+fn encoded(name: &str) -> PercentEncode<'_> {
+    utf8_percent_encode(name, NON_ALPHANUMERIC)
 }
 
 /// The number the canvas has now. The file is opened each time: one deleted
@@ -454,7 +515,6 @@ mod tests {
 
     fn kept(size: usize) -> Arc<Copy> {
         Arc::new(Copy {
-            status: StatusCode::OK,
             json: vec![0; size].into(),
             etag: HeaderValue::from_static("tag"),
             version: 1,
@@ -539,22 +599,29 @@ mod tests {
         Ok(file)
     }
 
-    /// Stands in for Node: "big" is a large canvas, "slow" never comes, "no"
-    /// is refused, "broken" fails, and the others are small.
+    /// Stands in for Node, where nobody may open "closed": "big" is a large
+    /// canvas, "slow" never comes, "gone" is refused, "broken" fails, and the
+    /// others are small. Counts the canvases asked for.
     async fn node(asked: Arc<AtomicU64>) -> io::Result<String> {
         let route = async move |Path(canvas): Path<String>| {
             asked.fetch_add(1, Ordering::Relaxed);
             let (status, size) = match canvas.as_str() {
                 "slow" => pending().await,
                 "big" => (StatusCode::OK, 30_000),
-                "no" => (StatusCode::NOT_FOUND, 10),
+                "gone" => (StatusCode::NOT_FOUND, 10),
                 "broken" => (StatusCode::BAD_GATEWAY, 10),
                 _ => (StatusCode::OK, 10),
             };
             let headers = [(ETAG, "tag"), (VERSION, "0")];
             (status, headers, " ".repeat(size))
         };
-        let app = Router::new().route("/internal/canvases/{canvas}", get(route));
+        let role = async |Path(canvas): Path<String>| {
+            let role = (canvas != "closed").then_some([(ROLE, "view")]);
+            (StatusCode::NO_CONTENT, [(VERSION, "0")], role, ())
+        };
+        let app = Router::new()
+            .route("/internal/canvases/{canvas}", get(route))
+            .route("/internal/canvases/{canvas}/role", get(role));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let node = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async { axum::serve(listener, app).await });
@@ -567,13 +634,14 @@ mod tests {
         let canvases = Canvases::new(&node(Arc::default()).await?, file.clone(), 100_000);
         let none = HeaderMap::new();
         let status = async |canvas| {
-            let answer = canvases.open(&none, canvas, "view", None).await;
+            let answer = canvases.open(&none, canvas, "user", None).await;
             answer.map(|answer| answer.status().as_u16())
         };
         for (canvas, answer) in [
             ("a", Some(200)),
             ("big", Some(200)),
-            ("no", Some(404)),
+            ("closed", None),
+            ("gone", None),
             ("broken", None),
         ] {
             assert_eq!(status(canvas).await, answer, "{canvas}");
@@ -588,13 +656,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rights_take_a_bounded_room() -> Result<(), Failure> {
+        let file = versions("rights")?;
+        let canvases = Canvases::new(&node(Arc::default()).await?, file.clone(), 0);
+        let right = || Right {
+            role: "edit",
+            version: 0,
+        };
+        let users = (0..MOST_RIGHTS).map(|user| (("a".to_owned(), user.to_string()), right()));
+        lock(&canvases.rights).extend(users);
+        assert_eq!(canvases.role("a", "7").await?, Some("edit"));
+        assert_eq!(canvases.role("a", "new").await?, Some("view"));
+        assert_eq!(lock(&canvases.rights).len(), 1);
+        Ok(fs::remove_file(file)?)
+    }
+
+    #[tokio::test]
     async fn those_waiting_for_a_very_large_canvas_share_it() -> io::Result<()> {
         let file = versions("share")?;
         let asked = Arc::<AtomicU64>::default();
         let node = node(Arc::clone(&asked)).await?;
         let canvases = Canvases::new(&node, file.clone(), 100_000);
         let none = HeaderMap::new();
-        let open = || canvases.open(&none, "big", "view", None);
+        let open = || canvases.open(&none, "big", "user", None);
         let (a, b, c) = tokio::join!(open(), open(), open());
         assert!([a, b, c].iter().all(Option::is_some));
         assert_eq!(asked.load(Ordering::Relaxed), 1);
