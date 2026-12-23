@@ -5,6 +5,7 @@ import puppeteer, { type Browser, type Page } from 'puppeteer-core'
 import type { Frame } from '../shared/types.ts'
 import { servedAssetResponse } from './assets.ts'
 import { guardPublicPageRequests, type fetchPinnedPublicUrl } from './publicUrl.ts'
+import { settleFonts } from './renderFonts.ts'
 import { renderedHeight } from './renderLimits.ts'
 import { LayerNotFoundError, layerBox, layerSvg } from './layerExport.ts'
 import {
@@ -209,7 +210,39 @@ export async function guardFramePageRequests(
   })
 }
 
-async function loadFrameInto(page: Page, frame: Frame): Promise<void> {
+const SETTLE_MS = 120
+
+/** Markup that can change the page after load. Read from the source: a script
+ *  can remove itself, a shadow root hides its content from the document, and
+ *  the page cannot see an animation inside an SVG or GIF image. */
+const MOVING_RE =
+  /<(?:script|iframe|frame|object|embed|animate\w*|set|template)\b|[\s"'/]on\w+\s*=|\.(?:svg|gif)\b|image\/(?:svg|gif)/i
+
+/** Resolves true two paints after the images are in, or false when an
+ *  animation runs or something is still loading. */
+const PAINTED_EXPR = `(async () => {
+  await Promise.all([...document.images].map((img) => img.decode().catch(() => {})))
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+  return (
+    document.fonts.status === 'loaded' &&
+    !document.getAnimations().length &&
+    [...document.images].every((img) => img.complete)
+  )
+})()`
+
+/** Wait SETTLE_MS for late layout and scripts, or less when `early` and the
+ *  page is already painted and still. */
+async function settle(page: Page, early: boolean): Promise<void> {
+  const pause = new Promise<void>((resolve) => setTimeout(resolve, SETTLE_MS))
+  if (!early) return pause
+  const painted = page.evaluate(PAINTED_EXPR).then(
+    (still) => (still === true ? undefined : pause),
+    () => pause,
+  )
+  await Promise.race([pause, painted])
+}
+
+async function loadFrameInto(page: Page, frame: Frame, settleEarly = false): Promise<void> {
   await guardFramePageRequests(page)
   const assetOrigin = new URL(env.BETTER_AUTH_URL).origin
   await page.setViewport({
@@ -236,7 +269,8 @@ async function loadFrameInto(page: Page, frame: Frame): Promise<void> {
   } catch {
     /* Slow external resources: inspect whatever has rendered. */
   }
-  await new Promise((resolve) => setTimeout(resolve, 120))
+  await settleFonts(page.mainFrame())
+  await settle(page, settleEarly && !MOVING_RE.test(html))
 }
 
 export interface FrameInspection {
@@ -468,6 +502,8 @@ export interface RenderOptions extends PageOptions {
   type?: 'png' | 'jpeg'
   quality?: number
   maxHeight?: number
+  /** capture a page that is already painted and still without the full pause */
+  settleEarly?: boolean
   /** Keep the paper behind a standalone stage element visible. */
   omitBackground?: boolean
   /** capture this region of the frame only (frame px), e.g. a library item's box */
@@ -514,6 +550,7 @@ export function renderLayerSvg(frame: Frame, selector: string, opts: PageOptions
       const width = Math.max(1, Math.round(frame.width))
       const height = Math.max(1, Math.round(frame.height))
       await page.setViewport({ width, height, deviceScaleFactor: 1 })
+      await settleFonts(page.mainFrame())
       const clip = layerBox(selector, await layerRect(page, selector), frame)
       const xhtml = await page.evaluate(() => {
         const root = document.documentElement.cloneNode(true) as HTMLElement
@@ -536,7 +573,7 @@ export function renderFrame(
     'rendering the frame',
     RENDER_TIMEOUT_MS,
     async (page) => {
-      await loadFrameInto(page, frame)
+      await loadFrameInto(page, frame, opts.settleEarly)
       return screenshotOn(page, frame, scale, opts)
     },
     { priority: opts.priority },
@@ -551,6 +588,7 @@ async function screenshotOn(page: Page, frame: Frame, scale: number, opts: Rende
      queries and bottom-fixed elements lay out as they do on the canvas; the
      pixel budget bounds only the captured image below */
   await page.setViewport({ width, height: fullHeight, deviceScaleFactor: scale })
+  await settleFonts(page.mainFrame())
   const type = opts.type ?? 'png'
   const clip = opts.layer
     ? layerBox(opts.layer, await layerRect(page, opts.layer), frame, scale)
