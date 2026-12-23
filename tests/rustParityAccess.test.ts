@@ -249,7 +249,18 @@ describe.skipIf(!rustBinary())('Node and Rust open a canvas to the same people',
     await settled('ownerless', stranger, '401 {"error":"unauthorized"}')
   })
 
-  /* last: the database is gone after it */
+  /* the last two: Node has no database after them */
+  it('opens a new connection when the database goes silent on the old ones', async () => {
+    const cookie = people.owner.header()
+    expect(await ask(rust.port, 'private', cookie)).toBe('edit')
+    pg.silence()
+    expect(await ask(rust.port, 'private', cookie)).toBe(ASK_NODE)
+    /* one wait per connection it had, never more than its five */
+    let waits = 1
+    while ((await ask(rust.port, 'private', cookie)) === ASK_NODE) expect(++waits).toBeLessThanOrEqual(5)
+    for (let again = 0; again < 5; again++) expect(await ask(rust.port, 'private', cookie)).toBe('edit')
+  })
+
   it('leaves everything to Node when the database does not answer', async () => {
     pg.cut()
     await until(async () => (await ask(rust.port, 'private', people.owner.header())) === 'edit', 'a new connection')

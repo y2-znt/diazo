@@ -12,7 +12,8 @@ use std::{
 };
 
 use axum::http::{HeaderMap, Method, StatusCode, header::COOKIE};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{
     Config,
     config::{SslMode, SslNegotiation},
@@ -171,8 +172,7 @@ impl Access {
         let Some(token) = cookies.signed(&self.session_cookie, &self.secret) else {
             return Decision::Refused(Refusal::SignedOut);
         };
-        let found = tokio::time::timeout(DATABASE_TIMEOUT, self.look_up(&token, canvas_id));
-        let row = match found.await.unwrap_or_else(|late| Err(late.into())) {
+        let row = match self.look_up(&token, canvas_id).await {
             Ok(Some(row)) => row,
             Ok(None) => return Decision::Refused(Refusal::SignedOut),
             Err(error) => {
@@ -194,8 +194,16 @@ impl Access {
         // pooler, that name could be another client's.
         let parameters: [(&(dyn ToSql + Sync), Type); 2] =
             [(&token, Type::TEXT), (&canvas_id, Type::TEXT)];
-        let client = self.pool.get().await?;
-        let Some(row) = client.query_typed_opt(QUERY, &parameters).await? else {
+        let deadline = Instant::now() + DATABASE_TIMEOUT;
+        let client = timeout_at(deadline, self.pool.get()).await??;
+        let found = timeout_at(deadline, client.query_typed_opt(QUERY, &parameters)).await;
+        let Ok(found) = found else {
+            // Its other end may be gone without a word: back in the pool, it
+            // would make the next requests wait too.
+            drop(Object::take(client));
+            return Err("no answer in time".into());
+        };
+        let Some(row) = found? else {
             return Ok(None);
         };
         Ok(Some(Row {
