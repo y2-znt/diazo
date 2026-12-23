@@ -5,13 +5,14 @@
  *
  * Needs the Rust toolchain, and is skipped without DIAZO_SERVER_BIN.
  */
-import { mkdtempSync, renameSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { createServer, request, type OutgoingHttpHeaders, type Server as HttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { DEFAULT_FRAME_STATUSES } from '../shared/frameStatuses.ts'
 import { Client, startServer, type Server } from './harness.ts'
 import { differences, POWERED_BY, rustBinary, rustExample, send, startRust, type RustServer } from './rustParityRig.ts'
 
@@ -186,6 +187,10 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
     const other = (await made<{ id: string }>(people.comment.get('/api/me'))).id
     let reference = ''
     let copied = ''
+    let component = ''
+    const workspace = await made<{ id: string }>(owner.post('/api/workspaces', { name: 'Studio' }))
+    const composition = { duration: 6, fps: 30, width: 1920, height: 1080, tracks: [] }
+    const issues = { score: 80, errors: 1, warnings: 0, issues: [] }
     const changes: Record<string, () => Promise<unknown>> = {
       'a frame': () => made(owner.patch(`/api/frames/${frame.id}`, { html: '<b>2</b>' })),
       'a frame moved': () => made(owner.patch(`/api/frames/${frame.id}`, { x: 12.5 })),
@@ -195,6 +200,25 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       'someone removed': () => made(owner.delete(`${url}/members/${other}`)),
       'a token': () => made(owner.post(`${url}/tokens`, { name: '--x', type: 'color', value: '#fff' })),
       'a guideline': () => made(owner.put(`${url}/guidelines/tone`, { markdown: '# tone' })),
+      'a guideline moved': () => made(owner.put(`${url}/guidelines/tone`, { x: 40, y: 80 })),
+      'a component': async () => {
+        const answer = made<{ component: { id: string } }>(
+          owner.post(`${url}/components`, { name: 'Tag', html: '<b>tag</b>' }),
+        )
+        component = (await answer).component.id
+      },
+      'a component gone': () => made(owner.delete(`${url}/components/${component}`)),
+      'a composition': () => made(owner.put(`${url}/pages/${page}/composition`, composition)),
+      'a composition gone': () => made(owner.delete(`${url}/pages/${page}/composition`)),
+      'the checks of a frame': () => made(owner.put(`/api/frames/${frame.id}/lint`, { lint: issues })),
+      'a workspace': () => made(owner.put(`${url}/workspace`, { workspaceId: workspace.id })),
+      'the statuses of the workspace': () =>
+        made(
+          owner.put(`/api/workspaces/${workspace.id}/frame-statuses`, {
+            statuses: DEFAULT_FRAME_STATUSES.map((status) => ({ ...status, name: `${status.name}!` })),
+          }),
+        ),
+      'a library': () => made(owner.post('/api/libraries', { canvasId: canvas, preset: 'sheets' })),
       'a reference': async () => {
         reference = (await made<{ id: string }>(owner.post(`${url}/references`, { frameId: frame.id }))).id
       },
@@ -265,6 +289,15 @@ describe.skipIf(!rustBinary())('Node and Rust send the same canvas', () => {
       renameSync(file, `${file}.gone`)
       expect((await fromRust(canvas)).status).toBe(503)
       renameSync(`${file}.gone`, file)
+      expect((await fromRust(canvas)).status).toBe(200)
+    })
+
+    it('when the file was emptied, as Node does when it cannot write a number', async () => {
+      expect((await fromRust(canvas)).status).toBe(200)
+      const whole = readFileSync(file)
+      truncateSync(file)
+      expect((await fromRust(canvas)).status).toBe(503)
+      writeFileSync(file, whole)
       expect((await fromRust(canvas)).status).toBe(200)
     })
   })

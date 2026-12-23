@@ -1,8 +1,26 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasChanged, canvasVersion, numberOf, openCanvasVersions, readsVersions } from '../server/canvasVersions.ts'
+
+/** What the next writes and truncates do instead: fail, or write half. */
+const disk = vi.hoisted(() => ({ writes: [] as ('fail' | 'half')[], truncateFails: false }))
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return {
+    ...fs,
+    writeSync: (fd: number, bytes: Uint8Array, from: number, length: number, at: number) => {
+      const wrong = disk.writes.shift()
+      if (wrong === 'fail') throw new Error('ENOSPC')
+      return fs.writeSync(fd, bytes, from, wrong === 'half' ? length / 2 : length, at)
+    },
+    ftruncateSync: (fd: number, length: number) => {
+      if (disk.truncateFails) throw new Error('EIO')
+      fs.ftruncateSync(fd, length)
+    },
+  }
+})
 
 describe('canvas versions', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'doop-test-versions-'))
@@ -42,5 +60,55 @@ describe('canvas versions', () => {
     expect(readsVersions(before.secret)).toBe(false)
     expect(readsVersions(secret())).toBe(true)
     expect(readsVersions(undefined)).toBe(false)
+  })
+
+  it('refuses a file that holds something else, and leaves it as it is', () => {
+    const other = path.join(dir, 'other')
+    writeFileSync(other, 'my notes', { mode: 0o644 })
+    const before = canvasVersion('a')
+    expect(() => openCanvasVersions(other)).toThrow('something else')
+    expect(readFileSync(other, 'utf8')).toBe('my notes')
+    expect(statSync(other).mode & 0o777).toBe(0o644)
+    expect(canvasVersion('a')).toBe(before)
+  })
+
+  describe('when the disk fails', () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      openCanvasVersions(file)
+    })
+    afterEach(() => {
+      disk.writes = []
+      disk.truncateFails = false
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    })
+
+    it.each(['fail', 'half'] as const)('empties the file, then writes all of it again (%s)', (wrong) => {
+      disk.writes = [wrong, 'half', 'fail']
+      canvasChanged('a')
+      expect(statSync(file).size).toBe(0)
+      canvasChanged('b')
+      for (let retry = 0; retry < 2; retry++) {
+        vi.advanceTimersByTime(1000)
+        expect(statSync(file).size).toBe(0)
+      }
+      vi.advanceTimersByTime(1000)
+      expect([inFile('a'), inFile('b')]).toEqual([canvasVersion('a'), canvasVersion('b')])
+      expect(readsVersions(secret())).toBe(true)
+      canvasChanged('a')
+      expect(inFile('a')).toBe(canvasVersion('a'))
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('is right again after a second even when it cannot empty the file', () => {
+      disk.writes = ['fail']
+      disk.truncateFails = true
+      canvasChanged('a')
+      expect(inFile('a')).not.toBe(canvasVersion('a'))
+      vi.advanceTimersByTime(1000)
+      expect(inFile('a')).toBe(canvasVersion('a'))
+    })
   })
 })

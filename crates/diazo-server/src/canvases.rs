@@ -9,8 +9,9 @@ use std::{
     collections::HashMap,
     error::Error,
     fs::File,
-    io::{self, Write},
-    os::unix::fs::FileExt,
+    io::{self, Read, Seek, SeekFrom, Write},
+    mem,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -90,7 +91,8 @@ pub struct Canvases {
     versions: PathBuf,
     client: Client<HttpConnector, Body>,
     places: Mutex<HashMap<Key, Arc<Place>>>,
-    /// Bytes to keep. A canvas larger than all of it is not kept.
+    /// Bytes to keep. A canvas larger than a quarter of it is not kept: it
+    /// would push out too many others.
     budget: usize,
     clock: AtomicU64,
 }
@@ -144,7 +146,7 @@ impl Canvases {
     /// A copy that holds every change made before this call.
     async fn latest(&self, key: &Key) -> Result<Arc<Copy>, Failure> {
         let arrived = Instant::now();
-        let place = self.place(key);
+        let place = self.visit(key);
         if let Some(copy) = place.kept()
             && copy.version == version_in(&self.versions, &key.canvas)?
         {
@@ -159,20 +161,21 @@ impl Canvases {
             return Ok(copy);
         }
         let copy = Arc::new(self.ask_node(key).await?);
-        if copy.status == StatusCode::OK {
-            *lock(&place.copy) = Some(Arc::clone(&copy));
-            self.make_room();
-        } else {
-            lock(&self.places).remove(key);
-        }
+        let keep = copy.status == StatusCode::OK && copy.json.len() <= self.budget / 4;
+        *lock(&place.copy) = keep.then(|| Arc::clone(&copy));
+        self.make_room();
         Ok(copy)
     }
 
-    fn place(&self, key: &Key) -> Arc<Place> {
+    fn visit<'a>(&'a self, key: &'a Key) -> Visit<'a> {
         let place = Arc::clone(lock(&self.places).entry(key.clone()).or_default());
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
         place.last_used.store(now, Ordering::Relaxed);
-        place
+        Visit {
+            canvases: self,
+            key,
+            place,
+        }
     }
 
     async fn ask_node(&self, key: &Key) -> Result<Copy, Failure> {
@@ -215,7 +218,7 @@ impl Canvases {
     /// not at every new one.
     fn make_room(&self) {
         let mut places = lock(&self.places);
-        let mut total: usize = places.values().map(|place| place.size()).sum();
+        let mut total: usize = places.iter().map(|(key, place)| size(key, place)).sum();
         if total <= self.budget {
             return;
         }
@@ -228,7 +231,40 @@ impl Canvases {
             if total <= self.budget / 4 * 3 {
                 break;
             }
-            total -= places.remove(&key).map_or(0, |place| place.size());
+            total -= places.remove(&key).map_or(0, |place| size(&key, &place));
+        }
+    }
+}
+
+/// A request at a place. The last one to leave it empty takes it away, be it
+/// after a refusal, a failure or because the browser left.
+struct Visit<'a> {
+    canvases: &'a Canvases,
+    key: &'a Key,
+    place: Arc<Place>,
+}
+
+impl Deref for Visit<'_> {
+    type Target = Place;
+
+    fn deref(&self) -> &Place {
+        &self.place
+    }
+}
+
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        // Every visit begins and ends under this lock, so the count holds: the
+        // map and this one.
+        let mut places = lock(&self.canvases.places);
+        let place = mem::take(&mut self.place);
+        if place.kept().is_none()
+            && Arc::strong_count(&place) == 2
+            && places
+                .get(self.key)
+                .is_some_and(|it| Arc::ptr_eq(it, &place))
+        {
+            places.remove(self.key);
         }
     }
 }
@@ -237,12 +273,15 @@ impl Place {
     fn kept(&self) -> Option<Arc<Copy>> {
         lock(&self.copy).clone()
     }
+}
 
-    fn size(&self) -> usize {
-        self.kept().map_or(0, |copy| {
-            copy.json.len() + copy.packed.get().map_or(0, Bytes::len)
-        })
-    }
+/// The memory a place takes, its name included.
+fn size(key: &Key, place: &Place) -> usize {
+    let name = key.canvas.len() + key.page.as_ref().map_or(0, String::len);
+    let copy = place.kept().map_or(0, |copy| {
+        size_of::<Copy>() + copy.json.len() + copy.packed.get().map_or(0, Bytes::len)
+    });
+    size_of::<Key>() + size_of::<Place>() + name + copy
 }
 
 impl Copy {
@@ -323,14 +362,20 @@ fn takes_gzip(request: &HeaderMap) -> bool {
 fn version_in(file: &Path, canvas: &str) -> io::Result<u64> {
     let mut number = [0; 8];
     let at = NUMBERS_AT + 8 * u64::from(number_of(canvas));
-    File::open(file)?.read_exact_at(&mut number, at)?;
+    read_at(file, at, &mut number)?;
     Ok(u64::from_le_bytes(number))
+}
+
+fn read_at(file: &Path, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+    let mut file = File::open(file)?;
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(bytes)
 }
 
 /// Node takes a new secret each time it starts.
 fn secret_in(file: &Path) -> Result<HeaderValue, Failure> {
     let mut head = [0; MAGIC.len() + SECRET_LENGTH];
-    File::open(file)?.read_exact_at(&mut head, 0)?;
+    read_at(file, 0, &mut head)?;
     let secret = head
         .strip_prefix(MAGIC)
         .ok_or("not a file of canvas versions")?;
@@ -355,6 +400,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs, future::pending, process};
+
+    use axum::{Router, extract::Path, routing::get};
+    use tokio::{net::TcpListener, time::timeout};
+
     use super::*;
 
     fn asks(values: &[&'static str]) -> bool {
@@ -403,24 +453,113 @@ mod tests {
         })
     }
 
-    #[test]
-    fn the_least_recently_used_leave_first() {
-        let canvases = Canvases::new("http://127.0.0.1:9", PathBuf::new(), 100);
-        let key = |canvas: &str| Key {
+    fn key(canvas: &str) -> Key {
+        Key {
             canvas: canvas.to_owned(),
             role: "view",
             page: None,
-        };
+        }
+    }
+
+    fn left(canvases: &Canvases) -> Vec<String> {
+        let places = lock(&canvases.places);
+        let mut left: Vec<_> = places.keys().map(|key| key.canvas.clone()).collect();
+        left.sort_unstable();
+        left
+    }
+
+    #[test]
+    fn the_least_recently_used_leave_first() {
+        let canvases = Canvases::new("http://127.0.0.1:9", PathBuf::new(), 100_000);
         for canvas in ["a", "b", "c"] {
-            *lock(&canvases.place(&key(canvas)).copy) = Some(kept(30));
+            *lock(&canvases.visit(&key(canvas)).copy) = Some(kept(30_000));
             canvases.make_room();
         }
-        canvases.place(&key("a"));
-        *lock(&canvases.place(&key("d")).copy) = Some(kept(30));
+        drop(canvases.visit(&key("a")));
+        *lock(&canvases.visit(&key("d")).copy) = Some(kept(30_000));
         canvases.make_room();
-        let places = lock(&canvases.places);
-        let mut left: Vec<&str> = places.keys().map(|key| key.canvas.as_str()).collect();
-        left.sort_unstable();
-        assert_eq!(left, ["a", "d"]);
+        assert_eq!(left(&canvases), ["a", "d"]);
+    }
+
+    #[test]
+    fn long_names_count_too() {
+        let canvases = Canvases::new("http://127.0.0.1:9", PathBuf::new(), 100_000);
+        for canvas in ["a", "b", "c", "d"] {
+            let long = Key {
+                page: Some("p".repeat(30_000)),
+                ..key(canvas)
+            };
+            *lock(&canvases.visit(&long).copy) = Some(kept(0));
+            canvases.make_room();
+        }
+        assert_eq!(left(&canvases), ["c", "d"]);
+    }
+
+    #[test]
+    fn the_last_to_leave_an_empty_place_takes_it_away() {
+        let canvases = Canvases::new("http://127.0.0.1:9", PathBuf::new(), 100);
+        let name = key("a");
+        let (first, second) = (canvases.visit(&name), canvases.visit(&name));
+        drop(first);
+        assert_eq!(left(&canvases), ["a"]);
+        drop(second);
+        assert!(left(&canvases).is_empty());
+    }
+
+    /// A file Node could have written, with every number at 0.
+    fn versions(name: &str) -> io::Result<PathBuf> {
+        let file = env::temp_dir().join(format!("diazo-canvases-{name}-{}", process::id()));
+        let head = [MAGIC, &[b'a'; SECRET_LENGTH]].concat();
+        let mut whole = vec![0; NUMBERS_AT as usize + 8 * NUMBERS as usize];
+        whole[..head.len()].copy_from_slice(&head);
+        fs::write(&file, whole)?;
+        Ok(file)
+    }
+
+    /// Stands in for Node: "big" is a large canvas, "slow" never comes, "no"
+    /// is refused, "broken" fails, and the others are small.
+    async fn node() -> io::Result<String> {
+        let route = async |Path(canvas): Path<String>| {
+            let (status, size) = match canvas.as_str() {
+                "slow" => pending().await,
+                "big" => (StatusCode::OK, 30_000),
+                "no" => (StatusCode::NOT_FOUND, 10),
+                "broken" => (StatusCode::BAD_GATEWAY, 10),
+                _ => (StatusCode::OK, 10),
+            };
+            let headers = [(ETAG, "tag"), (VERSION, "0")];
+            (status, headers, " ".repeat(size))
+        };
+        let app = Router::new().route("/internal/canvases/{canvas}", get(route));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let node = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async { axum::serve(listener, app).await });
+        Ok(node)
+    }
+
+    #[tokio::test]
+    async fn only_canvases_worth_it_stay() -> io::Result<()> {
+        let file = versions("stay")?;
+        let canvases = Canvases::new(&node().await?, file.clone(), 100_000);
+        let none = HeaderMap::new();
+        let status = async |canvas| {
+            let answer = canvases.open(&none, canvas, "view", None).await;
+            answer.map(|answer| answer.status().as_u16())
+        };
+        for (canvas, answer) in [
+            ("a", Some(200)),
+            ("big", Some(200)),
+            ("no", Some(404)),
+            ("broken", None),
+        ] {
+            assert_eq!(status(canvas).await, answer, "{canvas}");
+        }
+        assert!(
+            timeout(Duration::from_millis(100), status("slow"))
+                .await
+                .is_err()
+        );
+        assert_eq!(left(&canvases), ["a"]);
+        fs::remove_file(file)
     }
 }

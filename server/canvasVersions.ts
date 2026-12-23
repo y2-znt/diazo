@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { closeSync, fchmodSync, openSync, writeSync } from 'node:fs'
+import { closeSync, fchmodSync, fstatSync, ftruncateSync, openSync, readSync, writeSync } from 'node:fs'
 
 /**
  * A number per canvas in a file, moved on whenever the canvas changes. The
@@ -16,35 +16,73 @@ const MAGIC = 'DIAZOCV1'
 const SECRET_BYTES = 32
 const NUMBERS_AT = 128
 export const NUMBERS = 65_536
+const RETRY_MS = 1000
 
 interface Versions {
   fd: number
   secret: Buffer
   numbers: BigUint64Array
-  /** a write failed, so the whole file is written at the next change */
+  /** a write failed: the file is empty until all of it can be written again */
   behind: boolean
 }
 
 let versions: Versions | undefined
 
 /** Start from numbers no earlier process used. The file is written in place,
- *  because Rust may have it open. Throws when it cannot be written. */
+ *  because Rust may have it open. Throws when it cannot be written, or holds
+ *  something else. */
 export function openCanvasVersions(file: string): void {
   const secret = Buffer.from(randomBytes(SECRET_BYTES).toString('hex'))
   const first = BigInt(`0x${randomBytes(6).toString('hex')}`)
   closeSync(openSync(file, 'a', 0o600))
   const fd = openSync(file, 'r+')
-  fchmodSync(fd, 0o600)
-  versions = { fd, secret, numbers: new BigUint64Array(NUMBERS).fill(first), behind: false }
-  writeAll(versions)
+  try {
+    if (!isOurs(fd)) throw new Error(`${file} holds something else than canvas versions`)
+    fchmodSync(fd, 0o600)
+    const opened = { fd, secret, numbers: new BigUint64Array(NUMBERS).fill(first), behind: false }
+    writeAll(opened)
+    versions = opened
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
+}
+
+function isOurs(fd: number): boolean {
+  if (fstatSync(fd).size === 0) return true
+  const start = Buffer.alloc(MAGIC.length)
+  readSync(fd, start, 0, start.length, 0)
+  return start.toString('latin1') === MAGIC
 }
 
 function writeAll({ fd, secret, numbers }: Versions): void {
   const header = Buffer.alloc(NUMBERS_AT)
   header.write(MAGIC)
   secret.copy(header, MAGIC.length)
-  const all = Buffer.concat([header, Buffer.from(numbers.buffer)])
-  if (writeSync(fd, all, 0, all.length, 0) !== all.length) throw new Error('canvas versions: the file is not whole')
+  write(fd, Buffer.concat([header, Buffer.from(numbers.buffer)]), 0)
+}
+
+function write(fd: number, bytes: Uint8Array, at: number): void {
+  if (writeSync(fd, bytes, 0, bytes.length, at) !== bytes.length) throw new Error('only a part was written')
+}
+
+/** Rust finds no number in an empty file, and leaves every canvas to Node. */
+function fallBehind(from: Versions): void {
+  from.behind = true
+  try {
+    ftruncateSync(from.fd, 0)
+  } catch (error) {
+    console.error('[canvas versions] Rust may send an old canvas until this file can be written', error)
+  }
+  setTimeout(() => {
+    if (from !== versions) return
+    try {
+      writeAll(from)
+      from.behind = false
+    } catch {
+      fallBehind(from)
+    }
+  }, RETRY_MS).unref()
 }
 
 /** FNV-1a, folded to the count of numbers. */
@@ -60,13 +98,12 @@ export function canvasChanged(canvasId: string): void {
   const { fd, numbers, behind } = versions
   const at = numberOf(canvasId)
   numbers[at]!++
+  if (behind) return
   try {
-    if (behind) writeAll(versions)
-    else writeSync(fd, numbers, at * 8, 8, NUMBERS_AT + at * 8)
-    versions.behind = false
+    write(fd, new Uint8Array(numbers.buffer, at * 8, 8), NUMBERS_AT + at * 8)
   } catch (error) {
-    versions.behind = true
-    console.error('[canvas versions] Rust may send an old canvas until this file can be written', error)
+    console.error('[canvas versions] not written, canvases are left to Node until they are', error)
+    fallBehind(versions)
   }
 }
 
