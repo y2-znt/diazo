@@ -79,8 +79,9 @@ export async function freePort(): Promise<number> {
  * mode: every server gets a Postgres and a worker beside it (./workerRig.ts).
  *
  * With DIAZO_FRONT_BIN naming the Rust binary they run through it (ADR 0017):
- * it takes the port of the server, and Node answers behind it on another. With
- * separate mode too, Rust has a Postgres to read and opens the canvases itself.
+ * it takes the port of the server and holds the rooms, and Node answers behind
+ * it on another. With separate mode too, Rust has a Postgres to read and opens
+ * the canvases itself.
  */
 export async function startServer(env: Record<string, string> = {}, reuseDir?: string): Promise<Server> {
   if (process.env.DOOP_TEST_RUNNER === 'separate') {
@@ -105,15 +106,14 @@ export async function boot(
   const portFile = path.join(dataDir, 'port')
   const fixed = env.PORT ?? (reuseDir ? readFileSync(portFile, 'utf8') : undefined)
   const front = process.env.DIAZO_FRONT_BIN
-  const shared: Record<string, string> =
-    front && env.DATABASE_URL
-      ? {
-          /* Node's own, in development */
-          BETTER_AUTH_SECRET: 'doop-dev-secret-not-for-production',
-          CANVAS_VERSIONS_FILE: path.join(dataDir, 'versions'),
-          ...env,
-        }
-      : env
+  const shared: Record<string, string> = front
+    ? {
+        /* Node's own, in development */
+        BETTER_AUTH_SECRET: 'doop-dev-secret-not-for-production',
+        CANVAS_VERSIONS_FILE: path.join(dataDir, 'versions'),
+        ...env,
+      }
+    : env
   /* The server must know its origin before it binds (BETTER_AUTH_URL is baked
      into responses), so the port is picked up front. Between that pick and
      the bind something else can take it; the child's own "bound" log line is
@@ -158,7 +158,7 @@ export async function boot(
       const rust = await startRust(front, {
         env: {
           BETTER_AUTH_URL: base,
-          ...(shared === env ? {} : shared),
+          ...shared,
           PORT: String(port),
           NODE_SERVER_URL: `http://127.0.0.1:${nodePort}`,
         },
