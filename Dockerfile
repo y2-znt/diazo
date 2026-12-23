@@ -32,6 +32,17 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production \
   && rm -rf node_modules/drizzle-kit node_modules/@esbuild-kit node_modules/.bin/drizzle-kit
 
+# ---- the Rust server (ADR 0017) ----
+# The same Debian as the runtime below, for the C library it is linked to.
+FROM rust:1.98.1-slim-bookworm AS rust
+WORKDIR /app
+COPY rust-toolchain.toml /tmp/
+RUN grep -qF "\"$RUST_VERSION\"" /tmp/rust-toolchain.toml \
+  || { echo "this image has Rust $RUST_VERSION, rust-toolchain.toml names another" >&2; exit 1; }
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p diazo-server
+
 # ---- runtime ----
 # Node, not bun: the server runs under tsx, and puppeteer-core, PGlite and ws
 # are exercised on Node in CI and in every dev session.
@@ -57,6 +68,8 @@ ENV NODE_ENV=production \
 COPY package.json ./
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+# Started only when RUST_SERVER_BIN=/usr/local/bin/diazo-server (.env.example).
+COPY --from=rust /app/target/release/diazo-server /usr/local/bin/diazo-server
 COPY server ./server
 COPY shared ./shared
 

@@ -66,8 +66,8 @@ MuPDF (the mupdf npm package, WebAssembly; PDF import in the browser)
   Loaded as a separate chunk by src/lib/pdfImport.ts.
 
 Every other dependency is installed from npm (package.json, bun.lock) or
-crates.io (desktop/src-tauri/Cargo.toml, Cargo.lock) and keeps the license its
-package declares. Each package's license text ships inside the package.
+crates.io (Cargo.toml and Cargo.lock at the root, for the Rust server, and in
+desktop/src-tauri) and keeps the license its package declares. Each package's license text ships inside the package.
 
 Specifications followed
 -----------------------
