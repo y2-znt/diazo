@@ -18,5 +18,7 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "s
 
 [dev-dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
+html5ever = "0.40.1"
 http-body-util = "0.1.5"
+markup5ever_rcdom = "0.40.1"
 tower = { version = "0.5.3", features = ["util"] }
