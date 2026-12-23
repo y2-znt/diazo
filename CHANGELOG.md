@@ -28,7 +28,7 @@ Diazo started on 2026-11-12 from doop 0.14.0. Versions up to 0.14.0 are doop's o
 - Fix a run that stayed "working" on the canvas after it had ended, when its page was slow to read it.
 - The first time you open a large canvas, the pictures of its simple frames arrive sooner. A frame with
   a script, an animation or a linked SVG or GIF takes as long as before.
-- Fix pictures, exports and PDFs of a frame that sometimes came out in a fallback font, when its web
+- Fix pictures and image exports of a frame that sometimes came out in a fallback font, when its web
   font was slow to arrive.
 - Review notes no longer cover the design: in review mode each one sits in the margin beside its
   frame, level with its mark, and the frame's name is followed by its counts (1 fix, 1 keep, 1 idea).
