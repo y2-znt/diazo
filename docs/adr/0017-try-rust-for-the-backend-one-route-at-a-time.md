@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, updated 2026-12-22.
+Proposed, updated 2026-12-23.
 
 ## Context
 
@@ -16,7 +16,12 @@ On 2026-12-22, `bun run bench:http` showed that gzip costs 2.5 to 3.3 times more
 
 We try Rust in an experimental server, `crates/diazo-server`, built from a Cargo workspace at the repository root. The Node server stays the default and can serve every route.
 
-A route moves only when the same requests give the same results on both servers and a measurement shows what it gains. `RUST_SERVER_URL` makes Node pass a route to Rust. It is unset by default, and Node answers when Rust cannot. Database, auth and realtime are out of scope here.
+A route moves only when the same requests give the same results on both servers and a measurement shows what it gains. The two can be put together in two ways, both off by default:
+
+- `RUST_SERVER_URL` makes Node pass a route to Rust. Node answers when Rust cannot.
+- `NODE_SERVER_URL` puts Rust in front: it takes the public port and passes every request to Node, WebSocket included. A route passed by Node costs it more than answering, so a route gains only this way.
+
+Rust may read the database, and check a session and the rights on a canvas. Node writes everything, sessions included, and serves realtime: both are out of scope here.
 
 The desktop and iOS crates stay outside the workspace.
 
