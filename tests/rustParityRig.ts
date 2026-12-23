@@ -2,7 +2,7 @@
  * What the Node/Rust comparisons share (ADR 0017): starting the Rust binary,
  * sending one request, and naming how two answers differ.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http'
 import path from 'node:path'
 
@@ -24,6 +24,21 @@ export function rustBinary(): string | undefined {
   // The CI job built to compare must not pass by skipping.
   if (!file && process.env.GITHUB_JOB === 'parity') throw new Error('DIAZO_SERVER_BIN is not set')
   return file
+}
+
+/** Builds `examples/<name>.rs` and says where it is: for a comparison of
+ *  something the server itself does not serve yet. */
+export function rustExample(name: string): string {
+  const built = execFileSync(
+    'cargo',
+    ['build', '--locked', '--quiet', '-p', 'diazo-server', '--example', name, '--message-format', 'json'],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  )
+  for (const line of built.split('\n').filter(Boolean)) {
+    const { target, executable } = JSON.parse(line) as { target?: { name: string }; executable?: string | null }
+    if (target?.name === name && executable) return executable
+  }
+  throw new Error(`cargo built no example named ${name}`)
 }
 
 /** They describe the connection or the clock, not the answer. */
