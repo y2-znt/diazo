@@ -1,0 +1,117 @@
+/*
+ * Starts the Rust server in front of this one (ADR 0017). Off unless
+ * RUST_SERVER_BIN is set. Rust then holds the public port, and Node listens
+ * where only this machine can reach it. Whenever Rust is not there, Node holds
+ * the public port itself, and tries Rust again later.
+ */
+import { spawn, type ChildProcess } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import type { Server as HttpServer } from 'node:http'
+import { createServer, type AddressInfo, type Server } from 'node:net'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+/** From its start to the line that says it listens. */
+const START_TIMEOUT_MS = 10_000
+const FIRST_WAIT_MS = 1_000
+const LONGEST_WAIT_MS = 60_000
+
+/** Rust gives open requests 5 s to finish (crates/diazo-server/src/main.rs). */
+export const RUST_DRAIN_MS = 6_000
+
+interface Front {
+  bin: string
+  port: number
+  /** all it is given: it does not see the other secrets of this process */
+  env: Record<string, string | undefined>
+}
+
+let rust: ChildProcess | undefined
+let stopping = false
+
+/** Where Node notes the changes of a canvas when no file is named. */
+export function temporaryVersionsFile(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'diazo-'))
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
+  return path.join(dir, 'canvas-versions')
+}
+
+/** `ready` runs once, when somebody answers on the public port. */
+export function listenBehindRust(server: HttpServer, front: Front, ready: () => void): void {
+  process.once('exit', () => rust?.kill('SIGKILL'))
+  server.listen(0, '127.0.0.1', () => void keepRustInFront(server, front, ready))
+}
+
+/** Rust finishes the requests it has. False when it was not there. */
+export async function stopRust(): Promise<boolean> {
+  stopping = true
+  if (!rust) return false
+  const gone = exited(rust)
+  rust.kill('SIGTERM')
+  await gone
+  return true
+}
+
+async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, ready: () => void): Promise<void> {
+  const node = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  let wait = FIRST_WAIT_MS
+  let announce = () => {
+    announce = () => {}
+    ready()
+  }
+  while (!stopping) {
+    const child = spawn(bin, {
+      env: { ...env, PORT: String(port), NODE_SERVER_URL: node },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    rust = child
+    const gone = exited(child)
+    const started = await says(child, 'diazo-server http')
+    if (started) {
+      console.log('⟡ rust server       in front of node')
+      announce()
+    }
+    const since = Date.now()
+    const reason = await gone
+    rust = undefined
+    if (stopping) return
+
+    const direct = await listenDirectly(server, port)
+    announce()
+    if (Date.now() - since > LONGEST_WAIT_MS) wait = FIRST_WAIT_MS
+    console.error(`[rust] ${started ? 'stopped' : 'did not start'} (${reason}): node answers, next try in ${wait} ms`)
+    await sleep(wait)
+    wait = Math.min(wait * 2, LONGEST_WAIT_MS)
+    // The connections it has already accepted go on.
+    if (!stopping) direct.close()
+  }
+}
+
+/** The same HTTP server on a second port. One already taken stops the process,
+ *  as it does without Rust. */
+function listenDirectly(server: HttpServer, port: number): Promise<Server> {
+  const direct = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => server.emit('connection', socket))
+  return new Promise((resolve) => direct.listen(port, () => resolve(direct)))
+}
+
+/** Why it ended, or never began. */
+const exited = (child: ChildProcess) =>
+  new Promise<string>((resolve) => {
+    child.once('error', (error) => resolve(error.message))
+    child.once('exit', (code, signal) => resolve(signal ?? `exit code ${code}`))
+  })
+
+function says(child: ChildProcess, words: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => child.kill('SIGKILL'), START_TIMEOUT_MS)
+    const answer = (found: boolean) => {
+      clearTimeout(timer)
+      child.stdout?.resume()
+      resolve(found)
+    }
+    child.stdout?.once('data', (chunk: Buffer) => answer(chunk.toString().startsWith(words)))
+    child.once('error', () => answer(false))
+    child.once('exit', () => answer(false))
+  })
+}

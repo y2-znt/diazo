@@ -486,7 +486,8 @@ is a new owner) and `lease_until` says until when.
   ready.", and its model turn is aborted.
 - **Shutdown.** On `SIGTERM` the runner claims nothing new and lets running executions finish
   for `DOOP_RUNNER_GRACE_MS` (default 25 s). It then ends the leases still held, so the next
-  runner resumes them at once instead of waiting for them to run out.
+  runner resumes them at once instead of waiting for them to run out. With `RUST_SERVER_BIN`
+  set, the Rust server then has 5 s to finish the open requests, and what they wrote is saved.
 
 One log line marks each move: `[runner] claim`, `settle`, `release`, `resume`, `fail`,
 `timeout`, `lost` and `skip`, with the run and canvas ids. `GET /healthz` reports
