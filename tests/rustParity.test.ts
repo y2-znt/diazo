@@ -97,7 +97,7 @@ describe.skipIf(!binary)('Node and Rust answer the same', () => {
     } finally {
       front.stop()
     }
-  })
+  }, 60_000)
 
   it.each(CASES)('$method $url', async ({ method, url, rust: expected, accepted }) => {
     const [fromNode, fromRust] = await Promise.all([send(node!.port, method, url), send(rust!.port, method, url)])

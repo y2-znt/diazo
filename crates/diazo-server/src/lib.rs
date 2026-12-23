@@ -1,8 +1,11 @@
 //! The part of the backend that answers from Rust (ADR 0017).
 
+pub mod access;
 pub mod backgrounds;
 pub mod canvases;
 pub mod fresh;
+pub mod front;
+pub mod serve;
 
 use axum::{
     Json, Router,

@@ -11,13 +11,19 @@ workspace = true
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
+deadpool-postgres = "0.15.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
+hmac = "0.13.0"
 httpdate = "1.0.4"
-hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 sha1 = "0.11.0"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs"] }
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs", "io-util"] }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14.0", features = ["ring", "webpki-roots"] }
 
 [dev-dependencies]
 html5ever = "0.40.1"
