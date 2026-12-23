@@ -130,6 +130,7 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "serde",
+ "serde_json",
  "sha1",
  "tokio",
  "tower",

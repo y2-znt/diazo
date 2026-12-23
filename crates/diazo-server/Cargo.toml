@@ -20,3 +20,4 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "s
 flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
+serde_json = "1.0.157"
