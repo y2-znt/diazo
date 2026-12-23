@@ -1,5 +1,7 @@
 //! The part of the backend that answers from Rust (ADR 0017).
 
+pub mod fresh;
+
 use axum::{
     Json, Router,
     http::header::{self, HeaderName},
