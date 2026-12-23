@@ -36,7 +36,7 @@ Compare the CPU per request: at full speed the load generator may be the bottlen
 ## Sending a canvas, Node and Rust
 
 ```sh
-bunx tsx benchmarks/canvas.ts    # about a minute, needs the Rust toolchain
+bunx tsx benchmarks/canvas.ts    # about 80 seconds, needs the Rust toolchain
 ```
 
 Two small servers send the same canvas from memory, with Express and with Rust: the whole request,
