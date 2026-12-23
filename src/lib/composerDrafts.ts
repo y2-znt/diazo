@@ -1,5 +1,4 @@
-/* The Agents-tab composer's unsent text, parked per account and canvas in
-   the browser.
+/* The Ask field's unsent text, parked per account and canvas in the browser.
 
    The live draft lives in the store (`composerDrafts`), which a reload, a
    hard navigation or a desktop relaunch forgets; this module mirrors it
@@ -12,7 +11,7 @@
    With no one signed in nothing is parked.
 
    Writes are debounced — a keystroke is not worth a storage hit — while
-   clearing is immediate, so a queued card's draft cannot resurrect from a
+   clearing is immediate, so the draft of a line sent cannot resurrect from a
    write still inside the window. Each write prunes first, so a full
    storage gets room back before the write: parked drafts are a
    scratchpad, not an archive, so entries older than 30 days or beyond the
@@ -159,7 +158,7 @@ export function writeComposerDraft(canvasId: string, text: string): void {
   pending.set(key, { text, timer })
 }
 
-/** The card queued, or the field was emptied: the parked copy goes at once,
+/** The line is in, or the field was emptied: the parked copy goes at once,
  *  including a write still inside the debounce window. */
 export function clearComposerDraft(canvasId: string): void {
   const key = ownerKey(canvasId)

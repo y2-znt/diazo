@@ -14,6 +14,7 @@ import {
   importComponent,
   insertInstance,
   instancesIn,
+  libraryEntry,
   lookalikesIn,
   restoreComponentVersion,
   syncComponent,
@@ -127,7 +128,7 @@ export const COMPONENT_TOOLS: ComponentTool[] = [
                   .map((other) => ({
                     canvas_id: other.id,
                     canvas_name: other.name,
-                    components: (other.components ?? []).filter(matches).map((def) => summary(other, def)),
+                    components: (other.components ?? []).filter(matches).map(libraryEntry),
                   })),
               }
             : {}),

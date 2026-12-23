@@ -100,8 +100,8 @@ export function AcpAgentRow({ agent, isDefault = false, onMakeDefault, onChange 
   const connected = acpAgentConnected(agent, state)
   const model = preference?.model ?? 'default'
   const effort = preference?.effort
-  /* the CLI's own list widens the curated menu, as the composer's does */
-  const menu = acpMenu(agent, native?.models ?? [])
+  /* what the CLI lists, as the composer's menu has it */
+  const menu = acpMenu(agent, native?.models)
 
   const choose = (
     next: { model?: string; effort?: AcpEffort | undefined; enabled?: boolean } = {},
@@ -244,6 +244,7 @@ export function AcpAgentRow({ agent, isDefault = false, onMakeDefault, onChange 
       busy={busy || running}
       model={
         <ModelSelect
+          provider={RUNNER[agent]}
           name={name}
           models={menu.models}
           model={model}

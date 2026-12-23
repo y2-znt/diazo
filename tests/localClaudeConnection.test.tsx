@@ -26,6 +26,8 @@ vi.mock('../src/lib/localAgent', () => ({
   invokeClaude: vi.fn(),
 }))
 import { LocalClaudeRow } from '../src/components/LocalClaude'
+import { claudeCatalog } from '../shared/localAgent'
+import { CLAUDE_CODE_LISTED } from './claudeCodeList'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 let root: Root
 let container: HTMLDivElement
@@ -101,7 +103,7 @@ describe('a connected Plan', () => {
     await mount({ isDefault: true, onMakeDefault: vi.fn(), onChange })
     expect(container.textContent).toContain('Default')
     expect(button('Connect')).toBeUndefined()
-    await pick(openMenu('More for Claude Plan')('Disconnect')!)
+    await pick(openMenu('More for Claude')('Disconnect')!)
     expect(mocks.disconnect).toHaveBeenCalledExactlyOnceWith('alice')
     expect(mocks.select).not.toHaveBeenCalled()
     expect(onChange).toHaveBeenCalledOnce()
@@ -115,7 +117,7 @@ describe('a connected Plan', () => {
     await mount({ isDefault: false, onMakeDefault: vi.fn() })
     /* nothing of it under the row */
     expect(container.querySelector('input[aria-label="Pin a model id"]')).toBeNull()
-    await pick(openMenu('More for Claude Plan')('Claude Code settings…')!)
+    await pick(openMenu('More for Claude')('Claude Code settings…')!)
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
     /* this shell cannot choose a CLI, so the modal holds only the pin */
     expect(dialog.textContent).toContain('Pin a model')
@@ -146,7 +148,7 @@ describe('a connected Plan', () => {
     mocks.state = on
     const onMakeDefault = vi.fn()
     await mount({ isDefault: false, onMakeDefault })
-    const item = openMenu('More for Claude Plan')('Make default')!
+    const item = openMenu('More for Claude')('Make default')!
     expect(item.getAttribute('aria-disabled')).toBeNull()
     await pick(item)
     expect(onMakeDefault).toHaveBeenCalledOnce()
@@ -156,12 +158,50 @@ describe('a connected Plan', () => {
     expect(container.textContent).toContain('Off')
     /* off: still connected, cannot be the default, and its switch brings it back */
     expect(button('Connect')).toBeUndefined()
-    expect(openMenu('More for Claude Plan')('Make default')?.getAttribute('aria-disabled')).toBe('true')
+    expect(openMenu('More for Claude')('Make default')?.getAttribute('aria-disabled')).toBe('true')
     act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     await act(async () => toggle().click())
     expect(mocks.select).toHaveBeenCalledExactlyOnceWith('alice', { enabled: true, model: 'claude-opus-5' })
     mocks.select.mockClear()
-    await pick(openMenu('Model for Claude Plan')('Latest Sonnet')!)
+    await pick(openMenu('Model for Claude')('Sonnet')!)
     expect(mocks.select).toHaveBeenCalledExactlyOnceWith('alice', { enabled: false, model: 'sonnet' })
+  })
+
+  it('offers the models this Claude Code lists, by the names it gives them', async () => {
+    mocks.state = {
+      preference: { enabled: true, model: 'opus' },
+      native: { ...on.native, models: claudeCatalog(CLAUDE_CODE_LISTED) },
+    } as typeof on
+    await mount({ isDefault: false, onMakeDefault: vi.fn() })
+    /* a short name saved before is the model it is today */
+    expect(container.querySelector('[aria-label="Model for Claude"]')!.textContent).toBe('Opus 5.6')
+    expect(container.textContent).not.toContain('did not say')
+    const item = openMenu('Model for Claude')
+    expect([...document.querySelectorAll('[role="menuitemradio"]')].map((el) => el.textContent)).toEqual([
+      'Opus 5.6',
+      'Fable 5.2',
+      'Sonnet 5.6',
+      'Haiku 5.5',
+      'Opus 5.5',
+      'Haiku 4.5',
+      'Opus 4.6',
+      'Mythos 5.2',
+    ])
+    expect(item('Opus 5.6')!.getAttribute('aria-checked')).toBe('true')
+    await pick(item('Opus 5.5')!)
+    expect(mocks.select).toHaveBeenCalledExactlyOnceWith('alice', { enabled: true, model: 'claude-opus-5-5' })
+  })
+
+  it('says why it cannot name them: an app that never asks, a Claude Code that did not answer', async () => {
+    mocks.state = on
+    await mount({ isDefault: false, onMakeDefault: vi.fn() })
+    expect(container.textContent).toContain('Update the app to see each one by name and version.')
+    expect(button('Refresh')).toBeUndefined()
+    mocks.state = { ...on, native: { ...on.native, models: [] } } as typeof on
+    await mount({ isDefault: false, onMakeDefault: vi.fn() })
+    expect(container.textContent).toContain('Claude Code did not say which models it has.')
+    mocks.refresh.mockClear()
+    await act(async () => button('Refresh')!.click())
+    expect(mocks.refresh).toHaveBeenCalledExactlyOnceWith('alice', true)
   })
 })

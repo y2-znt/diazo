@@ -1,5 +1,6 @@
 import { env } from './env.ts'
-import type { RunnerPick } from '../shared/agentRunner.ts'
+import { modelNameForId, type RunnerPick } from '../shared/agentRunner.ts'
+import { modelLine, newestOfLines } from '../shared/modelLines.ts'
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { and, asc, eq, like, sql } from 'drizzle-orm'
@@ -8,14 +9,13 @@ import { modelAccounts } from './db/schema.ts'
 import {
   DEEPSEEK_MODELS,
   DEFAULT_ANTHROPIC_MODEL,
-  GEMINI_MODELS,
   KIMI_CODE_MODELS,
   KIMI_MODELS,
   OPENROUTER_MODELS,
   isReasoningEffort,
   type ModelOption,
 } from '../shared/modelMenu.ts'
-import { CLAUDE_API_MODEL, GEMINI_API_MODEL, OPENAI_API_MODEL } from './modelCatalog.ts'
+import { CLAUDE_API_MODEL, GEMINI_API_MODEL, modelCatalogFor, OPENAI_API_MODEL } from './modelCatalog.ts'
 import { customProvidersEnabled } from './customProviderFetch.ts'
 import {
   CUSTOM_PROVIDER_PREFIX,
@@ -301,8 +301,8 @@ const MODEL_POLICY: Record<BuiltinAccountKind, ModelPolicy> = {
   chatgpt: { resolve: (model) => modelFor({ model }), isKnown: (model) => OPENAI_API_MODEL.test(model) },
   'openai-key': { resolve: (model) => modelFor({ model }), isKnown: (model) => OPENAI_API_MODEL.test(model) },
   /* any Claude id the catalog offered (or the user typed) runs as is; an
-     unset model, or a Claude Code alias saved by an older build, falls back
-     to the curated default — the Messages API takes full ids only */
+     unset model, or a Claude Code short name saved by an older build, falls
+     back to the default — the Messages API takes full ids only */
   'anthropic-key': {
     resolve: (model) => (model && CLAUDE_API_MODEL.test(model) ? model : DEFAULT_ANTHROPIC_MODEL),
     isKnown: (model) => CLAUDE_API_MODEL.test(model),
@@ -379,22 +379,18 @@ export function accountEffortFor(account: ModelAccount): ResolvedEffort | undefi
   return resolveEffort(accountEffortLevels(account, accountModelFor(account)), account.effort)
 }
 
-/** Whether the model this account resolves to can see images. An id off the
- *  curated menu (a server env override) is trusted to have vision except on
- *  the roster kinds, whose rosters mix text-only models — there the
- *  conservative answer is a degraded run rather than a 400 on the first
- *  screenshot. */
+/** Whether the model this account resolves to can see images. Trusted to,
+ *  except on the roster kinds, whose rosters mix text-only models: there an id
+ *  off the roster (a server env override) gets the conservative answer, a
+ *  degraded run rather than a 400 on the first screenshot. */
 export function accountVisionFor(account: PolicySubject & Pick<ModelAccount, 'model'>): boolean {
   const model = accountModelFor(account)
   /* a custom provider's models say for themselves, as their person set them */
   if (account.custom) return account.custom.models.find((option) => option.id === model)?.vision ?? false
   if (!isBuiltinAccountKind(account.kind)) return false
+  /* the other kinds' catalogs offer models with image input alone */
   const roster = ROSTERS[account.kind]
-  const menu = roster ?? (account.kind === 'gemini-key' ? GEMINI_MODELS : null)
-  if (!menu) return true
-  const option = menu.find((entry) => entry.id === model)
-  if (option) return option.vision
-  return !roster
+  return roster ? (roster.find((entry) => entry.id === model)?.vision ?? false) : true
 }
 
 /** Change which model tier one account runs on. */
@@ -723,6 +719,7 @@ async function exchangeAndSave(
     refreshToken: tokens.refresh_token,
     expiresAt: Date.now() + (tokens.expires_in ?? 3600) * 1000,
   })
+  await startOnListed(userId, 'chatgpt')
 }
 
 /* ---------------------------------------------------------------- */
@@ -1016,6 +1013,22 @@ const KEY_SHAPES: Partial<Record<BuiltinAccountKind, { test(key: string): boolea
   },
 }
 
+/**
+ * A connection made for the first time starts on a model its provider lists:
+ * the newest of the line its default names, so that a default written here years
+ * ago ("GPT-5.6 Terra") only says which line it is ("GPT-6.1 Terra" today). The
+ * default itself stands when the list cannot be read.
+ */
+async function startOnListed(userId: string, kind: BuiltinAccountKind): Promise<void> {
+  const account = await getAccount(userId, kind)
+  if (!account || account.model) return
+  const usual = accountModelFor(account)
+  const { models, live } = await modelCatalogFor(account, [])
+  if (!live || !usual) return
+  const first = newestOfLines(models).get(modelLine(modelNameForId(usual)).line) ?? models[0]
+  if (first && first.id !== usual) await savePick(account, { model: first.id })
+}
+
 async function connectKey(userId: string, kind: BuiltinAccountKind, apiKey: string): Promise<void> {
   const key = apiKey.trim()
   const shape = KEY_SHAPES[kind]
@@ -1029,6 +1042,7 @@ async function connectKey(userId: string, kind: BuiltinAccountKind, apiKey: stri
     /* a rotation keeps the chosen model and effort */
     ...(previous ? { model: previous.model, effort: previous.effort } : {}),
   })
+  await startOnListed(userId, kind)
 }
 
 export function connectApiKey(userId: string, apiKey: string): Promise<void> {

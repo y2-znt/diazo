@@ -36,7 +36,7 @@ export function postAgentChat(
 /** The agent's last line on an ask. `revived`: a restart cut its session off,
  *  maybe while this very line was being posted, so one already there stands. */
 export function postLastLine(canvasId: string, actor: Actor, ask: ChatMessage, text: string, revived: boolean) {
-  const last = revived ? actions.chatThread(chatThreadId(ask)).at(-1) : undefined
+  const last = revived ? actions.chatThread(canvasId, chatThreadId(ask)).at(-1) : undefined
   if (last?.agent && last.from === actor.name && last.text === text.trim()) return
   postAgentChat(canvasId, actor, ask, text)
 }
@@ -76,7 +76,7 @@ async function framesLeft(canvasId: string, threadId: string): Promise<string[]>
 
 /** The thread so far, and the frames its earlier runs left. */
 export async function threadSections(canvasId: string, threadId: string, title: string): Promise<string[]> {
-  const lines = actions.chatThread(threadId).slice(-CHAT_HISTORY_LINES)
+  const lines = actions.chatThread(canvasId, threadId).slice(-CHAT_HISTORY_LINES)
   const said = lines.map((m) => {
     const words = m.plan ? `[design plan — ${m.plan.status}] ${m.plan.summary}` : m.text
     return `- ${m.from}${m.agent ? ' (agent)' : ''}: ${words}${pointedAt(m)}`

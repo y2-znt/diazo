@@ -4,7 +4,7 @@ import { DESCRIBER_ANTHROPIC_MODEL, DESCRIBER_MODELS } from '../shared/modelMenu
 import { readConnections, usableAccount, type Connections } from './agentDefaults.ts'
 import { geminiCloudRuns, geminiCloudWorkerFor } from './geminiCloudRuns.ts'
 import { localAgentRuns, type LocalHarnessRequest } from './localAgentRuns.ts'
-import { isClaudeEffort, isClaudeModel, type LocalAgentResult } from '../shared/localAgent.ts'
+import { claudeEffortLevels, isClaudeEffort, isClaudeModel, type LocalAgentResult } from '../shared/localAgent.ts'
 import { effortLevels, isEffortLevel, outputBudget, resolveEffort, type EffortLevel } from '../shared/effort.ts'
 import type { RunEffort } from '../shared/runs.ts'
 import type { RunnerPick } from '../shared/agentRunner.ts'
@@ -572,7 +572,8 @@ export async function pickModel(payerId?: string, pick?: RunnerPick): Promise<Ag
     if (!localAgentRuns.online(payerId)) return null
     const plan = connections.plan
     const model = own && isClaudeModel(own.model) ? own.model : plan.model
-    const effort = resolveEffort(effortLevels('claude-local', model), pickedEffort(own) ?? plan.effort)
+    const levels = claudeEffortLevels(model, localAgentRuns.catalog(payerId, 'claude') ?? [])
+    const effort = resolveEffort(levels, pickedEffort(own) ?? plan.effort)
     const run = { model, ...(isClaudeEffort(effort?.level) ? { effort: effort.level } : {}) }
     return {
       provider: 'claude-local',

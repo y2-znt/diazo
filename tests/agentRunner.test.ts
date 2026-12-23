@@ -6,16 +6,14 @@ const runners: AgentRunners = {
   runners: [
     {
       provider: 'claude-local',
-      name: 'Claude Plan',
+      name: 'Claude',
       online: true,
       model: 'sonnet',
+      /* the connection's own effort never decides for a card */
+      effort: 'max',
       models: [
-        { id: 'opus', name: 'Opus', blurb: '' },
-        { id: 'sonnet', name: 'Sonnet', blurb: '' },
-      ],
-      efforts: [
-        { id: 'medium', name: 'Medium', blurb: '' },
-        { id: 'max', name: 'Max', blurb: '' },
+        { id: 'opus', name: 'Opus', blurb: '', notches: ['low', 'medium', 'high', 'max'] },
+        { id: 'sonnet', name: 'Sonnet', blurb: '', notches: ['low', 'medium', 'high', 'max'] },
       ],
     },
     {
@@ -23,9 +21,12 @@ const runners: AgentRunners = {
       name: 'ChatGPT',
       email: 'alice@example.com',
       model: 'gpt-5.6-terra',
-      effort: 'medium',
-      models: [{ id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', blurb: '' }],
-      efforts: [{ id: 'medium', name: 'Medium', blurb: '' }],
+      models: [
+        { id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', blurb: '', notches: ['low', 'medium', 'high', 'max'] },
+        { id: 'gpt-codex', name: 'GPT Codex', blurb: '', notches: ['low', 'medium', 'high'] },
+        { id: 'gpt-pro', name: 'GPT Pro', blurb: '', notches: ['high'] },
+        { id: 'gpt-4.1', name: 'GPT-4.1', blurb: '', notches: [] },
+      ],
     },
   ],
   default: 'claude-local',
@@ -61,16 +62,29 @@ describe('runnerKey', () => {
 })
 
 describe('resolveRunnerPick', () => {
-  it('is the Settings default with its own model when nothing was picked', () => {
-    expect(resolveRunnerPick(runners, null)?.pick).toEqual({ provider: 'claude-local', model: 'sonnet' })
+  const at = (model: string, effort?: string) =>
+    resolveRunnerPick(runners, { provider: 'chatgpt', model, ...(effort ? { effort } : {}) })
+  it('is the Settings default with its own model at Medium when nothing was picked', () => {
+    expect(resolveRunnerPick(runners, null)?.pick).toEqual({
+      provider: 'claude-local',
+      model: 'sonnet',
+      effort: 'medium',
+    })
   })
   it('is the stored pick when its connection is still there', () => {
-    const stored = { provider: 'chatgpt' as const, model: 'gpt-5.6-sol', effort: 'medium' }
-    expect(resolveRunnerPick(runners, stored)?.pick).toEqual(stored)
+    expect(at('gpt-5.6-terra', 'max')?.pick).toEqual({ provider: 'chatgpt', model: 'gpt-5.6-terra', effort: 'max' })
   })
-  it('drops an effort the connection does not offer and keeps the model it was given', () => {
-    const resolved = resolveRunnerPick(runners, { provider: 'claude-local', model: 'opus', effort: 'bogus' })
-    expect(resolved?.pick).toEqual({ provider: 'claude-local', model: 'opus' })
+  it('reads an effort saved before the notches, and takes nonsense for none', () => {
+    expect(at('gpt-5.6-terra', 'xhigh')?.pick.effort).toBe('max')
+    expect(at('gpt-5.6-terra', 'bogus')?.pick.effort).toBe('medium')
+  })
+  it('carries the notch the model will run at, and none for a model with no control', () => {
+    expect(at('gpt-codex', 'max')).toMatchObject({ notches: ['low', 'medium', 'high'], pick: { effort: 'high' } })
+    expect(at('gpt-pro', 'low')?.pick.effort).toBe('high')
+    expect(at('gpt-4.1', 'max')?.pick).toEqual({ provider: 'chatgpt', model: 'gpt-4.1' })
+  })
+  it('knows the notches of a model its connection does not list', () => {
+    expect(at('gpt-5.6-sol', 'high')?.pick).toEqual({ provider: 'chatgpt', model: 'gpt-5.6-sol', effort: 'high' })
   })
   it('falls back to the default when the stored connection is gone', () => {
     const only: AgentRunners = { runners: [runners.runners[1]!], default: 'chatgpt' }

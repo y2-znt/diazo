@@ -1,4 +1,4 @@
-import { CLAUDE_EFFORTS, isClaudeModel } from '../shared/localAgent.ts'
+import { CLAUDE_CATALOG_MAX, CLAUDE_EFFORTS, CLAUDE_MODEL_ALIASES, isClaudeModel } from '../shared/localAgent.ts'
 import { Router, type Request, type Response } from 'express'
 import { z } from 'zod'
 import { localAgentRuns } from './localAgentRuns.ts'
@@ -13,14 +13,28 @@ import { getAcpPreference, saveAcpPreference } from './acpAgentPreferences.ts'
 import { ACP_CATALOG_MAX, isAcpAgent, isAcpEffort, isAcpModel, type AcpAgent } from '../shared/acpAgent.ts'
 
 export const localAgentRouter = Router()
-/* an alias or a pinned claude-* id (the shell checks the shape again before
-   it becomes a CLI argument), and the CLI's effort levels or none */
+/* an exact claude-* id or a short name (the shell checks the shape again
+   before it becomes a CLI argument), and the CLI's effort levels or none */
 const preferenceSchema = z.object({
   enabled: z.boolean(),
   model: z.string().max(120).refine(isClaudeModel, 'Invalid model'),
   effort: z.enum(CLAUDE_EFFORTS).optional(),
 })
 const deviceSchema = z.object({ deviceId: z.string().uuid() })
+/* what that desktop's Claude Code lists, as `claudeCatalog` reads it; sent when
+   it changed or when the server's answer asked for it (`wantsCatalog`) */
+const claudeCatalogSchema = z
+  .array(
+    z.object({
+      id: z.string().max(120).refine(isClaudeModel),
+      name: z.string().min(1).max(200),
+      blurb: z.string().max(200).optional(),
+      aliases: z.array(z.enum(CLAUDE_MODEL_ALIASES)).max(CLAUDE_MODEL_ALIASES.length).optional(),
+      older: z.boolean().optional(),
+      efforts: z.array(z.enum(CLAUDE_EFFORTS)).max(CLAUDE_EFFORTS.length).optional(),
+    }),
+  )
+  .max(CLAUDE_CATALOG_MAX)
 
 localAgentRouter.get('/', (req, res, next) => {
   getLocalAgentPreference(req.user!.id)
@@ -51,7 +65,7 @@ export function wake(userId: string) {
 
 // POST: polling claims a run and is prohibited in read-only impersonation sessions.
 localAgentRouter.post('/poll', (req, res, next) => {
-  const parsed = deviceSchema.safeParse(req.body)
+  const parsed = deviceSchema.extend({ catalog: claudeCatalogSchema.optional() }).safeParse(req.body)
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid device' })
     return
@@ -63,9 +77,10 @@ localAgentRouter.post('/poll', (req, res, next) => {
       res.json({ job: null, enabled: false })
       return
     }
+    const { deviceId, catalog } = parsed.data
     const wasOnline = localAgentRuns.online(userId)
-    const job = localAgentRuns.poll(userId, parsed.data.deviceId)
-    res.json({ job, enabled: true })
+    const job = localAgentRuns.poll(userId, deviceId, Date.now(), 'claude', catalog)
+    res.json({ job, enabled: true, wantsCatalog: localAgentRuns.wantsCatalog(userId, deviceId) })
     if (!wasOnline) wake(userId)
   })().catch(next)
 })
@@ -107,6 +122,7 @@ const catalogSchema = z
       id: z.string().max(80).refine(isAcpModel),
       name: z.string().max(120),
       family: z.string().max(120).optional(),
+      default: z.boolean().optional(),
     }),
   )
   .max(ACP_CATALOG_MAX)
@@ -162,11 +178,12 @@ localAgentRouter.post('/acp/:agent/poll', (req, res, next) => {
       res.json({ job: null, enabled: false })
       return
     }
+    const { deviceId, catalog } = parsed.data
     const now = Date.now()
     const wasOnline = localAgentRuns.online(userId, now, agent)
-    const job = localAgentRuns.poll(userId, parsed.data.deviceId, now, agent, parsed.data.catalog)
-    res.json({ job, enabled: true })
-    if (!wasOnline) wake(userId)
+    const job = localAgentRuns.poll(userId, deviceId, now, agent, catalog)
+    res.json({ job, enabled: true, wantsCatalog: localAgentRuns.wantsCatalog(userId, deviceId, agent) })
+    if (!wasOnline && localAgentRuns.online(userId, now, agent)) wake(userId)
   })().catch(next)
 })
 

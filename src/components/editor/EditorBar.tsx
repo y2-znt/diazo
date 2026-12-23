@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, type ReactNode } from 'react'
-import { canEditOpenCanvas, roleOf, toolAllowed, useStore, type PanelTab } from '../../lib/store'
+import { canEditOpenCanvas, roleOf, toolAllowed, useStore, type AskView } from '../../lib/store'
+import { useOpenThreadCount } from '../../lib/comments'
 import { TOOLS, type Tool } from '../../lib/tools'
 import { ACTIONS } from '../../lib/actions/registry'
 import { useDictation } from '../../hooks/useDictation'
@@ -26,11 +27,13 @@ import {
   AddFileIcon,
   BookOpenIcon,
   BoxIcon,
+  BulletListIcon,
   CircleIcon,
   ClapperboardIcon,
   ClockIcon,
   CommentIcon,
   CopyIcon,
+  CreditCardIcon,
   CursorIcon,
   FrameIcon,
   HandIcon,
@@ -91,7 +94,8 @@ export interface EditorBarMenu {
   motionOpen?: boolean
   onToggleMotion?: () => void
   onPageSettings?: () => void
-  onOpenTab: (tab: PanelTab) => void
+  /** opens Ask on one of its views */
+  onOpenView: (view: AskView) => void
   onCopy: (text: string, done: string) => void
 }
 
@@ -343,6 +347,7 @@ function MoreMenu({
   const role = useStore(roleOf)
   const canEdit = useStore(canEditOpenCanvas)
   const prototypeMode = useStore((s) => s.prototypeMode)
+  const openThreads = useOpenThreadCount()
   const row = (id: string, label: PlainMessageKey, icon: ReactNode, reason?: string) => (
     <ActionRow action={action(id)} label={t(label)} icon={<MenuGlyph>{icon}</MenuGlyph>} reason={reason} />
   )
@@ -467,20 +472,28 @@ function MoreMenu({
             {menu.onConnectAi && (
               <MoreRow icon={<PlugIcon />} label={t('canvas.connectAi')} onSelect={menu.onConnectAi} />
             )}
+            <MoreRow icon={<BulletListIcon />} label={t('runs.title')} onSelect={() => menu.onOpenView('runs')} />
             {canEdit && (
-              <MoreRow
-                icon={<PulseIcon />}
-                label={t('editor.agentActivity')}
-                onSelect={() => menu.onOpenTab('activity')}
-              />
-            )}
-            {canEdit && (
-              <MoreRow icon={<BookOpenIcon />} label={t('editor.memory')} onSelect={() => menu.onOpenTab('memory')} />
+              <>
+                <MoreRow
+                  icon={<PulseIcon />}
+                  label={t('editor.agentActivity')}
+                  onSelect={() => menu.onOpenView('activity')}
+                />
+                <MoreRow
+                  icon={<BookOpenIcon />}
+                  label={t('editor.memory')}
+                  onSelect={() => menu.onOpenView('memory')}
+                />
+                <MoreRow icon={<CreditCardIcon />} label={t('usage.tab')} onSelect={() => menu.onOpenView('usage')} />
+              </>
             )}
             <MoreRow
               icon={<CommentIcon />}
-              label={t('panels.activityComments')}
-              onSelect={() => menu.onOpenTab('comments')}
+              label={
+                openThreads ? t('panels.activityCommentsOpen', { count: openThreads }) : t('panels.activityComments')
+              }
+              onSelect={() => menu.onOpenView('comments')}
             />
           </>
         )}

@@ -1,40 +1,37 @@
-import { useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import {
-  runnerKey,
+  modelNotches,
   type AgentRunner,
   type AgentRunners,
   type RunnerOption,
   type RunnerPick,
-  type RunnerProvider,
 } from '../../shared/agentRunner'
 import { DUEL_MAX, DUEL_MIN, duelProblem } from '../../shared/duel'
+import { DEFAULT_RUN_EFFORT, resolveEffort } from '../../shared/effort'
+import { favoriteKey } from '../../shared/modelPreferences'
+import { RUN_EFFORTS, toRunEffort, type RunEffort } from '../../shared/runs'
 import { api, errorMessage } from '../lib/api'
 import { useStore } from '../lib/store'
-import { useAgentRunners } from '../lib/runnerPick'
-import { RUNNER_BRAND } from '../lib/runnerMarks'
+import { effortLabel, effortSteps } from '../lib/effortLabels'
+import { useAgentRunners, useRunnerPick } from '../lib/runnerPick'
 import { useT } from '../lib/i18n'
 import { cn } from '@/lib/utils'
-import { EffortGlyph, EffortMenu, ModelMenu, type PickedEffort, type PickedModel } from './ModelMenu'
-import { BrandMark } from './ui/brand-mark'
+import { modelName, ModelPanel } from './ModelMenu'
+import { MenuButtonRow, MenuRule } from './ModelRows'
+import { ProviderMark } from './ProviderMark'
 import { Button } from './ui/button'
-import { DropdownMenuItem, DropdownMenuSeparator } from './ui/dropdown-menu'
-import { PlusIcon } from './ui/icons'
+import { AlertIcon, PlusIcon } from './ui/icons'
 import { MenuButton } from './ui/menu-button'
+import { StepSlider } from './ui/step-slider'
 import { Textarea } from './ui/textarea'
 import { Modal, ModalActions, ModalLede, ModalTitle } from './ui/modal'
 
+/** A model that can be in a duel, on its connection. */
 export interface DuelChoice {
-  /** the model's stable id: the connection and the model; the effort is a pick detail */
-  key: string
-  provider: RunnerProvider
-  runnerName: string
+  pick: RunnerPick
   model: RunnerOption
   /** "ChatGPT · GPT-6.1 Sol" */
   label: string
-  /** the pick as it runs untouched: the connection's configured effort */
-  pick: RunnerPick
-  /** the effort levels, where the connection has any */
-  efforts?: RunnerOption[]
 }
 
 export interface DuelGroup {
@@ -52,17 +49,12 @@ export function duelGroups(runners: AgentRunners | null): DuelGroup[] {
   return (runners?.runners ?? []).flatMap((runner) => {
     let models = runner.models.filter((model) => model.id !== 'default')
     if (runner.model && runner.model !== 'default' && !models.some((model) => model.id === runner.model))
-      models = [...models, { id: runner.model, name: runner.model, blurb: '' }]
+      models = [...models, { id: runner.model, name: modelName(runner, runner.model), blurb: '' }]
     if (models.length === 0) return []
-    const efforts = runner.efforts && runner.efforts.length > 0 ? runner.efforts : undefined
     const choices = models.map((model) => ({
-      key: `${runner.provider}|${model.id}`,
-      provider: runner.provider,
-      runnerName: runner.name,
+      pick: { provider: runner.provider, model: model.id },
       model,
       label: `${runner.name} · ${model.name}`,
-      pick: { provider: runner.provider, model: model.id, ...(runner.effort ? { effort: runner.effort } : {}) },
-      ...(efforts ? { efforts } : {}),
     }))
     return [{ runner, choices }]
   })
@@ -79,15 +71,15 @@ function duelRunners(runners: AgentRunners | null): AgentRunner[] | null {
   return duelGroups(runners).map(({ runner, choices }) => ({ ...runner, models: choices.map((c) => c.model) }))
 }
 
-/** For each filled slot that repeats an earlier one (same connection, model
- *  and effort), the index of the slot it repeats. One run claims every card
- *  that agrees on the pick, so two equal slots would be one run, no duel. */
+/** For each filled slot that repeats an earlier one, the index of the slot it
+ *  repeats. Every model of a duel runs at the same effort, so the same model
+ *  twice would be one run, and nothing to compare. */
 export function duelRepeats(slots: readonly (RunnerPick | undefined)[]): Map<number, number> {
   const seen = new Map<string, number>()
   const repeats = new Map<number, number>()
   slots.forEach((pick, index) => {
-    if (!pick) return
-    const key = runnerKey(pick)
+    if (!pick?.model) return
+    const key = favoriteKey({ provider: pick.provider, model: pick.model })
     const first = seen.get(key)
     if (first === undefined) seen.set(key, index)
     else repeats.set(index, first)
@@ -95,141 +87,95 @@ export function duelRepeats(slots: readonly (RunnerPick | undefined)[]): Map<num
   return repeats
 }
 
-/** One duel slot: a model button and an effort button in the brief's foot,
- *  opening the same menus as the composer's two pills. Empty the model button
- *  reads "Model 2"; filled, the connection's mark and the model. Delete or
- *  Backspace on it clears it; the effort button shows only where the slot's
- *  connection has a dial. */
+/** One duel slot: a card that opens the model list under the slots. Empty it
+ *  reads "Model 2"; filled, the connection's mark and the model, and what the
+ *  duel's effort comes to on a model that lacks it. Delete or Backspace clears
+ *  it. */
 function DuelSlot({
   index,
   runners,
   pick,
+  effort,
   repeated,
-  onPick,
+  open,
+  controls,
+  onOpen,
+  onClear,
 }: {
   index: number
   runners: AgentRunner[] | null
   pick: RunnerPick | undefined
+  /** the duel's effort, the same for every slot */
+  effort: RunEffort
   repeated: boolean
-  onPick: (pick: RunnerPick | undefined) => void
+  /** its model is being picked */
+  open: boolean
+  controls: string
+  onOpen: () => void
+  onClear: () => void
 }) {
   const t = useT()
   const n = index + 1
-  const optional = index >= DUEL_MIN
-  const runner = pick ? runners?.find((r) => r.provider === pick.provider) : undefined
-
-  function chooseModel(runner: AgentRunner, model: string) {
-    /* the effort stays with the connection: kept across its own models, its
-       configured one (or none: Default) on a change of connection */
-    const effort = pick?.provider === runner.provider ? pick.effort : runner.effort
-    onPick({ provider: runner.provider, model, ...(effort ? { effort } : {}) })
-  }
-
-  function chooseEffort(effort: string | undefined) {
-    if (!pick) return
-    onPick({ provider: pick.provider, model: pick.model, ...(effort ? { effort } : {}) })
-  }
-
-  const modelTrigger = (picked: PickedModel | undefined) => {
-    const mark = picked ? RUNNER_BRAND[picked.runner.provider] : undefined
-    return (
-      <MenuButton
-        variant="quiet"
-        data-slot-index={n}
-        data-filled={picked ? '' : undefined}
-        disabled={!runners}
-        aria-label={
-          picked
-            ? t('duel.slotAria', { n, label: picked.name })
-            : optional
-              ? t('duel.slotOptionalAria', { n })
-              : t('duel.slotEmptyAria', { n })
-        }
-        title={picked ? `${picked.runner.name} · ${picked.name}` : undefined}
-        onKeyDown={(e) => {
-          if (pick && (e.key === 'Delete' || e.key === 'Backspace')) {
-            e.preventDefault()
-            onPick(undefined)
-          }
-        }}
-        className="h-auto w-full min-w-0 max-w-none items-start gap-2 px-1.5 py-1 text-left [&>svg:last-child]:mt-0.5"
-        icon={
-          <span className="mt-0.5 grid size-3 flex-none place-items-center">
-            {picked ? mark && <BrandMark brand={mark} size={12} /> : <PlusIcon className="size-3" />}
-          </span>
-        }
-      >
-        {/* keyed by the pick, so a slot filling or changing eases its label in */}
-        <span
-          key={picked ? runnerKey(pick) : 'empty'}
-          className="flex min-w-0 flex-1 flex-col gap-1 motion-safe:animate-[pop-in_320ms_var(--spring-snap)_both]"
-        >
-          <span className="text-caption text-ink-3">{t('duel.slot', { n })}</span>
-          {picked && (
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span aria-hidden className="size-1.5 flex-none rounded-full bg-agent" />
-              <span className="truncate font-semibold text-ink">{picked.name}</span>
-            </span>
-          )}
-        </span>
-      </MenuButton>
-    )
-  }
-
-  const effortTrigger = (picked: PickedEffort) => (
-    <MenuButton
-      variant="quiet"
-      data-effort-index={n}
-      aria-label={t('duel.slotEffortAria', { n, label: picked.text })}
-      className="mx-1.5 mb-1 mt-0.5 h-6 gap-1.5 self-start rounded-pill bg-fill-2 px-2 text-caption text-ink-2 hover:bg-fill-3 hover:text-ink"
-      icon={<EffortGlyph fraction={picked.fraction} size={10} />}
-    >
-      {picked.text}
-    </MenuButton>
-  )
+  const runner = pick && runners?.find((r) => r.provider === pick.provider)
+  const picked = runner && pick?.model ? { runner, model: pick.model, name: modelName(runner, pick.model) } : undefined
+  /* the notch this model really runs at, said only when it is not the duel's */
+  const runsAt = picked && resolveEffort(modelNotches(picked.runner, picked.model), effort)?.notch
+  const note =
+    !picked || runsAt === effort
+      ? undefined
+      : runsAt
+        ? t('duel.runsAt', { effort: effortLabel(runsAt, undefined, t) })
+        : t('duel.noEffort')
 
   return (
-    /* each slot is a card: the model button on top, its effort pill beneath */
-    <div
-      className={cn(
-        'flex min-w-0 flex-col rounded-card bg-fill p-1.5 text-label',
-        !pick && 'text-ink-3',
-        repeated && 'text-danger shadow-[0_0_0_1px_var(--danger)]',
-      )}
-    >
-      <ModelMenu
-        runners={runners}
-        value={pick}
-        onModel={chooseModel}
-        side="bottom"
-        trigger={modelTrigger}
-        footer={
-          pick && (
-            <>
-              <DropdownMenuItem onSelect={() => onPick(undefined)}>{t('duel.clear', { n })}</DropdownMenuItem>
-              <DropdownMenuSeparator />
-            </>
-          )
+    <MenuButton
+      variant="quiet"
+      data-slot-index={n}
+      data-filled={picked ? '' : undefined}
+      disabled={!runners}
+      aria-expanded={open}
+      aria-controls={open ? controls : undefined}
+      aria-label={
+        picked
+          ? t('duel.slotAria', { n, label: note ? `${picked.name}, ${note}` : picked.name })
+          : index >= DUEL_MIN
+            ? t('duel.slotOptionalAria', { n })
+            : t('duel.slotEmptyAria', { n })
+      }
+      title={picked ? `${picked.runner.name} · ${picked.name}` : undefined}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (pick && (e.key === 'Delete' || e.key === 'Backspace')) {
+          e.preventDefault()
+          onClear()
         }
-      />
-      {pick && (
-        <EffortMenu
-          runner={runner}
-          effort={pick.effort}
-          onEffort={chooseEffort}
-          effortDefault
-          side="bottom"
-          trigger={effortTrigger}
-        />
+      }}
+      className={cn(
+        'h-auto min-h-15 w-full min-w-0 max-w-none items-start gap-2 rounded-card bg-fill px-3 py-2.5 text-left [&>svg:last-child]:mt-0.5',
+        open && 'bg-fill-2',
+        repeated && 'shadow-[0_0_0_1px_var(--danger)]',
       )}
-    </div>
+      icon={
+        <span className="mt-0.5 grid size-3 flex-none place-items-center">
+          {picked ? <ProviderMark provider={picked.runner.provider} size={12} /> : <PlusIcon className="size-3" />}
+        </span>
+      }
+    >
+      {/* keyed by the pick, so a slot filling or changing eases its label in */}
+      <span
+        key={pick ? `${pick.provider}|${pick.model}` : 'empty'}
+        className="flex min-w-0 flex-1 flex-col gap-0.5 motion-safe:animate-[pop-in_320ms_var(--spring-snap)_both]"
+      >
+        <span className="text-caption text-ink-3">{t('duel.slot', { n })}</span>
+        {picked && <span className="truncate font-medium text-ink">{picked.name}</span>}
+        {note && <span className="text-meta text-ink-3">{note}</span>}
+      </span>
+    </MenuButton>
   )
 }
 
-/** The composer's Duel: the brief goes to 2-3 picked models at once, each
- *  into its own empty frame beside the others, to compare and keep one.
- *  The dialog is the brief alone, the three model slots sitting in its foot
- *  the way the composer's model picker sits in the composer's. */
+/** Compare models: the brief goes to 2-3 picked models at once, all at one
+ *  effort, each into its own empty frame beside the others, to keep one. */
 export function DuelDialog({
   canvasId,
   brief: initialBrief,
@@ -243,14 +189,29 @@ export function DuelDialog({
 }) {
   const t = useT()
   const runners = useAgentRunners()
+  const { toggleFavorite, problem: problemSaving } = useRunnerPick()
   const pageId = useStore((s) => s.activePageId) ?? undefined
   const [brief, setBrief] = useState(initialBrief)
   const [slots, setSlots] = useState<(RunnerPick | undefined)[]>(() =>
     Array.from({ length: DUEL_MAX }, () => undefined),
   )
+  /* the duel starts at the effort the person works at */
+  const [effort, setEffort] = useState<RunEffort>(
+    () => toRunEffort(useRunnerPick.getState().stored?.effort) ?? DEFAULT_RUN_EFFORT,
+  )
+  /* the slot whose model is being picked, and the connection open in its list */
+  const [picking, setPicking] = useState<number>()
+  const [opened, setOpened] = useState<string>()
+  const slotsRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const menuRunners = duelRunners(runners)
+  /* "whatever the connection is set to" is no contestant, starred or not */
+  const favorites = {
+    list: runners?.favorites?.filter((favorite) => favorite.model !== 'default'),
+    toggle: toggleFavorite,
+  }
   const picks = slots.filter((pick): pick is RunnerPick => !!pick)
   const repeats = duelRepeats(slots)
   const problem = duelProblem(brief, picks)
@@ -259,12 +220,20 @@ export function DuelDialog({
     setSlots((list) => list.map((old, i) => (i === index ? pick : old)))
   }
 
+  function pickFor(index: number | undefined) {
+    /* the keyboard goes back to the slot its list belonged to */
+    if (index === undefined)
+      slotsRef.current?.querySelector<HTMLElement>(`[data-slot-index="${picking! + 1}"]`)?.focus()
+    setPicking(index)
+    setOpened(undefined)
+  }
+
   async function start() {
     if (problem || busy) return
     setBusy(true)
     setError('')
     try {
-      await api.startDuel(canvasId, brief.trim(), picks, pageId)
+      await api.startDuel(canvasId, brief.trim(), picks, pageId, effort)
       useStore.getState().pushNotice(t('duel.started', { count: picks.length }))
       useStore.getState().allowanceChanged()
       onStarted()
@@ -276,7 +245,17 @@ export function DuelDialog({
   }
 
   return (
-    <Modal size="lg" onClose={onClose}>
+    <Modal
+      size="lg"
+      onClose={onClose}
+      onEscapeKeyDown={(event) => {
+        /* one level at a time: a connection's models, the list, the dialog */
+        if (picking === undefined) return
+        event.preventDefault()
+        if (opened) setOpened(undefined)
+        else pickFor(undefined)
+      }}
+    >
       <ModalTitle>{t('duel.title')}</ModalTitle>
       <ModalLede>{t('duel.lede', { min: DUEL_MIN, max: DUEL_MAX })}</ModalLede>
       {/* the brief and its slots are one field, as in the composer */}
@@ -289,26 +268,77 @@ export function DuelDialog({
           placeholder={t('duel.briefPlaceholder')}
           aria-label={t('duel.briefLabel')}
         />
-        <div role="group" aria-label={t('duel.contestants')} className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div
+          ref={slotsRef}
+          role="group"
+          aria-label={t('duel.contestants')}
+          className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3"
+        >
           {slots.map((pick, index) => (
             <DuelSlot
               key={index}
               index={index}
               runners={menuRunners}
               pick={pick}
+              effort={effort}
               repeated={repeats.has(index)}
-              onPick={(next) => setSlot(index, next)}
+              open={picking === index}
+              controls={listId}
+              onOpen={() => pickFor(picking === index ? undefined : index)}
+              onClear={() => setSlot(index, undefined)}
             />
           ))}
         </div>
+        {/* in the dialog and not over it: the list scrolls, takes the keyboard
+            and closes with the dialog's own rules */}
+        {picking !== undefined && !!menuRunners?.length && (
+          <div id={listId} role="group" aria-label={t('duel.slotEmptyAria', { n: picking + 1 })}>
+            <ModelPanel
+              key={picking}
+              className="mt-2 max-h-80 rounded-card bg-fill p-1.5"
+              runners={menuRunners}
+              value={slots[picking]}
+              favorites={favorites}
+              problem={problemSaving === 'pick' ? null : problemSaving}
+              opened={opened}
+              onOpened={setOpened}
+              onModel={(runner, model) => {
+                setSlot(picking, { provider: runner.provider, model })
+                pickFor(undefined)
+              }}
+              footer={
+                slots[picking] && (
+                  <>
+                    <MenuRule />
+                    <MenuButtonRow
+                      onClick={() => {
+                        setSlot(picking, undefined)
+                        pickFor(undefined)
+                      }}
+                    >
+                      {t('duel.clear', { n: picking + 1 })}
+                    </MenuButtonRow>
+                  </>
+                )
+              }
+            />
+          </div>
+        )}
       </div>
       {menuRunners && menuRunners.length === 0 && <p className="mt-2 text-body text-ink-2">{t('duel.noModels')}</p>}
       {[...repeats].map(([index, other]) => (
-        <p key={index} role="alert" className="mt-2 text-body text-danger">
-          !{t('duel.same', { n: index + 1, other: other + 1 })}
-        </p>
+        <DuelError key={index}>{t('duel.same', { n: index + 1, other: other + 1 })}</DuelError>
       ))}
-      {error && <p className="mt-2 text-body text-danger">! {error}</p>}
+      <StepSlider
+        variant="rail"
+        className="mt-3"
+        label={t('duel.effort')}
+        steps={effortSteps(RUN_EFFORTS, t)}
+        value={effort}
+        onValueChange={(id) => setEffort(toRunEffort(id) ?? effort)}
+        ends={[t('modelMenu.faster'), t('modelMenu.smarter')]}
+      />
+      {error && <DuelError>{error}</DuelError>}
       <ModalActions>
         <Button variant="ghost" onClick={onClose}>
           {t('duel.cancel')}
@@ -318,5 +348,14 @@ export function DuelDialog({
         </Button>
       </ModalActions>
     </Modal>
+  )
+}
+
+function DuelError({ children }: { children: string }) {
+  return (
+    <p role="alert" className="mt-2 mb-0 flex gap-1.5 text-body text-danger">
+      <AlertIcon size={14} className="mt-0.5 flex-none" />
+      {children}
+    </p>
   )
 }

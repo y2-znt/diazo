@@ -7,29 +7,29 @@ import { ACCOUNT_KIND_LABELS, openaiModelName, type ModelOption } from '../share
 
 /**
  * The models a connected account can run right now, asked of the provider
- * with the user's own credential. The curated menu in `shared/` stays the
- * list of recommendations (order, blurb, default); the provider's catalog
- * says which of them this account actually has and which newer ones it has
- * gained since the menu was written, so a release no longer waits on a
- * hand edit here.
+ * with the user's own credential: its ids, its names, its order. Nothing is
+ * added to the answer, so what a menu offers is what the account has, and a
+ * release is on it the day the provider lists it.
  *
- * Nothing is cached: the picker asks when it opens and Settings when it
- * loads, one catalog call each, well under a second on every provider.
- * When the call fails the curated menu is served with `live: false` and a
- * message, never an empty picker.
+ * The picker asks when it opens and Settings when it loads, one catalog call
+ * each, well under a second on every provider. When the call fails the last
+ * list this process received is served, else none, with `live: false` and a
+ * message saying which: a menu never makes up for a list it could not read.
  *
  * The catalogs do not say what a model can do, so each loader keeps a
  * family filter of its own: the agent needs tools, screenshots and room for
  * a full turn, and a catalog lists plenty of models that offer none of that
  * (embeddings, audio, image generation, realtime). Those filters admit new
  * revisions of a known family; a new family is a review, not a regex edit.
- * OpenRouter stays on its curated roster: its catalog mixes text-only
- * models, and the run-time vision check only knows the roster's flags.
+ * A name that moves (`gemini-flash-latest`) is left out: the model behind it is
+ * listed under its own. OpenRouter, DeepSeek and Kimi stay on the rosters of
+ * shared/modelMenu.ts, whose vision flags are all a run knows of their models.
  */
 
 export interface ModelCatalog {
   models: ModelOption[]
-  /** true when `models` came from the provider; false means the curated fallback */
+  /** true when `models` is what the provider answers now; false for the last
+   *  list it gave, or none */
   live: boolean
   /** why the provider's list could not be loaded, for the picker's caption */
   error?: string
@@ -47,7 +47,8 @@ export const OPENAI_API_MODEL = /^(?:gpt-(?:[5-9]|\d{2,})|o[1-9])[a-z0-9.-]{0,98
 export const GEMINI_API_MODEL = /^gemini-[a-z0-9][a-z0-9.-]{0,98}$/
 
 /* catalog entries that are not a chat model the agent could drive */
-const NOT_AN_AGENT_MODEL = /realtime|audio|tts|transcribe|embedding|image|moderation|search|instruct|chat|live|robotics/
+const NOT_AN_AGENT_MODEL =
+  /realtime|audio|tts|transcribe|embedding|image|moderation|search|instruct|chat|live|robotics|-latest$/
 
 class CatalogAccessError extends Error {}
 
@@ -204,51 +205,51 @@ const LOADERS: Partial<Record<BuiltinAccountKind, Loader>> = {
   'gemini-key': keyed(geminiModels),
 }
 
-/** Curated entries the provider confirms come first, in curated order, with
- *  their blurbs; the rest of the catalog follows. A curated id the provider
- *  does not list is dropped — offering a tier the account cannot run is the
- *  bug this exists to fix. */
-function merge(curated: ModelOption[], live: ModelOption[]): ModelOption[] {
-  const liveById = new Map(live.map((model) => [model.id, model]))
-  const recommended = curated.flatMap((option) => {
-    if (!liveById.delete(option.id)) return []
-    return [{ ...option, recommended: true }]
-  })
-  return [...recommended, ...liveById.values()]
+/* the last list each account's provider gave, for the times it does not answer.
+   In memory only: a fresh process asks again before it has any */
+const lastLists = new Map<string, ModelOption[]>()
+const LAST_LISTS_MAX = 1_000
+
+function remember(key: string, models: ModelOption[]) {
+  lastLists.delete(key)
+  lastLists.set(key, models)
+  const oldest = lastLists.size > LAST_LISTS_MAX ? lastLists.keys().next().value : undefined
+  if (oldest !== undefined) lastLists.delete(oldest)
 }
 
-/** The menu for this account: the provider's list merged over the curated
- *  one, or the curated one alone for a kind with no catalog, or when the
- *  provider cannot be reached. */
-export async function modelCatalogFor(account: ModelAccount, curated: ModelOption[]): Promise<ModelCatalog> {
+/** The menu for this account: what its provider lists, or the roster of a kind
+ *  with no catalog (`roster`, a custom provider's own included). */
+export async function modelCatalogFor(account: ModelAccount, roster: ModelOption[]): Promise<ModelCatalog> {
   /* a custom provider's menu is the list its person wrote, which is as live
      as it gets: Settings fetches the endpoint's own list while editing */
-  if (account.custom) return { models: curated, live: true }
+  if (account.custom) return { models: roster, live: true }
   const kind = account.kind as BuiltinAccountKind
   const load = LOADERS[kind]
   const label = kind === 'elevenlabs-key' ? 'ElevenLabs' : ACCOUNT_KIND_LABELS[kind]
-  if (!load) return { models: curated, live: false }
+  if (!load) return { models: roster, live: false }
+  const key = `${account.userId}:${kind}`
   try {
-    const models = merge(curated, await load(account, AbortSignal.timeout(8_000)))
-    /* a catalog with nothing the agent can run (a plan with no eligible
-       tier, a response shape that lost its modalities) must not empty the
-       picker: the curated menu stays, and the caption says why */
-    if (!models.length) {
-      return {
-        models: curated,
-        live: false,
-        error: `${label} listed no models the agent can run. Showing the built-in list.`,
-      }
+    const models = await load(account, AbortSignal.timeout(8_000))
+    if (models.length) {
+      remember(key, models)
+      return { models, live: true }
     }
-    return { models, live: true }
+    /* a plan with no eligible tier, or an answer that lost its modalities */
+    lastLists.delete(key)
+    return { models: [], live: false, error: `${label} lists no model the agent can run on this account.` }
   } catch (error) {
+    if (error instanceof CatalogAccessError) {
+      /* the list belonged to the key that is refused now */
+      lastLists.delete(key)
+      return { models: [], live: false, error: `${label} rejected the connected key. Reconnect it to see its models.` }
+    }
+    const models = lastLists.get(key) ?? []
     return {
-      models: curated,
+      models,
       live: false,
-      error:
-        error instanceof CatalogAccessError
-          ? `${label} rejected the connected key. Reconnect it to see its models.`
-          : `Could not load models from ${label}. Showing the built-in list.`,
+      error: models.length
+        ? `${label} did not answer. These are the models it listed last.`
+        : `${label} did not answer, so its models are missing. Open this menu again in a moment.`,
     }
   }
 }

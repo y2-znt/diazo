@@ -2,21 +2,23 @@ import { useState } from 'react'
 import type { RunQuestionPayload } from '../../shared/runs'
 import { isComposingEnter } from '../lib/keys'
 import { useT } from '../lib/i18n'
+import type { RunAnswer } from '../lib/runAnswer'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
-
-export type RunAnswer = { option: string } | { text: string }
 
 /** What the agent asks and the ways to answer: its options as buttons, the
  *  one it suggests said so, or a line in the person's own words. */
 export function RunQuestion({
   question,
   hideText = false,
+  hideField = false,
   onAnswer,
 }: {
   question: RunQuestionPayload
   /** the host already shows the question (its line in the chat) */
   hideText?: boolean
+  /** the host has a field that answers it (Ask's own) */
+  hideField?: boolean
   /** absent for who cannot answer; settles once the answer was taken or refused */
   onAnswer?: (answer: RunAnswer) => Promise<void>
 }) {
@@ -54,13 +56,13 @@ export function RunQuestion({
             >
               <span className="min-w-0 truncate">{option}</span>
               {option === question.suggested && (
-                <span className="font-normal text-ink-3">{t('panels.runSuggested')}</span>
+                <span className="font-normal text-ink-2">{t('panels.runSuggested')}</span>
               )}
             </Button>
           ))}
         </div>
       )}
-      {onAnswer && (
+      {onAnswer && !hideField && (
         <div className="flex min-w-0 items-center gap-1.5">
           <Input
             variant="bare"

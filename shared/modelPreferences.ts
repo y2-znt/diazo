@@ -17,7 +17,7 @@ export interface FavoriteModel {
  *  until its person removes it. */
 export interface FavoriteView extends FavoriteModel {
   name: string
-  /** the connection's name: "Claude Plan", "ChatGPT"… */
+  /** the connection's name: "Claude", "ChatGPT"… */
   connection: string
   available: boolean
 }

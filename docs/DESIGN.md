@@ -34,7 +34,7 @@ Role tokens in `src/styles.css`, light then dark (`.dark`); Tailwind classes `bg
 - `--signal` `#2563eb` / `#4c82ff` (+ `--signal-wash`) - **people and selection**: selection, focus,
   a person's presence, a checked menu row, an on chip.
 - `--life` `#087268` / `#5ee6d6` (+ `--life-ink` for text, `--life-wash`) - **the agent, and only the agent**:
-  presence, cursor, the beam round a frame being written, thinking and streaming, task cards, the
+  presence, cursor, the beam round a frame being written, thinking and streaming, a card at work, the
   jellyfish. `--agent`, `--agent-ink` and `--agent-wash` resolve to it. Never shown by colour alone
   (mark + beam pattern).
 - `--fix`, `--keep`, `--idea` (+ washes) - the Review Ink marks. `--warn` - pending or risky, a
@@ -53,7 +53,7 @@ Role tokens in `src/styles.css`, light then dark (`.dark`); Tailwind classes `bg
 
 - **Geist** (400 / 500 / 600) for the chrome and its headings (`--font-ui`, `--font-display`,
   `--font-hero`), **Geist Mono** (400 / 500) for ids, sizes, key caps, code and the jellyfish's
-  ASCII (`--font-mono`); also the 11px meta written on the canvas (the zoom, a size, a count, a task card's meta line). Self-hosted variable woff2 (latin + latin-ext) in
+  ASCII (`--font-mono`); also the 11px meta written on the canvas (the zoom, a size, a count, a run card's meta line). Self-hosted variable woff2 (latin + latin-ext) in
   `src/assets/fonts` with their OFL licences; no Google Fonts request for the UI's own faces. Every
   stack lists `'Doop Keys'` after its face: a 5 KB cut of Inter carrying only the key symbols
   (⌘ ⌥ ⇧ ⌃ ⌫ ↩ ⇥ ⎋, arrows), inlined in `src/styles.css`. A new symbol in a hint goes into its
@@ -68,7 +68,7 @@ Role tokens in `src/styles.css`, light then dark (`.dark`); Tailwind classes `bg
   | -------------- | ---- | ----------------------------------------------------------- |
   | `text-micro`   | 11px | key caps, mono meta                                         |
   | `text-caption` | 11px | timestamps, counts, hints, badges, the line under a row     |
-  | `text-meta`    | 12px | the editor chrome's meta: task cards, frame names, the zoom |
+  | `text-meta`    | 12px | the editor chrome's meta: frame names, a folded line        |
   | `text-label`   | 13px | chrome labels, field labels, small buttons                  |
   | `text-body`    | 13px | the chrome's voice: rail rows, buttons, chips, menus, lists |
   | `text-copy`    | 13px | prose inside cards and dialogs (looser leading)             |
@@ -106,7 +106,7 @@ Role tokens in `src/styles.css`, light then dark (`.dark`); Tailwind classes `bg
   `shadow-panel` (islands over the stage, the glass shadow; `shadow-float` is its alias), 3
   `shadow-pop` (menus, toasts), 4 `shadow-modal` (dialogs, the strong glass shadow, over `--scrim`).
   Focus is a 2px signal outline offset 2px, or for a field a signal ring plus a 3px signal wash.
-- Glass: the `glass` utility (blur 24, saturate 165%) for the bar, the islands and task cards,
+- Glass: the `glass` utility (blur 24, saturate 165%) for the bar, the islands and run cards,
   `glass-panel` (denser) for the side panels, `glass-strong` (blur 30) for menus, tooltips and
   dialogs. Each dims what is behind it, so a white frame leaves no stain, and falls back to a solid fill without `backdrop-filter` or
   under `prefers-reduced-transparency`.
@@ -126,9 +126,10 @@ step.
   curve, is the same), `ease-in-out` (between two states), `ease-exit` (leave), and three
   springs as CSS `linear()`: `ease-spring-soft` (400ms: dialogs, toasts, shared expand),
   `ease-spring-snap` (320ms: segmented pill, chips), `ease-spring-pop` (450ms: something landing).
-- Enter: opacity 0→1, 6px up, .98→1 (`animate-enter`, keyframes `enter`). Exit at 70% of the time on
-  `ease-exit`, no overshoot. Stagger 30ms over the first eight items (`stagger-children`). Hover is
-  colour only, 80ms in / 140ms out. Press scales to .97 over 160ms (`press`).
+- Enter: opacity 0→1, 6px up, .98→1 (`animate-enter`). Exit at 70% of the time on `ease-exit`, 4px
+  down, no overshoot (`animate-exit`). Stagger 30ms over the first eight items
+  (`stagger-children`). Hover is colour only, 80ms in / 140ms out. Press scales to .97 over 160ms
+  (`press`).
 - AI states are agent cyan (life): the status label rolls through steps under a 2s shimmer
   (`shimmer-text`) and folds to "Thought for 12s"; streamed words fade in from a 4px blur
   (`word-in`); a 1px conic beam travels round a frame being written (`agent-beam`).
@@ -178,7 +179,7 @@ source SVGs are in `.github/assets/diazo/`. Everything is drawn inline from
 - **Colours**: the print is `--diazo-signal` (the signal blue), the agent `--diazo-agent` (life).
 - **The jellyfish** (`src/components/abyss/`): `AsciiJellyfish` is the agent's living signature, an
   ASCII field for the Sign in and Home heroes (`variant="hero"`) or one pulsing jelly of dots
-  (`variant="mini"`); `JellyGlyph` is the agent's working indicator (18 / 20 / 24 / 32 / 44px).
+  (`variant="mini"`); `JellyGlyph` is the agent's working indicator (18 / 20 / 24 / 28 / 32 / 44px).
   Usage and rules: [abyss.md, The jellyfish](design/abyss.md#the-jellyfish). The app icon (`desktop/app-icon.png`, from `app-icon-1024.svg`) is the colour mark on a
   pale gridded tile; favicons are `public/favicon.svg` (follows the OS theme) plus PNG/ICO
   fallbacks in the light colours.
@@ -192,7 +193,8 @@ source SVGs are in `.github/assets/diazo/`. Everything is drawn inline from
 - Foundations (colours, the type scale, radii, shadows, every icon) render from the live tokens;
   Primitives cover `src/components/ui`; Marks is the one page every logo and avatar comes from
   (Diazo, its reveal, the Diazo Agent at rest and at work, the brands);
-  Shell shows the rail and the search palette with sample data. A new primitive is not done until it
+  Shell shows the rail and the search palette with sample data; Agent shows a run, in Ask (the seven
+  states, the steps, the words, the chips) and step by step in the tasks view. A new primitive is not done until it
   has a story, and a new screen starts from this catalogue rather than from a blank file.
 
 ## Component index (`src/components/ui`)
@@ -236,6 +238,9 @@ Each has a story.
   for a `Kbd`; `Kbd` - a 16px key cap, 10px mono on a quiet fill, no edge.
   `StepSlider` - one pick from a short ordered scale (reasoning effort): the level named above a
   pill track filled to a round thumb, a dot per step, a native range input underneath.
+  `variant="rail"` is a section of a menu: the label and the level on one line, a 4px rail, a word
+  at each end (`ends`), a line on what the level changes (`hint`) or why there is none (`note`), as
+  tall at every level, and ↑ ↓ left to the menu.
 - `Card` (`tone` default/flat/raised/dashed, `shape` hero for the 18px empty-state corner),
   `SettingsCard` - one section of a settings pane (Settings, Workspace, Admin): no box, a 15px
   title and a line of description, its rows on hairlines, separated from the next section by
@@ -308,11 +313,26 @@ density="rail"` (the group caption with its chevron) and `DashNavItem density="r
   unset is the 340px reading width) instead of a `w-[…]` or a re-skin, `DropdownMenuCaption` over a
   group, `DropdownMenuRadioGroup` / `DropdownMenuRadioItem` for pick-one rows (the check is drawn
   for you), and `description` on an item or radio item for the caption sub-line under its label.
+  The model menu (`ModelMenu.tsx`, `ModelRows.tsx`) is the one menu that picks a model: a `Popover` of
+  the same 30px rows, each a star then a name, with a second panel beside it for a connection's
+  models, a sheet on a phone. A connection goes by its own name with its logo before it, in the
+  column of the stars (`ProviderMark`; a server for an endpoint the person added). Where it runs is
+  said in Settings, never in brackets after the name. Its lists hold still while a search runs, and
+  fade where they go on (`MenuScroll`). A popover that must not cover its own field takes a
+  `PopoverAnchor` over that field.
   A right-click menu is 220px wide, or up to 280px for a label its chord leaves no room for (off a
   Mac, ⌘ is written Ctrl+). `ContextMenuContent` sets that. Its rows are `ContextMenuRow`s: the glyph,
   the label, the chord, and `blocked`, the reason a command cannot run, told in a tooltip.
   `Disclosure` (`collapsible.tsx`) - the fold-away aside in place of a `<details>`: a label with a
   turning chevron, the body kept mounted while folded.
+- `RunRow`, `RunDetail`, `RunStateMark` (`src/components/runs/`) - an agent's work, told one way
+  everywhere. A run in a list is a 48px row on two lines: the agent on a 28px tile, the title over
+  who asked and where, then the state over the time. The state is a mark and its word, never a mark
+  alone: cyan only while an agent works, amber only for a run that waits for an answer, red for a
+  failure. A run opens in the list's place, not in a dialog over it, and its commands stay at the
+  foot. A long list uses pages and `content-visibility`, not a virtual list. Above the bar a run is
+  a `RunCardView` (`src/components/editor/RunCardStack.tsx`): one line of title, one of mono meta, one
+  action. Its time runs while an agent works, and any other age is told to the minute.
 - `PageHeader`, `PageBody`, `PageTabs` / `PageTab`, `PageSectionHeading`, `PageState`,
   `PageStateScreen`, `StillJelly` (`page.tsx`) - the secondary pages' language on the slim rail
   (Settings, Workspace, Libraries, Automations, Integrations, Community, Admin): a quiet 15px title
@@ -342,7 +362,7 @@ density="rail"` (the group caption with its chevron) and `DashNavItem density="r
   `jpg`), 32px in a list row and 40px beside a modal title,
   `Wordmark`, `Logo` / `DiazoMark` / `DiazoWordmark` / `DiazoAgentMark` (`src/components/Logo.tsx`,
   rules under Marks below), `icons.tsx` - identity. Feature tiles (`FigmaTile`, `MetaTile`, the
-  integrations' `Tile`s, `AgentIcon`) compose a `BrandMark`; nothing else inlines a logo path.
+  integrations' `Tile`s, `AgentIcon`, `ProviderMark`) compose a `BrandMark`; nothing else inlines a logo path.
 - Editor chrome (`PropertyField`, `Toolbar`, `Panel`, `Menu`) - the canvas page's own set, still on
   exact pixel sizes until its pass. `Panel` has three surfaces: `floating` (a `glass-strong`
   island over the board), `docked` (a flush column with a hairline on its canvas side, the Appearance setting's

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { chatThreadId } from '../../shared/chat'
 import { frameWorldPoint } from '../../shared/frameRotation'
 import { elementIdSelector } from '../../shared/elementId'
 import { api, errorMessage } from '../lib/api'
+import { openAskThread } from '../lib/askField'
 import { adaptRequest, removeInsertedBlock } from '../lib/findInsert'
 import { inspectElement, frameShows } from '../lib/frameBridge'
 import { useInsertedBox } from '../lib/insertedBox'
@@ -24,7 +26,7 @@ const GAP_PX = 12
 /**
  * The box pinned beside a block ⌘F just inserted, shaped like a comment
  * thread: an instruction ("more compact, in this frame's colours"), Adapt to
- * hand it to the agent through the chat's plan flow, Undo to take the block
+ * hand it to the agent as an ask, which answers with a plan, Undo to take the block
  * out again. Closing it keeps the block as it landed.
  */
 export function InsertedBlockBox() {
@@ -85,10 +87,9 @@ export function InsertedBlockBox() {
     const runner = currentRunnerPick()
     setSending(true)
     try {
-      await api.sendChat(canvasId, { text, ...(runner ? { runner } : {}) })
-      const s = useStore.getState()
-      s.setPanelTab('chat')
-      s.pushNotice(t('actions.findAdaptSent'))
+      const line = await api.sendChat(canvasId, { text, ...(runner ? { runner } : {}) })
+      openAskThread(canvasId, chatThreadId(line))
+      useStore.getState().pushNotice(t('actions.findAdaptSent'))
       close()
     } catch (err) {
       if (isResidentLimit(err)) useStore.getState().setLimitWall(true)

@@ -2,7 +2,7 @@
 
 How hard a model thinks: one slider with four notches, and what each notch sends to each provider.
 Read by contributors adding a model or a connection, and by instance admins setting a default.
-Status: current (Ask v2, phase 5), updated 2026-12-21
+Status: current (Ask v2, phase 5), updated 2026-12-22
 
 ## The rule
 
@@ -31,9 +31,9 @@ Status: current (Ask v2, phase 5), updated 2026-12-21
 | ChatGPT, OpenAI key          | `reasoning.effort`                  | GPT-5.6 and later: low to max. GPT-5.2 to 5.5: low to xhigh (`-pro`: from medium). GPT-5.1, GPT-5, o-series: low to high. GPT-5 Pro: high. `-chat`: none                             |
 | Azure (the server's)         | `reasoning.effort`                  | `AZURE_OPENAI_REASONING_EFFORT` as it is, or nothing when unset: a deployment's name does not say its model                                                                          |
 | Claude API key, server's key | `output_config.effort`              | The 5 family, Opus 4.7 and 4.8: low to max. Opus 4.6, Sonnet 4.6: low, medium, high, max. Opus 4.5: low to high. Sonnet 4.5, Haiku 4.5 and older: none                               |
-| Claude Plan (desktop)        | `claude --effort`                   | As the Claude API; the "Latest" aliases: low to max; Opus 4.5: none                                                                                                                  |
+| Claude (desktop)             | `claude --effort`                   | The levels Claude Code lists for the model. Before it has: as the Claude API, a short name (`opus`): low to max, Opus 4.5: none                                                      |
 | Grok (desktop)               | `--reasoning-effort`                | Grok 4.6 and later, and the CLI's default: low to xhigh. Grok 4.5: low to high. Grok 4.3: low, medium. Others: none                                                                  |
-| Devin (desktop)              | the model id's suffix (`swe-2-max`) | The variants `devin models` lists for that family                                                                                                                                    |
+| Devin (desktop)              | the model id's suffix (`swe-2-max`) | The variants `devin models` lists for that model. A Fusion, two models on one task: the first one's                                                                                  |
 | Gemini key                   | `reasoning_effort`                  | Gemini 2.5 and later: low to high; 4 Neon, 4 Hydrogen and Helium also xhigh; 3 Pro: low, high. Older: none                                                                           |
 | OpenRouter                   | `reasoning: { effort }`             | Each model's `supported_efforts` in OpenRouter's catalogue, written down per roster model                                                                                            |
 | DeepSeek, Kimi, Kimi Code    | `reasoning_effort`                  | low, high, max; Kimi's K2 models: none                                                                                                                                               |
@@ -51,12 +51,20 @@ roster model is missing.
 - `favorites`: the models they starred, in their order, each with its name, its connection's name
   and `available`. One whose connection or model is gone stays, marked unavailable, until they
   remove it. The key is absent, not empty, when the list could not be read.
-- `runners`: each connection with its models (`id`, `name`, `blurb`) and each model's `notches`.
+- `runners`: each connection with the models it lists (`id`, `name`, `blurb`) and each model's
+  `notches`. `unlisted` is there when a desktop's CLI has not said which models it has: `away` (no
+  desktop seen), `oldApp` (an app that does not ask), `noAnswer`.
 - `lastPick`: the connection, model and effort they used last, in whichever browser.
 
 `PUT /api/agent-preferences/favorites` replaces the list (`{ favorites: [{ provider, model }] }`, 30
 at most) and `PUT /api/agent-preferences/last-pick` keeps the pick (`{ pick }`). Both are stored in
 `agent_preferences` (migration 0088) and deleted with the account.
+
+On screen it is one chip in the composer's foot, "Sonnet 5.5 · Medium" (`ModelPicker`, `ModelMenu`).
+The slider shows the notches of the model picked, and the notch shown is the one sent. The notch a
+person chose is kept when they pick a model that lacks it: the chip then shows the one it runs at. A
+pick an older version kept in the browser is sent up once, when the server has none. A save that
+fails puts back what the server holds (`src/lib/latestSave.ts`).
 
 ## Duels
 

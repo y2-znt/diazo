@@ -1,8 +1,6 @@
 /** Duelo de modelos: um briefing para 2-3 modelos em frames lado a lado, o
  *  cartão de comparação, e a escolha guardada como decisão do canvas. */
 export const duel = {
-  open: 'Duelo',
-  openTitle: 'Enviar este briefing para 2-3 modelos de uma vez e comparar',
   title: 'Duelo de modelos',
   lede: 'Escolha de {min} a {max} modelos. Cada um desenha o mesmo briefing no seu próprio frame, lado a lado.',
   briefPlaceholder: 'O que cada modelo deve desenhar?',
@@ -13,9 +11,11 @@ export const duel = {
   slotAria: 'Modelo {n}: {label}',
   slotEmptyAria: 'Modelo {n}: escolha um modelo',
   slotOptionalAria: 'Modelo {n} (opcional): escolha um modelo',
-  slotEffortAria: 'Esforço do modelo {n}: {label}',
+  effort: 'Esforço, o mesmo para todos os modelos',
+  runsAt: 'Roda em {effort}',
+  noEffort: 'Sem controle de esforço',
   clear: 'Limpar Modelo {n}',
-  same: 'O Modelo {n} tem o mesmo modelo e esforço que o Modelo {other}. Mude o modelo ou o esforço.',
+  same: 'O Modelo {n} é o mesmo que o Modelo {other}. Todos rodam com o mesmo esforço, então escolha outro.',
   start: { one: 'Começar duelo · {count} modelo', other: 'Começar duelo · {count} modelos' },
   starting: 'Começando…',
   started: { one: 'Duelo iniciado com {count} modelo', other: 'Duelo iniciado com {count} modelos' },

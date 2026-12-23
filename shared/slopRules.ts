@@ -42,7 +42,7 @@ export interface FrameLint {
   doc?: string
 }
 
-export const SLOP_RULES_VERSION = 1
+export const SLOP_RULES_VERSION = 2
 
 /* ---- the snapshot the collector produces ---- */
 

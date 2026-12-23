@@ -19,7 +19,9 @@ vi.mock('../server/modelAccounts.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/modelAccounts.ts')>()),
   getAccounts: mocks.accounts,
 }))
-vi.mock('../server/localAgentRuns.ts', () => ({ localAgentRuns: { online: mocks.online, start: vi.fn() } }))
+vi.mock('../server/localAgentRuns.ts', () => ({
+  localAgentRuns: { online: mocks.online, catalog: () => undefined, start: vi.fn() },
+}))
 import { pickModel } from '../server/agentModel.ts'
 
 afterEach(() => {

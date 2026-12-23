@@ -2,9 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type Anthropic from '@anthropic-ai/sdk'
 import {
   _internal,
-  AGENT_MODELS,
   azureResponsesUrl,
-  isKnownModel,
   ModelUnavailableError,
   responseError,
   runAzureTurn,
@@ -154,21 +152,10 @@ describe('OpenAI Responses output -> Anthropic blocks', () => {
   })
 })
 
-describe('model menu', () => {
+describe('the model of a run', () => {
   afterEach(() => {
     vi.unstubAllEnvs()
     vi.resetModules()
-  })
-
-  it('offers GPT-6 Astra above the GPT-5.6 tiers', () => {
-    expect(AGENT_MODELS.map((model) => model.id)).toEqual([
-      'gpt-6-astra',
-      'gpt-5.6-sol',
-      'gpt-5.6-terra',
-      'gpt-5.6-luna',
-    ])
-    expect(isKnownModel('gpt-6-astra')).toBe(true)
-    expect(isKnownModel('gpt-6')).toBe(false)
   })
 
   it('defaults to Terra when no override is set, whatever this shell exports', async () => {

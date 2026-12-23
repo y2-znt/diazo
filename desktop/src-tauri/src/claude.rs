@@ -511,6 +511,105 @@ fn collect(
     result
 }
 
+/// What Claude Code is asked for its models: the control request the Agent SDK
+/// opens a session with. It is answered before any message is sent, so nothing
+/// runs and nothing is billed, and the CLI leaves once its input closes.
+const MODELS_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"doop-models\",\"request\":{\"subtype\":\"initialize\"}}\n";
+const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+const MODELS_TTL: Duration = Duration::from_secs(10 * 60);
+/// A list that could not be read is asked for again sooner.
+const NO_MODELS_TTL: Duration = Duration::from_secs(60);
+const MAX_MODELS: usize = 100;
+
+/// The models of one answer line, or nothing when the line is another one. The
+/// answer also names the account: only the fields the page reads are kept, as
+/// the CLI wrote them (`claudeCatalog` in shared/localAgent.ts reads them).
+fn parse_models(line: &str) -> Option<Vec<Value>> {
+    let answer: Value = serde_json::from_str(line).ok()?;
+    if answer["type"] != "control_response" {
+        return None;
+    }
+    let models = answer.pointer("/response/response/models")?.as_array()?;
+    let text = |model: &Value, key: &str| model[key].as_str().map(|v| v.chars().take(200).collect::<String>());
+    Some(
+        models
+            .iter()
+            .filter_map(|model| {
+                let efforts = model["supportedEffortLevels"].as_array().map(|levels| {
+                    levels.iter().filter_map(Value::as_str).filter(|level| valid_effort(level)).collect::<Vec<_>>()
+                });
+                Some(json!({"value": text(model, "value")?, "resolvedModel": text(model, "resolvedModel"),
+                    "displayName": text(model, "displayName"), "description": text(model, "description"),
+                    "overflow": model["overflow"] == true, "supportsEffort": model["supportsEffort"].as_bool(),
+                    "supportedEffortLevels": efforts}))
+            })
+            .take(MAX_MODELS)
+            .collect(),
+    )
+}
+
+/// Asks one Claude Code which models this sign-in can run, newest generation
+/// first, in its own words. None when it does not say.
+fn ask_models(mut cmd: Command, timeout: Duration) -> Option<Vec<Value>> {
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--tools",
+        "",
+        "--permission-mode",
+        "dontAsk",
+        "--disable-slash-commands",
+        "--settings",
+        "{\"disableAllHooks\":true}",
+    ])
+    .stdin(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    // Dropped with the closure: a closed input is what ends the CLI.
+    let asked = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(MODELS_REQUEST.as_bytes()).is_ok());
+    if !asked {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let mut models = None;
+    let _ = collect(child, timeout, Arc::new(AtomicBool::new(false)), |line| {
+        models = models.take().or_else(|| parse_models(line));
+    });
+    models
+}
+
+/// One list, kept a while: the status is read at every focus of the window.
+struct Listed {
+    at: Instant,
+    /// the CLI, its version and who is signed in: another of any asks again
+    of: (PathBuf, Option<Version>, String),
+    models: Vec<Value>,
+}
+
+static MODELS: Mutex<Option<Listed>> = Mutex::new(None);
+
+fn models_of(app: &AppHandle, claude: &Claude, account: &str, fresh: bool) -> Result<Vec<Value>, String> {
+    let of = (claude.path.clone(), claude.version, account.to_owned());
+    if let Some(listed) = MODELS.lock().map_err(|e| e.to_string())?.as_ref() {
+        let ttl = if listed.models.is_empty() { NO_MODELS_TTL } else { MODELS_TTL };
+        if !fresh && listed.of == of && listed.at.elapsed() < ttl {
+            return Ok(listed.models.clone());
+        }
+    }
+    let mut cmd = command_at(claude);
+    cmd.current_dir(directory(app)?);
+    let models = ask_models(cmd, MODELS_TIMEOUT).unwrap_or_default();
+    *MODELS.lock().map_err(|e| e.to_string())? = Some(Listed { at: Instant::now(), of, models: models.clone() });
+    Ok(models)
+}
+
 /// `fresh` (the Refresh button; absent from pages older than it) asks the
 /// login shell again instead of keeping its first answer.
 #[tauri::command]
@@ -526,7 +625,14 @@ pub async fn claude_status(app: AppHandle, user_id: String, fresh: Option<bool>)
         // Below the floor, or so old that `auth status` answers with usage text
         // or a crash rather than JSON: nothing from here can work, say so.
         let outdated = !supported(claude.version) || !auth.is_object();
-        Ok(json!({"installed": true, "connected": !outdated && ok && auth["loggedIn"] == true, "enabled": enabled,
+        let connected = !outdated && ok && auth["loggedIn"] == true;
+        // Empty when it did not say: the page tells why rather than guessing.
+        let models = if connected {
+            models_of(&app, &claude, auth["email"].as_str().unwrap_or_default(), fresh.unwrap_or(false))?
+        } else {
+            Vec::new()
+        };
+        Ok(json!({"installed": true, "connected": connected, "enabled": enabled, "models": models,
             "email": auth["email"], "plan": auth["subscriptionType"], "authMethod": auth["authMethod"],
             "outdated": outdated, "cliPath": claude.path.to_string_lossy(), "minVersion": MIN_CLAUDE_VERSION_TEXT,
             "cliVersion": claude.version.map(version_text), "cliSource": claude.source.name(),
@@ -916,6 +1022,44 @@ mod tests {
         .unwrap();
         assert!(ok);
         assert_eq!(lines, vec!["first", "second"]);
+    }
+
+    // One line of a real answer (Claude Code 2.1.354), its account made up.
+    const LISTED: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"doop-models","response":{"account":{"email":"someone@example.test"},"models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","description":"Opus 5.6","supportsEffort":true,"supportedEffortLevels":["low","max","--flag"]},{"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku 4.5","description":"Fastest","overflow":true},{"displayName":"No value"}]}}}"#;
+
+    #[test]
+    fn reads_the_models_claude_code_lists_and_nothing_about_the_account() {
+        let models = parse_models(LISTED).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["resolvedModel"], "claude-opus-5-6");
+        assert_eq!(models[0]["supportedEffortLevels"], json!(["low", "max"]));
+        assert_eq!(models[0]["overflow"], false);
+        assert_eq!(models[1]["displayName"], "Haiku 4.5");
+        assert_eq!(models[1]["overflow"], true);
+        assert_eq!(models[1]["supportedEffortLevels"], Value::Null);
+        assert!(!json!(models).to_string().contains("example.test"));
+        assert!(parse_models(r#"{"type":"system","subtype":"init","models":[]}"#).is_none());
+        assert!(parse_models("Error: unknown option").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asks_for_the_models_over_stdin_and_lets_the_cli_leave() {
+        let answers = |script: String| {
+            let mut cmd = Command::new("/bin/sh");
+            quiet(&mut cmd, None);
+            // The flags of the question land after `--`, as the script's own.
+            cmd.args(["-c", &script, "--"]);
+            ask_models(cmd, Duration::from_secs(5))
+        };
+        // Answers only what was asked, then ends when its input does.
+        let models = answers(format!(
+            "read -r asked; case \"$asked\" in *'\"subtype\":\"initialize\"'*) printf '%s\\n' '{LISTED}';; esac; cat >/dev/null"
+        ));
+        assert_eq!(models.map(|m| m.len()), Some(2));
+        // An older or a broken one says something else, or nothing.
+        assert!(answers("echo 'unknown option --input-format' >&2; exit 1".into()).is_none());
+        assert!(answers("cat >/dev/null; echo '{\"type\":\"result\"}'".into()).is_none());
     }
 
     #[cfg(unix)]

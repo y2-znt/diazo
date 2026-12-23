@@ -101,6 +101,9 @@ async function addFrame(client: Client, canvas: string, name: string, body: stri
 
 beforeAll(async () => {
   stub = createServer((req, res) => {
+    /* connecting the key asks for the models it lists: that is no call to one */
+    if (req.method === 'GET')
+      return res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[],"has_more":false}')
     let body = ''
     req.on('data', (chunk) => (body += chunk))
     req.on('end', () => {

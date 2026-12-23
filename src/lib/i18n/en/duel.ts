@@ -1,8 +1,6 @@
 /** Model duel: one brief to 2-3 models into sibling frames, the comparison
  *  card, and the pick kept as a canvas decision. */
 export const duel = {
-  open: 'Duel',
-  openTitle: 'Send this brief to 2-3 models at once and compare',
   title: 'Model duel',
   lede: 'Pick {min} to {max} models. Each designs the same brief in its own frame, side by side.',
   briefPlaceholder: 'What should each model design?',
@@ -13,9 +11,11 @@ export const duel = {
   slotAria: 'Model {n}: {label}',
   slotEmptyAria: 'Model {n}: pick a model',
   slotOptionalAria: 'Model {n} (optional): pick a model',
-  slotEffortAria: 'Model {n} effort: {label}',
+  effort: 'Effort, the same for every model',
+  runsAt: 'Runs at {effort}',
+  noEffort: 'No effort control',
   clear: 'Clear Model {n}',
-  same: 'Model {n} is the same model and effort as Model {other}. Change its model or its effort.',
+  same: 'Model {n} is the same as Model {other}. Every model runs at the same effort, so pick another one.',
   start: { one: 'Start duel · {count} model', other: 'Start duel · {count} models' },
   starting: 'Starting…',
   started: { one: 'Duel started with {count} model', other: 'Duel started with {count} models' },

@@ -10,7 +10,6 @@ import tseslint from 'typescript-eslint'
 const LEGACY_CHROME = [
   /* the canvas editor and its panels */
   'src/pages/CanvasPage.tsx',
-  'src/components/ActivityPanel.tsx',
   'src/components/CanvasComments.tsx',
   'src/components/CanvasDrawing.tsx',
   'src/components/CodePanel.tsx',
@@ -30,7 +29,6 @@ const LEGACY_CHROME = [
   'src/components/PagesPanel.tsx',
   'src/components/PathEditor.tsx',
   'src/components/PeerAvatars.tsx',
-  'src/components/PromptBar.tsx',
   'src/components/SideRail.tsx',
   'src/components/Stage.tsx',
   'src/components/TopBar.tsx',

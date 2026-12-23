@@ -492,15 +492,15 @@ function verificationFrameIds(runState: RunState): string[] {
   return [...new Set([...runState.mutatedFrames, ...runState.verificationFrames])]
 }
 
-/** Deliverable frames whose latest lint still carries error findings —
- *  the completion gate's list, alongside verification. */
+/** Deliverable frames whose latest lint still carries error findings: what
+ *  the agent is asked to fix before it ends, alongside verification. */
 function lintBlockedFrameIds(runState: RunState): string[] {
   return deliverableFrameIds(runState).filter((id) => (runState.lintResults?.get(id)?.errors ?? 0) > 0)
 }
 
 const LINT_NOTE_ISSUES = 8
 
-/** Lint a mutated frame, remember the verdict for the completion gate and
+/** Lint a mutated frame, remember the verdict for the end of the run and
  *  phrase the result as a tool-result note the model reacts to. A lint that
  *  could not run says nothing — the work stands on the edit itself. */
 async function lintNote(frameId: string, actor: Actor, runState: RunState): Promise<string> {
@@ -1280,30 +1280,18 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         for (const job of nothingChanged) if (askable.includes(job) && !waits(job)) job.ask(question)
       }
       const waiting = jobs.filter(waits)
-      /* what the gates below hold: the work that did not end on a question */
+      /* what is settled below: the work that did not end on a question */
       const settling = jobs.filter((job) => !waits(job))
       const undone = nothingChanged.filter((job) => !waits(job))
       const noMutation = undone.length > 0
-      const unverifiedMutation =
-        finished &&
-        runState.vision &&
-        !blockedWebsiteAccess &&
-        settling.length > 0 &&
-        verificationFrameIds(runState).some((id) => !runState.verifiedFrames.has(id))
-      /* error-level lint findings on a deliverable hold the card, the way an
-       unverified change does */
-      const unresolvedLint =
-        finished && !blockedWebsiteAccess && settling.length > 0 && lintBlockedFrameIds(runState).length > 0
       const exhausted = !finished && !refused && !crashed
       if (exhausted) actions.setAgentStatus(canvasId, actor, 'Ran out of turns — waiting for a retry')
       if (blockedWebsiteAccess && !staleAccount) {
         actions.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots')
       }
       if (noMutation) actions.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry')
-      if (unverifiedMutation) actions.setAgentStatus(canvasId, actor, 'Change not verified — waiting for a retry')
-      if (unresolvedLint) actions.setAgentStatus(canvasId, actor, 'Lint errors remain — waiting for a retry')
       console.log(
-        `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} verified=${runState.verifiedFrames.size}`,
+        `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} verified=${runState.verifiedFrames.size} lintBlocked=${lintBlockedFrameIds(runState).length}`,
       )
       if (summary) {
         /* The closing summary remains useful when a no-op card is returned to
@@ -1315,7 +1303,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       settled = true
       /* however the run ended after it, its question is asked */
       for (const job of waiting) job.wait()
-      if (finished && !blockedWebsiteAccess && !noMutation && !unverifiedMutation && !unresolvedLint) {
+      /* work that was drawn is for a person to judge. What a check still says
+         about it, or that nobody looked at one of its frames, was put to the
+         agent once (next): refusing the whole run for it would leave a good
+         page that can only be reverted */
+      if (finished && !blockedWebsiteAccess && !noMutation) {
         delivered = true
         for (const f of claimed) actions.completeTaskFeedback(f.id)
         settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
@@ -1337,12 +1329,8 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
           reason = `${role.name} hit a snag before finishing. Retry when you are ready.`
         } else if (exhausted) {
           reason = `${role.name} ran out of turns before finishing. Retry when you are ready.`
-        } else if (noMutation) {
-          reason = `${role.name} finished without changing a frame or a token. Retry when you are ready.`
-        } else if (unresolvedLint) {
-          reason = `${role.name} finished with unresolved lint errors. Retry when you are ready.`
         } else {
-          reason = `${role.name} changed a frame but could not verify it. Retry when you are ready.`
+          reason = `${role.name} finished without changing a frame or a token. Retry when you are ready.`
         }
         /* a card drawn by an attempt that was cut off has its work to show,
            whatever became of the cards it was batched with */
@@ -3332,7 +3320,11 @@ export async function execTool(
         const def = findComponent(canvasId, String(input.component ?? ''))
         if (!def) return fail(`no component "${String(input.component)}" on this canvas`)
         if (!runState.vision) return ok('Preview skipped: the selected model cannot view images.')
-        return ok(residentContent(await frameImageBlocks(previewFrame(canvasId, def))))
+        const blocks = residentContent(await frameImageBlocks(previewFrame(canvasId, def)))
+        /* its main shows nothing more than this does */
+        if (def.mainFrameId && verificationFrameIds(runState).includes(def.mainFrameId))
+          runState.verifiedFrames.add(def.mainFrameId)
+        return ok(blocks)
       }
       default: {
         if (DESIGN_LIBRARY_TOOL_NAMES.includes(block.name)) {

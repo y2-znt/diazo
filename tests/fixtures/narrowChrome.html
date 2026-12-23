@@ -4,24 +4,32 @@
     <meta charset="UTF-8" />
   </head>
   <body>
-    <!-- the canvas chrome at its narrowest, in Portuguese: the Agents panel's
-         chat at the 260px it resizes down to, and a toast stack whose front
-         toast runs to two lines -->
+    <!-- the canvas chrome at its narrowest, in Portuguese: Ask in 260px, less
+         than the smallest phone gives it, on a plan to approve with a frame
+         selected, and a toast stack whose front toast runs to two lines -->
     <div id="panel" style="width: 260px; height: 640px; display: flex; flex-direction: column"></div>
     <div id="toasts"></div>
     <script type="module">
       import React from 'react'
       import { createRoot } from 'react-dom/client'
       import { setLocale } from '/src/lib/i18n/index.ts'
+      import { useAskField } from '/src/lib/askField.ts'
+      import { api } from '/src/lib/api.ts'
       import { useStore } from '/src/lib/store.ts'
-      import { ChatPanel } from '/src/components/ChatPanel.tsx'
+      import { AskPanel } from '/src/components/ask/AskPanel.tsx'
       import { Toast, ToastStack } from '/src/components/ui/toast.tsx'
       import { TooltipProvider } from '/src/components/ui/tooltip.tsx'
       import '/src/styles.css'
 
       setLocale('pt-BR')
       useStore.setState({
-        canvas: { id: 'c', role: 'edit', pages: [{ id: 'p', name: 'Página' }], frames: [] },
+        canvas: {
+          id: 'c',
+          name: 'Portal do cliente',
+          role: 'edit',
+          pages: [{ id: 'p', name: 'Página' }],
+          frames: [{ id: 'f', name: 'Página de preços, versão anual', html: '<p>x</p>', width: 1280, height: 800 }],
+        },
         chat: [
           {
             id: 'm1',
@@ -38,8 +46,36 @@
           },
         ],
       })
+      useStore.getState().select('f')
+      useAskField.setState({ canvasId: 'c', threadId: 'm1' })
+      /* one run to list and to open, waiting for an answer */
+      const run = {
+        id: 'run_4f1c9a72e0b85d36',
+        canvasId: 'c',
+        kind: 'task',
+        agent: 'Diazo',
+        owner: { name: 'Ana' },
+        state: 'needs_input',
+        title: 'Refazer a tabela de preços',
+        frameIds: ['f'],
+        attempt: 1,
+        tokensIn: 0,
+        tokensOut: 0,
+        createdAt: 1,
+      }
+      api.listRunPage = async () => ({
+        runs: [run],
+        counts: { needs_me: 1, working: 0, settled: 0 },
+        totals: { runs: 1, tokensIn: 0, tokensOut: 0 },
+      })
+      api.getRun = async () => ({ run, events: [] })
+      api.getRunFrames = async () => ({ run, frames: [] })
+      api.listDuels = async () => []
+      useStore.setState({ runs: [run] })
       const h = React.createElement
-      createRoot(document.getElementById('panel')).render(h(TooltipProvider, null, h(ChatPanel, { canvasId: 'c' })))
+      createRoot(document.getElementById('panel')).render(
+        h(TooltipProvider, null, h(AskPanel, { canvasId: 'c', onClose: () => {} })),
+      )
       createRoot(document.getElementById('toasts')).render(
         h(
           ToastStack,
