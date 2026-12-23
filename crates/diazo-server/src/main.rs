@@ -7,8 +7,15 @@ use std::{
 };
 
 use axum::Router;
-use diazo_server::serve::{HEADERS_TIMEOUT, serve};
+use diazo_server::{
+    canvas_route::CanvasRoute,
+    canvases::Canvases,
+    serve::{HEADERS_TIMEOUT, serve},
+    session::{Sessions, Settings},
+};
 use tokio::{net::TcpListener, sync::oneshot, time::sleep};
+
+type Failure = Box<dyn Error + Send + Sync>;
 
 /// Next to the Node server (4400) and the Gemini cloud worker (4401).
 const DEFAULT_PORT: u16 = 4410;
@@ -16,8 +23,11 @@ const DEFAULT_PORT: u16 = 4410;
 /// How long open requests may take to finish once asked to stop.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// Bytes of canvases to keep.
+const CANVASES: usize = 128 * 1024 * 1024;
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> Result<(), Failure> {
     let port = match env::var("PORT") {
         Ok(value) => value
             .parse()
@@ -25,15 +35,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(env::VarError::NotPresent) => DEFAULT_PORT,
         Err(error) => return Err(error.into()),
     };
-    let node = match env::var("NODE_SERVER_URL") {
-        Ok(url) if !url.is_empty() => Some(url),
-        Ok(_) | Err(env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
     // In front it takes the place of Node, which listens on every address.
-    let (listener, app) = match node {
+    let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
-            let app = diazo_server::front::router(&url)
+            let app = diazo_server::front::router(&url, canvas_route(&url))
                 .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
             (bind_everywhere(port).await?, app)
         }
@@ -56,6 +61,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
     }
     Ok(())
+}
+
+/// An empty variable is one that is not set, as for Node.
+fn variable(name: &str) -> Result<Option<String>, Failure> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("{name}: {error}").into()),
+    }
+}
+
+/// Asked for with `CANVAS_VERSIONS_FILE`. What is wrong with the rest takes
+/// nothing away: Node answers this route too.
+fn canvas_route(node: &str) -> Option<CanvasRoute> {
+    let build = || {
+        let Some(versions) = variable("CANVAS_VERSIONS_FILE")? else {
+            return Ok(None);
+        };
+        let needed = |name| -> Result<String, Failure> {
+            Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
+        };
+        let sessions = Sessions::new(&Settings {
+            database: &needed("DATABASE_URL")?,
+            secret: &needed("BETTER_AUTH_SECRET")?,
+            origin: &needed("BETTER_AUTH_URL")?,
+        })?;
+        Ok(Some(CanvasRoute {
+            sessions,
+            canvases: Canvases::new(node, versions.into(), CANVASES),
+        }))
+    };
+    build().unwrap_or_else(|error: Failure| {
+        eprintln!("every canvas is left to node: {error}");
+        None
+    })
 }
 
 /// IPv6 and IPv4 at once, or IPv4 alone where there is no IPv6.

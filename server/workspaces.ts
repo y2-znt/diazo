@@ -6,6 +6,7 @@ import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
+import { canvasChanged } from './canvasVersions.ts'
 import * as billing from './billing.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { dropWorkspaceFonts } from './fonts.ts'
@@ -120,6 +121,12 @@ function membersOf(workspaceId: string): Map<string, Membership> {
   let map = members.get(workspaceId)
   if (!map) members.set(workspaceId, (map = new Map()))
   return map
+}
+
+/** Its members or its frame statuses changed, and so did what its canvases
+ *  answer (./canvasVersions.ts). In the same turn as the change. */
+function canvasesChanged(workspaceId: string): void {
+  for (const canvas of store.allCanvases()) if (canvas.workspaceId === workspaceId) canvasChanged(canvas.id)
 }
 
 /* ---- reads ---- */
@@ -274,6 +281,7 @@ export function setFrameStatuses(id: string, statuses: FrameStatus[] | null): Wo
   swallow(
     db.update(t.workspaces).set({ frameStatuses: statuses, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)),
   )
+  canvasesChanged(id)
   statusesChanged(id)
   return ws
 }
@@ -400,6 +408,7 @@ export function addMember(workspaceId: string, userId: string, role: WorkspaceRo
   if (map.has(userId)) return false
   const addedAt = Date.now()
   map.set(userId, { role, addedAt })
+  canvasesChanged(workspaceId)
   swallow(db.insert(t.workspaceMembers).values({ workspaceId, userId, role, addedBy, addedAt }).onConflictDoNothing())
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
@@ -444,6 +453,7 @@ export async function removeMember(workspaceId: string, userId: string): Promise
     .delete(t.workspaceMembers)
     .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
   map.delete(userId)
+  canvasesChanged(workspaceId)
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
   return true
@@ -507,6 +517,7 @@ async function acceptInvite(
   const map = membersOf(ws.id)
   if (!map.has(userId)) {
     map.set(userId, { role, addedAt })
+    canvasesChanged(ws.id)
     reconcileSeats(ws)
     notifyUsers([userId], { type: 'canvases' })
   }

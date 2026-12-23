@@ -1,14 +1,16 @@
 //! Standing in front of the Node server: every request goes to it, and its
-//! answer comes back as it is sent, WebSocket included.
+//! answer comes back as it is sent, WebSocket included. The canvas route, when
+//! there is one, answers what it can before that.
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{ConnectInfo, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
@@ -27,6 +29,8 @@ use hyper_util::{
 };
 use serde::Serialize;
 use tokio::io::copy_bidirectional;
+
+use crate::canvas_route::CanvasRoute;
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
@@ -61,6 +65,7 @@ const NEVER_STRIPPED: [HeaderName; 3] = [HOST, FORWARDED, FORWARDED_FOR];
 struct Front {
     node: Uri,
     client: Client<HttpConnector, Body>,
+    canvases: Option<Arc<CanvasRoute>>,
 }
 
 #[derive(Serialize)]
@@ -70,7 +75,7 @@ struct Unavailable {
 
 /// `node` is the origin of the Node server, `http://127.0.0.1:4400`.
 /// It needs the `ConnectInfo` that [`crate::serve::serve`] adds.
-pub fn router(node: &str) -> Result<Router, String> {
+pub fn router(node: &str, canvases: Option<CanvasRoute>) -> Result<Router, String> {
     let refused = || format!("not an http origin: {node}");
     let origin: Uri = node.parse().map_err(|_| refused())?;
     let bare = matches!(origin.path(), "" | "/") && origin.query().is_none();
@@ -87,6 +92,7 @@ pub fn router(node: &str) -> Result<Router, String> {
     let front = Front {
         node: origin,
         client,
+        canvases: canvases.map(Arc::new),
     };
     Ok(Router::new().fallback(pass).with_state(front))
 }
@@ -104,6 +110,15 @@ async fn pass(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let protocol = asked_protocol(request.headers());
+    if let Some(canvases) = &front.canvases
+        && protocol.is_none()
+        && request.body().is_end_stream()
+    {
+        let (method, uri, headers) = (request.method(), request.uri(), request.headers());
+        if let Some(answer) = canvases.answer(method, uri, headers).await {
+            return answer;
+        }
+    }
     let from_client = protocol.as_ref().map(|_| upgrade::on(&mut request));
 
     *request.uri_mut() = uri;

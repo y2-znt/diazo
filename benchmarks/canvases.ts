@@ -1,10 +1,11 @@
 /*
  * Opening a canvas: the Node server as it is, a Node that would keep its
- * packed answer, and the Rust module that keeps it (ADR 0017). Then the same
- * while somebody edits the canvas. The two that keep it check no session and
- * no access right, which the real route does.
+ * packed answer, and the Rust server in front, which keeps it (ADR 0017). Then
+ * the same while somebody edits the canvas. The Node that keeps it checks no
+ * session and no access right, which the two others do.
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
@@ -39,7 +40,7 @@ function keep(from: string, cookie: string): void {
     res.send(kept.body)
   })
   const server = createServer(app).listen(0, '127.0.0.1', () =>
-    console.log(`http://127.0.0.1:${(server.address() as AddressInfo).port}`),
+    console.log(`:${(server.address() as AddressInfo).port}`),
   )
 }
 
@@ -54,22 +55,30 @@ async function start(command: string, args: string[], env: Record<string, string
   const base = await new Promise<string>((resolve, reject) => {
     child.once('error', reject)
     child.once('exit', (code) => reject(new Error(`${command} exited with ${code}`)))
-    child.stdout.once('data', (chunk: Buffer) => resolve(chunk.toString().trim()))
+    child.stdout.once('data', (chunk: Buffer) => {
+      const port = /:(\d+)$/.exec(chunk.toString().trim())?.[1]
+      if (port) resolve(`http://127.0.0.1:${port}`)
+      else reject(new Error(`${command} gave no address`))
+    })
   })
   return { base, pid: child.pid! }
 }
 
-async function main() {
-  execFileSync('cargo', ['build', '--release', '--locked', '-p', 'diazo-server', '--example', 'canvases'], {
-    stdio: 'inherit',
-  })
+async function main(database: string) {
+  execFileSync('cargo', ['build', '--release', '--locked', '-p', 'diazo-server'], { stdio: 'inherit' })
   const abort = new AbortController()
   for (const name of ['SIGINT', 'SIGTERM'] as const)
     process.on(name, () => abort.abort(new Error(`stopped by ${name}`)))
-  let file = ''
-  const node = await startBenchServer(abort.signal, (dir) => ({
-    CANVAS_VERSIONS_FILE: (file = path.join(dir, 'versions')),
-  }))
+  let shared: Record<string, string> = {}
+  const node = await startBenchServer(
+    abort.signal,
+    (dir) =>
+      (shared = {
+        DATABASE_URL: database,
+        BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
+        CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+      }),
+  )
   const pools: Pool[] = []
   try {
     const { cookie, canvases } = await createFixtures(node.base, abort.signal)
@@ -78,15 +87,17 @@ async function main() {
       ...['--import', import.meta.resolve('tsx'), fileURLToPath(import.meta.url)],
       ...[KEEP, node.base, cookie],
     ])
-    const rust = await start('target/release/examples/canvases', [], {
+    const rust = await start('target/release/diazo-server', [], {
+      ...shared,
+      PORT: '0',
+      BETTER_AUTH_URL: node.base,
       NODE_SERVER_URL: node.base,
-      CANVAS_VERSIONS_FILE: file,
     })
     const ways = [
       { way: 'Node today, gzip', base: node.base, encoding: 'gzip', pids: [node.pid] },
       { way: 'Node today, br', base: node.base, encoding: 'br', pids: [node.pid] },
       { way: 'Node that keeps it, gzip', base: keeper.base, encoding: 'gzip', pids: [keeper.pid] },
-      { way: 'Rust, gzip', base: rust.base, encoding: 'gzip', pids: [rust.pid, node.pid] },
+      { way: 'Rust in front, gzip', base: rust.base, encoding: 'gzip', pids: [rust.pid, node.pid] },
     ].map((way) => {
       const pool = createPool(way.base, CONCURRENCY)
       pools.push(pool)
@@ -115,9 +126,9 @@ async function main() {
         if (!res.ok) throw new Error(`edit: ${res.status}`)
       })
 
-    const reference = gunzipSync(await read(ways[0]!.pool, `${url}?as=edit`, cookie)).toString()
+    const reference = gunzipSync(await read(ways[0]!.pool, url, cookie)).toString()
     for (const { pool, way, encoding } of ways)
-      if (encoding === 'gzip' && gunzipSync(await read(pool, `${url}?as=edit`, cookie)).toString() !== reference)
+      if (encoding === 'gzip' && gunzipSync(await read(pool, url, cookie)).toString() !== reference)
         throw new Error(`${way}: another canvas`)
 
     const table: Record<string, Record<string, number>> = {}
@@ -136,7 +147,7 @@ async function main() {
             edits && setInterval(() => void edit().catch((error: unknown) => (failed = error)), 1000 / EDITS_PER_SECOND)
           const request = {
             method: 'GET' as const,
-            path: `${url}?as=edit`,
+            path: url,
             headers: { cookie, 'accept-encoding': encoding },
           }
           const result = await runLoad(pool, CONCURRENCY, RUN_SECONDS, () => request, abort.signal)
@@ -177,6 +188,9 @@ async function read(pool: Pool, path: string, cookie: string): Promise<Buffer> {
   return Buffer.from(await answer.body.arrayBuffer())
 }
 
-const [flag, from, cookie] = process.argv.slice(2)
-if (flag === KEEP && from && cookie) keep(from, cookie)
-else await main()
+const LOCAL = ['localhost', '127.0.0.1', '[::1]']
+
+const [first = '', from, cookie] = process.argv.slice(2)
+if (first === KEEP && from && cookie) keep(from, cookie)
+else if (LOCAL.includes(URL.parse(first)?.hostname ?? '')) await main(first)
+else throw new Error('Give the address of an empty Postgres on this machine: it is written to')

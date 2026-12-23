@@ -64,12 +64,26 @@ core, and each of its requests then costs more CPU.
 ## Opening a canvas over and over, Node and Rust
 
 ```sh
-bunx tsx benchmarks/canvases.ts    # about a minute, needs the Rust toolchain
+bunx tsx benchmarks/canvases.ts postgres://localhost:5432/empty    # about a minute, needs the Rust toolchain
 ```
 
-The Node server as it is, a small Node that keeps its packed answer, and the Rust module that keeps
-it, first with nobody editing, then with ten edits a second. The two that keep it check no session
-and no access right. The CPU of the Rust rows includes what Node spends for them.
+It writes to that database: give it an empty one on this machine, and drop it afterwards.
+
+The Node server as it is, a small Node that keeps its packed answer, and the Rust server in front,
+which keeps it too, first with nobody editing, then with ten edits a second. The small Node checks
+no session and no access right, the others do. The CPU of the Rust rows includes what Node spends
+for them, and not what Postgres does.
+
+Median of 3 runs of 2 s on 2026-12-23, 1 MB of JSON and 4 requests at once, on an Apple laptop:
+
+| Server                   | Median time | CPU per request | With 10 edits a second |
+| ------------------------ | ----------- | --------------- | ---------------------- |
+| Node today, gzip         | 13.0 ms     | 8.8 ms          | 12.9 ms, 8.0 ms        |
+| Node today, brotli       | 12.0 ms     | 5.2 ms          | 12.0 ms, 5.0 ms        |
+| Node that keeps it, gzip | 0.17 ms     | 0.05 ms         | not measured           |
+| Rust in front, gzip      | 0.22 ms     | 0.06 ms         | 0.22 ms, 0.07 ms       |
+
+The gain comes from keeping the answer, not from the language.
 
 ## Reading the results
 

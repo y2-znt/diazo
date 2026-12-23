@@ -79,7 +79,8 @@ export async function freePort(): Promise<number> {
  * mode: every server gets a Postgres and a worker beside it (./workerRig.ts).
  *
  * With DIAZO_FRONT_BIN naming the Rust binary they run through it (ADR 0017):
- * it takes the port of the server, and Node answers behind it on another.
+ * it takes the port of the server, and Node answers behind it on another. With
+ * separate mode too, Rust has a Postgres to read and opens the canvases itself.
  */
 export async function startServer(env: Record<string, string> = {}, reuseDir?: string): Promise<Server> {
   if (process.env.DOOP_TEST_RUNNER === 'separate') {
@@ -104,6 +105,15 @@ export async function boot(
   const portFile = path.join(dataDir, 'port')
   const fixed = env.PORT ?? (reuseDir ? readFileSync(portFile, 'utf8') : undefined)
   const front = process.env.DIAZO_FRONT_BIN
+  const shared: Record<string, string> =
+    front && env.DATABASE_URL
+      ? {
+          /* Node's own, in development */
+          BETTER_AUTH_SECRET: 'doop-dev-secret-not-for-production',
+          CANVAS_VERSIONS_FILE: path.join(dataDir, 'versions'),
+          ...env,
+        }
+      : env
   /* The server must know its origin before it binds (BETTER_AUTH_URL is baked
      into responses), so the port is picked up front. Between that pick and
      the bind something else can take it; the child's own "bound" log line is
@@ -134,7 +144,7 @@ export async function boot(
         OPENAI_MODELS_URL: 'http://127.0.0.1:9/models',
         GEMINI_MODELS_URL: 'http://127.0.0.1:9/models',
         CHATGPT_MODELS_URL: 'http://127.0.0.1:9/models',
-        ...env,
+        ...shared,
         ...(front ? { PORT: String(nodePort) } : {}),
       },
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -146,7 +156,12 @@ export async function boot(
     let bound = await waitForBind(proc, nodePort)
     if (bound && front) {
       const rust = await startRust(front, {
-        env: { PORT: String(port), NODE_SERVER_URL: `http://127.0.0.1:${nodePort}` },
+        env: {
+          BETTER_AUTH_URL: base,
+          ...(shared === env ? {} : shared),
+          PORT: String(port),
+          NODE_SERVER_URL: `http://127.0.0.1:${nodePort}`,
+        },
       }).catch(() => undefined)
       if (rust) {
         processes.push(rust.child)
