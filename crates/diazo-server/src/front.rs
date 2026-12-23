@@ -1,0 +1,191 @@
+//! Standing in front of the Node server: every request goes to it, and its
+//! answer comes back as it is sent, WebSocket included.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{ConnectInfo, Request, State},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
+        header::{
+            CONNECTION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING,
+            UPGRADE, VIA,
+        },
+        uri::Scheme,
+    },
+    response::{IntoResponse, Response},
+};
+use hyper::upgrade::{self, OnUpgrade};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use serde::Serialize;
+use tokio::io::copy_bidirectional;
+
+const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// `server/rustForward.ts` looks for this name, so that the two servers never
+/// send one request back and forth.
+const NAME: HeaderValue = HeaderValue::from_static("1.1 diazo-server");
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Node closes a connection unused for 5 s. Reusing it at that moment would
+/// lose the request, so it is given up first.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// They speak about one connection, and there are two here.
+const HOP_BY_HOP: [HeaderName; 9] = [
+    CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION,
+    TE,
+    TRAILER,
+    TRANSFER_ENCODING,
+    UPGRADE,
+];
+
+#[derive(Clone)]
+struct Front {
+    node: Uri,
+    client: Client<HttpConnector, Body>,
+}
+
+#[derive(Serialize)]
+struct Unavailable {
+    error: &'static str,
+}
+
+/// `node` is the origin of the Node server, `http://127.0.0.1:4400`.
+/// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`.
+pub fn router(node: &str) -> Result<Router, String> {
+    let refused = || format!("not an http origin: {node}");
+    let origin: Uri = node.parse().map_err(|_| refused())?;
+    let bare = matches!(origin.path(), "" | "/") && origin.query().is_none();
+    if origin.scheme() != Some(&Scheme::HTTP) || !bare {
+        return Err(refused());
+    }
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    let client = Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(IDLE_TIMEOUT)
+        .build(connector);
+    let front = Front {
+        node: origin,
+        client,
+    };
+    Ok(Router::new().fallback(pass).with_state(front))
+}
+
+async fn pass(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+) -> Response {
+    let Some(uri) = on_node(&front.node, request.uri()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let protocol = asked_protocol(request.headers());
+    let from_client = protocol.as_ref().map(|_| upgrade::on(&mut request));
+
+    *request.uri_mut() = uri;
+    *request.version_mut() = Version::HTTP_11;
+    let headers = request.headers_mut();
+    strip_hop_by_hop(headers);
+    name_the_client(headers, peer.ip());
+    headers.append(VIA, NAME);
+    if let Some(protocol) = protocol {
+        switch_to(headers, protocol);
+    }
+
+    let mut response = match front.client.request(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("node did not answer: {error:?}");
+            let body = Unavailable {
+                error: "the server is not available, try again",
+            };
+            return (StatusCode::BAD_GATEWAY, Json(body)).into_response();
+        }
+    };
+
+    let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let protocol = asked_protocol(response.headers()).filter(|_| switched);
+    strip_hop_by_hop(response.headers_mut());
+    if let (Some(from_client), Some(protocol)) = (from_client, protocol) {
+        switch_to(response.headers_mut(), protocol);
+        tokio::spawn(join(from_client, upgrade::on(&mut response)));
+    }
+    response.map(Body::new)
+}
+
+/// The same path and query, byte for byte, on the Node server.
+fn on_node(node: &Uri, asked: &Uri) -> Option<Uri> {
+    let mut parts = asked.clone().into_parts();
+    parts.scheme = node.scheme().cloned();
+    parts.authority = node.authority().cloned();
+    Uri::from_parts(parts).ok()
+}
+
+/// What `Upgrade` names, when `Connection` says it is meant.
+fn asked_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+    connection_names(headers)
+        .any(|name| name.eq_ignore_ascii_case("upgrade"))
+        .then(|| headers.get(UPGRADE).cloned())
+        .flatten()
+}
+
+fn switch_to(headers: &mut HeaderMap, protocol: HeaderValue) {
+    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(UPGRADE, protocol);
+}
+
+fn connection_names(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = connection_names(headers)
+        .filter_map(|name| name.parse().ok())
+        .collect();
+    for name in HOP_BY_HOP.iter().chain(&named) {
+        headers.remove(name);
+    }
+}
+
+/// Node takes the client from the last hop of `X-Forwarded-For`, or from the
+/// connection, which is now ours. A proxy before us has already named the
+/// client. One on this machine stays unnamed, as it is without us: Node treats
+/// a direct local caller apart (`isSameMachine`), and nobody else may pass for it.
+fn name_the_client(headers: &mut HeaderMap, peer: IpAddr) {
+    let peer = peer.to_canonical();
+    if headers.contains_key(FORWARDED_FOR) || peer.is_loopback() {
+        return;
+    }
+    if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
+        headers.insert(FORWARDED_FOR, peer);
+    }
+}
+
+async fn join(client: OnUpgrade, node: OnUpgrade) {
+    let (Ok(client), Ok(node)) = tokio::join!(client, node) else {
+        return;
+    };
+    // An error is one side leaving without a goodbye. Both are closed after it.
+    let _ = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(node)).await;
+}
