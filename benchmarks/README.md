@@ -47,6 +47,15 @@ The table shows the median of the runs; the JSON file in `benchmarks/results/`
 - `CPU %` and memory are those of the server process (100% is one core). `Max
 RSS` is the highest of one sample per second, not a true peak.
 
+## Gzip, Node and Rust
+
+```sh
+bunx tsx benchmarks/gzip.ts    # under a minute, needs the Rust toolchain
+```
+
+Compresses the same canvases with Node's zlib and with `zlib-rs`, one thread each and no HTTP.
+Compare the sizes too: a level does not mean the same effort in both.
+
 ## Limits
 
 - Load is closed-loop: a slow server is sent fewer requests, which flatters its

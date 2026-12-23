@@ -15,5 +15,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
