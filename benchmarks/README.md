@@ -22,6 +22,17 @@ throwaway account and creates two canvases (10 and 50 frames of 20 KB HTML).
 is already running. Local addresses only, and only `GET /healthz`: nothing is
 written to it.
 
+## One route, Node and Rust
+
+```sh
+cargo build --release -p diazo-server
+bunx tsx benchmarks/rustRoute.ts /healthz    # about a minute
+```
+
+Sends the same GET to the Node server and to the Rust one ([ADR 0017](../docs/adr/0017-try-rust-for-the-backend-one-route-at-a-time.md)), in turn.
+`--files <folder>` copies a folder into the one both servers run in, for a route that reads files.
+Compare the CPU per request: at full speed the load generator may be the bottleneck.
+
 ## Reading the results
 
 The table shows the median of the runs; the JSON file in `benchmarks/results/`
