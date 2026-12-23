@@ -4,11 +4,11 @@ use std::{
     env,
     error::Error,
     fs,
-    io::Write,
+    io::{Read, Write},
     time::{Duration, Instant},
 };
 
-use flate2::{Compression, write::GzEncoder};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 
 fn gzip(input: &[u8], level: Compression) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), level);
@@ -26,7 +26,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let level = Compression::new(level.parse()?);
     let limit = Duration::try_from_secs_f64(seconds.parse()?)?;
 
-    let bytes = gzip(&input, level)?.len();
+    let output = gzip(&input, level)?;
+    let mut unpacked = Vec::new();
+    GzDecoder::new(output.as_slice()).read_to_end(&mut unpacked)?;
+    if unpacked != input {
+        return Err("gzip did not round-trip".into());
+    }
+    let bytes = output.len();
     let mut rounds = 0_u32;
     let started = Instant::now();
     while started.elapsed() < limit {
