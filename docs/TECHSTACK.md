@@ -309,6 +309,9 @@ Status: current, updated 2026-12-22
   connections instead (ADR 0017, off by default): `server/roomLink.ts` gives the room a
   `RoomSocket` for each, `crates/diazo-server/src/rooms.rs` is the other end. Tests:
   `rustParityRooms.test.ts`.
+- The Rust server's SQL lives in `crates/diazo-server/queries/`, one file per query:
+  `rustParityQueries.test.ts` runs each on the migrated schema, so a column renamed or removed on
+  the Node side fails there, with the name of the file.
 - Big canvases (`shared/frameHtml.ts`, `server/index.ts`, `src/lib/ws.ts`): a canvas opens on one
   page. The web client's `join` carries `deferHtml: true` plus the page it is on (a reconnect) or
   the `?page=` / `?frame=` its link names, and `init` answers with `pageId` and the HTML of that
