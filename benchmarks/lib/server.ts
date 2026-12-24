@@ -2,11 +2,11 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { isFree } from '../../tests/freePort.ts'
 
 const ENTRY = fileURLToPath(new URL('../../server/index.ts', import.meta.url))
 const BOOT_TIMEOUT_MS = 60_000
@@ -25,15 +25,7 @@ export interface Usage {
   cpuSeconds: number
 }
 
-/** Probed like the server listens: no host, so both IP families. */
-const isFree = (port: number) =>
-  new Promise<boolean>((resolve) => {
-    const probe = createServer()
-    probe.once('error', () => resolve(false))
-    probe.listen(port, () => probe.close(() => resolve(true)))
-  })
-
-/** Below the ports the system hands out, and below those of tests/harness.ts. */
+/** Below the ports the system hands out, and below those of tests/freePort.ts. */
 async function freePort(): Promise<number> {
   for (let attempt = 0; attempt < 100; attempt++) {
     const port = 10_000 + Math.floor(Math.random() * 2_000)

@@ -11,7 +11,7 @@ const isFreeOn = (port: number, host?: string) =>
  * Both: a Mac lets a server listen on every address while another program holds
  * the port on 127.0.0.1, and that program would get our requests.
  */
-const isFree = async (port: number) => (await isFreeOn(port)) && (await isFreeOn(port, '127.0.0.1'))
+export const isFree = async (port: number) => (await isFreeOn(port)) && (await isFreeOn(port, '127.0.0.1'))
 
 /**
  * A port nobody uses, for a child to bind, and to bind again after a restart.
