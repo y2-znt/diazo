@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, updated 2026-12-23.
+Proposed, updated 2026-12-24.
 
 ## Context
 
@@ -22,6 +22,8 @@ A route moves only when the same requests give the same results on both servers 
 - `NODE_SERVER_URL` puts Rust in front: it takes the public port and passes every request to Node, WebSocket included. A route passed by Node costs it more than answering, so a route gains only this way. `RUST_SERVER_BIN` sets this up from one setting: Node starts the Rust server and keeps the public port served when Rust does not start or stops. The Docker image contains the Rust server and does not start it.
 
 The first route is `GET /api/canvases/<id>`, opening a canvas, with Rust in front. Rust reads the session in Postgres, asks Node for the rights and the canvas, and keeps both until Node notes a change in `CANVAS_VERSIONS_FILE`. It only ever answers with a canvas the person may open: every refusal, and every doubt, is passed to Node.
+
+A version of a frame (`GET /api/frames/<id>/versions/<version>`) and the past of a design doc (`GET /api/canvases/<id>/guidelines/<name>/history`) follow, with the same check. Rust reads them in Postgres itself. The other histories stay on Node: a frame's list of versions waits for what Node has yet to write, those of a composition need what Node keeps in memory, and both are small.
 
 With Rust in front and `CANVAS_VERSIONS_FILE` set, Rust also holds the WebSocket connections of the rooms. Node still decides everything: who enters, what a message changes, who hears it. The two speak over one connection, `GET /internal/rooms`, that Rust opens with the secret of the file. A message for a whole room crosses it once, with the list of who hears it, and Rust packs it once for all of them. While that connection is down, Node serves the rooms itself.
 

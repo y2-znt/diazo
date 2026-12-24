@@ -354,8 +354,13 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
 
   it('gives nobody the internal routes', async () => {
     const { id: user } = await made<{ id: string }>(people.edit.get('/api/me'))
+    const frame = await made<{ id: string }>(people.edit.post(`/api/canvases/${canvas}/frames`, { name: 'internal' }))
     for (const { port } of [node, rust])
-      for (const url of [`/internal/canvases/${canvas}?role=edit`, `/internal/canvases/${canvas}/role?user=${user}`])
+      for (const url of [
+        `/internal/canvases/${canvas}?role=edit`,
+        `/internal/canvases/${canvas}/role?user=${user}`,
+        `/internal/frames/${frame.id}/role?user=${user}`,
+      ])
         for (const headers of [{}, { cookie: people.edit.header() }, { 'x-diazo-secret': '0'.repeat(64) }]) {
           const answer = await send(port, 'GET', url, headers)
           expect([answer.status, answer.headers['x-canvas-role']]).toEqual([404, undefined])

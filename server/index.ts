@@ -624,19 +624,20 @@ app.get('/healthz', forwardToRust, (_req, res) => {
   res.json({ ok: true, runner: { mode: runnerMode, cap, executing, waiting, held, draining, ...workers } })
 })
 
-/* For the Rust server (ADR 0017): what a person may do on a canvas, then the
-   canvas as that role sees it. The version is read with the answer, so the two
-   always belong together. */
+/* For the Rust server (ADR 0017): what a person may do on a canvas or on a
+   frame, then the canvas as that role sees it. The version is read with the
+   answer, so the two always belong together. */
 if (versionsFile) {
-  app.get('/internal/canvases/:id/role', (req, res) => {
-    const { id } = req.params
+  const sayRole = (req: express.Request, res: express.Response, id: string) => {
     const { user } = req.query
     if (!readsVersions(req.get('x-diazo-secret')) || typeof user !== 'string') return res.status(404).end()
     const canvas = store.getCanvas(id)
     const role = canvas && canvasRole(user, canvas)
-    if (role) res.set('X-Canvas-Role', role)
+    if (role) res.set({ 'X-Canvas-Role': role, 'X-Canvas-Id': id })
     res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
-  })
+  }
+  app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
+  app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
   app.get('/internal/canvases/:id', async (req, res, next) => {
     const { id } = req.params
     const { role, pageId } = req.query

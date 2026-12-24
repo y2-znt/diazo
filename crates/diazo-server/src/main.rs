@@ -13,7 +13,9 @@ use diazo_server::{
     access::Access,
     canvas_route::CanvasRoute,
     canvases::Canvases,
+    database::Database,
     front::Parts,
+    history::History,
     node::Node,
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
@@ -87,22 +89,24 @@ fn variable(name: &str) -> Result<Option<String>, Failure> {
     }
 }
 
-/// What is wrong with its settings takes nothing away: Node answers this route
-/// too.
+/// What is wrong with its settings takes nothing away: Node answers these
+/// routes too.
 fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
     let build = || {
         let needed = |name| -> Result<String, Failure> {
             Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
         };
-        let sessions = Sessions::new(&Settings {
-            database: &needed("DATABASE_URL")?,
+        let database = Arc::new(Database::new(&needed("DATABASE_URL")?)?);
+        let settings = Settings {
             secret: &needed("BETTER_AUTH_SECRET")?,
             origin: &needed("BETTER_AUTH_URL")?,
-        })?;
+        };
+        let sessions = Sessions::new(Arc::clone(&database), &settings);
         let node = Arc::new(Node::new(node, versions));
         Ok(CanvasRoute {
             access: Access::new(sessions, Arc::clone(&node)),
             canvases: Canvases::new(node, CANVASES),
+            history: History(database),
         })
     };
     build()

@@ -1,5 +1,5 @@
 //! Whether someone may do what they ask, in one line for a route:
-//! `access.role(headers, canvas).await?`. `None` leaves the request to Node, so
+//! `access.role(headers, On::Canvas(id)).await?`. `None` leaves the request to Node, so
 //! that a refusal is always its own, status and words.
 //!
 //! Only for GET: Node refuses to write to an admin who views as someone else,
@@ -25,6 +25,8 @@ use crate::{
 type Failure = Box<dyn Error + Send + Sync>;
 
 const ROLE: HeaderName = HeaderName::from_static("x-canvas-role");
+/// The canvas asked for, or the one the frame is on.
+const CANVAS: HeaderName = HeaderName::from_static("x-canvas-id");
 
 /// About 2 MB. Past it they are all asked again.
 const MOST_RIGHTS: usize = 10_000;
@@ -32,9 +34,17 @@ const MOST_RIGHTS: usize = 10_000;
 /// `shared/canvasRole.ts`
 const ROLES: [&str; 3] = ["view", "comment", "edit"];
 
+/// What someone asks for: a canvas, or a frame, which has the rights of its canvas.
+#[derive(Clone, Copy)]
+pub enum On<'a> {
+    Canvas(&'a str),
+    Frame(&'a str),
+}
+
 /// What someone may do on a canvas, since that version of it at the latest.
 #[derive(Clone)]
 struct Right {
+    canvas: String,
     role: &'static str,
     version: u64,
 }
@@ -42,7 +52,7 @@ struct Right {
 pub struct Access {
     sessions: Sessions,
     node: Arc<Node>,
-    /// By canvas and user. Only of those who may open it.
+    /// By what is asked for, as `Node` is asked, and user. Only of those who may open it.
     rights: Mutex<HashMap<(String, String), Right>>,
 }
 
@@ -55,35 +65,44 @@ impl Access {
         }
     }
 
-    /// What the sender of a GET request may do on the canvas.
-    pub async fn role(&self, headers: &HeaderMap, canvas: &str) -> Option<&'static str> {
+    /// What the sender of a GET request may do there.
+    pub async fn role(&self, headers: &HeaderMap, on: On<'_>) -> Option<&'static str> {
         let user = self.sessions.user(headers).await?;
-        self.role_of(canvas, &user)
+        self.role_of(on, &user)
             .await
             .inspect_err(|error| eprintln!("rights left to node: {error}"))
             .ok()?
     }
 
-    /// What this user may do on the canvas now, or `None` when they may not
-    /// open it or it does not exist.
-    async fn role_of(&self, canvas: &str, user: &str) -> Result<Option<&'static str>, Failure> {
-        let name = (canvas.to_owned(), user.to_owned());
+    /// What this user may do there now, or `None` when they may not open it or
+    /// it does not exist.
+    async fn role_of(&self, on: On<'_>, user: &str) -> Result<Option<&'static str>, Failure> {
+        let asked = match on {
+            On::Canvas(id) => format!("canvases/{}", encoded(id)),
+            On::Frame(id) => format!("frames/{}", encoded(id)),
+        };
+        let path = format!("{asked}/role?user={}", encoded(user));
+        let name = (asked, user.to_owned());
         let kept = lock(&self.rights).get(&name).cloned();
-        if let Some(Right { role, version }) = kept
-            && version == self.node.version_of(canvas)?
+        if let Some(right) = kept
+            && right.version == self.node.version_of(&right.canvas)?
         {
-            return Ok(Some(role));
+            return Ok(Some(right.role));
         }
-        let path = format!("{}/role?user={}", encoded(canvas), encoded(user));
         let (response, version) = self.node.ask(&path).await?;
-        let given = response.headers().get(ROLE);
-        let role = given.and_then(|given| ROLES.into_iter().find(|role| given == role));
+        let said = |name| response.headers().get(name)?.to_str().ok();
+        let role = said(ROLE).and_then(|given| ROLES.into_iter().find(|role| given == *role));
+        let right = role.zip(said(CANVAS)).map(|(role, canvas)| Right {
+            canvas: canvas.to_owned(),
+            role,
+            version,
+        });
         let mut rights = lock(&self.rights);
         if rights.len() >= MOST_RIGHTS {
             rights.clear();
         }
-        match role {
-            Some(role) => rights.insert(name, Right { role, version }),
+        match right {
+            Some(right) => rights.insert(name, right),
             None => rights.remove(&name),
         };
         Ok(role)
@@ -99,6 +118,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        database::Database,
         node::{VERSION, tests::versions},
         session::Settings,
     };
@@ -106,7 +126,7 @@ mod tests {
     #[tokio::test]
     async fn rights_take_a_bounded_room() -> Result<(), Failure> {
         let answer = async |Path(canvas): Path<String>| {
-            let role = (canvas != "closed").then_some([(ROLE, "view")]);
+            let role = (canvas != "closed").then_some([(ROLE, "view"), (CANVAS, "a")]);
             (StatusCode::NO_CONTENT, [(VERSION, "0")], role, ())
         };
         let app = Router::new().route("/internal/canvases/{canvas}/role", get(answer));
@@ -114,24 +134,27 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async { axum::serve(listener, app).await });
         let file = versions("rights")?;
-        let sessions = Sessions::new(&Settings {
-            database: "postgres://127.0.0.1:9/none",
+        let database = Arc::new(Database::new("postgres://127.0.0.1:9/none")?);
+        let settings = Settings {
             secret: "secret",
             origin: &origin,
-        })?;
+        };
+        let sessions = Sessions::new(database, &settings);
         let access = Access::new(sessions, Arc::new(Node::new(&origin, file.clone())));
         let kept = || lock(&access.rights).len();
 
-        assert_eq!(access.role_of("closed", "7").await?, None);
+        assert_eq!(access.role_of(On::Canvas("closed"), "7").await?, None);
         assert_eq!(kept(), 0);
         let right = || Right {
+            canvas: "a".to_owned(),
             role: "edit",
             version: 0,
         };
-        let users = (0..MOST_RIGHTS).map(|user| (("a".to_owned(), user.to_string()), right()));
+        let users =
+            (0..MOST_RIGHTS).map(|user| (("canvases/a".to_owned(), user.to_string()), right()));
         lock(&access.rights).extend(users);
-        assert_eq!(access.role_of("a", "7").await?, Some("edit"));
-        assert_eq!(access.role_of("a", "new").await?, Some("view"));
+        assert_eq!(access.role_of(On::Canvas("a"), "7").await?, Some("edit"));
+        assert_eq!(access.role_of(On::Canvas("a"), "new").await?, Some("view"));
         assert_eq!(kept(), 1);
         Ok(fs::remove_file(file)?)
     }

@@ -1,4 +1,4 @@
-//! What Rust asks Node for itself, under `/internal/canvases/`, and the file
+//! What Rust asks Node for itself, under `/internal/`, and the file
 //! that says whether it still holds: Node moves the number of a canvas on
 //! there at every change (`server/canvasVersions.ts`).
 
@@ -59,7 +59,7 @@ impl Node {
 
     /// What Node says at `path`, and the version of the canvas it says it at.
     pub(crate) async fn ask(&self, path: &str) -> Result<(Response<Incoming>, u64), Failure> {
-        let request = Request::get(format!("{}/internal/canvases/{path}", self.origin))
+        let request = Request::get(format!("{}/internal/{path}", self.origin))
             .header(SECRET, secret_in(&self.versions)?)
             .body(Body::empty())?;
         let response = self.client.request(request).await?;
