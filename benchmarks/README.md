@@ -179,6 +179,52 @@ runs were 19% apart.
 For edits, Rust helps from ten people on. For cursors it never does: even at fifty people, and in a
 room of two a cursor costs five times the CPU of Node alone, 36 µs instead of 7.
 
+## For hours
+
+```sh
+scripts/bench-linux.sh benchmarks/hours.ts --bin /usr/local/bin/diazo-server    # 8 h 20
+scripts/bench-linux.sh benchmarks/hours.ts --minutes 500                        # Node alone
+```
+
+Five canvases with 20 people on each. In each room somebody edits a frame every two seconds and
+moves a cursor five times a second, and every ten seconds one person leaves and another comes. Memory,
+CPU and open files are read once a minute. After 8 hours the Rust server is stopped twice while people
+edit, first at once (`SIGKILL`), then properly (`SIGTERM`). At the end, what each person has and what
+the server sends are compared with the accepted edits, and so is the database.
+
+One run of each on 2026-12-24, both at the same time, on the same virtual machine as above (Linux on
+arm64, on an Apple laptop). Edits are the median and p99 of that minute:
+
+| After      | Memory: Node alone | Behind Rust: Node, then Rust | Open files: alone, then behind | Edit: Node alone | Edit: behind Rust |
+| ---------- | ------------------ | ---------------------------- | ------------------------------ | ---------------- | ----------------- |
+| 10 minutes | 247 MB             | 224 + 15 MB                  | 131, then 36 + 119             | 15.9, 29.7 ms    | 18.0, 33.1 ms     |
+| 1 hour     | 252 MB             | 232 + 30 MB                  | 135, then 40 + 127             | 9.7, 27.9 ms     | 9.1, 28.7 ms      |
+| 4 hours    | 258 MB             | 235 + 33 MB                  | 139, then 48 + 135             | 29.7, 42.2 ms    | 34.4, 44.0 ms     |
+| 8 hours    | 256 MB             | 238 + 34 MB                  | 140, then 49 + 135             | 27.8, 38.9 ms    | 33.0, 44.0 ms     |
+
+Rust doubles its memory in the first three hours, then stays between 32 and 36 MB from the fourth to
+the eighth. Its open files stop growing after 90 minutes.
+
+| Rust stopped with | Everyone is back after | Connections dropped | Edits sent again | Edits lost |
+| ----------------- | ---------------------- | ------------------- | ---------------- | ---------- |
+| `SIGKILL`         | 1.5 s                  | 100                 | 4                | 0          |
+| `SIGTERM`         | 1.4 s                  | 100                 | 0                | 0          |
+
+The browser waits 1.2 s of that before it comes back. Nobody was dropped at any other time. Over 80,803
+edits behind Rust and 73,356 on Node alone, nobody missed one or got it late, no canvas was opened
+without the last edit, and the comparison at the end found no difference.
+
+What is less good:
+
+- Rust in front takes about 12 MB more in all from 90 minutes to 8 hours: Node gets about 22 MB smaller,
+  and Rust takes 34 MB.
+- From 90 minutes to 8 hours, an edit takes 35 ms behind Rust and 29 ms on Node alone. The CPU goes the
+  other way: 186 s an hour for both servers, 210 s for Node alone.
+- Edits became three times slower between the first hour and 90 minutes, in both runs at the same time.
+  That points to the laptop and not to a server, but the cause was not looked for.
+- Node behind Rust went from 238 to 260 MB in the 20 minutes after the first stop. The run ends there, so
+  it does not show where that stops.
+
 ## Reading the results
 
 The table shows the median of the runs; the JSON file in `benchmarks/results/`
