@@ -213,6 +213,8 @@ describe.skipIf(!binary)('Node and Rust tell the same history', () => {
       await insertVersion({ id: 'of-a-gone-frame', frame_id: gone })
       expect((await both(version('of-a-gone-frame', gone))).by).toBe('rust')
       await made(owner.delete(`/api/frames/${gone}`))
+      const left = () => database.pg.query('select id from frame_versions where frame_id = $1', [gone])
+      await until(async () => (await left()).length === 0, 'its versions deleted')
       /* a review's revert deletes a frame and keeps its versions */
       await insertVersion({ id: 'kept', frame_id: gone })
       const missing = 'node: 404 {"error":"frame not found"}'
@@ -305,7 +307,8 @@ describe.skipIf(!binary)('Node and Rust tell the same history', () => {
     await made(owner.patch(`/api/canvases/${canvas}`, { name: 'renamed' }))
     middle.asked = []
     for (let i = 0; i < 3; i++) await both(version('plain'))
-    expect(middle.asked).toEqual([expect.stringMatching(`^/internal/frames/${frame}/role\\?user=`)])
+    expect(middle.asked).toHaveLength(1)
+    expect(decodeURIComponent(middle.asked[0]!)).toContain(`/internal/frames/${frame}/role?user=`)
   })
 
   it('leaves it to Node when Node does not give the rights', async () => {
