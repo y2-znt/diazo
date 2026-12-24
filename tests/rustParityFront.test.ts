@@ -8,7 +8,7 @@ import { createServer, request, type IncomingMessage, type RequestListener, type
 import { connect, type AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
-import { Client, startServer, until, type Server } from './harness.ts'
+import { Client, freePort, startServer, until, type Server } from './harness.ts'
 import { differences, rustBinary, send, startRust, type RustServer } from './rustParityRig.ts'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -219,12 +219,7 @@ describe.skipIf(!binary)('what the Rust server passes, as it passes', () => {
   })
 
   it('nothing back to Rust from Node, with both settings on', async () => {
-    const port = await new Promise<number>((resolve) => {
-      const probe = createServer().listen(0, '127.0.0.1', () => {
-        const picked = (probe.address() as AddressInfo).port
-        probe.close(() => resolve(picked))
-      })
-    })
+    const port = await freePort()
     const real = await startServer({ RUST_SERVER_URL: `http://127.0.0.1:${port}` })
     const rust = await startFront(real.port, { PORT: String(port) })
     try {

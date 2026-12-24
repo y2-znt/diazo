@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { inject } from 'vitest'
 import WebSocket from 'ws'
+import { freePort } from './freePort.ts'
 import { startRust } from './rustParityRig.ts'
+
+export { freePort }
 
 /**
  * Shared rig for the integration tests: a REAL server, spawned as a child
@@ -45,28 +47,6 @@ export interface Server {
   /** SIGKILL: the process gets no chance to drain, flush or say goodbye.
    *  The data directory stays; resolves once the process is gone. */
   crash(): Promise<void>
-}
-
-const isFree = (port: number) =>
-  new Promise<boolean>((resolve) => {
-    const probe = createServer()
-    probe.once('error', () => resolve(false))
-    probe.listen(port, () => probe.close(() => resolve(true)))
-  })
-
-/**
- * A port nobody uses, for a child to bind, and to bind again after a restart.
- * The system draws the ports of its own connections and of every `listen(0)`
- * from 32768 up (49152 on a Mac): one of those can be gone before a server is
- * back. So these are lower. The remainder by 16 is the number of the test
- * process: two that run together never draw the same port.
- */
-export async function freePort(): Promise<number> {
-  const own = Number(process.env.VITEST_POOL_ID ?? 0) % 16
-  for (;;) {
-    const port = 12_000 + 16 * Math.floor(Math.random() * 1_290) + own
-    if (await isFree(port)) return port
-  }
 }
 
 /**

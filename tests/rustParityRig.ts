@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer, request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
+import { freePort } from './freePort.ts'
 
 export interface Answer {
   status: number
@@ -66,14 +67,18 @@ export function differences(node: Answer, rust: Answer): string[] {
 }
 
 /**
- * Starts the binary on a port the system picks, and reads which one it says.
+ * Starts the binary on a free port, and waits until it says it is there.
  * It gets no variable but `env`, and looks for its files under `cwd`.
  */
-export function startRust(
+export async function startRust(
   file: string,
   { cwd, env = {} }: { cwd?: string; env?: Record<string, string> } = {},
 ): Promise<RustServer> {
-  const child = spawn(path.resolve(file), { cwd, env: { PORT: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(path.resolve(file), {
+    cwd,
+    env: { PORT: String(await freePort()), ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
   let log = ''
   child.stderr.on('data', (chunk: Buffer) => {
     log += chunk.toString()
