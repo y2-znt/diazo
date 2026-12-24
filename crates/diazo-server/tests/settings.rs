@@ -17,16 +17,17 @@ fn a_secret_it_cannot_read_is_not_in_its_log() -> Result<(), Box<dyn Error>> {
         .env("CANVAS_VERSIONS_FILE", "/dev/null")
         .env("DATABASE_URL", "postgres://127.0.0.1:9/none")
         .env("BETTER_AUTH_SECRET", OsStr::from_bytes(b"fake-secret-\xE9"))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stderr = server.stderr.take().ok_or("no stderr")?;
-    let mut line = String::new();
-    let read = BufReader::new(stderr).read_line(&mut line);
+    // It says where it listens once its settings are read.
+    let stdout = server.stdout.take().ok_or("no stdout")?;
+    let started = BufReader::new(stdout).read_line(&mut String::new());
     server.kill()?;
-    server.wait()?;
-    read?;
-    let expected = "every canvas is left to node: BETTER_AUTH_SECRET is not valid UTF-8\n";
-    assert_eq!(line, expected);
+    let log = String::from_utf8(server.wait_with_output()?.stderr)?;
+    started?;
+    let expected = "every canvas is left to node: BETTER_AUTH_SECRET is not valid UTF-8";
+    assert!(log.lines().any(|line| line == expected), "{log}");
+    assert!(!log.contains("fake-secret"), "{log}");
     Ok(())
 }
