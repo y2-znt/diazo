@@ -1,5 +1,6 @@
-//! Whether the browser's copy is still good, decided like Express does (its
-//! `fresh` package), so a copy cached from one server revalidates on the other.
+//! The tag of an answer, and whether the browser's copy is still good. Both like
+//! Express (its `fresh` package), so a copy cached from one server revalidates
+//! on the other.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,6 +8,14 @@ use axum::http::{
     HeaderMap, HeaderName,
     header::{CACHE_CONTROL, IF_MODIFIED_SINCE, IF_NONE_MATCH},
 };
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use sha1::{Digest, Sha1};
+
+/// The tag Express gives a body.
+pub(crate) fn express_etag(body: &[u8]) -> String {
+    let hash = STANDARD_NO_PAD.encode(Sha1::digest(body));
+    format!(r#"W/"{:x}-{hash}""#, body.len())
+}
 
 /// True when a GET or HEAD may be answered 304.
 pub fn is_fresh(request: &HeaderMap, etag: &str, modified: Option<SystemTime>) -> bool {

@@ -6,7 +6,6 @@
 use std::{
     collections::HashMap,
     error::Error,
-    io::{self, Write},
     mem,
     ops::Deref,
     sync::{
@@ -17,27 +16,19 @@ use std::{
 };
 
 use axum::{
-    body::{Body, Bytes, to_bytes},
-    http::{
-        HeaderMap, HeaderValue, StatusCode,
-        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, ETAG, VARY},
-    },
-    response::{IntoResponse, Response},
+    body::{Body, to_bytes},
+    http::{StatusCode, header::ETAG},
 };
-use flate2::{Compression, write::GzEncoder};
-use tokio::sync::{Mutex as Turn, OnceCell};
+use tokio::sync::Mutex as Turn;
 
 use crate::{
-    fresh::is_fresh,
+    json::Json,
     node::{Node, encoded},
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
 
 const LARGEST_CANVAS: usize = 256 * 1024 * 1024;
-
-/// Like the `compression` package on Node.
-const SMALLEST_PACKED: usize = 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -48,12 +39,10 @@ struct Key {
 
 /// A canvas as Node sent it.
 struct Copy {
-    json: Bytes,
-    etag: HeaderValue,
+    json: Arc<Json>,
     version: u64,
     /// Before Node was asked: the copy holds every change made until then.
     asked: Instant,
-    packed: OnceCell<Bytes>,
 }
 
 #[derive(Default)]
@@ -83,15 +72,14 @@ impl Canvases {
         }
     }
 
-    /// The answer to `GET /api/canvases/<canvas>?pageId=<page>` for someone who
+    /// What answers `GET /api/canvases/<canvas>?pageId=<page>` for someone who
     /// has this role on it, or `None` when Node has to give it.
     pub async fn open(
         &self,
-        request: &HeaderMap,
         canvas: &str,
         role: &'static str,
         page: Option<&str>,
-    ) -> Option<Response> {
+    ) -> Option<Arc<Json>> {
         let key = Key {
             canvas: canvas.to_owned(),
             role,
@@ -101,7 +89,7 @@ impl Canvases {
             .latest(&key)
             .await
             .inspect_err(|error| eprintln!("canvas left to node: {error}"));
-        Some(answer(request, &*copy.ok()??).await)
+        Some(Arc::clone(&copy.ok()??.json))
     }
 
     /// A copy that holds every change made before this call, or `None` when Node
@@ -129,7 +117,7 @@ impl Canvases {
     }
 
     fn stays(&self, copy: &Copy) -> bool {
-        copy.json.len() <= self.budget / 4
+        copy.json.unpacked() <= self.budget / 4
     }
 
     fn visit<'a>(&'a self, key: &'a Key) -> Visit<'a> {
@@ -145,7 +133,7 @@ impl Canvases {
 
     async fn read(&self, key: &Key) -> Result<Option<Copy>, Failure> {
         let asked = Instant::now();
-        let mut path = format!("{}?role={}", encoded(&key.canvas), key.role);
+        let mut path = format!("canvases/{}?role={}", encoded(&key.canvas), key.role);
         if let Some(page) = &key.page {
             path.push_str("&pageId=");
             path.extend(encoded(page));
@@ -157,11 +145,9 @@ impl Canvases {
         let etag = response.headers().get(ETAG).ok_or("no etag")?.clone();
         let json = to_bytes(Body::new(response.into_body()), LARGEST_CANVAS).await?;
         Ok(Some(Copy {
-            json,
-            etag,
+            json: Arc::new(Json::new(json, etag)),
             version,
             asked,
-            packed: OnceCell::new(),
         }))
     }
 
@@ -196,7 +182,7 @@ impl Canvases {
         let name = key.canvas.len() + key.page.as_ref().map_or(0, String::len);
         let copy = place.kept().filter(|copy| self.stays(copy));
         let copy = copy.map_or(0, |copy| {
-            size_of::<Copy>() + copy.json.len() + copy.packed.get().map_or(0, Bytes::len)
+            size_of::<Copy>() + size_of::<Json>() + copy.json.size()
         });
         size_of::<Key>() + size_of::<Place>() + name + copy
     }
@@ -242,78 +228,6 @@ impl Place {
     }
 }
 
-impl Copy {
-    async fn gzip(&self) -> Option<Bytes> {
-        let pack = async || {
-            let json = self.json.clone();
-            tokio::task::spawn_blocking(move || gzip(&json)).await?
-        };
-        match self.packed.get_or_try_init(pack).await {
-            Ok(packed) => Some(packed.clone()),
-            Err(error) => {
-                eprintln!("canvas sent as it is, gzip failed: {error}");
-                None
-            }
-        }
-    }
-}
-
-fn gzip(json: &[u8]) -> io::Result<Bytes> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(json)?;
-    encoder.finish().map(Bytes::from)
-}
-
-async fn answer(request: &HeaderMap, copy: &Copy) -> Response {
-    let etag = (ETAG, copy.etag.clone());
-    if copy
-        .etag
-        .to_str()
-        .is_ok_and(|etag| is_fresh(request, etag, None))
-    {
-        return (StatusCode::NOT_MODIFIED, [etag]).into_response();
-    }
-    let mut response = ([etag], Body::empty()).into_response();
-    let headers = response.headers_mut();
-    let json = HeaderValue::from_static("application/json; charset=utf-8");
-    headers.insert(CONTENT_TYPE, json);
-    headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-    let packed = if copy.json.len() >= SMALLEST_PACKED && takes_gzip(request) {
-        copy.gzip().await
-    } else {
-        None
-    };
-    if packed.is_some() {
-        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    *response.body_mut() = packed.unwrap_or_else(|| copy.json.clone()).into();
-    response
-}
-
-/// Whether the caller takes gzip, and does not like it less than plain.
-fn takes_gzip(request: &HeaderMap) -> bool {
-    let (mut gzip, mut any, mut plain) = (None, None, 0.0);
-    let values = request.get_all(ACCEPT_ENCODING).iter();
-    for part in values
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-    {
-        let (name, parameters) = part.split_once(';').unwrap_or((part, ""));
-        let weight = parameters
-            .split(';')
-            .find_map(|parameter| parameter.trim().strip_prefix("q="))
-            .map_or(1.0, |weight| weight.trim().parse().unwrap_or(0.0));
-        match name.trim().to_ascii_lowercase().as_str() {
-            "gzip" => gzip = Some(weight),
-            "*" => any = Some(weight),
-            "identity" => plain = weight,
-            _ => {}
-        }
-    }
-    let gzip: f32 = gzip.or(any).unwrap_or(0.0);
-    gzip > 0.0 && gzip >= plain
-}
-
 /// Every change under these locks is a single step, so a panic elsewhere
 /// leaves nothing half done.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -325,50 +239,25 @@ mod tests {
     use std::{
         fs,
         future::pending,
+        io,
         path::{Path, PathBuf},
         time::Duration,
     };
 
-    use axum::{Router, extract::Path as Named, routing::get};
+    use axum::{Router, extract::Path as Named, http::HeaderValue, routing::get};
     use tokio::{net::TcpListener, time::timeout};
 
     use super::*;
     use crate::node::{VERSION, tests::versions};
 
-    fn asks(values: &[&'static str]) -> bool {
-        let mut request = HeaderMap::new();
-        for value in values {
-            request.append(ACCEPT_ENCODING, HeaderValue::from_static(value));
-        }
-        takes_gzip(&request)
-    }
-
-    #[test]
-    fn gzip_goes_to_those_who_take_it() {
-        assert!(asks(&["gzip"]));
-        assert!(asks(&["gzip, deflate, br"]));
-        assert!(asks(&["br", "GZIP ; q=0.5"]));
-        assert!(asks(&["*"]));
-        assert!(asks(&["identity;q=0.5, gzip"]));
-    }
-
-    #[test]
-    fn the_others_get_it_plain() {
-        assert!(!asks(&[]));
-        assert!(!asks(&["identity"]));
-        assert!(!asks(&["gzip;q=0"]));
-        assert!(!asks(&["*, gzip;q=0"]));
-        assert!(!asks(&["identity, gzip;q=0.5"]));
-        assert!(!asks(&["gzip;q=nonsense"]));
-    }
-
     fn kept(size: usize) -> Arc<Copy> {
         Arc::new(Copy {
-            json: vec![0; size].into(),
-            etag: HeaderValue::from_static("tag"),
+            json: Arc::new(Json::new(
+                vec![0; size].into(),
+                HeaderValue::from_static("tag"),
+            )),
             version: 1,
             asked: Instant::now(),
-            packed: OnceCell::new(),
         })
     }
 
@@ -469,21 +358,17 @@ mod tests {
     async fn only_canvases_worth_it_stay() -> io::Result<()> {
         let file = versions("stay")?;
         let canvases = Canvases::new(node(&file, Arc::default()).await?, 100_000);
-        let none = HeaderMap::new();
-        let status = async |canvas| {
-            let answer = canvases.open(&none, canvas, "view", None).await;
-            answer.map(|answer| answer.status().as_u16())
-        };
-        for (canvas, answer) in [
-            ("a", Some(200)),
-            ("big", Some(200)),
-            ("gone", None),
-            ("broken", None),
+        let opens = async |canvas| canvases.open(canvas, "view", None).await.is_some();
+        for (canvas, opened) in [
+            ("a", true),
+            ("big", true),
+            ("gone", false),
+            ("broken", false),
         ] {
-            assert_eq!(status(canvas).await, answer, "{canvas}");
+            assert_eq!(opens(canvas).await, opened, "{canvas}");
         }
         assert!(
-            timeout(Duration::from_millis(100), status("slow"))
+            timeout(Duration::from_millis(100), opens("slow"))
                 .await
                 .is_err()
         );
@@ -496,8 +381,7 @@ mod tests {
         let file = versions("share")?;
         let asked = Arc::<AtomicU64>::default();
         let canvases = Canvases::new(node(&file, Arc::clone(&asked)).await?, 100_000);
-        let none = HeaderMap::new();
-        let open = || canvases.open(&none, "big", "view", None);
+        let open = || canvases.open("big", "view", None);
         let (a, b, c) = tokio::join!(open(), open(), open());
         assert!([a, b, c].iter().all(Option::is_some));
         assert_eq!(asked.load(Ordering::Relaxed), 1);

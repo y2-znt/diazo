@@ -85,6 +85,28 @@ Median of 3 runs of 2 s on 2026-12-23, 1 MB of JSON and 4 requests at once, on a
 
 The gain comes from keeping the answer, not from the language.
 
+## The history of a frame and of a design doc, Node and Rust
+
+```sh
+cargo build --release -p diazo-server
+bunx tsx benchmarks/history.ts --database postgres://localhost:5432/empty --bin target/release/diazo-server    # about 80 seconds
+```
+
+It writes to that database: give it an empty one on this machine, and drop it afterwards. Without
+`--bin`, Node alone.
+
+Median of 5 runs of 2 s on 2026-12-24, 4 requests at once, on an Apple laptop that was also running
+another test. CPU is per request, Node and Rust together, without Postgres:
+
+| Read                           | Node: median, p99, CPU   | Rust in front: median, p99, CPU |
+| ------------------------------ | ------------------------ | ------------------------------- |
+| A version of 1 MB              | 20.3 ms, 33.9 ms, 7.5 ms | 5.3 ms, 8.4 ms, 2.3 ms          |
+| 50 versions of a 20 KB doc     | 18.7 ms, 33.5 ms, 7.3 ms | 4.4 ms, 7.5 ms, 1.9 ms          |
+| The list of a frame's versions | 5.3 ms, 12.0 ms, 0.66 ms | 5.4 ms, 10.5 ms, 0.77 ms        |
+
+The list stays on Node, so its two rows are the same work: it is small, and Rust has little to gain
+there. Packed, the version of 1 MB is 32 KB from Rust and 22 KB from Node, the doc 18 KB from both.
+
 ## A room, Node and Rust
 
 ```sh

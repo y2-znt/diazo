@@ -13,10 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use sha1::{Digest, Sha1};
 
-use crate::fresh::is_fresh;
+use crate::fresh::{express_etag, is_fresh};
 
 /// `store` is the folder Node writes to, `data/assets`.
 pub fn router(store: impl Into<PathBuf>) -> Router {
@@ -68,10 +66,4 @@ fn is_background(file: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     })
-}
-
-/// The tag Express gives a body, so a copy cached from Node stays valid here.
-fn express_etag(body: &[u8]) -> String {
-    let hash = STANDARD_NO_PAD.encode(Sha1::digest(body));
-    format!(r#"W/"{:x}-{hash}""#, body.len())
 }
