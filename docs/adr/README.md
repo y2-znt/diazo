@@ -1,7 +1,7 @@
 # Architecture decision records
 
 Index of the architecture decisions for Diazo. Read by contributors and agents before changing an area.
-Status: current, updated 2026-12-22
+Status: current, updated 2026-12-24
 
 ## Rules
 
@@ -38,3 +38,4 @@ ADRs 0001 to 0012 record decisions Bryan made before this index existed; their d
 | [0015](0015-run-agent-scripts-in-a-quickjs-wasm-sandbox.md)           | Run agent scripts as TypeScript in a QuickJS WebAssembly sandbox                   | Accepted, 2026-11-16 |
 | [0016](0016-plan-in-linear-and-write-specs-when-needed.md)            | Plan work in Linear, and write a spec only when one is needed                      | Accepted, 2026-12-22 |
 | [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md)          | Try Rust for the backend, one route at a time                                      | Proposed             |
+| [0018](0018-ship-postgres-when-no-database-is-configured.md)          | Ship Postgres with Diazo when no database is configured                            | Proposed             |
