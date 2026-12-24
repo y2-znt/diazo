@@ -4,14 +4,17 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
 use axum::Router;
 use diazo_server::{
+    access::Access,
     canvas_route::CanvasRoute,
     canvases::Canvases,
     front::Parts,
+    node::Node,
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
@@ -79,7 +82,8 @@ fn variable(name: &str) -> Result<Option<String>, Failure> {
     match env::var(name) {
         Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
         Err(env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(format!("{name}: {error}").into()),
+        // Its own message repeats the value, and it may be a secret.
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8").into()),
     }
 }
 
@@ -95,9 +99,10 @@ fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
             secret: &needed("BETTER_AUTH_SECRET")?,
             origin: &needed("BETTER_AUTH_URL")?,
         })?;
+        let node = Arc::new(Node::new(node, versions));
         Ok(CanvasRoute {
-            sessions,
-            canvases: Canvases::new(node, versions, CANVASES),
+            access: Access::new(sessions, Arc::clone(&node)),
+            canvases: Canvases::new(node, CANVASES),
         })
     };
     build()

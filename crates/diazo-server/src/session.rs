@@ -8,6 +8,7 @@ mod cookies;
 
 use std::{
     error::Error,
+    iter::successors,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -95,7 +96,10 @@ impl Sessions {
         let session = match self.look_up(&token).await {
             Ok(session) => session?,
             Err(error) => {
-                eprintln!("session left to node, the database did not answer: {error:?}");
+                eprintln!(
+                    "session left to node, the database did not answer: {}",
+                    reasons(&*error)
+                );
                 return None;
             }
         };
@@ -144,6 +148,14 @@ fn connection(url: &str) -> Result<Config, tokio_postgres::Error> {
         config.ssl_mode(SslMode::Require);
     }
     Ok(config)
+}
+
+/// The error and its causes. Not as `{:?}` writes them: Postgres may add what it
+/// was asked for, and that is someone's session.
+fn reasons(error: &(dyn Error + 'static)) -> String {
+    let causes = successors(Some(error), |&error| error.source());
+    let causes: Vec<_> = causes.map(ToString::to_string).collect();
+    causes.join(": ")
 }
 
 fn now_ms() -> i64 {
