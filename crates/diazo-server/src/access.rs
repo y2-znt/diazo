@@ -2,6 +2,9 @@
 //! `access.role(headers, canvas).await?`. `None` leaves the request to Node, so
 //! that a refusal is always its own, status and words.
 //!
+//! Only for GET: Node refuses to write to an admin who views as someone else,
+//! and that is not looked at here.
+//!
 //! The rights come from Node and are kept until the canvas changes: they move
 //! its number on like any other change.
 

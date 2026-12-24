@@ -312,10 +312,10 @@ Status: current, updated 2026-12-22
 - The Rust server's SQL lives in `crates/diazo-server/queries/`, one file per query:
   `rustParityQueries.test.ts` runs each on the migrated schema, so a column renamed or removed on
   the Node side fails there, with the name of the file.
-- A route of the Rust server checks who asks with one line, `access.role(headers, canvas).await?`
+- A GET route of the Rust server checks who asks with one line, `access.role(headers, canvas).await?`
   (`crates/diazo-server/src/access.rs`): the session from Postgres, the role from Node, kept until
   the canvas changes. A refusal or a failure is `None`, and Node answers, so its status and words are
-  the only ones. Tests: `rustParityAccess.test.ts`.
+  the only ones. It does not see "view as", which may not write. Tests: `rustParityAccess.test.ts`.
 - Big canvases (`shared/frameHtml.ts`, `server/index.ts`, `src/lib/ws.ts`): a canvas opens on one
   page. The web client's `join` carries `deferHtml: true` plus the page it is on (a reconnect) or
   the `?page=` / `?frame=` its link names, and `init` answers with `pageId` and the HTML of that

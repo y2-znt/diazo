@@ -368,7 +368,7 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
       const secrets = () => {
         const signed = decodeURIComponent(people.owner.cookies.get(SESSION_COOKIE)!)
         const ofVersions = readFileSync(env.CANVAS_VERSIONS_FILE!).subarray(8, 72).toString()
-        return [signed.split('.')[0]!, signed.split('.')[1]!, SECRET, PASSWORD, ofVersions, 'owner@test.dev']
+        return [signed.split('.')[0]!, signed.split('.')[1]!, SECRET, PASSWORD, ofVersions, ids.owner, 'owner@test.dev']
       }
       async function logOf(wrong: Record<string, string> = {}) {
         const server = await startRust(binary as string, { env: { ...env, NODE_SERVER_URL: middle.url, ...wrong } })
