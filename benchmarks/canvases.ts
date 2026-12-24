@@ -14,6 +14,7 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 import compression from 'compression'
 import express from 'express'
 import type { Pool } from 'undici'
+import { freePort } from '../tests/freePort.ts'
 import { createFixtures } from './lib/fixtures.ts'
 import { createPool, runLoad } from './lib/load.ts'
 import { median, percentile } from './lib/report.ts'
@@ -89,7 +90,7 @@ async function main(database: string) {
     ])
     const rust = await start('target/release/diazo-server', [], {
       ...shared,
-      PORT: '0',
+      PORT: String(await freePort()),
       BETTER_AUTH_URL: node.base,
       NODE_SERVER_URL: node.base,
     })
