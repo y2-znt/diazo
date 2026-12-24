@@ -114,6 +114,7 @@ const schema = {
   NODE_ENV: str({ choices: ['development', 'test', 'production'], default: 'development' }),
   PORT: port({ default: 4400 }),
   RUST_SERVER_URL: origin({ default: undefined }),
+  RUST_SERVER_BIN: str({ default: undefined }),
   CANVAS_VERSIONS_FILE: str({ default: undefined }),
   /* the interface language for anyone who has not picked one in Settings */
   DEFAULT_LOCALE: str({ choices: LOCALES, default: FALLBACK_LOCALE }),

@@ -13,6 +13,7 @@ import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
 import { forwardToRust } from './rustForward.ts'
+import { listenBehindRust, RUST_DRAIN_MS, stopRust, temporaryVersionsFile } from './rustFront.ts'
 import {
   changeInstances,
   componentDetail,
@@ -274,7 +275,8 @@ let data = await persist.hydrate()
 if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
   data = await persist.hydrate()
 }
-if (env.CANVAS_VERSIONS_FILE) openCanvasVersions(env.CANVAS_VERSIONS_FILE)
+const versionsFile = env.CANVAS_VERSIONS_FILE ?? (env.RUST_SERVER_BIN && temporaryVersionsFile())
+if (versionsFile) openCanvasVersions(versionsFile)
 store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await libraries.hydrateLibraries() // canvas.library, before the first canvas is sent
@@ -383,12 +385,17 @@ process.on('unhandledRejection', (reason) => {
    the port) alive */
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.once(sig, () => {
-    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + 1500).unref()
+    const flush = () => persist.flush((id) => store.getFrame(id))
+    const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
+    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + 1500).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
       .catch((err) => console.error('runner drain on shutdown failed', err))
       .then(() => Promise.all([flushRuns(), flushRunFrames()]))
-      .then(() => persist.flush((id) => store.getFrame(id)))
+      .then(flush)
       .catch((err) => console.error('flush on shutdown failed', err))
+      // the last requests Rust lets finish may have written too
+      .then(async () => (await stopRust()) && flush())
+      .catch((err) => console.error('flush after the last requests failed', err))
       .finally(() => process.exit(0))
   })
 }
@@ -620,7 +627,7 @@ app.get('/healthz', forwardToRust, (_req, res) => {
 /* For the Rust server (ADR 0017): what a person may do on a canvas, then the
    canvas as that role sees it. The version is read with the answer, so the two
    always belong together. */
-if (env.CANVAS_VERSIONS_FILE) {
+if (versionsFile) {
   app.get('/internal/canvases/:id/role', (req, res) => {
     const { id } = req.params
     const { user } = req.query
@@ -5308,7 +5315,14 @@ function serveRoom(ws: RoomSocket, headers: Headers) {
   })
 }
 
-server.listen(PORT, () => {
+const listen = (ready: () => void) => {
+  if (!env.RUST_SERVER_BIN) return void server.listen(PORT, ready)
+  const { DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL } = env
+  const shared = { DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL, CANVAS_VERSIONS_FILE: versionsFile }
+  listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)
+}
+
+listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
   /* frame HTML is loaded per canvas; a canvas nobody has used for
      CANVAS_IDLE_MS gives it back, unless a room, agent or stream is on it.
