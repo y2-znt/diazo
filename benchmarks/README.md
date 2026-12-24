@@ -138,6 +138,47 @@ Opening is fast behind Rust because it kept the canvas. Right after a change Nod
 again, and little is gained: renaming then opening takes 9.7 ms (8431 µs) on Node alone and 8.4 ms
 (5378 + 1901 µs) behind Rust, in a later run.
 
+## On Linux, in the Docker image
+
+```sh
+scripts/bench-linux.sh benchmarks/run.ts --quick                                      # Node alone
+scripts/bench-linux.sh benchmarks/run.ts --quick --bin /usr/local/bin/diazo-server    # Rust in front
+scripts/bench-linux.sh benchmarks/rooms.ts --bin /usr/local/bin/diazo-server
+```
+
+Builds the image, and runs the benchmark in it next to a Postgres that is removed afterwards. The
+server and the load share 4 CPUs (`CPUS` changes it), Postgres has its own. With `--bin`, Node starts
+Rust in front of itself, as `RUST_SERVER_BIN` does, and CPU and memory are those of both servers.
+
+Median of 3 runs of 8 s on 2026-12-24. This is Linux on arm64, in a virtual machine on an Apple
+laptop: compare the columns, a real server will have other numbers.
+
+| Request, 10 at once      | Node: median, p99 | Rust in front: median, p99 | CPU per request     |
+| ------------------------ | ----------------- | -------------------------- | ------------------- |
+| `/healthz`               | 0.6, 2.4 ms       | 0.6, 1.9 ms                | 50 µs, then 58 µs   |
+| canvas of 200 KB, gzip   | 10.8, 19.1 ms     | 0.4, 1.5 ms                | 2.0 ms, then 20 µs  |
+| canvas of 1 MB, gzip     | 35.4, 53.2 ms     | 0.5, 2.5 ms                | 8.4 ms, then 24 µs  |
+| canvas of 1 MB, plain    | 34.9, 53.0 ms     | 3.2, 6.7 ms                | 3.3 ms, then 99 µs  |
+| writing a frame of 20 KB | 14.7, 34.5 ms     | 13.6, 49.9 ms              | 1.4 ms, then 1.6 ms |
+
+A canvas nobody changes is what Rust keeps, so it gains the most. What Rust only passes on costs more
+in all: about 15% more CPU for `/healthz` and for a write. The slowest writes were slower too, but those
+runs were 19% apart.
+
+| Message            | Node alone       | Behind Rust: Node, then Rust |
+| ------------------ | ---------------- | ---------------------------- |
+| cursor, 2 people   | 0.01 ms, 7 µs    | 0.07 ms, 17 + 19 µs          |
+| cursor, 10 people  | 0.04 ms, 18 µs   | 0.08 ms, 15 + 25 µs          |
+| cursor, 50 people  | 0.17 ms, 77 µs   | 0.17 ms, 16 + 64 µs          |
+| edit, 2 people     | 1.58 ms, 1418 µs | 1.68 ms, 1393 + 57 µs        |
+| edit, 10 people    | 1.70 ms, 1473 µs | 1.60 ms, 1137 + 72 µs        |
+| edit, 50 people    | 3.04 ms, 3094 µs | 2.47 ms, 1279 + 163 µs       |
+| opening, unchanged | 9.33 ms, 6729 µs | 3.00 ms, 660 + 157 µs        |
+| opening, renamed   | 11.2 ms, 8642 µs | 9.00 ms, 4386 + 1579 µs      |
+
+For edits, Rust helps from ten people on. For cursors it never does: even at fifty people, and in a
+room of two a cursor costs five times the CPU of Node alone, 36 µs instead of 7.
+
 ## Reading the results
 
 The table shows the median of the runs; the JSON file in `benchmarks/results/`

@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util'
 import { createFixtures, frameHtml, type Fixtures } from './lib/fixtures.ts'
 import { createPool, runLoad, type LoadRequest } from './lib/load.ts'
 import { markdownTable, percentile, summarize, type RunMetrics, type ScenarioReport } from './lib/report.ts'
-import { readUsage, startBenchServer } from './lib/server.ts'
+import { readUsage, rustPid, startBenchServer } from './lib/server.ts'
 
 interface Scenario {
   name: string
@@ -63,35 +63,39 @@ function localTarget(value: string): string {
 
 async function measure(
   pool: ReturnType<typeof createPool>,
-  pid: number | null,
+  pids: number[],
   scenario: Scenario,
   concurrency: number,
   seconds: number,
   signal: AbortSignal,
 ): Promise<RunMetrics> {
-  const before = pid === null ? null : await readUsage(pid)
+  const usage = async () => {
+    const all = await Promise.all(pids.map(readUsage))
+    return {
+      rssBytes: all.reduce((total, { rssBytes }) => total + rssBytes, 0),
+      cpuSeconds: all.reduce((total, { cpuSeconds }) => total + cpuSeconds, 0),
+    }
+  }
+  const before = pids.length ? await usage() : null
   let maxRss = before?.rssBytes ?? 0
   let samplingError: unknown
   let sampling: Promise<void> = Promise.resolve()
   const sampler =
-    pid === null
-      ? undefined
-      : setInterval(() => {
-          sampling = sampling
-            .then(() => readUsage(pid))
-            .then(
-              (usage) => void (maxRss = Math.max(maxRss, usage.rssBytes)),
-              (error: unknown) => {
-                samplingError = error
-              },
-            )
-        }, 1000)
+    before &&
+    setInterval(() => {
+      sampling = sampling.then(usage).then(
+        ({ rssBytes }) => void (maxRss = Math.max(maxRss, rssBytes)),
+        (error: unknown) => {
+          samplingError = error
+        },
+      )
+    }, 1000)
   const cpuBefore = process.cpuUsage()
   const result = await runLoad(pool, concurrency, seconds, scenario.request, signal).finally(() =>
-    clearInterval(sampler),
+    clearInterval(sampler ?? undefined),
   )
   const cpu = process.cpuUsage(cpuBefore)
-  const after = pid === null ? null : await readUsage(pid)
+  const after = before && (await usage())
   await sampling
   if (samplingError) throw samplingError
 
@@ -115,6 +119,8 @@ async function main() {
     options: {
       quick: { type: 'boolean', default: false },
       target: { type: 'string' },
+      database: { type: 'string' },
+      bin: { type: 'string' },
       warmup: { type: 'string' },
       duration: { type: 'string' },
       runs: { type: 'string' },
@@ -132,21 +138,31 @@ async function main() {
 
   /* read before the run: the checkout may change during it */
   const root = path.dirname(fileURLToPath(import.meta.url))
-  const commit = execFileSync('git', ['describe', '--always', '--dirty', '--abbrev=40', '--exclude=*'], { cwd: root })
-    .toString()
-    .trim()
+  const commit =
+    process.env.DOOP_BUILD_SHA ||
+    execFileSync('git', ['describe', '--always', '--dirty', '--abbrev=40', '--exclude=*'], { cwd: root })
+      .toString()
+      .trim()
 
   const abort = new AbortController()
   const { signal } = abort
   for (const name of ['SIGINT', 'SIGTERM'] as const)
     process.on(name, () => abort.abort(new Error(`stopped by ${name}`)))
 
-  const server = target ? null : await startBenchServer(signal)
+  const server = target
+    ? null
+    : await startBenchServer(signal, () => ({
+        ...(values.database ? { DATABASE_URL: values.database } : {}),
+        ...(values.bin ? { RUST_SERVER_BIN: path.resolve(values.bin) } : {}),
+      }))
   void server?.exited.then(() => abort.abort(new Error('the server under test exited')))
   const base = target ?? server!.base
 
   const reports: ScenarioReport[] = []
   try {
+    const rust = values.bin && server ? await rustPid(server.pid) : undefined
+    if (values.bin && !rust) throw new Error('the Rust server is not there')
+    const pids = [server?.pid, rust].filter((pid) => pid !== undefined)
     /* against a server we did not start, create no account and write nothing */
     const scenarios = target ? [HEALTH] : [HEALTH, ...apiScenarios(await createFixtures(base, signal), base)]
     for (const scenario of scenarios) {
@@ -158,7 +174,7 @@ async function main() {
           if (errors) console.error(`  ${errors} requests failed during warmup`)
           const samples: RunMetrics[] = []
           for (let i = 0; i < runs; i++)
-            samples.push(await measure(pool, server?.pid ?? null, scenario, concurrency, duration, signal))
+            samples.push(await measure(pool, pids, scenario, concurrency, duration, signal))
           reports.push(summarize(scenario.name, concurrency, samples, errors))
         } finally {
           await pool.destroy()
@@ -175,7 +191,9 @@ async function main() {
     node: process.version,
     machine: `${cpus()[0]?.model}, ${cpus().length} cores, ${Math.round(totalmem() / 1024 ** 3)} GB`,
     os: `${platform()} ${release()}`,
-    target: target ?? 'isolated server (NODE_ENV=production, PGlite)',
+    target:
+      target ??
+      `isolated server (NODE_ENV=production, ${values.database ? 'Postgres' : 'PGlite'}${values.bin ? ', behind Rust' : ''})`,
     warmupSeconds: warmup,
     durationSeconds: duration,
     runs,

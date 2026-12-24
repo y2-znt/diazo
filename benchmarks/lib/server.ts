@@ -10,7 +10,8 @@ import { isFree } from '../../tests/freePort.ts'
 
 const ENTRY = fileURLToPath(new URL('../../server/index.ts', import.meta.url))
 const BOOT_TIMEOUT_MS = 60_000
-const KILL_AFTER_MS = 5_000
+/** After heavy writes the server takes seconds to save them. It gives up by itself after 32.5 s. */
+const KILL_AFTER_MS = 40_000
 
 export interface BenchServer {
   base: string
@@ -117,6 +118,19 @@ export async function startBenchServer(
     await stop()
     throw error
   }
+}
+
+/** The Rust server this Node started (RUST_SERVER_BIN), or undefined while there is none. */
+export async function rustPid(node: number): Promise<number | undefined> {
+  if (process.platform !== 'linux') {
+    const found = await run('pgrep', ['-P', String(node), 'diazo-server']).catch(() => undefined)
+    return found && Number(found.stdout.split('\n')[0])
+  }
+  for (const pid of (await readFile(`/proc/${node}/task/${node}/children`, 'utf8')).split(' ').filter(Boolean)) {
+    const name = await readFile(`/proc/${pid}/comm`, 'utf8').catch(() => '')
+    if (name.trim() === 'diazo-server') return Number(pid)
+  }
+  return undefined
 }
 
 /** `ps` prints CPU time as [[dd-]hh:]mm:ss[.cc] depending on the platform. */
