@@ -12,8 +12,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-/** From its start to the line that says it listens. */
-const START_TIMEOUT_MS = 10_000
+/** From its start to the line that says it listens. Nobody answers meanwhile. */
+const START_TIMEOUT_MS = 3_000
 const FIRST_WAIT_MS = 1_000
 const LONGEST_WAIT_MS = 60_000
 
@@ -102,14 +102,16 @@ const exited = (child: ChildProcess) =>
     child.once('exit', (code, signal) => resolve(signal ?? `exit code ${code}`))
   })
 
+/** Whether its first line starts with these words. If not, it is killed. */
 function says(child: ChildProcess, words: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => child.kill('SIGKILL'), START_TIMEOUT_MS)
     const answer = (found: boolean) => {
       clearTimeout(timer)
       child.stdout?.resume()
+      if (!found) child.kill('SIGKILL')
       resolve(found)
     }
+    const timer = setTimeout(() => answer(false), START_TIMEOUT_MS)
     child.stdout?.once('data', (chunk: Buffer) => answer(chunk.toString().startsWith(words)))
     child.once('error', () => answer(false))
     child.once('exit', () => answer(false))

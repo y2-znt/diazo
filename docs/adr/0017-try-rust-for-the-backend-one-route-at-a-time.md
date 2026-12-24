@@ -40,7 +40,8 @@ The desktop and iOS crates stay outside the workspace.
 - Good: removing `crates/`, the root Cargo files and the `Rust` workflow ends the experiment.
 - Good: in a room of 50 people, an edit takes Node about half as long, so it has more time for the rest ([measurements](../../benchmarks/README.md#a-room-node-and-rust)).
 - Bad: small messages, such as cursors, cost more CPU in total with Rust.
-- Bad: a Rust server that hangs without stopping is not replaced by Node. The health check of the Docker image fails, and nothing restarts by itself.
+- Bad: a Rust server that hangs without stopping is not replaced by Node. The health check of the Docker image fails, and nothing restarts by itself. One that hangs while it starts leaves the public port closed for 3 s at each try.
+- Bad: outside a container, a Node killed with SIGKILL leaves the Rust server on the public port. It answers 502, and Node cannot start again until it is stopped by hand.
 - Bad: when Rust stops, everyone in a room is cut and comes back through a new connection.
 - Bad: a second toolchain and a second CI workflow to keep up to date.
 

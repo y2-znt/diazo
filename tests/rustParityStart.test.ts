@@ -6,9 +6,9 @@
  * What needs Rust is skipped without the built binary in DIAZO_SERVER_BIN.
  */
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, type AddressInfo } from 'node:net'
+import { connect, createServer, type AddressInfo } from 'node:net'
 import { request } from 'node:http'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
@@ -29,17 +29,26 @@ async function until(what: string, done: () => unknown): Promise<void> {
   }
 }
 
-/** Notes each start in a file, refuses while `broken` exists, then runs Rust. */
-function launcher(name: string) {
+const RUST = binary ? `exec '${path.resolve(binary)}'` : 'exit 1'
+
+/** Notes each start and its settings in files, refuses while `broken` exists,
+ *  then runs Rust, or what replaces it. */
+function launcher(name: string, run = RUST) {
   const file = path.join(dir, name)
   const pids = `${file}.pids`
+  const settings = `${file}.env`
   const broken = `${file}.broken`
-  const run = binary ? `exec '${path.resolve(binary)}'` : 'exit 1'
-  writeFileSync(file, `#!/bin/sh\necho $$ >> '${pids}'\n[ -e '${broken}' ] && exit 1\n${run}\n`)
+  writeFileSync(file, `#!/bin/sh\nenv > '${settings}'\necho $$ >> '${pids}'\n[ -e '${broken}' ] && exit 1\n${run}\n`)
   chmodSync(file, 0o755)
   return {
     file,
     pids: () => (existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').map(Number) : []),
+    settings: () =>
+      Object.fromEntries(
+        readFileSync(settings, 'utf8')
+          .split('\n')
+          .map((line) => [line.split('=', 1)[0]!, line.slice(line.indexOf('=') + 1)]),
+      ),
     breaks: () => writeFileSync(broken, ''),
     works: () => rmSync(broken),
   }
@@ -57,6 +66,15 @@ function answeredBy(port: number): Promise<'node' | 'rust' | 'nobody'> {
       .end()
   })
 }
+
+const accepts = (host: string, port: number) =>
+  new Promise<boolean>((resolve) => {
+    const socket = connect({ host, port, timeout: 2_000 }, () => resolve(true))
+    socket.on('connect', () => socket.destroy())
+    socket.on('timeout', () => socket.destroy())
+    socket.on('error', () => {})
+    socket.on('close', () => resolve(false))
+  })
 
 function isAlive(pid: number): boolean {
   try {
@@ -88,6 +106,22 @@ describe('when Rust does not start', () => {
     } finally {
       server.stop()
     }
+  })
+
+  it.each([
+    ['says nothing', 'exec sleep 1000'],
+    ['says something else', 'echo hello; exec sleep 1000'],
+  ])('answers when the program %s and stays', async (name, run) => {
+    const stuck = launcher(name.replaceAll(' ', '-'), run)
+    const server = await startServer({ RUST_SERVER_BIN: stuck.file })
+    try {
+      await until('Node', async () => (await answeredBy(server.port)) === 'node')
+      expect(isAlive(stuck.pids()[0]!)).toBe(false)
+    } finally {
+      server.stop()
+    }
+    await server.stopped
+    expect(stuck.pids().filter(isAlive)).toEqual([])
   })
 
   it('stops when the port is taken, as without Rust', async () => {
@@ -127,7 +161,7 @@ describe.skipIf(!binary)('with Rust in front', () => {
     expect((await owner.patch(`/api/frames/${frameId}`, { name })).status).toBe(200)
 
   beforeAll(async () => {
-    server = await startServer({ RUST_SERVER_BIN: rust.file })
+    server = await startServer({ RUST_SERVER_BIN: rust.file, OPENAI_API_KEY: 'for-node-only' })
     owner = await new Client(server).signUp('start@example.com', 'Start')
     canvasId = ((await (await owner.post('/api/canvases', { name: 'Start' })).json()) as { id: string }).id
     const added = await owner.post(`/api/canvases/${canvasId}/frames`, { name: 'Hero', html: '<p>one</p>' })
@@ -142,6 +176,22 @@ describe.skipIf(!binary)('with Rust in front', () => {
     await rename('Through Rust')
     await until('the edit', () => room.heard.some((text) => text.includes('Through Rust')))
     room.ws.close()
+  })
+
+  it('gives Rust what it reads, and none of the other keys', () => {
+    const settings = rust.settings()
+    expect(settings).toMatchObject({ PORT: String(server.port), BETTER_AUTH_URL: server.base })
+    expect(existsSync(settings.CANVAS_VERSIONS_FILE!)).toBe(true)
+    expect(settings).not.toHaveProperty('OPENAI_API_KEY')
+  })
+
+  it('keeps the port of Node on this machine', async () => {
+    const port = Number(new URL(rust.settings().NODE_SERVER_URL!).port)
+    expect(await accepts('127.0.0.1', port)).toBe(true)
+    const others = Object.values(networkInterfaces())
+      .flatMap((addresses) => addresses ?? [])
+      .filter((each) => each.address !== '127.0.0.1' && !(each.family === 'IPv6' && each.scopeid))
+    for (const { address } of others) expect([address, await accepts(address, port)]).toEqual([address, false])
   })
 
   it('goes on without Rust, then takes it back', async () => {
@@ -185,9 +235,23 @@ describe.skipIf(!binary)('with Rust in front', () => {
     expect(await answered).toBe(200)
     await server.stopped
     expect(rust.pids().filter(isAlive)).toEqual([])
+    expect(existsSync(rust.settings().CANVAS_VERSIONS_FILE!)).toBe(false)
 
     server = await startServer({ RUST_SERVER_BIN: rust.file }, server.dataDir)
     const [frame] = await frames()
     expect(frame?.html).toContain('the last word')
+  })
+  it('does not leave a frozen Rust behind', async () => {
+    const frozen = launcher('frozen')
+    const other = await startServer({ RUST_SERVER_BIN: frozen.file, DOOP_RUNNER_GRACE_MS: '0' })
+    const pid = frozen.pids()[0]!
+    try {
+      process.kill(pid, 'SIGSTOP')
+      other.stop()
+      await other.stopped
+      await until('its end', () => !isAlive(pid))
+    } finally {
+      if (isAlive(pid)) process.kill(pid, 'SIGKILL')
+    }
   })
 })
