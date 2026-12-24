@@ -17,6 +17,8 @@ export interface Answer {
 export interface RustServer {
   child: ChildProcess
   port: number
+  /** what it wrote to its log so far */
+  log(): string
 }
 
 /** The built binary, or undefined to skip the comparison. */
@@ -71,13 +73,18 @@ export function startRust(
   file: string,
   { cwd, env = {} }: { cwd?: string; env?: Record<string, string> } = {},
 ): Promise<RustServer> {
-  const child = spawn(path.resolve(file), { cwd, env: { PORT: '0', ...env }, stdio: ['ignore', 'pipe', 'inherit'] })
+  const child = spawn(path.resolve(file), { cwd, env: { PORT: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let log = ''
+  child.stderr.on('data', (chunk: Buffer) => {
+    log += chunk.toString()
+    process.stderr.write(chunk)
+  })
   return new Promise((resolve, reject) => {
     child.once('error', reject)
     child.once('exit', (code) => reject(new Error(`the Rust server exited with ${code}`)))
-    child.stdout?.once('data', (chunk: Buffer) => {
+    child.stdout.once('data', (chunk: Buffer) => {
       const port = /:(\d+)\s*$/.exec(chunk.toString())?.[1]
-      if (port) resolve({ child, port: Number(port) })
+      if (port) resolve({ child, port: Number(port), log: () => log })
       else {
         child.kill()
         reject(new Error(`unexpected first line: ${chunk.toString()}`))

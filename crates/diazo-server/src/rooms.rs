@@ -46,7 +46,8 @@ use tokio::{
 };
 
 use crate::{
-    canvases::{SECRET, lock, secret_in},
+    canvases::lock,
+    node::{SECRET, secret_in},
     websocket::{Ended, Goodbye, Handshake, Message, Piece, Reader, Received, send_pong},
 };
 

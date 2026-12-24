@@ -1,10 +1,12 @@
 //! The part of the backend that answers from Rust (ADR 0017).
 
+pub mod access;
 pub mod backgrounds;
 pub mod canvas_route;
 pub mod canvases;
 pub mod fresh;
 pub mod front;
+pub mod node;
 pub mod rooms;
 pub mod serve;
 pub mod session;

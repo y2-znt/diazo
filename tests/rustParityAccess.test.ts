@@ -7,7 +7,7 @@
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { createHmac } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
@@ -361,6 +361,61 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
       } finally {
         server.child.kill()
       }
+    })
+
+    describe('and its log names no one, nor any secret', () => {
+      const PASSWORD = 'a-password-in-the-address'
+      const secrets = () => {
+        const signed = decodeURIComponent(people.owner.cookies.get(SESSION_COOKIE)!)
+        const ofVersions = readFileSync(env.CANVAS_VERSIONS_FILE!).subarray(8, 72).toString()
+        return [signed.split('.')[0]!, signed.split('.')[1]!, SECRET, PASSWORD, ofVersions, 'owner@test.dev']
+      }
+      async function logOf(wrong: Record<string, string> = {}) {
+        const server = await startRust(binary as string, { env: { ...env, NODE_SERVER_URL: middle.url, ...wrong } })
+        try {
+          expect(await opened(server)).toBe(LEFT)
+          await until(async () => server.log().includes('left to node'), 'its log')
+          for (const secret of secrets()) expect(server.log()).not.toContain(secret)
+          return server.log()
+        } finally {
+          server.child.kill()
+        }
+      }
+
+      it('when the address of the database is mistyped', async () => {
+        const url = `postgress://me:${PASSWORD}@127.0.0.1:9/x?sslmode=disable`
+        expect(await logOf({ DATABASE_URL: url })).toContain('invalid connection string')
+      })
+
+      it('when the database is down', async () => {
+        const url = `postgres://me:${PASSWORD}@127.0.0.1:9/x`
+        expect(await logOf({ DATABASE_URL: url })).toMatch(/refused/i)
+      })
+
+      it('when the database repeats what it was asked', async () => {
+        const { pg } = database
+        await pg.query('set log_parameter_max_length_on_error = -1')
+        await pg.query('alter table session rename to kept_session')
+        await pg.query(
+          'create view session as select user_id, expires_at, token || 1 / (length(token) * 0) as token from kept_session',
+        )
+        try {
+          expect(await logOf()).toContain('division by zero')
+        } finally {
+          await pg.query('drop view session')
+          await pg.query('alter table kept_session rename to session')
+          await pg.query('reset log_parameter_max_length_on_error')
+        }
+      })
+
+      it('when Node fails', async () => {
+        middle.failsWith = 500
+        try {
+          expect(await logOf()).toContain('node answered 500')
+        } finally {
+          middle.failsWith = undefined
+        }
+      })
     })
 
     /* the last one: Node has no database after it */

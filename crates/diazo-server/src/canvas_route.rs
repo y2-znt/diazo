@@ -2,15 +2,21 @@
 //! session from Postgres, the rights and the canvas from Node, kept until they
 //! change. Everything but a canvas someone may open is left to Node.
 
+use std::time::Duration;
+
 use axum::{
     http::{HeaderMap, Method, Uri},
     response::Response,
 };
+use tokio::time::timeout;
 
-use crate::{canvases::Canvases, session::Sessions};
+use crate::{access::Access, canvases::Canvases};
+
+/// Waiting for another request's copy included. Past it the caller asks Node.
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct CanvasRoute {
-    pub sessions: Sessions,
+    pub access: Access,
     pub canvases: Canvases,
 }
 
@@ -23,8 +29,14 @@ impl CanvasRoute {
         headers: &HeaderMap,
     ) -> Option<Response> {
         let (canvas, page) = asked(method, uri)?;
-        let user = self.sessions.user(headers).await?;
-        self.canvases.open(headers, canvas, &user, page).await
+        let opened = async {
+            let role = self.access.role(headers, canvas).await?;
+            self.canvases.open(headers, canvas, role, page).await
+        };
+        timeout(TIMEOUT, opened)
+            .await
+            .inspect_err(|_| eprintln!("canvas left to node: no copy in time"))
+            .ok()?
     }
 }
 
