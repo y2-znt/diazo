@@ -17,10 +17,19 @@ trap 'docker rm --force --volumes "$name" "$name-db" >/dev/null 2>&1' EXIT
 trap 'exit 130' INT TERM
 docker run --detach --name "$name-db" --env POSTGRES_PASSWORD=bench postgres:16-alpine >/dev/null
 # over TCP: while it creates its files, Postgres answers on its socket only
-until docker exec "$name-db" pg_isready --quiet --host 127.0.0.1; do sleep 0.5; done
+tries=0
+until docker exec "$name-db" pg_isready --quiet --host 127.0.0.1; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 120 ] || { echo 'Postgres did not start' >&2; exit 1; }
+  sleep 0.5
+done
 
 mkdir -p benchmarks/results
+# the image runs as a user of its own
+chmod a+w benchmarks/results
+# in the background: the shell only acts on a signal at once while it waits
 docker run --name "$name" --init --cpus "${CPUS:-4}" --network "container:$name-db" \
   --volume "$PWD/benchmarks:/app/benchmarks:ro" --volume "$PWD/benchmarks/results:/app/benchmarks/results" \
   --volume "$PWD/tests:/app/tests:ro" \
-  "$IMAGE" node_modules/.bin/tsx "$@" --database postgres://postgres:bench@localhost:5432/postgres
+  "$IMAGE" node_modules/.bin/tsx "$@" --database postgres://postgres:bench@localhost:5432/postgres &
+wait $!
