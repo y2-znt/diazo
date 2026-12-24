@@ -51,7 +51,19 @@ const count = {
   /** a canvas opened after an edit that does not show it */
   stale: 0,
   dropped: 0,
+  /** a canvas that did not open, and was asked for again */
+  opensSentAgain: 0,
+  /** somebody who left without ever getting in */
+  neverIn: 0,
+  /** the failures above that no stop explains */
+  outsideStops: 0,
   visits: 0,
+}
+/** Around a stop, one edit after the other: some are on their way when it happens. */
+let hurry = false
+function failed(what: 'editsSentAgain' | 'dropped' | 'opensSentAgain' | 'neverIn') {
+  count[what]++
+  if (!hurry) count.outsideStops++
 }
 const times: number[] = []
 
@@ -96,7 +108,7 @@ class Person {
     })
     ws.on('close', () => {
       if (this.gone) return
-      if (this.here) count.dropped++
+      if (this.here) failed('dropped')
       this.here = false
       setTimeout(() => this.gone || this.open(), BACK_AFTER_MS)
     })
@@ -107,6 +119,7 @@ class Person {
   }
 
   leave() {
+    if (!this.here) failed('neverIn')
     this.gone = true
     this.ws?.close()
   }
@@ -150,7 +163,10 @@ const post = async <T>(url: string, body: unknown): Promise<T> => {
   return (await res.json()) as T
 }
 const opened = async (room: Room) => {
-  const res = await fetch(`${base}/api/canvases/${room.canvasId}`, { headers: { cookie } })
+  const res = await fetch(`${base}/api/canvases/${room.canvasId}`, {
+    headers: { cookie },
+    signal: AbortSignal.timeout(10_000),
+  })
   if (!res.ok) throw new Error(`GET canvas: ${res.status}`)
   return ((await res.json()) as { frames: (Frame & { html: string })[] }).frames
 }
@@ -178,8 +194,6 @@ async function waitForEveryone(ms = 60_000): Promise<number> {
 await waitForEveryone()
 
 let editing = true
-/** Around a stop, one edit after the other: some are on their way when it happens. */
-let hurry = false
 /** Until it is accepted, as a person would. */
 async function edit(room: Room, id: string, change: { x: number; html?: string }) {
   for (let attempt = 0; ; attempt++) {
@@ -199,7 +213,16 @@ async function edit(room: Room, id: string, change: { x: number; html?: string }
       return
     }
     if (res && res.status < 500) throw new Error(`PATCH frame: ${res.status}`)
-    count.editsSentAgain++
+    failed('editsSentAgain')
+    await sleep(100)
+  }
+}
+async function openUntilItWorks(room: Room) {
+  for (;;) {
+    signal.throwIfAborted()
+    const frames = await opened(room).catch(() => undefined)
+    if (frames) return frames
+    failed('opensSentAgain')
     await sleep(100)
   }
 }
@@ -211,9 +234,10 @@ async function keepEditing(room: Room, offset: number) {
     const id = ids[n % ids.length]!
     const x = room.accepted.get(id)!.x + 1
     await edit(room, id, n % 5 ? { x } : { x, html: frameHtml(n) })
+    /* also around a stop: the next edit of this frame would hide that this one was lost */
+    const shown = await openUntilItWorks(room)
+    if (shown.find((frame) => frame.id === id)?.x !== x) count.stale++
     if (hurry) continue
-    const shown = await opened(room).catch(() => undefined)
-    if (shown && shown.find((frame) => frame.id === id)!.x !== x) count.stale++
     await sleep(EDIT_EVERY_MS)
     count.late += room.behind(id).length
   }
@@ -286,7 +310,6 @@ let wrong = 0
 try {
   note({ rooms: ROOMS, people: PEOPLE, minutes: Number(values.minutes), behindRust: !!values.bin })
   await watch(Number(values.minutes))
-  const dropped = count.dropped
   if (values.bin) {
     for (const how of ['SIGKILL', 'SIGTERM'] as const) {
       hurry = true
@@ -310,6 +333,8 @@ try {
         edits: count.edits - before.edits,
         dropped: count.dropped - before.dropped,
         editsSentAgain: count.editsSentAgain - before.editsSentAgain,
+        opensSentAgain: count.opensSentAgain - before.opensSentAgain,
+        stale: count.stale - before.stale,
       })
       await watch(Number(values.after))
     }
@@ -321,7 +346,7 @@ try {
   await waitForEveryone()
   await sleep(2_000)
   wrong = await compare('at the end')
-  if (wrong || count.missed || count.late || count.stale || dropped) process.exitCode = 1
+  if (wrong || count.missed || count.late || count.stale || count.outsideStops) process.exitCode = 1
 } finally {
   editing = false
   clearInterval(visits)

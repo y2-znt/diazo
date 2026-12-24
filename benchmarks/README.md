@@ -187,10 +187,11 @@ scripts/bench-linux.sh benchmarks/hours.ts --minutes 500                        
 ```
 
 Five canvases with 20 people on each. In each room somebody edits a frame every two seconds and
-moves a cursor five times a second, and every ten seconds one person leaves and another comes. Memory,
-CPU and open files are read once a minute. After 8 hours the Rust server is stopped twice while people
-edit, first at once (`SIGKILL`), then properly (`SIGTERM`). At the end, what each person has and what
-the server sends are compared with the accepted edits, and so is the database.
+moves a cursor five times a second. Every ten seconds one person leaves one of the five canvases and
+another comes. Memory, CPU and open files are read once a minute. After 8 hours the Rust server is stopped twice while people
+edit, first at once (`SIGKILL`), then properly (`SIGTERM`). The canvas is read again after each edit. At the end, what each person has and what
+the server sends are compared with the accepted edits, and so is the database. It exits with 1 when an
+edit is lost or more than 2 s late, or when anything fails that a stop does not explain.
 
 One run of each on 2026-12-24, both at the same time, on the same virtual machine as above (Linux on
 arm64, on an Apple laptop). Edits are the median and p99 of that minute:
@@ -205,14 +206,20 @@ arm64, on an Apple laptop). Edits are the median and p99 of that minute:
 Rust doubles its memory in the first three hours, then stays between 32 and 36 MB from the fourth to
 the eighth. Its open files stop growing after 90 minutes.
 
-| Rust stopped with | Everyone is back after | Connections dropped | Edits sent again | Edits lost |
-| ----------------- | ---------------------- | ------------------- | ---------------- | ---------- |
-| `SIGKILL`         | 1.5 s                  | 100                 | 4                | 0          |
-| `SIGTERM`         | 1.4 s                  | 100                 | 0                | 0          |
+| Rust stopped with | Everyone is back after | Connections dropped | Edits sent again |
+| ----------------- | ---------------------- | ------------------- | ---------------- |
+| `SIGKILL`         | 1.5 s                  | 100                 | 4                |
+| `SIGTERM`         | 1.4 s                  | 100                 | 0                |
 
 The browser waits 1.2 s of that before it comes back. Nobody was dropped at any other time. Over 80,803
-edits behind Rust and 73,356 on Node alone, nobody missed one or got it late, no canvas was opened
-without the last edit, and the comparison at the end found no difference.
+edits behind Rust and 73,356 on Node alone, no loss was seen: nobody connected missed one or got it more
+than 2 s late, and the comparison at the end found no difference.
+
+Those 8 hours could not see everything. Around a stop the canvas was not read after each edit, so an edit
+accepted while nobody was connected was only checked through the last value of its frame. A canvas that
+did not open, or a visitor who never got in, was not counted. The script now checks all three. A short run
+of it on the same day, on macOS (`--minutes 1 --after 0`), found nothing lost over 5,941 edits and both
+stops, and no such failure outside them.
 
 What is less good:
 
@@ -220,7 +227,8 @@ What is less good:
   and Rust takes 34 MB.
 - From 90 minutes to 8 hours, an edit takes 35 ms behind Rust and 29 ms on Node alone. The CPU goes the
   other way: 186 s an hour for both servers, 210 s for Node alone.
-- Edits became three times slower between the first hour and 90 minutes, in both runs at the same time.
+- Edits took about 20 ms in the first ten minutes, 9 ms for the next hour, then about 30 ms from 90 minutes
+  on, in both runs at the same time.
   That points to the laptop and not to a server, but the cause was not looked for.
 - Node behind Rust went from 238 to 260 MB in the 20 minutes after the first stop. The run ends there, so
   it does not show where that stops.
