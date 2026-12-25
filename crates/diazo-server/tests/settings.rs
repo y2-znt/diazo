@@ -26,7 +26,7 @@ fn a_secret_it_cannot_read_is_not_in_its_log() -> Result<(), Box<dyn Error>> {
     server.kill()?;
     let log = String::from_utf8(server.wait_with_output()?.stderr)?;
     started?;
-    let expected = "every canvas is left to node: BETTER_AUTH_SECRET is not valid UTF-8";
+    let expected = "database left to node: BETTER_AUTH_SECRET is not valid UTF-8";
     assert!(log.lines().any(|line| line == expected), "{log}");
     assert!(!log.contains("fake-secret"), "{log}");
     Ok(())

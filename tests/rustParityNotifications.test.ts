@@ -194,6 +194,28 @@ describe.skipIf(!binary)('Node and Rust write the same notification switches', (
     expect((await row(userId))[0]?.comment_emails).toBe(false)
   })
 
+  it('says email is configured when SMTP_HOST is set', async () => {
+    const stored = JSON.parse((await get(node.port, user.header())).body) as { commentEmails: boolean }
+    const withMail = await startRust(binary as string, {
+      env: {
+        DATABASE_URL: database.pg.url,
+        BETTER_AUTH_SECRET: 'parity-secret-parity-secret-parity',
+        CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+        SMTP_HOST: 'smtp.test.dev',
+        BETTER_AUTH_URL: node.base,
+        NODE_SERVER_URL: middle.url,
+      },
+    })
+    try {
+      const answer = await get(withMail.port, user.header())
+      expect(writtenBy(answer)).toBe('rust')
+      expect(answer.status).toBe(200)
+      expect(JSON.parse(answer.body)).toEqual({ commentEmails: stored.commentEmails, emailConfigured: true })
+    } finally {
+      withMail.child.kill()
+    }
+  })
+
   it('answers 304 to a GET that already has the answer, and never to a PUT', async () => {
     const read = await get(rust.port, user.header())
     const tag = read.headers.etag
