@@ -194,7 +194,7 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    const reading = new RegExp(`^/internal/canvases/${canvas}\\?role=`)
+    const reading = /^\/internal\/canvases\/[^/?]+\?role=/
     middle.holds = [{ match: reading, release: gate }]
     const answer = send(rust.port, 'GET', `/api/canvases/${canvas}`, { cookie: people.view.header() })
     try {
