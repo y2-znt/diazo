@@ -31,6 +31,7 @@ const CONNECTIONS: usize = 5;
 pub(crate) enum Value<'a> {
     Text(&'a str),
     Bigint(i64),
+    Bool(bool),
 }
 
 pub struct Database(Pool);
@@ -92,6 +93,7 @@ impl Database {
             .map(|value| match value {
                 Value::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
                 Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
+                Value::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
             })
             .collect();
         let deadline = Instant::now() + WRITE_TIMEOUT;

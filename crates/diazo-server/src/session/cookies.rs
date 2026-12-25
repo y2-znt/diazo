@@ -24,6 +24,7 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
 );
 
+#[derive(Clone)]
 pub struct Secret(Hmac<Sha256>);
 
 impl Secret {

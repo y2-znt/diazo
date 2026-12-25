@@ -10,6 +10,7 @@ pub mod front;
 pub mod history;
 pub mod json;
 pub mod node;
+pub mod notifications;
 pub mod preferences;
 pub mod rooms;
 pub mod serve;

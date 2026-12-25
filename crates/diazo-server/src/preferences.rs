@@ -107,8 +107,8 @@ struct View {
 }
 
 #[derive(Serialize)]
-struct Said<'a> {
-    error: &'a str,
+pub(crate) struct Said<'a> {
+    pub(crate) error: &'a str,
 }
 
 #[derive(Serialize)]
@@ -144,7 +144,7 @@ impl Preferences {
             Asked::Read => match self.read(user).await {
                 Ok(view) => self.ok_read(&view, headers).await,
                 Err(_) => {
-                    Self::fail(
+                    fail(
                         headers,
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "preferences unavailable",
@@ -169,7 +169,7 @@ impl Preferences {
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             },
             Err(_) => {
-                Self::fail(
+                fail(
                     headers,
                     StatusCode::SERVICE_UNAVAILABLE,
                     "the server is not available, try again",
@@ -205,16 +205,16 @@ impl Preferences {
     async fn save_favorites(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return Self::fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
         };
         let favorites = match parse_favorites(&value) {
             Ok(favorites) => favorites,
-            Err(error) => return Self::fail(headers, StatusCode::BAD_REQUEST, error).await,
+            Err(error) => return fail(headers, StatusCode::BAD_REQUEST, error).await,
         };
         let saved = match serde_json::to_string(&favorites) {
             Ok(saved) => saved,
             Err(_) => {
-                return Self::fail(
+                return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "could not save the favourites",
@@ -234,7 +234,7 @@ impl Preferences {
             )
             .await;
         if done.is_err() {
-            return Self::fail(
+            return fail(
                 headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "could not save the favourites",
@@ -244,7 +244,7 @@ impl Preferences {
         match self.read(user).await {
             Ok(view) => self.ok_changed(&view, headers).await,
             Err(_) => {
-                Self::fail(
+                fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "could not save the favourites",
@@ -257,12 +257,12 @@ impl Preferences {
     async fn save_last_pick(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return Self::fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
         };
         let pick = match parse_pick_body(&value) {
             Some(pick) => pick,
             None => {
-                return Self::fail(
+                return fail(
                     headers,
                     StatusCode::BAD_REQUEST,
                     "a pick names a connection and a model",
@@ -273,7 +273,7 @@ impl Preferences {
         let saved = match serde_json::to_string(&pick) {
             Ok(saved) => saved,
             Err(_) => {
-                return Self::fail(
+                return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "could not save the pick",
@@ -293,7 +293,7 @@ impl Preferences {
             )
             .await;
         if done.is_err() {
-            return Self::fail(
+            return fail(
                 headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "could not save the pick",
@@ -303,7 +303,7 @@ impl Preferences {
         match self.read(user).await {
             Ok(view) => self.ok_changed(&view, headers).await,
             Err(_) => {
-                Self::fail(
+                fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "could not save the pick",
@@ -334,22 +334,23 @@ impl Preferences {
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
+}
 
-    /// A body past the limit Express reads.
-    pub async fn too_large(headers: &HeaderMap) -> Response {
-        Self::fail(
-            headers,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request entity too large",
-        )
-        .await
-    }
+/// A body past the limit Express reads.
+pub(crate) async fn too_large(headers: &HeaderMap) -> Response {
+    fail(
+        headers,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request entity too large",
+    )
+    .await
+}
 
-    async fn fail(headers: &HeaderMap, status: StatusCode, message: &str) -> Response {
-        match Json::of(&Said { error: message }).await {
-            Ok(json) => json.changed_status(headers, status).await,
-            Err(_) => status.into_response(),
-        }
+/// `res.status(status).json({ error })` for a reply that changes nothing.
+pub(crate) async fn fail(headers: &HeaderMap, status: StatusCode, message: &str) -> Response {
+    match Json::of(&Said { error: message }).await {
+        Ok(json) => json.changed_status(headers, status).await,
+        Err(_) => status.into_response(),
     }
 }
 
@@ -372,7 +373,7 @@ pub(crate) fn secret_matches(versions: &Path, headers: &HeaderMap) -> bool {
 
 /// The body as `express.json()` gives it to the route: `{}` when the body is
 /// empty; only a JSON content type is read. `Err` is a body it refuses.
-fn parsed_body(headers: &HeaderMap, body: &[u8]) -> Result<Value, ()> {
+pub(crate) fn parsed_body(headers: &HeaderMap, body: &[u8]) -> Result<Value, ()> {
     if !is_json(headers) {
         return Ok(Value::Null);
     }
@@ -387,7 +388,7 @@ fn parsed_body(headers: &HeaderMap, body: &[u8]) -> Result<Value, ()> {
     serde_json::from_str(trimmed).map_err(|_| ())
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     let Some(value) = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())

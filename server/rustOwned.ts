@@ -9,14 +9,14 @@ import { databaseUrl } from './db/index.ts'
 import { env } from './env.ts'
 import { rustIsInFront } from './rustFront.ts'
 
-/** `agent_preferences` is Rust's with Rust in front and Postgres for both. */
-export function rustOwnsPreferences(): boolean {
+/** Settings Rust writes itself: `agent_preferences`, `notification_prefs` (in front, with Postgres for both). */
+export function rustOwnsSettings(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl)
 }
 
 /** Node holds the public port while Rust owns this route: it must not answer it. */
 export function rustAway(): boolean {
-  return rustOwnsPreferences() && !rustIsInFront()
+  return rustOwnsSettings() && !rustIsInFront()
 }
 
 /** `purgeUserData` asks Rust to forget the person's preferences; throws when Rust does not answer. */
