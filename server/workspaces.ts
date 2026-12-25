@@ -516,13 +516,15 @@ async function acceptInvite(
 ): Promise<void> {
   const role: WorkspaceRole = isWorkspaceRole(invite.role) ? invite.role : 'member'
   const addedAt = Date.now()
-  await db.transaction(async (tx) => {
-    await tx
-      .insert(t.workspaceMembers)
-      .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
-      .onConflictDoNothing()
-    await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
-  })
+  await waitedFor(ws.id, () =>
+    db.transaction(async (tx) => {
+      await tx
+        .insert(t.workspaceMembers)
+        .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
+        .onConflictDoNothing()
+      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
+    }),
+  )
   const map = membersOf(ws.id)
   if (!map.has(userId)) {
     map.set(userId, { role, addedAt })
