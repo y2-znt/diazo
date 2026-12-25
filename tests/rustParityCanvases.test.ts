@@ -5,6 +5,7 @@
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import type { OutgoingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -12,7 +13,7 @@ import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest'
 import { DEFAULT_FRAME_STATUSES } from '../shared/frameStatuses.ts'
-import { boot, Client, type Server } from './harness.ts'
+import { boot, Client, until, type Server } from './harness.ts'
 import {
   differences,
   POWERED_BY,
@@ -27,6 +28,8 @@ import {
 import { startDatabase } from './workerRig.ts'
 
 const binary = rustBinary()
+/** Rust asking Node for a canvas */
+const READING = /^\/internal\/canvases\/[^/?]+\?role=/
 const ROLES = ['edit', 'comment', 'view'] as const
 type Role = (typeof ROLES)[number]
 const GZIP = { 'accept-encoding': 'gzip' }
@@ -114,6 +117,7 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
   beforeEach(() => {
     middle.asked = []
     middle.delay = 0
+    middle.holds = []
     middle.failsWith = undefined
   })
 
@@ -186,6 +190,45 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
       expect((await fromRust(canvas, 'edit', undefined, same)).status).toBe(200)
     })
   })
+
+  it('refuses someone who loses access while the canvas is being read', async () => {
+    await made(people.edit.patch(`/api/canvases/${canvas}`, { linkAccess: 'view', name: 'before the read' }))
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    middle.holds = [{ match: READING, release: gate }]
+    const answer = send(rust.port, 'GET', `/api/canvases/${canvas}`, { cookie: people.view.header() })
+    try {
+      await until(() => middle.asked.some((url) => READING.test(url)), 'the canvas read to reach Node')
+      await made(people.edit.patch(`/api/canvases/${canvas}`, { linkAccess: 'none' }))
+      release()
+      const refused = await answer
+      expect(refused.status).toBe(403)
+      expect(writtenBy(refused)).toBe('node')
+    } finally {
+      release()
+      middle.holds = []
+      await people.edit.patch(`/api/canvases/${canvas}`, { linkAccess: 'comment' })
+    }
+  })
+
+  it('refuses someone who loses access while a large canvas is being packed', async () => {
+    const { id } = await made<{ id: string }>(people.edit.post('/api/canvases', { name: 'large' }))
+    await made(people.edit.patch(`/api/canvases/${id}`, { linkAccess: 'view' }))
+    for (let i = 0; i < 8; i++) {
+      const html = `<p>${randomBytes(750_000).toString('base64')}</p>`
+      await made(people.edit.post(`/api/canvases/${id}/frames`, { name: `f${i}`, html }))
+    }
+    middle.answered = []
+    const headers = { cookie: people.view.header(), 'accept-encoding': 'gzip' }
+    const answer = send(rust.port, 'GET', `/api/canvases/${id}`, headers)
+    await until(() => middle.answered.some((url) => READING.test(url)), 'the canvas to reach Rust')
+    await made(people.edit.patch(`/api/canvases/${id}`, { linkAccess: 'none' }))
+    const refused = await answer
+    expect(refused.status).toBe(403)
+    expect(writtenBy(refused)).toBe('node')
+  }, 30_000)
 
   describe('asks Node as little as it can', () => {
     it('once per change, however many come', async () => {
