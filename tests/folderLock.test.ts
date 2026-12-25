@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const state = vi.hoisted(() => ({ held: false, noLocks: false }))
+const state = vi.hoisted(() => ({ held: false, noLocks: false, noNewFile: false }))
 
 vi.mock('node:sqlite', () => ({
   DatabaseSync: class {
@@ -16,6 +16,8 @@ vi.mock('node:sqlite', () => ({
       this.file = file
     }
     exec(sql: string) {
+      if (state.noNewFile && !this.file.endsWith('diazo.lock'))
+        throw Object.assign(new Error('unable to open database file'), { errcode: 14 })
       const lock = sql !== 'begin'
       const busy = state.noLocks || (state.held && lock && this.file.endsWith('diazo.lock'))
       if (busy) throw Object.assign(new Error('database is locked'), { errcode: 5 })
@@ -33,6 +35,7 @@ describe('the lock on the data folder', () => {
     data = mkdtempSync(path.join(tmpdir(), 'diazo-lock-'))
     state.held = false
     state.noLocks = false
+    state.noNewFile = false
   })
 
   afterEach(() => rmSync(data, { recursive: true, force: true }))
@@ -46,6 +49,12 @@ describe('the lock on the data folder', () => {
   it('still refuses a folder another Diazo holds', async () => {
     state.held = true
     await expect(lockFolder(data, { alone: true })).rejects.toBeInstanceOf(FolderInUse)
+  }, 15_000)
+
+  it('refuses it too when it cannot create a file there', async () => {
+    state.held = true
+    state.noNewFile = true
+    await expect(lockFolder(data, { alone: false })).rejects.toBeInstanceOf(FolderInUse)
   }, 15_000)
 
   it('locks a folder that can lock files', async () => {

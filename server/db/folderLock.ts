@@ -19,6 +19,8 @@ export class FolderInUse extends Error {}
  *  with ENOLCK, which SQLite reports as busy like another Diazo would. */
 export class FolderNotLockable extends Error {}
 
+const busy = (error: unknown) => (error as { errcode?: number }).errcode === SQLITE_BUSY
+
 /** Referenced for good: closing it lets the lock go, and so does opening and
  *  closing the file again anywhere in this process. */
 let held: DatabaseSync | undefined
@@ -29,7 +31,6 @@ export async function lockFolder(data: string, { alone }: { alone: boolean }): P
   const { DatabaseSync } = await import('node:sqlite')
   mkdirSync(data, { recursive: true })
   const lock = new DatabaseSync(path.join(data, 'diazo.lock'))
-  const busy = (error: unknown) => (error as { errcode?: number }).errcode === SQLITE_BUSY
   try {
     const deadline = Date.now() + WAIT_MS
     let begun = alone
@@ -45,11 +46,9 @@ export async function lockFolder(data: string, { alone }: { alone: boolean }): P
         return
       } catch (error) {
         if (!busy(error)) throw error
-        /* A lock on a file nobody else knows proves the folder can hold locks. */
         if (!probed) {
           probed = true
-          if (!(await locksWork(data, DatabaseSync)))
-            throw new FolderNotLockable(`this folder cannot lock files: ${data}`)
+          if (refusesLocks(data, DatabaseSync)) throw new FolderNotLockable(`this folder cannot lock files: ${data}`)
         }
         if (Date.now() < deadline) {
           await sleep(100)
@@ -64,15 +63,17 @@ export async function lockFolder(data: string, { alone }: { alone: boolean }): P
   }
 }
 
-async function locksWork(data: string, DatabaseSync: typeof import('node:sqlite').DatabaseSync): Promise<boolean> {
+/** Whether even a file nobody else knows is "busy". Any other error (a full
+ *  disk, no right to write) says nothing about locks. */
+function refusesLocks(data: string, DatabaseSync: typeof import('node:sqlite').DatabaseSync): boolean {
   const file = path.join(data, `.diazo-probe-${process.pid}-${randomBytes(4).toString('hex')}`)
   let probe: DatabaseSync | undefined
   try {
     probe = new DatabaseSync(file)
     probe.exec('begin exclusive')
-    return true
-  } catch {
     return false
+  } catch (error) {
+    return busy(error)
   } finally {
     try {
       probe?.close()
