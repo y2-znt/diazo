@@ -238,6 +238,19 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     expect(await again.canvases()).toContain('Last')
   })
 
+  it('ends its Postgres when the signal comes twice', async () => {
+    const dir = folder(install)
+    const server = await run(dir)
+    await server.up()
+    await server.add('Last')
+    const pid = postmaster(dir)
+    server.child.kill('SIGINT')
+    const again = setInterval(() => server.child.kill('SIGINT'), 5)
+    expect(await server.exit).toBe(0)
+    clearInterval(again)
+    expect(alive(pid)).toBe(false)
+  })
+
   it('finishes the writes it has already answered for when it stops', async () => {
     const dir = folder(install)
     const server = await run(dir)

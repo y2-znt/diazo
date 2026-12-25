@@ -389,8 +389,13 @@ process.on('unhandledRejection', (reason) => {
    the port) alive */
 /** Set once the HTTP server exists. */
 let closeHttp = async () => {}
+let shuttingDown = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(sig, () => {
+  /* on, not once: Ctrl+C reaches this process twice when it runs under tsx, and
+     without a handler the second one would end it during the stop */
+  process.on(sig, () => {
+    if (shuttingDown) return
+    shuttingDown = true
     const ownPostgres = databaseUrl !== undefined && !env.DATABASE_URL
     if (ownPostgres) followAll()
     const flush = async () => {
