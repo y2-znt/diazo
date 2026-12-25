@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -14,6 +15,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -329,6 +331,24 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     )
     expect(postmaster(dir)).not.toBe(pid)
     await server.add('After the kill')
+  })
+
+  it.each([
+    ['its group', 0o2770],
+    ['everyone', 0o755],
+  ])('starts when its folder has been opened to %s', async (_, mode) => {
+    const dir = folder(install)
+    const first = await run(dir)
+    await first.up()
+    first.child.kill()
+    expect(await first.exit).toBe(0)
+    const postgres = path.join(dir, 'data/postgres')
+    chmodSync(postgres, mode)
+    expect(statSync(postgres).mode & 0o7777).toBe(mode)
+    const second = await run(dir)
+    await second.up()
+    expect(await second.canvases()).toContain('Été')
+    expect(statSync(postgres).mode & 0o7777).toBe(0o700)
   })
 
   it('leaves the folder to the Diazo that uses it', async () => {

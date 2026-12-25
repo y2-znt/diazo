@@ -6,7 +6,17 @@
  * this (folderLock.ts).
  */
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -128,6 +138,9 @@ async function create(bin: string, dir: string, fill: () => Promise<void>): Prom
 /** Resolves when it answers. A repair after a power cut can take a while. */
 async function start(bin: string, dir: string): Promise<Running> {
   await release(dir)
+  /* Postgres refuses a folder others can open: a Kubernetes volume or a restored
+     backup can leave it like that */
+  if (statSync(dir).mode & 0o027) chmodSync(dir, 0o700)
   const settings = Object.entries(SETTINGS).flatMap(([name, value]) => ['-c', `${name}=${value}`])
   const child = spawn(path.join(bin, 'postgres'), ['-D', dir, '-k', sockets, ...settings], {
     /* its own group: Ctrl+C must not stop it before the last writes */
