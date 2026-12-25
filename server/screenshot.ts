@@ -66,13 +66,19 @@ function findBrowser(): string {
 /** A fresh headless Chrome with the server's flags. `timeout` bounds the wait
  *  for its DevTools endpoint (puppeteer's default, 30s, unless given);
  *  `protocolTimeout` bounds every DevTools command (puppeteer's 180s unless
- *  given). */
-export function launchBrowser(timeout?: number, protocolTimeout?: number): Promise<Browser> {
+ *  given). It talks over a pipe, which closes with this process: a killed
+ *  server takes its Chrome with it. Only `pipe: false` gives a `wsEndpoint`. */
+export function launchBrowser({
+  timeout,
+  protocolTimeout,
+  pipe = true,
+}: { timeout?: number; protocolTimeout?: number; pipe?: boolean } = {}): Promise<Browser> {
   return puppeteer.launch({
     executablePath: findBrowser(),
     headless: true,
     timeout,
     protocolTimeout,
+    pipe,
     args: [
       '--no-first-run',
       '--disable-extensions',
@@ -131,7 +137,7 @@ const renderer = createRenderer({
   launch: () =>
     remoteBrowserUrl
       ? connectRemoteBrowser(remoteBrowserUrl, env.REMOTE_BROWSER_TOKEN)
-      : launchBrowser(undefined, PROTOCOL_TIMEOUT_MS),
+      : launchBrowser({ protocolTimeout: PROTOCOL_TIMEOUT_MS }),
   tuning: {
     maxConcurrent,
     maxBackground: backgroundConcurrency,
