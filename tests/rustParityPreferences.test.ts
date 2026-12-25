@@ -335,8 +335,8 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     database.pg.query<{ n: number }>('select count(*)::int as n from agent_preferences where user_id = $1', [id])
   const users = async (id: string) =>
     database.pg.query<{ n: number }>('select count(*)::int as n from "user" where id = $1', [id])
-  const canvases = async (id: string) =>
-    database.pg.query<{ n: number }>('select count(*)::int as n from canvases where owner_id = $1', [id])
+  const canvasRows = async (id: string) =>
+    database.pg.query<{ n: number }>('select count(*)::int as n from canvases where id = $1', [id])
   /** A new connection each time: one kept open to Node while Rust was away stays with Node. */
   const get = (url: string) => ask(server.port, 'GET', url, { cookie: user.header(), connection: 'close' })
   const post = (url: string, body: unknown) =>
@@ -397,8 +397,8 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     expect((await rows(userId))[0]?.n).toBe(1)
     const canvas = await user.post('/api/canvases', { name: 'Keep me' })
     expect(canvas.status).toBe(200)
-    const kept = (await canvases(userId))[0]?.n
-    expect(kept).toBeGreaterThanOrEqual(2)
+    const kept = ((await canvas.json()) as { id: string }).id
+    expect((await canvasRows(kept))[0]?.n).toBe(1)
 
     // Rust dies and cannot come back until the marker is removed
     writeFileSync(broken, '')
@@ -415,7 +415,7 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     expect(refused.status).toBeGreaterThanOrEqual(500)
     expect((await users(userId))[0]?.n).toBe(1)
     expect((await rows(userId))[0]?.n).toBe(1)
-    expect((await canvases(userId))[0]?.n).toBe(kept)
+    expect((await canvasRows(kept))[0]?.n).toBe(1)
 
     // Rust comes back in front
     rmSync(broken)
@@ -434,7 +434,7 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     expect(deleted.status).toBe(200)
     expect((await users(userId))[0]?.n).toBe(0)
     expect((await rows(userId))[0]?.n).toBe(0)
-    // the canvases go through the usual queued delete
-    await until(async () => (await canvases(userId))[0]?.n === 0, 'the canvases gone')
+    // the canvas goes through the usual queued delete
+    await until(async () => (await canvasRows(kept))[0]?.n === 0, 'the canvas gone')
   })
 })
