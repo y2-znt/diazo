@@ -19,6 +19,7 @@ hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 socket2 = "0.6.7"

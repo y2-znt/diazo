@@ -11,7 +11,7 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, HttpBody},
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
         header::{
@@ -21,6 +21,7 @@ use axum::{
         uri::Scheme,
     },
     response::{IntoResponse, Response},
+    routing::delete,
 };
 use hyper::upgrade::{self, OnUpgrade};
 use hyper_util::{
@@ -30,7 +31,7 @@ use hyper_util::{
 use serde::Serialize;
 use tokio::io::copy_bidirectional;
 
-use crate::{canvas_route::CanvasRoute, rooms::Rooms};
+use crate::{canvas_route::CanvasRoute, preferences::Preferences, rooms::Rooms};
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
@@ -73,6 +74,7 @@ struct Front {
 pub struct Parts {
     pub canvases: Option<CanvasRoute>,
     pub rooms: Option<Arc<Rooms>>,
+    pub preferences: Option<Preferences>,
 }
 
 #[derive(Serialize)]
@@ -101,7 +103,23 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
         client,
         parts: Arc::new(parts),
     };
-    Ok(Router::new().fallback(pass).with_state(front))
+    let mut router = Router::new();
+    if front.parts.preferences.is_some() {
+        router = router.route("/internal/users/{user}/agent-preferences", delete(forget));
+    }
+    Ok(router.fallback(pass).with_state(front))
+}
+
+/// `purgeUserData` on Node, before an account goes: the table is Rust's.
+async fn forget(
+    State(front): State<Front>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(preferences) = &front.parts.preferences else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    preferences.forget(&headers, &user).await
 }
 
 async fn pass(
@@ -128,6 +146,22 @@ async fn pass(
         if let Some(answer) = canvases.answer(method, uri, headers).await {
             return answer;
         }
+    }
+    if protocol.is_none()
+        && let Some(preferences) = &front.parts.preferences
+        && let Some(asked) = crate::preferences::asked(request.method(), request.uri())
+        && let Some(user) = preferences.writer(request.headers()).await
+    {
+        let (parts, body) = request.into_parts();
+        let answer = match axum::body::to_bytes(body, crate::preferences::BODY_LIMIT).await {
+            Ok(bytes) => {
+                preferences
+                    .answer(asked, &user, &parts.headers, &bytes)
+                    .await
+            }
+            Err(_) => Preferences::too_large(&parts.headers).await,
+        };
+        return answer;
     }
     let rooms = front.parts.rooms.as_ref();
     let entrance = rooms.and_then(|rooms| rooms.entrance(&request));

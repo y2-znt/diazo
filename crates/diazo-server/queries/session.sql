@@ -1,4 +1,5 @@
-select s.user_id, (extract(epoch from s.expires_at) * 1000)::bigint as expires_at_ms
+select s.user_id, (extract(epoch from s.expires_at) * 1000)::bigint as expires_at_ms,
+       s.impersonated_by is not null as impersonated
 from "session" s
 join "user" u on u.id = s.user_id
 where s.token = $1

@@ -110,6 +110,11 @@ export function canvasChanged(canvasId: string): void {
 /** The number a canvas has now. */
 export const canvasVersion = (canvasId: string): string => String(versions?.numbers[numberOf(canvasId)] ?? 0)
 
+/** The secret both servers share, for a call Node makes to Rust. */
+export function versionsSecret(): string | undefined {
+  return versions?.secret.toString('latin1')
+}
+
 /** The secret of the file proves that the caller may read it: this machine. */
 export function readsVersions(secret: string | undefined): boolean {
   if (!versions || !secret) return false

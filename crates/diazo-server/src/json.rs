@@ -62,15 +62,33 @@ impl Json {
     }
 
     pub async fn answer(&self, request: &HeaderMap) -> Response {
+        self.answer_status(request, StatusCode::OK).await
+    }
+
+    /// `res.status(status).json(value)` for a GET or HEAD: a 2xx answer the
+    /// caller already has is 304, as Express sends it.
+    pub async fn answer_status(&self, request: &HeaderMap, status: StatusCode) -> Response {
         let etag = (ETAG, self.etag.clone());
-        if self
-            .etag
-            .to_str()
-            .is_ok_and(|etag| is_fresh(request, etag, None))
+        if status.is_success()
+            && self
+                .etag
+                .to_str()
+                .is_ok_and(|tag| is_fresh(request, tag, None))
         {
             return (StatusCode::NOT_MODIFIED, [etag]).into_response();
         }
-        let mut response = ([etag], Body::empty()).into_response();
+        self.whole(request, status).await
+    }
+
+    /// The same for a request that changes something: Express answers those
+    /// 304 to none, whatever tag the caller sends.
+    pub async fn changed_status(&self, request: &HeaderMap, status: StatusCode) -> Response {
+        self.whole(request, status).await
+    }
+
+    async fn whole(&self, request: &HeaderMap, status: StatusCode) -> Response {
+        let mut response = ([(ETAG, self.etag.clone())], Body::empty()).into_response();
+        *response.status_mut() = status;
         let headers = response.headers_mut();
         let json = HeaderValue::from_static("application/json; charset=utf-8");
         headers.insert(CONTENT_TYPE, json);

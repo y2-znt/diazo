@@ -17,6 +17,7 @@ use diazo_server::{
     front::Parts,
     history::History,
     node::Node,
+    preferences::Preferences,
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
@@ -58,7 +59,8 @@ async fn main() -> Result<(), Failure> {
             let parts = match versions {
                 Some(versions) => Parts {
                     rooms: Some(Rooms::new(&url, versions.clone())?),
-                    canvases: canvas_route(&url, versions),
+                    canvases: canvas_route(&url, versions.clone()),
+                    preferences: preferences_route(versions),
                 },
                 None => Parts::default(),
             };
@@ -122,6 +124,33 @@ fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
     };
     build()
         .inspect_err(|error: &Failure| eprintln!("every canvas is left to node: {error}"))
+        .ok()
+}
+
+/// The preferences a person stars or picks, written here (ADR 0019). Without
+/// the database settings they stay with Node.
+fn preferences_route(versions: PathBuf) -> Option<Preferences> {
+    let build = || -> Result<Preferences, Failure> {
+        let needed = |name| -> Result<String, Failure> {
+            Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
+        };
+        let database = Arc::new(Database::new(
+            &needed("DATABASE_URL")?,
+            variable("PGSSLMODE")?.as_deref(),
+        )?);
+        let secret = needed("BETTER_AUTH_SECRET")?;
+        let origin = needed("BETTER_AUTH_URL")?;
+        let sessions = Sessions::new(
+            Arc::clone(&database),
+            &Settings {
+                secret: &secret,
+                origin: &origin,
+            },
+        );
+        Ok(Preferences::new(database, sessions, versions))
+    };
+    build()
+        .inspect_err(|error| eprintln!("preferences stay with node: {error}"))
         .ok()
 }
 
