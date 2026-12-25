@@ -18,7 +18,6 @@ const streams = new Map<string, Set<Response>>()
 let ended = false
 
 export function subscribe(req: Request, res: Response): void {
-  if (ended) return void res.destroy()
   const userId = req.user!.id
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -28,6 +27,8 @@ export function subscribe(req: Request, res: Response): void {
     'X-Accel-Buffering': 'no',
   })
   res.write('retry: 5000\n\n')
+  // cut without an answer, Rust would send a 502, and a page never retries one
+  if (ended) return void res.end()
   let set = streams.get(userId)
   if (!set) streams.set(userId, (set = new Set()))
   set.add(res)
