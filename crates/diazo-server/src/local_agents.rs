@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use crate::{
     database::{Database, Value as Param, reasons},
     json::Json,
-    node::Node,
+    node::{AWAY, Node},
     preferences::{fail, parsed_body},
     session::Sessions,
 };
@@ -36,8 +36,6 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Node answers who is online from memory; a stuck one must not hold the page.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
-
-const AWAY: &str = "the server is not available, try again";
 
 #[derive(Clone)]
 pub struct LocalAgents {
@@ -276,12 +274,7 @@ impl LocalAgents {
             eprintln!("local agent not saved: {}", reasons(&*error));
             return Err(Refused::NotSaved);
         }
-        let (node, user) = (Arc::clone(&self.node), user.to_owned());
-        tokio::spawn(async move {
-            if let Err(error) = node.wake(&user).await {
-                eprintln!("waiting work not woken, node did not answer: {error}");
-            }
-        });
+        self.node.wake(user);
         Ok(())
     }
 }
