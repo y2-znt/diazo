@@ -11,8 +11,8 @@ use std::{
 };
 
 use axum::{
-    body::Body,
-    http::{HeaderName, HeaderValue, Request},
+    body::{Body, to_bytes},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode},
     response::Response,
 };
 use hyper::body::Incoming;
@@ -21,6 +21,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use percent_encoding::{NON_ALPHANUMERIC, PercentEncode, utf8_percent_encode};
+use serde::Deserialize;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -35,6 +36,9 @@ const NUMBERS: u32 = 65_536;
 
 /// Node closes a connection unused for 5 s, so it is given up first.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bytes of an answer that says one thing.
+const SHORT_ANSWER: usize = 1024;
 
 pub struct Node {
     origin: String,
@@ -59,10 +63,7 @@ impl Node {
 
     /// What Node says at `path`, and the version of the canvas it says it at.
     pub(crate) async fn ask(&self, path: &str) -> Result<(Response<Incoming>, u64), Failure> {
-        let request = Request::get(format!("{}/internal/{path}", self.origin))
-            .header(SECRET, secret_in(&self.versions)?)
-            .body(Body::empty())?;
-        let response = self.client.request(request).await?;
+        let response = self.send(Method::GET, path).await?;
         let status = response.status();
         // Without a version it is not the route that answered.
         let version = response.headers().get(VERSION);
@@ -71,6 +72,54 @@ impl Node {
         };
         let version = version.to_str()?.parse()?;
         Ok((response, version))
+    }
+
+    async fn send(&self, method: Method, path: &str) -> Result<Response<Incoming>, Failure> {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}/internal/{path}", self.origin))
+            .header(SECRET, secret_in(&self.versions)?)
+            .body(Body::empty())?;
+        Ok(self.client.request(request).await?)
+    }
+
+    /// Whether a desktop of this person takes work for `agent` now.
+    pub(crate) async fn has_desktop(&self, user: &str, agent: &str) -> Result<bool, Failure> {
+        #[derive(Deserialize)]
+        struct Desktop {
+            online: bool,
+        }
+        let path = format!("users/{}/local-agents/{agent}", encoded(user));
+        let response = self.send(Method::GET, &path).await?;
+        if response.status() != StatusCode::OK {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        let said = to_bytes(Body::new(response.into_body()), SHORT_ANSWER).await?;
+        Ok(serde_json::from_slice::<Desktop>(&said)?.online)
+    }
+
+    /// Ends the runs of `agent` for this person, and answers once they have.
+    /// No time limit, as on Node: the tool a run is in finishes first.
+    pub(crate) async fn stop_runs(&self, user: &str, agent: &str) -> Result<(), Failure> {
+        self.tell(&format!(
+            "users/{}/local-agents/{agent}/stop",
+            encoded(user)
+        ))
+        .await
+    }
+
+    /// Looks again at the work waiting on the canvases this person can edit.
+    pub(crate) async fn wake(&self, user: &str) -> Result<(), Failure> {
+        self.tell(&format!("users/{}/wake", encoded(user))).await
+    }
+
+    async fn tell(&self, path: &str) -> Result<(), Failure> {
+        let status = self.send(Method::POST, path).await?.status();
+        // Any other success is not the route that answered.
+        if status != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {status}").into());
+        }
+        Ok(())
     }
 
     /// The number the canvas has now. The file is opened each time: one deleted

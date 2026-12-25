@@ -33,6 +33,7 @@ use tokio::io::copy_bidirectional;
 
 use crate::{
     canvas_route::CanvasRoute,
+    local_agents::LocalAgents,
     notifications::Notifications,
     preferences::{BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
@@ -81,6 +82,7 @@ pub struct Parts {
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
+    pub local_agents: Option<LocalAgents>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +172,16 @@ async fn pass(
     {
         return match whole(request).await {
             Ok((headers, body)) => notifications.answer(asked, &user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    if protocol.is_none()
+        && let Some(local_agents) = &front.parts.local_agents
+        && let Some(asked) = crate::local_agents::asked(request.method(), request.uri())
+        && let Some(user) = local_agents.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => local_agents.answer(asked, &user, &headers, &body).await,
             Err(refused) => refused,
         };
     }

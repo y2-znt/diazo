@@ -16,6 +16,7 @@ use diazo_server::{
     database::Database,
     front::Parts,
     history::History,
+    local_agents::LocalAgents,
     node::Node,
     notifications::Notifications,
     preferences::Preferences,
@@ -60,6 +61,7 @@ async fn main() -> Result<(), Failure> {
             let parts = match versions {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
+                    let node = Arc::new(Node::new(&url, versions.clone()));
                     let core = core()
                         .inspect_err(|error| eprintln!("database left to node: {error}"))
                         .ok();
@@ -67,7 +69,7 @@ async fn main() -> Result<(), Failure> {
                         rooms: Some(rooms),
                         canvases: core
                             .as_ref()
-                            .map(|core| canvas_route(&url, versions.clone(), core)),
+                            .map(|core| canvas_route(Arc::clone(&node), core)),
                         preferences: core.as_ref().map(|core| {
                             Preferences::new(
                                 Arc::clone(&core.database),
@@ -80,6 +82,13 @@ async fn main() -> Result<(), Failure> {
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
                                 variable("SMTP_HOST").ok().flatten().is_some(),
+                            )
+                        }),
+                        local_agents: core.as_ref().map(|core| {
+                            LocalAgents::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
                             )
                         }),
                     }
@@ -149,8 +158,7 @@ fn core() -> Result<Core, Failure> {
     Ok(Core { database, sessions })
 }
 
-fn canvas_route(node: &str, versions: PathBuf, core: &Core) -> CanvasRoute {
-    let node = Arc::new(Node::new(node, versions));
+fn canvas_route(node: Arc<Node>, core: &Core) -> CanvasRoute {
     CanvasRoute {
         access: Access::new(core.sessions.clone(), Arc::clone(&node)),
         canvases: Canvases::new(node, CANVASES),

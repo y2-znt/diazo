@@ -42,7 +42,7 @@ import { lintDocKey } from '../shared/lintDocument.ts'
 import type { CommentAnchorInput } from '../shared/comments.ts'
 import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
-import { localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
+import { localAgentInternalRouter, localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
 import { canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
 import { FrameHtmlNotLoadedError } from './frameHtml.ts'
 import { deleteLink, linkFor, localRepo, localRepoRouter, putLink } from './localRepo.ts'
@@ -661,6 +661,7 @@ if (versionsFile) {
     if (role) res.set({ 'X-Canvas-Role': role, 'X-Canvas-Id': id })
     res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
   }
+  app.use('/internal/users', localAgentInternalRouter)
   app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
   app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
   app.get('/internal/canvases/:id', async (req, res, next) => {

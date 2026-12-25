@@ -1,7 +1,7 @@
 import { CLAUDE_CATALOG_MAX, CLAUDE_EFFORTS, CLAUDE_MODEL_ALIASES, isClaudeModel } from '../shared/localAgent.ts'
-import { Router, type Request, type Response } from 'express'
+import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod'
-import { localAgentRuns } from './localAgentRuns.ts'
+import { localAgentRuns, type LocalAgentKind } from './localAgentRuns.ts'
 import { tokenUsageListSchema } from '../shared/usage.ts'
 import { getLocalAgentPreference, saveLocalAgentPreference } from './localAgentPreferences.ts'
 import { store } from './store.ts'
@@ -11,6 +11,8 @@ import { onFeedback } from './resident.ts'
 import { serveRunTools } from './runMcp.ts'
 import { getAcpPreference, saveAcpPreference } from './acpAgentPreferences.ts'
 import { ACP_CATALOG_MAX, isAcpAgent, isAcpEffort, isAcpModel, type AcpAgent } from '../shared/acpAgent.ts'
+import { readsVersions } from './canvasVersions.ts'
+import { rustAway } from './rustOwned.ts'
 
 export const localAgentRouter = Router()
 /* an exact claude-* id or a short name (the shell checks the shape again
@@ -36,13 +38,19 @@ const claudeCatalogSchema = z
   )
   .max(CLAUDE_CATALOG_MAX)
 
-localAgentRouter.get('/', (req, res, next) => {
+/* Rust owns the preferences (ADR 0019); the runs and the polls stay here. */
+function notWhileRustIsAway(_req: Request, res: Response, next: NextFunction) {
+  if (rustAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+}
+
+localAgentRouter.get('/', notWhileRustIsAway, (req, res, next) => {
   getLocalAgentPreference(req.user!.id)
     .then((preference) => res.json({ ...preference, online: localAgentRuns.online(req.user!.id) }))
     .catch(next)
 })
 
-localAgentRouter.put('/', (req, res, next) => {
+localAgentRouter.put('/', notWhileRustIsAway, (req, res, next) => {
   const parsed = preferenceSchema.safeParse(req.body)
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid local agent preference' })
@@ -127,7 +135,7 @@ const catalogSchema = z
   )
   .max(ACP_CATALOG_MAX)
 
-localAgentRouter.get('/acp/:agent', (req, res, next) => {
+localAgentRouter.get('/acp/:agent', notWhileRustIsAway, (req, res, next) => {
   const agent = acpAgentParam(req, res)
   if (!agent) return
   const userId = req.user!.id
@@ -136,7 +144,7 @@ localAgentRouter.get('/acp/:agent', (req, res, next) => {
     .catch(next)
 })
 
-localAgentRouter.put('/acp/:agent', (req, res, next) => {
+localAgentRouter.put('/acp/:agent', notWhileRustIsAway, (req, res, next) => {
   const agent = acpAgentParam(req, res)
   if (!agent) return
   const parsed = z
@@ -195,6 +203,37 @@ localAgentRouter.post('/acp/:agent/stop', (req, res, next) => {
     .then(() => res.json({ ok: true }))
     .catch(next)
 })
+
+/** For the Rust server, which writes the preferences: what it needs of the runs
+ *  and the desktops this process holds. Under `/internal/users`. */
+export const localAgentInternalRouter = Router()
+
+localAgentInternalRouter.use((req, res, next) => {
+  if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+  next()
+})
+
+localAgentInternalRouter.get('/:user/local-agents/:agent', (req, res) => {
+  const { user, agent } = req.params
+  if (!isLocalAgentKind(agent)) return void res.status(404).end()
+  res.json({ online: localAgentRuns.online(user, Date.now(), agent) })
+})
+
+localAgentInternalRouter.post('/:user/local-agents/:agent/stop', (req, res, next) => {
+  const { user, agent } = req.params
+  if (!isLocalAgentKind(agent)) return void res.status(404).end()
+  localAgentRuns
+    .cancel(user, agent)
+    .then(() => res.status(204).end())
+    .catch(next)
+})
+
+localAgentInternalRouter.post('/:user/wake', (req, res) => {
+  wake(req.params.user)
+  res.status(204).end()
+})
+
+const isLocalAgentKind = (agent: string): agent is LocalAgentKind => agent === 'claude' || isAcpAgent(agent)
 
 /** An unguessable, short-lived run token grants only this canvas's resident tools.
  * Recheck membership and bans on every request, independently of browser cookies. */
