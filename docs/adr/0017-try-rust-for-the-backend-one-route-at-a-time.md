@@ -45,6 +45,7 @@ The desktop and iOS crates stay outside the workspace.
 - Bad: a Rust server that hangs without stopping is not replaced by Node. The health check of the Docker image fails, and nothing restarts by itself. One that hangs while it starts leaves the public port closed for 3 s at each try.
 - Bad: outside a container, a Node killed with SIGKILL leaves the Rust server on the public port. It answers 502, and Node cannot start again until it is stopped by hand.
 - Bad: when Rust stops, everyone in a room is cut and comes back through a new connection.
+- Bad: with Rust in front, an address with a raw `<` or `>`, and a few others, gets a 400. Node takes it. Browsers encode these, so only a request written by hand is refused.
 - Bad: a second toolchain and a second CI workflow to keep up to date.
 
 ## Confidence (optional — delete if unused)
