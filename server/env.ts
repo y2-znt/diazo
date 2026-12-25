@@ -120,6 +120,8 @@ const schema = {
   DEFAULT_LOCALE: str({ choices: LOCALES, default: FALLBACK_LOCALE }),
   /* unset = embedded Postgres (PGlite) under ./data/pg */
   DATABASE_URL: str({ default: undefined }),
+  /* the folder with `postgres` and `initdb`: used instead of PGlite (ADR 0018) */
+  EMBEDDED_POSTGRES_BIN: str({ default: undefined }),
 
   /* ---------------------------------------------------------- auth */
   BETTER_AUTH_SECRET: str({

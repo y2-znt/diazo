@@ -158,7 +158,7 @@ import { isSignOff, requestedStatus } from '../shared/frameStatuses.ts'
 import * as billing from './billing.ts'
 import * as demo from './demo.ts'
 import { loggable } from './db/failure.ts'
-import { db, initDb } from './db/index.ts'
+import { closeDb, databaseUrl, db, initDb } from './db/index.ts'
 import { resealSecrets } from './secretBackfill.ts'
 import { encryptionConfigured } from './secretBox.ts'
 import * as authSchema from './db/auth-schema.ts'
@@ -396,6 +396,8 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
       // the last requests Rust lets finish may have written too
       .then(async () => (await stopRust()) && flush())
       .catch((err) => console.error('flush after the last requests failed', err))
+      .then(closeDb)
+      .catch((err) => console.error('closing the database failed', err))
       .finally(() => process.exit(0))
   })
 }
@@ -5318,8 +5320,8 @@ function serveRoom(ws: RoomSocket, headers: Headers) {
 
 const listen = (ready: () => void) => {
   if (!env.RUST_SERVER_BIN) return void server.listen(PORT, ready)
-  const { DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL } = env
-  const shared = { DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL, CANVAS_VERSIONS_FILE: versionsFile }
+  const { BETTER_AUTH_SECRET, BETTER_AUTH_URL } = env
+  const shared = { DATABASE_URL: databaseUrl, BETTER_AUTH_SECRET, BETTER_AUTH_URL, CANVAS_VERSIONS_FILE: versionsFile }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)
 }
 

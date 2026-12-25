@@ -28,6 +28,7 @@ bun run test            # expected: all pass; slow, CI shards it in four
 cargo test --workspace  # expected: exits 0; only for crates/ (ADR 0017, proposed)
 cargo build -p diazo-server && DIAZO_SERVER_BIN=target/debug/diazo-server bunx vitest run tests/rustParity  # expected: passes; compares Node and Rust
 DIAZO_FRONT_BIN=target/debug/diazo-server bunx vitest run tests/<file>.test.ts  # expected: passes; that file with the Rust server in front of Node
+EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/embeddedPostgres.test.ts  # expected: passes; the Postgres that comes with Diazo (ADR 0018)
 cargo run -p diazo-server  # expected: answers http://127.0.0.1:4410/healthz
 ```
 

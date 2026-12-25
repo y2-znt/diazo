@@ -175,7 +175,8 @@ export async function boot(
       stopped,
       stop({ keepData }: { keepData?: boolean } = {}) {
         kill()
-        if (!keepData) rmSync(dataDir, { recursive: true, force: true })
+        /* a Postgres of its own (EMBEDDED_POSTGRES_BIN) still writes as it stops */
+        if (!keepData) rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
       },
       async crash() {
         kill('SIGKILL')
