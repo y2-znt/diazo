@@ -43,6 +43,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p diazo-server
 
+# ---- Postgres (ADR 0018) ----
+# libnss_wrapper gives a name to the user of `docker run --user`, which
+# Postgres asks for.
+FROM node:22-slim AS postgres
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libnss-wrapper
+COPY scripts/fetch-postgres.mjs /tmp/
+RUN node /tmp/fetch-postgres.mjs /opt/postgres \
+  && cp -L /usr/lib/*/libnss_wrapper.so /opt/postgres/lib/ \
+  && ! ldd /opt/postgres/bin/* | grep "not found"
+
 # ---- runtime ----
 # Node, not bun: the server runs under tsx, and puppeteer-core, PGlite and ws
 # are exercised on Node in CI and in every dev session.
@@ -70,6 +80,8 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 # Started only when RUST_SERVER_BIN=/usr/local/bin/diazo-server (.env.example).
 COPY --from=rust /app/target/release/diazo-server /usr/local/bin/diazo-server
+# Started only when EMBEDDED_POSTGRES_BIN=/opt/postgres/bin (.env.example).
+COPY --from=postgres /opt/postgres /opt/postgres
 COPY server ./server
 COPY shared ./shared
 
