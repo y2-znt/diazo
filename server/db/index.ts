@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import type { PoolClient } from 'pg'
 import { postgresFolder, startEmbedded, stopEmbedded } from './embeddedPostgres.ts'
-import { FolderInUse, lockFolder } from './folderLock.ts'
+import { FolderInUse, FolderNotLockable, lockFolder } from './folderLock.ts'
 import * as schema from './schema.ts'
 
 /**
@@ -118,6 +118,7 @@ async function openEmbedded(data: string): Promise<string | undefined> {
     /* so that no other Diazo moves the data while this one writes to it */
     await lockFolder(data, { alone: false }).catch((error) => {
       if (error instanceof FolderInUse) throw error
+      if (error instanceof FolderNotLockable) console.warn(`[db] ${error.message}; PGlite starts without the lock`)
     })
     if (!moved()) return undefined
     throw new Error(
