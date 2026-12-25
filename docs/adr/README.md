@@ -39,4 +39,4 @@ ADRs 0001 to 0012 record decisions Bryan made before this index existed; their d
 | [0016](0016-plan-in-linear-and-write-specs-when-needed.md)            | Plan work in Linear, and write a spec only when one is needed                      | Accepted, 2026-12-22      |
 | [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md)          | Try Rust for the backend, one route at a time                                      | Proposed; amended by 0019 |
 | [0018](0018-ship-postgres-when-no-database-is-configured.md)          | Ship Postgres with Diazo when no database is configured                            | Accepted, 2026-12-24      |
-| [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md)         | Let Rust write to Postgres, with one owner per open canvas                         | Proposed                  |
+| [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md)         | Let Rust write to Postgres, with one owner per open canvas                         | Accepted, 2026-12-25      |
