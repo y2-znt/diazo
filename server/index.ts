@@ -387,8 +387,13 @@ process.on('unhandledRejection', (reason) => {
    the port) alive */
 /** Set once the HTTP server exists. */
 let closeHttp = async () => {}
+let shuttingDown = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(sig, () => {
+  /* on, not once: Ctrl+C reaches this process twice when it runs under tsx, and
+     without a handler the second one would end it during the stop */
+  process.on(sig, () => {
+    if (shuttingDown) return
+    shuttingDown = true
     const flush = () => persist.flush((id) => store.getFrame(id))
     const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
     setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + 1500).unref()
