@@ -9,6 +9,7 @@
 import { createHmac } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createServer, type AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
 import { boot, Client, until, type Server } from './harness.ts'
@@ -360,6 +361,34 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
         expect(Date.now() - asked).toBeLessThan(5_000)
       } finally {
         server.child.kill()
+      }
+    })
+
+    it.each<[string, Record<string, string>, string, boolean]>([
+      ['asks for TLS when PGSSLMODE does', { PGSSLMODE: 'require' }, '', true],
+      ['asks for none without PGSSLMODE', {}, '', false],
+      ['follows the address before PGSSLMODE', { PGSSLMODE: 'require' }, '?sslmode=disable', false],
+    ])('%s', async (_name, ssl, query, expected) => {
+      const SSL_REQUEST = 80877103
+      const asked: boolean[] = []
+      const postgres = createServer((socket) => {
+        socket.on('error', () => {})
+        socket.once('data', (first) => {
+          asked.push(first.readInt32BE(4) === SSL_REQUEST)
+          socket.destroy()
+        })
+      }).listen(0, '127.0.0.1')
+      await new Promise((resolve) => postgres.once('listening', resolve))
+      const url = `postgres://x@127.0.0.1:${(postgres.address() as AddressInfo).port}/x${query}`
+      const server = await startRust(binary as string, {
+        env: { ...env, NODE_SERVER_URL: middle.url, DATABASE_URL: url, ...ssl },
+      })
+      try {
+        expect(await opened(server)).toBe(LEFT)
+        expect(asked[0]).toBe(expected)
+      } finally {
+        server.child.kill()
+        postgres.close()
       }
     })
 

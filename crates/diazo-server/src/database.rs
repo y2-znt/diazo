@@ -23,9 +23,10 @@ pub struct Database(Pool);
 
 impl Database {
     /// Opens no connection yet: a database that is down leaves each request to Node.
-    pub fn new(url: &str) -> Result<Self, Failure> {
+    /// `ssl_mode` is `PGSSLMODE`.
+    pub fn new(url: &str, ssl_mode: Option<&str>) -> Result<Self, Failure> {
         let manager = Manager::from_config(
-            connection(url)?,
+            connection(url, ssl_mode)?,
             MakeRustlsConnect::with_webpki_roots(),
             ManagerConfig {
                 // The others ask the database first, which doubles the trips.
@@ -55,9 +56,10 @@ impl Database {
 }
 
 /// node-postgres verifies the certificate under every `sslmode` that asks for
-/// TLS, and uses none without one. rustls always verifies, but tokio-postgres
-/// does not know the `verify-` names, and tries TLS unasked.
-fn connection(url: &str) -> Result<Config, tokio_postgres::Error> {
+/// TLS, reads `PGSSLMODE` when the address has none, and uses no TLS without
+/// either. rustls always verifies, but tokio-postgres does not know the
+/// `verify-` names, and tries TLS unasked.
+fn connection(url: &str, ssl_mode: Option<&str>) -> Result<Config, Failure> {
     let known = url
         .replace("sslmode=verify-ca", "sslmode=require")
         .replace("sslmode=verify-full", "sslmode=require");
@@ -65,7 +67,11 @@ fn connection(url: &str) -> Result<Config, tokio_postgres::Error> {
     let asked =
         known.contains("sslmode=") || config.get_ssl_negotiation() == SslNegotiation::Direct;
     if !asked {
-        config.ssl_mode(SslMode::Disable);
+        config.ssl_mode(match ssl_mode {
+            None | Some("disable") => SslMode::Disable,
+            Some("prefer" | "require" | "verify-ca" | "verify-full") => SslMode::Require,
+            Some(other) => return Err(format!("PGSSLMODE={other} is not supported").into()),
+        });
     } else if config.get_ssl_mode() == SslMode::Prefer {
         config.ssl_mode(SslMode::Require);
     }
@@ -86,17 +92,30 @@ mod tests {
 
     #[test]
     fn tls_is_required_when_asked_for_and_not_tried_otherwise() -> Result<(), Failure> {
-        let mode = |query: &str| {
-            connection(&format!("postgres://u:p@host/db{query}"))
+        let mode_with = |query: &str, variable: Option<&str>| {
+            connection(&format!("postgres://u:p@host/db{query}"), variable)
                 .map(|config| config.get_ssl_mode())
         };
+        let mode = |query: &str| mode_with(query, None);
         assert_eq!(mode("")?, SslMode::Disable);
         assert_eq!(mode("?sslmode=disable")?, SslMode::Disable);
         for asked in ["prefer", "require", "verify-ca", "verify-full"] {
             let query = format!("?sslmode={asked}");
             assert_eq!(mode(&query)?, SslMode::Require, "{asked}");
+            assert_eq!(mode_with("", Some(asked))?, SslMode::Require, "{asked}");
         }
         assert!(mode("?sslmode=no-verify").is_err());
+
+        assert_eq!(mode_with("", Some("disable"))?, SslMode::Disable);
+        assert!(mode_with("", Some("no-verify")).is_err());
+        assert_eq!(
+            mode_with("?sslmode=disable", Some("require"))?,
+            SslMode::Disable
+        );
+        assert_eq!(
+            mode_with("?sslmode=require", Some("disable"))?,
+            SslMode::Require
+        );
         Ok(())
     }
 }

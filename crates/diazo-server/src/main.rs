@@ -96,7 +96,10 @@ fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
         let needed = |name| -> Result<String, Failure> {
             Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
         };
-        let database = Arc::new(Database::new(&needed("DATABASE_URL")?)?);
+        let database = Arc::new(Database::new(
+            &needed("DATABASE_URL")?,
+            variable("PGSSLMODE")?.as_deref(),
+        )?);
         let settings = Settings {
             secret: &needed("BETTER_AUTH_SECRET")?,
             origin: &needed("BETTER_AUTH_URL")?,

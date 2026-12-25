@@ -161,7 +161,7 @@ describe.skipIf(!binary)('with Rust in front', () => {
     expect((await owner.patch(`/api/frames/${frameId}`, { name })).status).toBe(200)
 
   beforeAll(async () => {
-    server = await startServer({ RUST_SERVER_BIN: rust.file, OPENAI_API_KEY: 'for-node-only' })
+    server = await startServer({ RUST_SERVER_BIN: rust.file, OPENAI_API_KEY: 'for-node-only', PGSSLMODE: 'require' })
     owner = await new Client(server).signUp('start@example.com', 'Start')
     canvasId = ((await (await owner.post('/api/canvases', { name: 'Start' })).json()) as { id: string }).id
     const added = await owner.post(`/api/canvases/${canvasId}/frames`, { name: 'Hero', html: '<p>one</p>' })
@@ -180,7 +180,7 @@ describe.skipIf(!binary)('with Rust in front', () => {
 
   it('gives Rust what it reads, and none of the other keys', () => {
     const settings = rust.settings()
-    expect(settings).toMatchObject({ PORT: String(server.port), BETTER_AUTH_URL: server.base })
+    expect(settings).toMatchObject({ PORT: String(server.port), BETTER_AUTH_URL: server.base, PGSSLMODE: 'require' })
     expect(existsSync(settings.CANVAS_VERSIONS_FILE!)).toBe(true)
     expect(settings).not.toHaveProperty('OPENAI_API_KEY')
   })
