@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, updated 2026-12-24. A recommendation, not yet chosen. It only makes sense if Diazo is to run without Node, which is the first thing to decide. If accepted, it supersedes [ADR 0005](0005-use-pglite-when-no-database-is-configured.md).
+Accepted, 2026-12-24. Built, and off unless `EMBEDDED_POSTGRES_BIN` is set. Until it is on by default, [ADR 0005](0005-use-pglite-when-no-database-is-configured.md) describes what an install does.
 
 ## Context
 
@@ -33,9 +33,15 @@ The server that opens PGlite today does this work: it starts Postgres, starts it
 - While Node is in the image, that is Node, whether Rust runs or not. `bun run dev` downloads Postgres once and needs no Rust tools.
 - Once Node is gone, it is the Rust server, on the same files. `bun run dev` then needs the Rust server, built or downloaded.
 
+`EMBEDDED_POSTGRES_BIN` turns it on: the folder of the Postgres programs. The Docker image has them, `scripts/fetch-postgres.mjs` downloads them elsewhere, with a pinned version and checksum. On Windows, or as root, PGlite stays.
+
 At the first start on an old install, Node copies the data to the new Postgres, compares every table, and only then uses it. A copy that fails leaves the install on the old database. So this ships before Node leaves the image.
 
-Diazo never changes or removes the old folder. It says in its log where the folder is, and that the person may delete it.
+Diazo never changes or removes the old folder. It says in its log where the folder is.
+
+One Diazo at a time may use a folder. It holds a lock on `data/diazo.lock`, which the system lets go when the process ends. A Diazo on PGlite takes it too, in a form that refuses only a Diazo with the setting: PGlite alone behaves as before.
+
+Node uses one connection to this Postgres, as it has with PGlite. It does not wait for most of its writes, so on several connections two saves of the same canvas could land in the wrong order.
 
 ## Alternatives rejected
 
@@ -50,10 +56,14 @@ Diazo never changes or removes the old folder. It says in its log where the fold
 - Same as today: the shipped database is version 18 and the hosted one version 16 (`docker-compose.yml`). The SQL must work on both.
 - Good: less memory at rest, and faster reads and saves of frames.
 - Bad: small writes are slower.
-- Bad: a larger Docker image, by an estimate 40 MB more to download and 130 MB more on disk.
-- Bad: on Linux with Docker, the local install runs as the person's own user, which the image does not know (`--user` in `scripts/install-local.sh`). `initdb` then refuses to create the database. A user file mounted by the installer solves it. An install that updates its image without the new installer still has the problem.
+- Bad: with one connection, a slow query of Node makes the others wait, as today. To use more, the writes of a canvas must first be put in order, which an install with `DATABASE_URL` needs too.
+- Bad: the lock is not seen by a Diazo older than this one, nor between a Mac and the containers that run on it.
+- Bad: a larger Docker image, 29 MB more to download and 85 MB more on disk (arm64).
+- Bad: on Linux with Docker, the local install runs as the person's own user, which the image does not know (`--user` in `scripts/install-local.sh`). `initdb` then refuses to create the database. The image has `libnss_wrapper`, which lends that user a name, as the official Postgres image does. The installer does not change.
 - Bad: `initdb` also refuses to run as root.
-- Bad: the data takes twice the space until the person deletes the old folder.
+- Bad: the data takes twice the space until the person deletes the old folder, and up to four times during the copy.
+- Bad: Diazo answers only once the copy is done. The installer waits for a limited time, so a very large install can be reported as failed while it is still copying.
+- Bad: once the data has moved, Diazo refuses to start with the setting unset. It would show the older data.
 - Bad: an install that goes back to an older Diazo opens the old folder, as it was on the day of the copy. The work done since seems lost. It is still in the new Postgres, and nothing brings it back to the old one.
 - Bad: Diazo has one more process to start, watch and stop cleanly.
 - Bad: a new major version of Postgres needs the data moved again. Version 18 is supported until November 2030.
@@ -78,11 +88,33 @@ Tried on 2026-12-24 on a made-up install (`scripts/seed-demo.ts`), then on the s
 | A small write                                                               | 0.29 ms, against 0.10 ms                                                                         |
 | Memory at rest                                                              | 30 MB for all the processes of Postgres; PGlite adds 281, 285 and 333 MB to Node in three starts |
 
-Speed and memory were measured in one `node:22-slim` container on an Apple M4 Pro that was also running another test. Times are the median of 5 runs. The size of the image is an estimate, from the Postgres archive (39 MB) and its content (129 MB).
+Speed and memory were measured in one `node:22-slim` container on an Apple M4 Pro that was also running another test. Times are the median of 5 runs.
 
 The dump also loads in Postgres 16, but for one setting it does not know (`transaction_timeout`).
 
-Still to measure before accepting: a real install, on a copy; the whole local install on Linux, with Docker and with Podman; a dump over 500 MB, too long for one JavaScript string; a stop in the middle of the move; a power cut; Docker on Intel and Apple `container`; the size of the final image.
+### What was built
+
+Tried on 2026-12-24 with the code of this repository. The copy no longer uses `pg_dump`: `@electric-sql/pglite-tools` puts the whole dump in one JavaScript string and stops at 512 MB. Instead the migrations create the tables, `COPY` moves the rows a few pages at a time, and every table is compared by its number of rows and a sum of their hashes.
+
+| Tried                                                                                | Result                                                                 |
+| ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| 700 texts of 1 MB                                                                    | copied and compared in 24 s                                            |
+| A copy of a real development install, 971 rows                                       | moved in 1 s                                                           |
+| Node killed at four moments of the move                                              | the next start does it again, nothing is missing                       |
+| Node killed while it serves                                                          | the next start stops the Postgres left behind, then starts             |
+| The container killed 3 times during writes                                           | the 1565 canvases Diazo had confirmed are all there                    |
+| Postgres killed, also during a transaction                                           | started again, the canvases come back                                  |
+| A second Diazo on the same folder, during the move or after, or in another container | refused                                                                |
+| A Diazo with the setting, while one without it still runs on the folder              | refused                                                                |
+| Postgres fails right after the move                                                  | Diazo stops, and does not go back to the older data                    |
+| A database that differs from the migrations, or programs that are missing            | PGlite goes on, the log says why                                       |
+| 5 saves at once of each of 100 canvases                                              | the last one stays; on several connections, an older one stayed for 51 |
+| A stop while writes are still on their way                                           | they are finished first                                                |
+| The image with `--user 501:20`, unknown to it, and the Rust server in front          | moves, starts, stops with code 0                                       |
+
+Eleven test files open or copy the PGlite folder themselves and fail with the setting: `agentJobs`, `agentJobWrites`, `reviewQueue`, `librariesHttp`, `libraryIndexHttp`, `longConversationHttp`, `runListHttp`, `mcpConnections`, `worker`, `workerRefused`, `workerRestarts`. The other integration tests pass with it.
+
+Not tried: a power cut of the machine (killing a container leaves what the system has not yet written to disk), Podman, Apple `container`, the installer with the setting on, and Diazo on an Intel machine (only `initdb`, emulated). These are to do before it is on by default.
 
 ## Confidence
 
