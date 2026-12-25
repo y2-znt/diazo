@@ -103,7 +103,7 @@ Tried on 2026-12-24 with the code of this repository. The copy no longer uses `p
 | Node killed at four moments of the move                                              | the next start does it again, nothing is missing                       |
 | Node killed while it serves                                                          | the next start stops the Postgres left behind, then starts             |
 | The container killed 3 times during writes                                           | the 1565 canvases Diazo had confirmed are all there                    |
-| Postgres killed, also during a transaction                                           | started again, the canvases come back                                  |
+| Postgres killed, also as a transaction begins or during one                          | started again, the canvases come back                                  |
 | A second Diazo on the same folder, during the move or after, or in another container | refused                                                                |
 | A Diazo with the setting, while one without it still runs on the folder              | refused                                                                |
 | Postgres fails right after the move                                                  | Diazo stops, and does not go back to the older data                    |

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
+import type { PoolClient } from 'pg'
 import { postgresFolder, startEmbedded, stopEmbedded } from './embeddedPostgres.ts'
 import { FolderInUse, lockFolder } from './folderLock.ts'
 import * as schema from './schema.ts'
@@ -77,9 +78,18 @@ async function openPostgres(url: string, migrated: boolean) {
   pool.$client.on('error', (err) => {
     if (!closing) console.error('[db] an idle connection was lost:', err.message)
   })
-  /* the pool does not listen to the one a transaction holds; its query fails */
+  /* the pool leaves one in use to whoever took it, and Drizzle never gives it
+     back when `begin` is what fails: the pool would stay full for good */
+  const inUse = new WeakSet<PoolClient>()
+  pool.$client.on('acquire', (client) => inUse.add(client))
+  pool.$client.on('release', (_error, client) => inUse.delete(client))
   pool.$client.on('connect', (client) => {
-    client.on('error', () => {})
+    client.on('error', (err) => {
+      if (!inUse.has(client)) return
+      if (!closing) console.error('[db] a connection in use was lost:', err.message)
+      client.release(true)
+      client.release = () => {}
+    })
   })
   if (migrated) {
     const { migrate } = await import('drizzle-orm/node-postgres/migrator')

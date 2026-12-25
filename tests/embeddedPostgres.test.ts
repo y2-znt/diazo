@@ -116,7 +116,7 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
       says: (words: string) => until(() => log.includes(words), `"${words}" in the log:\n${log}`, 40_000),
       async up() {
         const listens = () => log.includes('diazo server    http')
-        await until(() => listens() || child.exitCode !== null, 'the server to listen', 40_000).catch(() => {})
+        await Promise.race([until(listens, 'the server to listen', 40_000).catch(() => {}), exit])
         if (!listens()) throw new Error(`the server does not listen (exit code ${child.exitCode}):\n${log}`)
       },
       /** the names of the canvases the owner sees */
@@ -359,6 +359,39 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
       },
     )
     expect(stdout).toContain('REFUSED yes, BACK')
+  })
+
+  it('goes on when the connection is cut as a transaction begins', async () => {
+    const url = JSON.stringify(pathToFileURL(path.resolve('server/db/index.ts')).href)
+    const script = `
+      const database = await import(${url})
+      await database.initDb()
+      const { db, closeDb } = database
+      const { rows } = await db.execute('select pg_backend_pid() as pid')
+      process.kill(rows[0].pid, 'SIGSTOP')
+      let began = 'no'
+      const cut = db.transaction(async () => { began = 'yes' }).then(() => 'no', () => 'yes')
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      process.kill(rows[0].pid, 'SIGKILL')
+      console.log('BEGAN ' + began + ', REFUSED ' + (await cut))
+      setTimeout(() => { console.log('STUCK'); process.exit(1) }, 15_000)
+      while (!(await db.execute('select 1').then(() => true, () => false))) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      await db.transaction((tx) => tx.execute('select 1'))
+      console.log('BACK')
+      await closeDb()
+      process.exit()`
+    const { stdout, stderr } = await promisify(execFile)(
+      process.execPath,
+      ['--import', TSX, '--input-type=module', '-e', script],
+      {
+        cwd: folder(),
+        env: { ...process.env, NODE_ENV: 'development', DATABASE_URL: '', EMBEDDED_POSTGRES_BIN: bin },
+      },
+    )
+    expect(stdout).toContain('BEGAN no, REFUSED yes\nBACK')
+    expect(stderr).toContain('a connection in use was lost')
   })
 
   it('does not go back to PGlite once the data has moved', async () => {
