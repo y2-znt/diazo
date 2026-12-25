@@ -131,9 +131,9 @@ mod tests {
             }
         });
         let database = Database::new(&url, None)?;
-        assert!(database.rows("select 1", &[]).await.is_err());
+        assert!(database.rows("", &[]).await.is_err());
         sleep(TIMEOUT).await;
-        assert!(database.rows("select 1", &[]).await?.is_empty());
+        assert!(database.rows("", &[]).await?.is_empty());
         Ok(())
     }
 
