@@ -109,6 +109,8 @@ export interface Middle {
   standsInWith?: number
   /** ms before an answer goes on */
   delay: number
+  /** answers to these URLs wait until their release resolves */
+  holds: { match: RegExp; release: Promise<void> }[]
   close(): void
 }
 
@@ -119,13 +121,18 @@ export async function startMiddle(nodePort: () => number): Promise<Middle> {
     const instead = forRust ? middle.failsWith : middle.standsInWith
     if (instead) return void res.writeHead(instead).end()
     const { host: _host, ...headers } = req.headers
+    const url = req.url!
     const passed = request(
-      { host: '127.0.0.1', port: nodePort(), method: req.method, path: req.url, headers },
-      (answer) =>
-        setTimeout(() => {
-          res.writeHead(answer.statusCode!, answer.headers)
-          answer.pipe(res)
-        }, middle.delay),
+      { host: '127.0.0.1', port: nodePort(), method: req.method, path: url, headers },
+      (answer) => {
+        const held = middle.holds.filter((hold) => hold.match.test(url)).map((hold) => hold.release)
+        void Promise.all(held).then(() =>
+          setTimeout(() => {
+            res.writeHead(answer.statusCode!, answer.headers)
+            answer.pipe(res)
+          }, middle.delay),
+        )
+      },
     )
     passed.on('error', () => res.destroy())
     req.pipe(passed)
@@ -135,6 +142,7 @@ export async function startMiddle(nodePort: () => number): Promise<Middle> {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     asked: [],
     delay: 0,
+    holds: [],
     close: () => server.close(),
   }
   return middle

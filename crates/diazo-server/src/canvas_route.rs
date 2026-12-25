@@ -53,18 +53,37 @@ impl CanvasRoute {
     async fn read(&self, asked: Asked<'_>, headers: &HeaderMap) -> Option<Arc<Json>> {
         match asked {
             Asked::Canvas { id, page } => {
-                let role = self.access.role(headers, On::Canvas(id)).await?;
-                self.canvases.open(id, role, page).await
+                let on = On::Canvas(id);
+                let role = self.access.role(headers, on).await?;
+                let json = self.canvases.open(id, role, page).await?;
+                self.same_role(headers, on, role).await?;
+                Some(json)
             }
             Asked::Guideline { canvas, name } => {
-                self.access.role(headers, On::Canvas(canvas)).await?;
-                self.history.of_guideline(canvas, name).await.map(Arc::new)
+                let on = On::Canvas(canvas);
+                let role = self.access.role(headers, on).await?;
+                let json = self
+                    .history
+                    .of_guideline(canvas, name)
+                    .await
+                    .map(Arc::new)?;
+                self.same_role(headers, on, role).await?;
+                Some(json)
             }
             Asked::FrameVersion { frame, id } => {
-                self.access.role(headers, On::Frame(frame)).await?;
-                self.history.frame_version(frame, id).await.map(Arc::new)
+                let on = On::Frame(frame);
+                let role = self.access.role(headers, on).await?;
+                let json = self.history.frame_version(frame, id).await.map(Arc::new)?;
+                self.same_role(headers, on, role).await?;
+                Some(json)
             }
         }
+    }
+
+    /// The rights may have changed while the answer was being read: `None`
+    /// leaves it to Node, which refuses or answers with what holds now.
+    async fn same_role(&self, headers: &HeaderMap, on: On<'_>, role: &'static str) -> Option<()> {
+        (self.access.role(headers, on).await? == role).then_some(())
     }
 }
 

@@ -12,7 +12,7 @@ import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest'
 import { DEFAULT_FRAME_STATUSES } from '../shared/frameStatuses.ts'
-import { boot, Client, type Server } from './harness.ts'
+import { boot, Client, until, type Server } from './harness.ts'
 import {
   differences,
   POWERED_BY,
@@ -114,6 +114,7 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
   beforeEach(() => {
     middle.asked = []
     middle.delay = 0
+    middle.holds = []
     middle.failsWith = undefined
   })
 
@@ -185,6 +186,29 @@ describe.skipIf(!binary)('Node and Rust send the same canvas', () => {
       await made(people.edit.patch(`/api/canvases/${canvas}`, { name: 'renamed' }))
       expect((await fromRust(canvas, 'edit', undefined, same)).status).toBe(200)
     })
+  })
+
+  it('refuses someone who loses access while the canvas is being read', async () => {
+    await made(people.edit.patch(`/api/canvases/${canvas}`, { linkAccess: 'view', name: 'before the read' }))
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const reading = new RegExp(`^/internal/canvases/${canvas}\\?role=`)
+    middle.holds = [{ match: reading, release: gate }]
+    const answer = send(rust.port, 'GET', `/api/canvases/${canvas}`, { cookie: people.view.header() })
+    try {
+      await until(() => middle.asked.some((url) => reading.test(url)), 'the canvas read to reach Node')
+      await made(people.edit.patch(`/api/canvases/${canvas}`, { linkAccess: 'none' }))
+      release()
+      const refused = await answer
+      expect(refused.status).toBe(403)
+      expect(writtenBy(refused)).toBe('node')
+    } finally {
+      release()
+      middle.holds = []
+      await people.edit.patch(`/api/canvases/${canvas}`, { linkAccess: 'comment' })
+    }
   })
 
   describe('asks Node as little as it can', () => {
