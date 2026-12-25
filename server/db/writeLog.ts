@@ -11,7 +11,8 @@ import { loggable, refusal, WriteLost } from './failure.ts'
  * enough for a run a worker executes (server/jobHost.ts), which is told that
  * its work is stored. So the writes asked for by a job's requests are followed:
  * `landed` makes the refused ones again, and throws while they are refused.
- * So are all of them once the process stops: no next write will come.
+ * So are all of them once the process stops: no next write will come. Those
+ * refused just before count too: the signal may have reached Postgres first.
  */
 
 interface Write {
@@ -24,7 +25,12 @@ interface Write {
   settled: boolean
   /** why the job does not have it yet: a `WriteLost` is for good */
   refused?: { error: unknown }
+  /** refused with no job to tell, and kept until then in case the process stops */
+  recent?: { error: unknown; until: number }
 }
+
+/** How long before the signal a refusal can be due to the same stop. */
+export const RECENT_MS = 5_000
 
 /** the writes since the oldest one still under way, or refused to a job */
 const writes: Write[] = []
@@ -33,9 +39,11 @@ const asking = new AsyncLocalStorage<string>()
 let mending: Promise<void> | undefined
 let stopping = false
 
+const isRecent = ({ recent }: Write) => recent !== undefined && Date.now() < recent.until
+
 function prune() {
   if (mending) return
-  while (writes[0]?.settled && !writes[0].refused) writes.shift()
+  while (writes[0]?.settled && !writes[0].refused && !isRecent(writes[0])) writes.shift()
 }
 
 /** the last write of each queue */
@@ -92,8 +100,9 @@ export function swallow(query: Promise<unknown>, again?: () => Promise<unknown>)
         () => {},
         (error: unknown) => {
           console.error('[db] write failed', loggable(error))
-          if (stopping || (job && followed.has(job)))
-            write.refused = { error: repeat ? refusal(error) : new WriteLost(error) }
+          const reason = repeat ? refusal(error) : new WriteLost(error)
+          if (stopping || (job && followed.has(job))) write.refused = { error: reason }
+          else if (!(reason instanceof WriteLost)) write.recent = { error: reason, until: Date.now() + RECENT_MS }
         },
       )
       .then(() => {
@@ -104,14 +113,39 @@ export function swallow(query: Promise<unknown>, again?: () => Promise<unknown>)
   writes.push(write)
 }
 
+/** `inOrder`, for a write whose caller waits and is told if it fails. It is only
+ *  made again after an older one that is, which would otherwise undo it. */
+export function waitedFor<T>(name: string, write: () => Promise<T>, again: () => Promise<unknown> = write): Promise<T> {
+  const query = inOrder(name, write)
+  const kept: Write = {
+    again,
+    settled: false,
+    done: query
+      .then(
+        () => {},
+        () => {
+          delete kept.again
+        },
+      )
+      .then(() => {
+        kept.settled = true
+        prune()
+      }),
+  }
+  writes.push(kept)
+  return query
+}
+
 /** From now on, `landed` answers for the writes this job asks for. */
 export function follow(job: string) {
   followed.add(job)
 }
 
-/** From now on, `allLanded` answers for every write, those under way included. */
+/** From now on, `allLanded` answers for every write, those under way and those
+ *  refused a moment ago included. */
 export function followAll() {
   stopping = true
+  for (const write of writes) if (write.recent && isRecent(write)) write.refused ??= { error: write.recent.error }
 }
 
 /** Nobody waits for this job's writes any more: the refused ones are given up. */
@@ -138,6 +172,7 @@ async function mend(): Promise<void> {
     try {
       await write.again()
       delete write.refused
+      delete write.recent
     } catch (err) {
       const error = refusal(err)
       if (!(error instanceof WriteLost)) throw error

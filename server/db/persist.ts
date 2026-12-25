@@ -6,7 +6,14 @@ import { and, desc, eq, inArray, isNotNull, sql, type QueryPromise } from 'drizz
 import { refusal } from './failure.ts'
 import { db } from './index.ts'
 import * as t from './schema.ts'
-import { allLanded as writesAllLanded, inOrder, landed as writesLanded, ordered, swallow } from './writeLog.ts'
+import {
+  allLanded as writesAllLanded,
+  inOrder,
+  landed as writesLanded,
+  ordered,
+  swallow,
+  waitedFor,
+} from './writeLog.ts'
 import { extractAssetIds } from '../assets.ts'
 import { canonicalAgentName, roleByAgentName } from '../../shared/agents.ts'
 import { isCommunityCategory } from '../../shared/types.ts'
@@ -748,9 +755,11 @@ const FRAME_DEBOUNCE_MS = 400
  * there after a crash. Like saveCanvasCopy, success means durable. */
 export async function savePageCopy(c: Canvas, frames: Frame[], compositions: Composition[] = []): Promise<void> {
   const columns = canvasColumns(c)
-  await inOrder(c.id, () =>
+  const saveColumns = (to: Pick<typeof db, 'update'>) =>
+    to.update(t.canvases).set(columns).where(eq(t.canvases.id, c.id)).execute()
+  const copy = () =>
     db.transaction(async (tx) => {
-      await tx.update(t.canvases).set(columns).where(eq(t.canvases.id, c.id))
+      await saveColumns(tx)
       if (compositions.length) {
         await tx.insert(t.compositions).values(compositions.map((comp) => compositionRow(comp)))
       }
@@ -780,8 +789,8 @@ export async function savePageCopy(c: Canvas, frames: Frame[], compositions: Com
         [...extractAssetIds(frame.html)].map((assetId) => ({ assetId, frameId: frame.id })),
       )
       if (refs.length) await tx.insert(t.assetRefs).values(refs)
-    }),
-  )
+    })
+  await waitedFor(c.id, copy, () => saveColumns(db))
 }
 
 /** Write the frame now and resolve once it is on disk, for a caller that

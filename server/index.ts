@@ -401,7 +401,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     const lastSave = ownPostgres ? LAST_SAVE_MS : 0
     setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + lastSave + 1500).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
-      .catch((err) => console.error('runner drain on shutdown failed', err))
+      .catch((err) => console.error('runner drain on shutdown failed', loggable(err)))
       // Rust first: the last requests it lets finish still need this server
       .then(() => {
         // or it waits for the page of everyone who has Home open
@@ -409,13 +409,13 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
         return stopRust()
       })
       .then(() => closeHttp())
-      .catch((err) => console.error('closing the http server on shutdown failed', err))
+      .catch((err) => console.error('closing the http server on shutdown failed', loggable(err)))
       .then(() => Promise.all([flushRuns(), flushRunFrames()]))
-      .catch((err) => console.error('saving the runs on shutdown failed', err))
+      .catch((err) => console.error('saving the runs on shutdown failed', loggable(err)))
       .then(flush)
-      .catch((err) => console.error('flush on shutdown failed', err))
+      .catch((err) => console.error('flush on shutdown failed', loggable(err)))
       .then(closeDb)
-      .catch((err) => console.error('closing the database failed', err))
+      .catch((err) => console.error('closing the database failed', loggable(err)))
       .finally(() => process.exit(0))
   })
 }
