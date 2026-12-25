@@ -134,7 +134,7 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async { axum::serve(listener, app).await });
         let file = versions("rights")?;
-        let database = Arc::new(Database::new("postgres://127.0.0.1:9/none")?);
+        let database = Arc::new(Database::new("postgres://127.0.0.1:9/none", None)?);
         let settings = Settings {
             secret: "secret",
             origin: &origin,
