@@ -4,7 +4,7 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Once},
     time::Duration,
 };
 
@@ -117,6 +117,9 @@ async fn pass(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let protocol = asked_protocol(request.headers());
+    if request.version() == Version::HTTP_10 && protocol.as_ref().is_some_and(is_websocket) {
+        return needs_http_11();
+    }
     if let Some(canvases) = &front.parts.canvases
         && protocol.is_none()
         && request.body().is_end_stream()
@@ -163,6 +166,24 @@ async fn pass(
         tokio::spawn(join(from_client, upgrade::on(&mut response)));
     }
     response.map(Body::new)
+}
+
+fn is_websocket(protocol: &HeaderValue) -> bool {
+    protocol.as_bytes().eq_ignore_ascii_case(b"websocket")
+}
+
+/// Node switches protocols for HTTP/1.0 too, hyper does not. Browsers never ask
+/// so: it is a proxy, and only its settings can change that.
+fn needs_http_11() -> Response {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "a WebSocket was asked for over HTTP/1.0, so no canvas can open: \
+             set `proxy_http_version 1.1;` in nginx, or the same in the proxy in front"
+        );
+    });
+    let headers = [(CONNECTION, "upgrade"), (UPGRADE, "websocket")];
+    (StatusCode::UPGRADE_REQUIRED, headers).into_response()
 }
 
 /// The same path and query, byte for byte, on the Node server.

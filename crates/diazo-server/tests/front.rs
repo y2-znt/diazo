@@ -125,6 +125,21 @@ async fn a_request_names_its_site() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn a_websocket_needs_http_11() -> Result<(), Box<dyn Error>> {
+    for (protocol, answered) in [("WebSocket", 426), ("h2c", 200)] {
+        let mut client = connect(front().await?).await?;
+        let head = format!(
+            "GET /ws HTTP/1.0\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {protocol}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await?;
+        let answer = until_closed(&mut client).await?;
+        let status = format!("HTTP/1.0 {answered}");
+        assert!(answer.starts_with(&status), "{protocol}: {answer}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_learns_who_asks() -> Result<(), Box<dyn Error>> {
     let cases: [(&str, Option<&str>, &[&str]); 8] = [
         ("203.0.113.9:4000", None, &["203.0.113.9"]),
