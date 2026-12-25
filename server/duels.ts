@@ -45,7 +45,7 @@ export const duelDeps = {
   },
   list: (canvasId: string) =>
     db.select().from(modelDuels).where(eq(modelDuels.canvasId, canvasId)).orderBy(desc(modelDuels.createdAt)).limit(20),
-  frameRuns: (frameId: string) => persist.listFrameRunIds(frameId),
+  frameRuns: (canvasId: string, frameId: string) => persist.listFrameRunIds(canvasId, frameId),
   run: (runId: string) => getRun(runId),
   get: (canvasId: string, id: string) =>
     db
@@ -244,7 +244,7 @@ export async function duelView(duel: ModelDuel): Promise<DuelView> {
           : card.agentName
             ? 'running'
             : 'queued'
-    const [runId] = await duelDeps.frameRuns(entry.frameId)
+    const [runId] = await duelDeps.frameRuns(duel.canvasId, entry.frameId)
     const run = runId ? await duelDeps.run(runId) : undefined
     results.push({
       ...entry,

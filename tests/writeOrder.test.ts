@@ -124,6 +124,18 @@ describe.skipIf(!bin)('on a Postgres of its own', () => {
     )
   })
 
+  it('reads the runs of a canvas without waiting for the saves of another', async () => {
+    const { inOrder } = await import('../server/db/writeLog.ts')
+    let release = () => {}
+    const slow = inOrder('slow', () => new Promise<void>((resolve) => (release = resolve)))
+    const line = { actorName: 'Claude', actorKind: 'agent', actorColor: '#111', message: 'drew', at: 1 } as const
+    persist.saveActivity('calm', { ...line, id: 'line', frameId: 'calm frame', runId: 'calm run' })
+    expect(await persist.listFrameRunIds('calm', 'calm frame')).toEqual(['calm run'])
+    expect((await persist.listRunActivity('calm', 'calm run')).map((item) => item.id)).toEqual(['line'])
+    release()
+    await slow
+  }, 5_000)
+
   it('goes on after a save the database refuses', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     persist.saveCanvas({ ...canvas('refused', 'one'), createdAt: 0.5 })

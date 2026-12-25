@@ -1067,8 +1067,11 @@ export async function listRunFrameIds(runId: string): Promise<{ frameId: string;
 }
 
 /** A run's activity lines, oldest first, with the canvas each was on. */
-export async function listRunActivity(runId: string): Promise<(ActivityItem & { canvasId: string })[]> {
-  await ordered()
+export async function listRunActivity(
+  canvasId: string,
+  runId: string,
+): Promise<(ActivityItem & { canvasId: string })[]> {
+  await ordered(canvasId)
   const rows = await db.select().from(t.activity).where(eq(t.activity.runId, runId)).orderBy(t.activity.at)
   return rows.map((row) => ({
     id: row.id,
@@ -1084,8 +1087,8 @@ export async function listRunActivity(runId: string): Promise<(ActivityItem & { 
 }
 
 /** The resident runs that logged activity on a frame, newest first. */
-export async function listFrameRunIds(frameId: string): Promise<string[]> {
-  await ordered()
+export async function listFrameRunIds(canvasId: string, frameId: string): Promise<string[]> {
+  await ordered(canvasId)
   const rows = await db
     .select({ runId: t.activity.runId })
     .from(t.activity)
