@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Accepted on 2026-12-25 by Yoni, on this fork, before the week of the real instance was over. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. The figures read so far are under Results of the real instance; the final numbers of the week (DIA-48, ending 2026-12-31) are added there on 2026-12-31, and the stop clause below applies to them unchanged.
+Accepted on 2026-12-25 by Yoni, on this fork, before the week of the real instance was over. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. The figures read so far are under Results of the real instance; the final numbers of the week (DIA-48, ending 2026-12-31) are added there on 2026-12-31, and the stop clause below applies to them.
 
 ## Context
 
@@ -67,19 +67,19 @@ Rust already reads Postgres (sessions, frame versions, design-doc history, canva
 
 The week runs until 2026-12-31. It covers Rust in front for reads and rooms, Node writing everything; its limits are that it does not test Rust writes nor a handover.
 
-Read so far, on 2026-12-25 evening (about 20 h of the week; measures in the DIA-48 folder, `week-diazo.jsonl` and `week-twin.jsonl`):
+Read so far, on 2026-12-25 evening (20 h since the start, 13.8 h measured; measures in the DIA-48 folder, `week-diazo.jsonl` and `week-twin.jsonl`):
 
 - lost edits: 0, on both instances;
 - unexpected stops of Rust: 0; Rust was absent from no measure;
-- unexplained errors: none so far. Both instances saw request timeouts during the heavy test load of DIA-54 (24/12 22 h 50 to 25/12 1 h) and around the Mac crash of 25/12 at 0 h 25. Rust's log also counts 9 sessions left to Node because the database did not answer in time. None lost an edit. Their cause is sorted on the final read;
-- p95 `edit` of Rust against the Node-only twin: +68.4 ms over the whole period so far. Not read on comparable periods yet; the final figure on those periods is added on 2026-12-31;
+- unexplained errors: pending. No timeout and no failed probe start during the heavy test load of DIA-54 (24/12 22 h 50 to 25/12 1 h) nor around the Mac crash of 25/12 at 0 h 25, which cut measures for 5 min and failed 6 probe starts at 0 h 27. Both instances timed out on 25/12: one request on Rust at 3 h 31, two on Node at 3 h 43 and 4 h 02, then both sides from 10 h 22 to 10 h 26, on waking from the night (no measure from 4 h 02 to 10 h 22), requests hung for minutes and one name lookup failed on Node; 6 probe starts failed at 10 h 30. Rust's log also counts 9 sessions left to Node because the database did not answer in time (3 h 26 to 3 h 31, 10 h 18 to 10 h 25). None lost an edit. Their cause is sorted on the final read;
+- p95 `edit` of Rust against the Node-only twin: +68.4 ms over the whole period so far, and +73.9 ms on the comparable periods so far (outside the heavy test load and the Mac crash). The threshold of +5 ms is missed on both readings today; the final figures are added on 2026-12-31, and Yoni accepted the decision while the week continues;
 - periods of heavy test load and the Mac crash of the week: to detail on 2026-12-31, with the numbers with and without them. They were not fixed as exclusions before the week.
 
 The final numbers are added here on 2026-12-31.
 
 ## What would make us change our mind
 
-Any one of these results of the real instance, or the same seen on a real user before DIA-59, stops the migration there: Node stays the server, the Rust routes are turned off, and no further ticket starts.
+Any one of these results of the real instance, or the same seen on a real user before DIA-59, stops the migration there: Node stays the server, the Rust routes are turned off, and no further ticket starts, and work on DIA-55 stops where the stop finds it.
 
 - any lost edit;
 - any unexpected stop of Rust;
