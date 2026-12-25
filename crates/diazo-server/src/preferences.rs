@@ -400,7 +400,7 @@ fn is_json(headers: &HeaderMap) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    media == "application/json" || (media.starts_with("application/") && media.ends_with("+json"))
+    media == "application/json"
 }
 
 /// `isRunnerProvider`: a known connection, or `custom:<id>`.
@@ -703,7 +703,7 @@ mod tests {
         );
         assert_eq!(
             parsed_body(&json_header("application/vnd.api+json"), b"{\"a\":1}"),
-            Ok(json!({"a": 1}))
+            Ok(Value::Null)
         );
         assert!(parsed_body(&json_header("application/json"), b"nonsense").is_err());
         assert!(parsed_body(&json_header("application/json"), b"\"text\"").is_err());

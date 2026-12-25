@@ -11,6 +11,7 @@ import { request, type OutgoingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
+import { RUNNER_PROVIDERS } from '../shared/agentRunner.ts'
 import { boot, Client, until, type Server } from './harness.ts'
 import {
   differences,
@@ -106,6 +107,7 @@ describe.skipIf(!binary)('Node and Rust write the same model preferences', () =>
       DATABASE_URL: database.pg.url,
       BETTER_AUTH_SECRET: 'parity-secret-parity-secret-parity',
       CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+      ADMIN_EMAILS: 'boss@test.dev',
     }
     node = await boot(env, undefined, inject('templateDir'))
     user = await new Client(node).signUp('prefs@test.dev', 'Prefs')
@@ -234,6 +236,16 @@ describe.skipIf(!binary)('Node and Rust write the same model preferences', () =>
     expect(differences(plainNode, plain)).toEqual(['header:x-powered-by'])
     expect(JSON.parse(plain.body)).toEqual({ error: 'favorites must be a list' })
 
+    // express.json() reads application/json only, not +json suffixes
+    for (const type of ['application/vnd.api+json', 'application/merge-patch+json']) {
+      const vendor = await put(rust.port, favUrl, user.header(), { favorites: [] }, { 'content-type': type })
+      const vendorNode = await put(node.port, favUrl, user.header(), { favorites: [] }, { 'content-type': type })
+      expect(vendorNode.status).toBe(400)
+      expect(vendor.status).toBe(400)
+      expect(differences(vendorNode, vendor)).toEqual(['header:x-powered-by'])
+      expect(JSON.parse(vendor.body)).toEqual({ error: 'favorites must be a list' })
+    }
+
     // broken JSON: both refuse it; Express answers with its own error page
     const broken = await put(rust.port, favUrl, user.header(), '{"favorites": [')
     const brokenNode = await put(node.port, favUrl, user.header(), '{"favorites": [')
@@ -260,6 +272,32 @@ describe.skipIf(!binary)('Node and Rust write the same model preferences', () =>
     expect(byRust.status).toBe(200)
     expect(writtenBy(byRust)).toBe('node')
     expect(await rowOf(userId)).toBeDefined()
+  })
+
+  it('leaves a view as someone else to Node, and takes every connection it names', async () => {
+    const favUrl = '/api/agent-preferences/favorites'
+    const boss = await new Client(node).signUp('boss@test.dev', 'Boss')
+    expect((await boss.post('/api/auth/admin/impersonate-user', { userId })).status).toBe(200)
+
+    const before = await untouched(userId)
+    const putNode = await put(node.port, favUrl, boss.header(), { favorites: [] })
+    const putRust = await put(rust.port, favUrl, boss.header(), { favorites: [] })
+    expect(putNode.status).toBe(403)
+    expect(differences(putNode, putRust)).toEqual([])
+    expect(writtenBy(putRust)).toBe('node')
+    expect(await untouched(userId)).toEqual(before)
+
+    const readNode = await get(node.port, '/api/agent-preferences', boss.header())
+    const readRust = await get(rust.port, '/api/agent-preferences', boss.header())
+    expect(readRust.status).toBe(200)
+    expect(differences(readNode, readRust)).toEqual([])
+    await boss.post('/api/auth/admin/stop-impersonating')
+
+    // the list of connections Rust knows follows shared/agentRunner.ts
+    const favorites = [...RUNNER_PROVIDERS, 'custom:abcd1234'].map((provider) => ({ provider, model: 'm' }))
+    const all = await put(rust.port, favUrl, user.header(), { favorites })
+    expect(all.status).toBe(200)
+    expect(JSON.parse(all.body).favorites).toEqual(favorites)
   })
 
   it('answers 304 to a GET that already has the answer, and never to a PUT', async () => {
@@ -297,6 +335,8 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     database.pg.query<{ n: number }>('select count(*)::int as n from agent_preferences where user_id = $1', [id])
   const users = async (id: string) =>
     database.pg.query<{ n: number }>('select count(*)::int as n from "user" where id = $1', [id])
+  const canvases = async (id: string) =>
+    database.pg.query<{ n: number }>('select count(*)::int as n from canvases where owner_id = $1', [id])
   /** A new connection each time: one kept open to Node while Rust was away stays with Node. */
   const get = (url: string) => ask(server.port, 'GET', url, { cookie: user.header(), connection: 'close' })
   const post = (url: string, body: unknown) =>
@@ -355,6 +395,10 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     expect(written.status).toBe(200)
     expect(written.headers['x-powered-by']).toBeUndefined()
     expect((await rows(userId))[0]?.n).toBe(1)
+    const canvas = await user.post('/api/canvases', { name: 'Keep me' })
+    expect(canvas.status).toBe(200)
+    const kept = (await canvases(userId))[0]?.n
+    expect(kept).toBeGreaterThanOrEqual(2)
 
     // Rust dies and cannot come back until the marker is removed
     writeFileSync(broken, '')
@@ -371,6 +415,7 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     expect(refused.status).toBeGreaterThanOrEqual(500)
     expect((await users(userId))[0]?.n).toBe(1)
     expect((await rows(userId))[0]?.n).toBe(1)
+    expect((await canvases(userId))[0]?.n).toBe(kept)
 
     // Rust comes back in front
     rmSync(broken)
@@ -389,5 +434,7 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     expect(deleted.status).toBe(200)
     expect((await users(userId))[0]?.n).toBe(0)
     expect((await rows(userId))[0]?.n).toBe(0)
+    // the canvases go through the usual queued delete
+    await until(async () => (await canvases(userId))[0]?.n === 0, 'the canvases gone')
   })
 })

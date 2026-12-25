@@ -11,7 +11,7 @@ import { rustIsInFront } from './rustFront.ts'
 
 /** `agent_preferences` is Rust's with Rust in front and Postgres for both. */
 export function rustOwnsPreferences(): boolean {
-  return Boolean(env.RUST_SERVER_BIN) && databaseUrl !== undefined
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl)
 }
 
 /** Node holds the public port while Rust owns this route: it must not answer it. */
