@@ -5,7 +5,7 @@ import { isIP } from 'node:net'
 import { eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
-import { inOrder } from './db/writeLog.ts'
+import { inOrder, swallow } from './db/writeLog.ts'
 import { webhooks as table } from './db/schema.ts'
 import { store } from './store.ts'
 import { hasDurableCanvasAccess } from './access.ts'
@@ -69,8 +69,9 @@ const hooks = new Map<string, WebhookRecord>()
 /** User input the route turns into a 400. */
 export class WebhookInputError extends Error {}
 
+/** `write` leaves the same row however often it runs. */
 function save(hookId: string, write: () => Promise<unknown>) {
-  inOrder(hookId, write).catch((err) => console.error('[webhooks] write failed', err))
+  swallow(inOrder(hookId, write), write)
 }
 
 function info(hook: WebhookRecord): WebhookInfo {
