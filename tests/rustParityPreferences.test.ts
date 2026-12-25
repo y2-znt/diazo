@@ -398,7 +398,8 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     const canvas = await user.post('/api/canvases', { name: 'Keep me' })
     expect(canvas.status).toBe(200)
     const kept = ((await canvas.json()) as { id: string }).id
-    expect((await canvasRows(kept))[0]?.n).toBe(1)
+    // the canvas row is saved in the background
+    await until(async () => (await canvasRows(kept))[0]?.n === 1, 'the canvas saved')
 
     // Rust dies and cannot come back until the marker is removed
     writeFileSync(broken, '')
