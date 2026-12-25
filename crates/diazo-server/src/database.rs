@@ -3,7 +3,7 @@
 
 use std::{error::Error, iter::successors, time::Duration};
 
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{
     Config, Row,
@@ -16,6 +16,9 @@ type Failure = Box<dyn Error + Send + Sync>;
 
 /// Past this Node answers, sooner than a person would notice.
 const TIMEOUT: Duration = Duration::from_millis(500);
+
+/// To open a connection, which may take several trips to a database far away.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CONNECTIONS: usize = 5;
 
@@ -33,7 +36,13 @@ impl Database {
                 recycling_method: RecyclingMethod::Fast,
             },
         );
-        Ok(Self(Pool::builder(manager).max_size(CONNECTIONS).build()?))
+        let pool = Pool::builder(manager)
+            .max_size(CONNECTIONS)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(TIMEOUT))
+            .create_timeout(Some(OPEN_TIMEOUT))
+            .build()?;
+        Ok(Self(pool))
     }
 
     pub(crate) async fn rows(&self, query: &str, parameters: &[&str]) -> Result<Vec<Row>, Failure> {
@@ -44,7 +53,11 @@ impl Database {
             .map(|parameter| (parameter as _, Type::TEXT))
             .collect();
         let deadline = Instant::now() + TIMEOUT;
-        let client = timeout_at(deadline, self.0.get()).await??;
+        // On its own, or each request would give up the connection it opens, and
+        // the next one start again. This way a later request finds it open.
+        let pool = self.0.clone();
+        let opening = tokio::spawn(async move { pool.get().await });
+        let client = timeout_at(deadline, opening).await???;
         let Ok(rows) = timeout_at(deadline, client.query_typed(query, &typed)).await else {
             // Its other end may be gone without a word: back in the pool, it
             // would make the next requests wait too.
@@ -89,6 +102,40 @@ pub(crate) fn reasons(error: &(dyn Error + 'static)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::sleep,
+    };
+
+    /// A Postgres that takes longer than a request may wait to let someone in.
+    /// Every query then finds nothing.
+    #[tokio::test]
+    async fn a_connection_slow_to_open_serves_the_next_request() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("postgres://u@{}/db", listener.local_addr()?);
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut asked = [0; 1024];
+                    let _ = client.read(&mut asked).await?;
+                    sleep(TIMEOUT * 3 / 2).await;
+                    client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
+                    while client.read(&mut asked).await? > 0 {
+                        let nothing = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
+                            C\0\0\0\x0dSELECT 0\0Z\0\0\0\x05I";
+                        client.write_all(nothing).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
+        let database = Database::new(&url, None)?;
+        assert!(database.rows("select 1", &[]).await.is_err());
+        sleep(TIMEOUT).await;
+        assert!(database.rows("select 1", &[]).await?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn tls_is_required_when_asked_for_and_not_tried_otherwise() -> Result<(), Failure> {
