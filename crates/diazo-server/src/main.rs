@@ -21,7 +21,12 @@ use diazo_server::{
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
 };
-use tokio::{net::TcpListener, sync::oneshot, time::sleep};
+use socket2::SockRef;
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::oneshot,
+    time::sleep,
+};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -30,6 +35,9 @@ const DEFAULT_PORT: u16 = 4410;
 
 /// How long open requests may take to finish once asked to stop.
 const DRAIN: Duration = Duration::from_secs(5);
+
+/// Connections that may wait to be accepted, as for `TcpListener::bind`.
+const BACKLOG: u32 = 1024;
 
 /// Bytes of canvases to keep.
 const CANVASES: usize = 128 * 1024 * 1024;
@@ -119,12 +127,24 @@ fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
 
 /// IPv6 and IPv4 at once, or IPv4 alone where there is no IPv6.
 async fn bind_everywhere(port: u16) -> io::Result<TcpListener> {
-    match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
+    match bind_both(port) {
         Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
             TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
         }
         bound => bound,
     }
+}
+
+/// Windows, and a Linux with `net.ipv6.bindv6only`, keep IPv4 out unless told
+/// otherwise. Node tells them too.
+fn bind_both(port: u16) -> io::Result<TcpListener> {
+    let socket = TcpSocket::new_v6()?;
+    SockRef::from(&socket).set_only_v6(false)?;
+    // As `TcpListener::bind` does. On Windows, it would let two servers share a port.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind((Ipv6Addr::UNSPECIFIED, port).into())?;
+    socket.listen(BACKLOG)
 }
 
 fn app() -> Router {
@@ -160,4 +180,21 @@ fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
     Ok(async move {
         interrupt.recv().await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn ipv4_and_ipv6_both_reach_it() -> io::Result<()> {
+        let listener = bind_everywhere(0).await?;
+        let port = listener.local_addr()?.port();
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        if listener.local_addr()?.is_ipv6() {
+            TcpStream::connect((Ipv6Addr::LOCALHOST, port)).await?;
+        }
+        Ok(())
+    }
 }

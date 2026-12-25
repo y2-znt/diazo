@@ -3,7 +3,7 @@ import express from 'express'
 import { and, eq, inArray } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
-import { inOrder } from './db/writeLog.ts'
+import { inOrder, swallow, waitedFor } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
@@ -75,8 +75,9 @@ const members = new Map<string, Map<string, Membership>>()
 
 const ORIGIN = env.BETTER_AUTH_URL
 
+/** `write` leaves the same rows however often it runs. */
 function save(workspaceId: string, write: () => Promise<unknown>) {
-  inOrder(workspaceId, write).catch((err) => console.error('[workspaces] write failed', err))
+  swallow(inOrder(workspaceId, write), write)
 }
 
 export async function hydrateWorkspaces(): Promise<void> {
@@ -253,10 +254,11 @@ export function createWorkspace(name: string, ownerId: string): WorkspaceRecord 
   membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
   save(ws.id, () =>
     db.transaction(async (tx) => {
-      await tx.insert(t.workspaces).values(ws)
+      await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
       await tx
         .insert(t.workspaceMembers)
         .values({ workspaceId: ws.id, userId: ownerId, role: 'owner', addedBy: ownerId, addedAt: now })
+        .onConflictDoNothing()
     }),
   )
   return ws
@@ -307,7 +309,7 @@ export async function deleteWorkspace(id: string): Promise<void> {
   const former = [...(members.get(id)?.keys() ?? [])]
   members.delete(id)
   notifyUsers(former, { type: 'canvases' })
-  await inOrder(id, () =>
+  await waitedFor(id, () =>
     db.transaction(async (tx) => {
       await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
       await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
@@ -454,7 +456,7 @@ export async function removeMember(workspaceId: string, userId: string): Promise
   const ws = records.get(workspaceId)
   const map = members.get(workspaceId)
   if (!ws || !map?.has(userId)) return false
-  await inOrder(workspaceId, () =>
+  await waitedFor(workspaceId, () =>
     db
       .delete(t.workspaceMembers)
       .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
@@ -514,13 +516,15 @@ async function acceptInvite(
 ): Promise<void> {
   const role: WorkspaceRole = isWorkspaceRole(invite.role) ? invite.role : 'member'
   const addedAt = Date.now()
-  await db.transaction(async (tx) => {
-    await tx
-      .insert(t.workspaceMembers)
-      .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
-      .onConflictDoNothing()
-    await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
-  })
+  await waitedFor(ws.id, () =>
+    db.transaction(async (tx) => {
+      await tx
+        .insert(t.workspaceMembers)
+        .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
+        .onConflictDoNothing()
+      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
+    }),
+  )
   const map = membersOf(ws.id)
   if (!map.has(userId)) {
     map.set(userId, { role, addedAt })

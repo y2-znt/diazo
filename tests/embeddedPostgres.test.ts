@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -132,7 +133,34 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
       async add(name: string) {
         const owner = new Client(server)
         owner.cookies = new Map(cookies)
-        expect((await owner.post('/api/canvases', { name })).status).toBeLessThan(300)
+        const response = await owner.post('/api/canvases', { name })
+        expect(response.status).toBeLessThan(300)
+        return ((await response.json()) as { id: string }).id
+      },
+      async addFrame(canvas: string, name: string) {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        const response = await owner.post(`/api/canvases/${canvas}/frames`, { name, html: '<p>Hi</p>' })
+        expect(response.status).toBeLessThan(300)
+      },
+      async frames(canvas: string) {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        const response = await owner.get(`/api/canvases/${canvas}`)
+        const { frames } = (await response.json()) as { frames: { name: string }[] }
+        return frames.map(({ name }) => name)
+      },
+      async addWorkspace(name: string) {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        expect((await owner.post('/api/workspaces', { name })).status).toBeLessThan(300)
+      },
+      async workspaces() {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        const response = await owner.get('/api/workspaces')
+        const { workspaces } = (await response.json()) as { workspaces: { name: string }[] }
+        return workspaces.map(({ name }) => name)
       },
       events() {
         const owner = new Client(server)
@@ -143,12 +171,14 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     }
   }
 
-  const lockLines = (dir: string) => readFileSync(path.join(dir, 'data/postgres/postmaster.pid'), 'utf8').split('\n')
-  const postmaster = (dir: string) => Number(lockLines(dir)[0])
-  const socketsOf = (dir: string) => lockLines(dir)[4] ?? ''
+  const lockLines = (dir: string, name = 'postgres') =>
+    readFileSync(path.join(dir, 'data', name, 'postmaster.pid'), 'utf8').split('\n')
+  const postmaster = (dir: string, name?: string) => Number(lockLines(dir, name)[0])
+  const socketsOf = (dir: string, name?: string) => lockLines(dir, name)[4] ?? ''
 
-  async function sql(dir: string): Promise<pg.Client> {
-    const client = new pg.Client({ connectionString: `postgres://diazo@${encodeURIComponent(socketsOf(dir))}/diazo` })
+  async function sql(dir: string, name?: string): Promise<pg.Client> {
+    const host = encodeURIComponent(socketsOf(dir, name))
+    const client = new pg.Client({ connectionString: `postgres://diazo@${host}/diazo` })
     client.on('error', () => {})
     await client.connect()
     return client
@@ -234,6 +264,70 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     const again = await run(dir)
     await again.up()
     expect(await again.canvases()).toContain('Answered for')
+  })
+
+  /** The signal that stops everything at once, as systemd sends it. */
+  async function stopPostgres(dir: string) {
+    const pid = postmaster(dir)
+    const { stdout } = await promisify(execFile)('ps', ['-A', '-o', 'pid=,ppid='])
+    const children = stdout
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/).map(Number))
+      .flatMap(([child, parent]) => (child && parent === pid ? [child] : []))
+    return () => [pid, ...children].forEach((one) => process.kill(one, 'SIGTERM'))
+  }
+
+  /** A server with a canvas, whose next writes wait in the database. */
+  async function heldBack(dir: string) {
+    const server = await run(dir)
+    await server.up()
+    const slow = await sql(dir)
+    const canvas = await server.add('Drawing')
+    const written = async () => (await slow.query(`select 1 from canvases where name = 'Drawing'`)).rowCount
+    await until(written, 'the first canvas to be written', 40_000)
+    await slow.query('begin; lock table canvases, frames, workspaces in access exclusive mode')
+    return { server, canvas, slow }
+  }
+
+  it.each([
+    ['canvas', 'at the same time'],
+    ['frame', 'at the same time'],
+    ['workspace', 'at the same time'],
+    ['canvas', 'first'],
+  ])('keeps the last %s when the signal reaches Postgres %s', async (last, when) => {
+    const dir = folder(install)
+    const { server, canvas, slow } = await heldBack(dir)
+    if (last === 'canvas') await server.add('Last')
+    else if (last === 'frame') await server.addFrame(canvas, 'Last')
+    else await server.addWorkspace('Last')
+    const stop = await stopPostgres(dir)
+    if (when === 'at the same time') server.child.kill()
+    stop()
+    if (when === 'first') {
+      await server.says('[db] write failed')
+      server.child.kill()
+    }
+    await slow.end().catch(() => {})
+    expect(await server.exit).toBe(0)
+    expect(server.log()).toContain('[postgres] stopped')
+    const again = await run(dir)
+    await again.up()
+    const kept = { canvas: again.canvases, frame: () => again.frames(canvas), workspace: again.workspaces }[last]
+    expect(await kept?.()).toContain('Last')
+  })
+
+  it('stops without a word of the frames when Postgres does not come back', async () => {
+    const dir = folder(install)
+    const { server, canvas, slow } = await heldBack(dir)
+    await server.addFrame(canvas, 'Last')
+    const stop = await stopPostgres(dir)
+    appendFileSync(path.join(dir, 'data/postgres/postgresql.conf'), '\nnot a setting\n')
+    server.child.kill()
+    stop()
+    await slow.end().catch(() => {})
+    expect(await server.exit).toBe(0)
+    expect(server.log()).toContain('flush on shutdown failed')
+    expect(server.log()).not.toContain('<p>Hi</p>')
   })
 
   it('accepts nothing after its last save, even with a Home tab open', async () => {
@@ -580,11 +674,52 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     expect(readdirSync(path.join(dir, 'data')).filter((name) => /postgres|moving/.test(name))).toEqual([])
   })
 
+  it('stays on PGlite when Postgres dies during the copy', async () => {
+    const dir = folder(install)
+    const server = await run(dir)
+    await server.says('moving the data')
+    const holder = await sql(dir, 'postgres.new')
+    await holder.query('begin; lock table canvases in access exclusive mode')
+    const waits = async () => (await holder.query('select 1 from pg_locks where not granted')).rowCount
+    await until(waits, 'the copy to wait for the table', 40_000)
+    process.kill(postmaster(dir, 'postgres.new'), 'SIGKILL')
+    await holder.end().catch(() => {})
+    await server.up()
+    expect(server.log()).toContain('PGlite is used as before')
+    expect(await server.canvases()).toContain('Été')
+    expect(readdirSync(path.join(dir, 'data')).filter((name) => /postgres|moving/.test(name))).toEqual([])
+  })
+
   it('stays on PGlite when Postgres cannot start', async () => {
     const server = await run(folder(install), { EMBEDDED_POSTGRES_BIN: '/nowhere' })
     await server.up()
     expect(server.log()).toContain('PGlite is used as before')
     expect(await server.canvases()).toContain('Été')
+  })
+
+  it('starts when the PG variables are set for another database', async () => {
+    const server = await run(folder(install), {
+      PGPORT: '6543',
+      PGSSLMODE: 'require',
+      PGSSLNEGOTIATION: 'direct',
+    })
+    await server.up()
+    expect(server.log()).toMatch(/moved \d+ rows of \d+ tables/)
+    expect(await server.canvases()).toContain('Été')
+  })
+
+  it('says so when Postgres takes long to start', async () => {
+    const dir = folder()
+    const slow = folder()
+    symlinkSync(path.join(bin, '..', 'lib'), path.join(slow, 'lib'))
+    symlinkSync(path.join(bin, '..', 'share'), path.join(slow, 'share'))
+    mkdirSync(path.join(slow, 'bin'))
+    writeFileSync(path.join(slow, 'bin/initdb'), `#!/bin/sh\nexec '${bin}/initdb' "$@"\n`, { mode: 0o755 })
+    const postgres = `#!/bin/sh\n[ "$1" = -D ] && sleep 11\nexec '${bin}/postgres' "$@"\n`
+    writeFileSync(path.join(slow, 'bin/postgres'), postgres, { mode: 0o755 })
+    const server = await run(dir, { EMBEDDED_POSTGRES_BIN: path.join(slow, 'bin') })
+    await server.says('[postgres] no answer after 10 s, still waiting')
+    await server.up()
   })
 
   it('does not open the old data once it has moved', async () => {

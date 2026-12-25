@@ -2,7 +2,7 @@
 import { nanoid } from 'nanoid'
 import { and, eq, inArray } from 'drizzle-orm'
 import { db } from './db/index.ts'
-import { ordered } from './db/writeLog.ts'
+import { ordered, waitedFor } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as speech from './speech.ts'
 import { getAsset, storeAsset } from './assets.ts'
@@ -156,56 +156,67 @@ export async function completeSpeechJob(job: SpeechJob, raw: unknown, outputAsse
     if (end <= 0 || end + request.at > comp.duration || end > MOTION_LIMITS.MAX_DURATION_S)
       throw new speech.SpeechError('voice-over exceeds the composition; extend it and retry')
   }
-  const finished = await db.transaction(async (tx) => {
-    const [updated] = await tx
-      .update(t.speechJobs)
-      .set({
-        state: 'done',
+  const at = Date.now()
+  const added = nanoid(10)
+  const saveMedia = (to: Pick<typeof db, 'insert' | 'update'>) =>
+    job.kind === 'transcribe'
+      ? to
+          .update(t.sceneMedia)
+          .set({ transcript, updatedAt: at })
+          .where(and(eq(t.sceneMedia.id, job.mediaId ?? ''), eq(t.sceneMedia.canvasId, canvasId)))
+          .returning()
+          .execute()
+      : to
+          .insert(t.sceneMedia)
+          .values({
+            id: added,
+            canvasId,
+            pageId: request.page_id!,
+            assetId: outputAssetId!,
+            kind: 'audio',
+            trimIn: 0,
+            cuts: [],
+            transcript,
+            generation: {
+              provider: job.target === 'cloud' ? 'elevenlabs' : job.target,
+              model: job.modelId,
+              voice: request.voice,
+              text: request.text,
+              cost: estimateSpeech(request).usd,
+            },
+            createdAt: at,
+            updatedAt: at,
+          })
+          .onConflictDoNothing()
+          .returning()
+          .execute()
+  const finish = () =>
+    db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(t.speechJobs)
+        .set({
+          state: 'done',
+          progress: 1,
+          output: transcript,
+          outputAssetId: outputAssetId ?? null,
+          updatedAt: Date.now(),
+        })
+        .where(and(eq(t.speechJobs.id, job.id), eq(t.speechJobs.state, 'running')))
+        .returning()
+      if (!updated) throw new speech.SpeechError('job is no longer running')
+      const [media] = await saveMedia(tx)
+      if (!media) throw new speech.SpeechError('media no longer exists')
+      return {
+        ...job,
+        state: 'done' as const,
         progress: 1,
         output: transcript,
-        outputAssetId: outputAssetId ?? null,
-        updatedAt: Date.now(),
-      })
-      .where(and(eq(t.speechJobs.id, job.id), eq(t.speechJobs.state, 'running')))
-      .returning()
-    if (!updated) throw new speech.SpeechError('job is no longer running')
-    if (job.kind === 'transcribe') {
-      const media = await tx
-        .update(t.sceneMedia)
-        .set({ transcript, updatedAt: Date.now() })
-        .where(and(eq(t.sceneMedia.id, job.mediaId ?? ''), eq(t.sceneMedia.canvasId, canvasId)))
-        .returning()
-      if (!media[0]) throw new speech.SpeechError('media no longer exists')
-    } else {
-      await tx.insert(t.sceneMedia).values({
-        id: nanoid(10),
-        canvasId,
-        pageId: request.page_id!,
-        assetId: outputAssetId!,
-        kind: 'audio',
-        trimIn: 0,
-        cuts: [],
-        transcript,
-        generation: {
-          provider: job.target === 'cloud' ? 'elevenlabs' : job.target,
-          model: job.modelId,
-          voice: request.voice,
-          text: request.text,
-          cost: estimateSpeech(request).usd,
-        },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      })
-    }
-    return {
-      ...job,
-      state: 'done' as const,
-      progress: 1,
-      output: transcript,
-      outputAssetId,
-      updatedAt: updated.updatedAt,
-    }
-  })
+        outputAssetId,
+        updatedAt: updated.updatedAt,
+      }
+    })
+  /* the job is over by then: only its media can be written again */
+  const finished = await waitedFor(canvasId, finish, () => saveMedia(db))
   if (job.kind === 'speak') {
     const comp = store.getComposition(canvasId, request.page_id!)!
     const lane = comp?.tracks.find((track) => track.kind === 'audio')
@@ -276,10 +287,14 @@ export async function renameSpeakers(
     ...media.transcript,
     speakers: { ...media.transcript.speakers, ...names },
   }
-  await db
-    .update(t.sceneMedia)
-    .set({ transcript, updatedAt: Date.now() })
-    .where(and(eq(t.sceneMedia.id, mediaId), eq(t.sceneMedia.canvasId, canvasId)))
+  const updatedAt = Date.now()
+  await waitedFor(canvasId, () =>
+    db
+      .update(t.sceneMedia)
+      .set({ transcript, updatedAt })
+      .where(and(eq(t.sceneMedia.id, mediaId), eq(t.sceneMedia.canvasId, canvasId)))
+      .execute(),
+  )
   mediaTranscribed(canvasId, mediaId, transcript)
   return transcript
 }

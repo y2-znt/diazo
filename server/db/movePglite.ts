@@ -72,6 +72,8 @@ type Read = <T>(sql: string) => Promise<T[]>
 /** `scratch` is an empty folder both this process and Postgres can use. */
 export async function movePglite(from: PGlite, to: string, scratch: string): Promise<{ tables: number; rows: number }> {
   const client = new pg.Client({ connectionString: to })
+  /* if Postgres dies, the query under way fails; without a listener the process ends */
+  client.on('error', () => {})
   const old: Read = async <T>(sql: string) => (await from.query<T>(sql)).rows
   const fresh: Read = async <T>(sql: string) => (await client.query(sql)).rows as T[]
   await client.connect()
