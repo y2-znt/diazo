@@ -232,19 +232,20 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     await slow.query('begin; lock table canvases in access exclusive mode')
     await server.add('Accepted before the stop')
     server.child.kill('SIGINT')
-    await new Promise((resolve) => setTimeout(resolve, 300))
     const during = server.add('Accepted during the stop').then(
       () => true,
       () => false,
     )
-    const connected = await new Promise<boolean>((resolve) => {
-      const socket = connect(server.port, '127.0.0.1')
-      socket.once('connect', () => {
-        socket.destroy()
-        resolve(true)
+    const refused = () =>
+      new Promise<boolean>((resolve) => {
+        const socket = connect(server.port, '127.0.0.1')
+        socket.once('connect', () => {
+          socket.destroy()
+          resolve(false)
+        })
+        socket.once('error', () => resolve(true))
       })
-      socket.once('error', () => resolve(false))
-    })
+    await until(refused, 'the server to refuse connections before its last save')
     await slow.query('commit').catch(() => {})
     await slow.end().catch(() => {})
     expect(await server.exit).toBe(0)
@@ -254,7 +255,6 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     const kept = await again.canvases()
     expect(kept).toContain('Accepted before the stop')
     expect(kept.includes('Accepted during the stop')).toBe(await during)
-    expect(connected).toBe(false)
   })
 
   it('takes over from a Diazo killed at once', async () => {
