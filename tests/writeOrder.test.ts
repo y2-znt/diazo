@@ -135,6 +135,24 @@ describe.skipIf(!bin)('on a Postgres of its own', () => {
     logged.mockRestore()
   })
 
+  it('lets the next saves go when one never ends', async () => {
+    const { inOrder, ordered, WRITE_TURN_MS } = await import('../server/db/writeLog.ts')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const done: string[] = []
+      const write = (name: string) => inOrder('stuck', async () => void done.push(name))
+      void inOrder('stuck', () => new Promise(() => {}))
+      const saved = [write('first'), write('second')]
+      await vi.advanceTimersByTimeAsync(WRITE_TURN_MS - 1)
+      expect(done).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      await Promise.all([...saved, ordered('stuck')])
+      expect(done).toEqual(['first', 'second'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('never lets an account pass its number of agent keys', async () => {
     const { createAgentKey } = await import('../server/agentKeys.ts')
     const keys = await Promise.all(Array.from({ length: 60 }, (_, n) => createAgentKey('crowd', `key ${n}`)))

@@ -6,6 +6,7 @@ import { estimateSpeech, submitSpeech } from './speechJobs.ts'
 import { canAccessCanvas, canEditCanvas } from './access.ts'
 import type { Canvas } from '../shared/types.ts'
 import { db } from './db/index.ts'
+import { ordered } from './db/writeLog.ts'
 import { sceneMedia } from './db/schema.ts'
 import { and, eq } from 'drizzle-orm'
 
@@ -83,6 +84,7 @@ export async function runSpeechTool(name: string, canvas: Canvas, userId: string
           throw new SpeechError('no such speech job')
         return { job }
       }
+      await ordered(canvas.id)
       const [media] = await db
         .select()
         .from(sceneMedia)

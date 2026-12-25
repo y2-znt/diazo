@@ -2,6 +2,7 @@
 import { nanoid } from 'nanoid'
 import { and, eq, inArray } from 'drizzle-orm'
 import { db } from './db/index.ts'
+import { ordered } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as speech from './speech.ts'
 import { getAsset, storeAsset } from './assets.ts'
@@ -68,6 +69,7 @@ export async function submitSpeech(userId: string, canvasId: string, raw: unknow
   let assetId: string | undefined
   let pageId = request.page_id
   if (request.kind === 'transcribe') {
+    await ordered(canvasId)
     const [media] = await db
       .select()
       .from(t.sceneMedia)
@@ -261,6 +263,7 @@ export async function renameSpeakers(
   names: Record<string, string>,
 ): Promise<Transcript> {
   assertEditor(userId, canvasId)
+  await ordered(canvasId)
   const [media] = await db
     .select()
     .from(t.sceneMedia)

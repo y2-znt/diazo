@@ -39,17 +39,29 @@ function prune() {
 /** the last write of each queue */
 const queues = new Map<string, Promise<void>>()
 
+/** A write that takes longer lets the next ones go: its connection may be dead,
+ *  and they must not wait for it for ever. */
+export const WRITE_TURN_MS = 10_000
+
+const turn = (write: Promise<unknown>) =>
+  new Promise<void>((over) => {
+    const timer = setTimeout(over, WRITE_TURN_MS)
+    const end = () => {
+      clearTimeout(timer)
+      over()
+    }
+    write.then(end, end)
+  })
+
 /** Do this write once the ones asked for before it, under the same name, are
  *  over. With DATABASE_URL there are several connections, and two queries sent
  *  one after the other can cross; the other databases have a single one. */
 export function inOrder<T>(name: string, write: () => Promise<T>): Promise<T> {
   const run = async () => write()
   if (!env.DATABASE_URL) return run()
-  const done = queues.get(name)?.then(run) ?? run()
-  const over = done.then(
-    () => {},
-    () => {},
-  )
+  const prior = queues.get(name)
+  const done = prior ? prior.then(run) : run()
+  const over = prior ? prior.then(() => turn(done)) : turn(done)
   queues.set(name, over)
   void over.then(() => {
     if (queues.get(name) === over) queues.delete(name)
@@ -57,7 +69,8 @@ export function inOrder<T>(name: string, write: () => Promise<T>): Promise<T> {
   return done
 }
 
-/** Settles once every write asked for so far, or those of one queue, are over. */
+/** Settles once every write asked for so far, or those of one queue, are over or
+ *  have had their turn. */
 export async function ordered(name?: string): Promise<void> {
   await (name === undefined ? Promise.all(queues.values()) : queues.get(name))
 }
