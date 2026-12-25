@@ -43,48 +43,46 @@ impl CanvasRoute {
         headers: &HeaderMap,
     ) -> Option<Response> {
         let asked = asked(method, uri)?;
-        let json = timeout(TIMEOUT, self.read(asked, headers))
-            .await
-            .inspect_err(|_| eprintln!("left to node: no answer in time"))
-            .ok()??;
-        Some(json.answer(headers).await)
+        let on = asked.on();
+        let (role, json) = in_time(async {
+            let role = self.access.role(headers, on).await?;
+            Some((role, self.read(asked, role).await?))
+        })
+        .await?;
+        let response = json.answer(headers).await;
+        // Reading and packing take time: someone may have lost access meanwhile.
+        let now = in_time(self.access.role(headers, on)).await?;
+        (now == role).then_some(response)
     }
 
-    async fn read(&self, asked: Asked<'_>, headers: &HeaderMap) -> Option<Arc<Json>> {
+    async fn read(&self, asked: Asked<'_>, role: &'static str) -> Option<Arc<Json>> {
         match asked {
-            Asked::Canvas { id, page } => {
-                let on = On::Canvas(id);
-                let role = self.access.role(headers, on).await?;
-                let json = self.canvases.open(id, role, page).await?;
-                self.same_role(headers, on, role).await?;
-                Some(json)
-            }
+            Asked::Canvas { id, page } => self.canvases.open(id, role, page).await,
             Asked::Guideline { canvas, name } => {
-                let on = On::Canvas(canvas);
-                let role = self.access.role(headers, on).await?;
-                let json = self
-                    .history
-                    .of_guideline(canvas, name)
-                    .await
-                    .map(Arc::new)?;
-                self.same_role(headers, on, role).await?;
-                Some(json)
+                self.history.of_guideline(canvas, name).await.map(Arc::new)
             }
             Asked::FrameVersion { frame, id } => {
-                let on = On::Frame(frame);
-                let role = self.access.role(headers, on).await?;
-                let json = self.history.frame_version(frame, id).await.map(Arc::new)?;
-                self.same_role(headers, on, role).await?;
-                Some(json)
+                self.history.frame_version(frame, id).await.map(Arc::new)
             }
         }
     }
+}
 
-    /// The rights may have changed while the answer was being read: `None`
-    /// leaves it to Node, which refuses or answers with what holds now.
-    async fn same_role(&self, headers: &HeaderMap, on: On<'_>, role: &'static str) -> Option<()> {
-        (self.access.role(headers, on).await? == role).then_some(())
+impl<'a> Asked<'a> {
+    fn on(&self) -> On<'a> {
+        match *self {
+            Asked::Canvas { id, .. } => On::Canvas(id),
+            Asked::Guideline { canvas, .. } => On::Canvas(canvas),
+            Asked::FrameVersion { frame, .. } => On::Frame(frame),
+        }
     }
+}
+
+async fn in_time<T>(work: impl Future<Output = Option<T>>) -> Option<T> {
+    timeout(TIMEOUT, work)
+        .await
+        .inspect_err(|_| eprintln!("left to node: no answer in time"))
+        .ok()?
 }
 
 /// What is asked for, when it is written as the app writes it. The other ways

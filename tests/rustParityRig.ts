@@ -103,6 +103,8 @@ export interface Middle {
   url: string
   /** what Rust asks for itself, not what it passes on */
   asked: string[]
+  /** the URLs whose answer has gone on whole */
+  answered: string[]
   /** answers with this in Node's place to what Rust asks for itself, */
   failsWith?: number
   /** and with this to what Rust leaves to Node */
@@ -130,6 +132,7 @@ export async function startMiddle(nodePort: () => number): Promise<Middle> {
           setTimeout(() => {
             res.writeHead(answer.statusCode!, answer.headers)
             answer.pipe(res)
+            res.once('finish', () => middle.answered.push(url))
           }, middle.delay),
         )
       },
@@ -141,6 +144,7 @@ export async function startMiddle(nodePort: () => number): Promise<Middle> {
   const middle: Middle = {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     asked: [],
+    answered: [],
     delay: 0,
     holds: [],
     close: () => server.close(),
