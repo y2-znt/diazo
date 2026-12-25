@@ -11,7 +11,7 @@ import { frameChange, type RollbackResult, type RunFrameChange, type RunTimeline
  * version of its own). */
 
 export const replayDeps = {
-  activity: (runId: string) => persist.listRunActivity(runId),
+  activity: (canvasId: string, runId: string) => persist.listRunActivity(canvasId, runId),
   versionedFrames: (runId: string) => persist.listRunFrameIds(runId),
   versions: (frameId: string) => persist.listFrameVersions(frameId),
   run: (runId: string) => getRun(runId),
@@ -22,7 +22,7 @@ export const replayDeps = {
 export async function runTimeline(canvasId: string, runId: string): Promise<RunTimeline | undefined> {
   const [run, events, versioned] = await Promise.all([
     replayDeps.run(runId),
-    replayDeps.activity(runId),
+    replayDeps.activity(canvasId, runId),
     replayDeps.versionedFrames(runId),
   ])
   if (run && run.canvasId !== canvasId) return undefined
