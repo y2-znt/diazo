@@ -31,6 +31,10 @@ let rust: ChildProcess | undefined
 /** Holds the public port while Rust is not there. */
 let direct: Server | undefined
 let stopping = false
+let inFront = false
+
+/** Whether Rust holds the public port now: what Node hears came through it. */
+export const rustIsInFront = () => inFront
 
 /** Where Node notes the changes of a canvas when no file is named. */
 export function temporaryVersionsFile(): string {
@@ -65,9 +69,11 @@ async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, re
   while (!stopping) {
     const since = Date.now()
     const { started, reason } = await runRust(bin, { ...env, PORT: String(port), NODE_SERVER_URL: node }, () => {
+      inFront = true
       console.log('⟡ rust server       in front of node')
       announce()
     })
+    inFront = false
     if (stopping) return
 
     direct = await listenDirectly(server, port)

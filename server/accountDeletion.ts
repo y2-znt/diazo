@@ -8,6 +8,7 @@ import {
   liveActivityStarters,
   slackOAuthStates,
 } from './db/schema.ts'
+import { forgetPreferencesInRust, rustOwnsPreferences } from './rustOwned.ts'
 import { store } from './store.ts'
 import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
 
@@ -44,6 +45,7 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
   await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
-  await db.delete(agentPreferences).where(eq(agentPreferences.userId, userId))
+  if (rustOwnsPreferences()) await forgetPreferencesInRust(userId)
+  else await db.delete(agentPreferences).where(eq(agentPreferences.userId, userId))
   return { deletedCanvases }
 }

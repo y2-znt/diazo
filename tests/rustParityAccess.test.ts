@@ -426,7 +426,7 @@ describe.skipIf(!binary)('Node and Rust open a canvas to the same people', () =>
         await pg.query('set log_parameter_max_length_on_error = -1')
         await pg.query('alter table session rename to kept_session')
         await pg.query(
-          'create view session as select user_id, expires_at, token || 1 / (length(token) * 0) as token from kept_session',
+          'create view session as select user_id, expires_at, impersonated_by, token || 1 / (length(token) * 0) as token from kept_session',
         )
         try {
           expect(await logOf()).toContain('division by zero')

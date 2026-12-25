@@ -17,11 +17,21 @@ type Failure = Box<dyn Error + Send + Sync>;
 /// Past this Node answers, sooner than a person would notice.
 const TIMEOUT: Duration = Duration::from_millis(500);
 
+/// A write has no Node to hand the request to: it waits as long as a person
+/// would, and its rollback follows when the connection closes.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// To open a connection, which may take several trips to a database far away.
 /// Until then a database that hangs keeps every place, even once it is back.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 const CONNECTIONS: usize = 5;
+
+/// One value given to a write query.
+pub(crate) enum Value<'a> {
+    Text(&'a str),
+    Bigint(i64),
+}
 
 pub struct Database(Pool);
 
@@ -66,6 +76,36 @@ impl Database {
             return Err("no answer in time".into());
         };
         Ok(rows?)
+    }
+
+    /// Runs one statement, and returns the rows it changed. A statement is
+    /// already its own transaction. A connection that does not answer in time
+    /// is closed, never returned to the pool: its statement may still be on
+    /// its way and the server rolls it back when the connection goes.
+    pub(crate) async fn write(
+        &self,
+        query: &str,
+        parameters: &[Value<'_>],
+    ) -> Result<u64, Failure> {
+        let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+                Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
+            })
+            .collect();
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let pool = self.0.clone();
+        let opening = tokio::spawn(async move { pool.get().await });
+        let client = timeout_at(deadline, opening).await???;
+        let done = timeout_at(deadline, client.execute_typed(query, &typed)).await;
+        match done {
+            Ok(result) => Ok(result?),
+            Err(_) => {
+                drop(Object::take(client));
+                Err("no answer in time".into())
+            }
+        }
     }
 }
 

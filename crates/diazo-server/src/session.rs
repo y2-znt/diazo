@@ -41,6 +41,8 @@ pub struct Sessions {
 struct Session {
     user_id: String,
     expires_at_ms: i64,
+    /// An admin viewing as this person: only reads are theirs.
+    impersonated: bool,
 }
 
 const QUERY: &str = include_str!("../queries/session.sql");
@@ -63,6 +65,20 @@ impl Sessions {
 
     /// The id of the user a GET request comes from.
     pub async fn user(&self, headers: &HeaderMap) -> Option<String> {
+        let (session, _) = self.checked(headers).await?;
+        Some(session.user_id)
+    }
+
+    /// The id of the user a request that changes their own rows comes from,
+    /// when this server can answer it without a write Node would make. `None`
+    /// leaves the request to Node: no session, one past its end or about to
+    /// be extended, a view as someone else, or no answer from the database.
+    pub async fn writer(&self, headers: &HeaderMap) -> Option<String> {
+        let (session, _) = self.checked(headers).await?;
+        (!session.impersonated).then_some(session.user_id)
+    }
+
+    async fn checked(&self, headers: &HeaderMap) -> Option<(Session, bool)> {
         let cookies = Cookies::read(headers.get_all(COOKIE))?;
         // A server render's token lives in Node's memory (server/motionRender.ts).
         if cookies.names_render_token() {
@@ -82,7 +98,8 @@ impl Sessions {
         let remembered = cookies
             .signed(&self.dont_remember_cookie, &self.secret)
             .is_none();
-        (!node_would_write(session.expires_at_ms, now_ms(), remembered)).then_some(session.user_id)
+        (!node_would_write(session.expires_at_ms, now_ms(), remembered))
+            .then_some((session, remembered))
     }
 
     async fn look_up(&self, token: &str) -> Result<Option<Session>, Failure> {
@@ -93,11 +110,12 @@ impl Sessions {
         Ok(Some(Session {
             user_id: row.try_get("user_id")?,
             expires_at_ms: row.try_get("expires_at_ms")?,
+            impersonated: row.try_get("impersonated")?,
         }))
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
