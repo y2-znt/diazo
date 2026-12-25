@@ -1,7 +1,7 @@
 import { env, windowsBrowserDirectories } from './env.ts'
 import fs from 'node:fs'
 import path from 'node:path'
-import puppeteer, { type Browser, type Page } from 'puppeteer-core'
+import puppeteer, { TimeoutError, type Browser, type Page } from 'puppeteer-core'
 import type { Frame } from '../shared/types.ts'
 import { servedAssetResponse } from './assets.ts'
 import { guardPublicPageRequests, type fetchPinnedPublicUrl } from './publicUrl.ts'
@@ -63,22 +63,47 @@ function findBrowser(): string {
   return path
 }
 
-/** A fresh headless Chrome with the server's flags. `timeout` bounds the wait
- *  for its DevTools endpoint (puppeteer's default, 30s, unless given);
- *  `protocolTimeout` bounds every DevTools command (puppeteer's 180s unless
- *  given). It talks over a pipe, which closes with this process: a killed
- *  server takes its Chrome with it. Only `pipe: false` gives a `wsEndpoint`. */
-export function launchBrowser({
-  timeout,
+interface LaunchOptions {
+  timeout?: number
+  protocolTimeout?: number
+  pipe?: boolean
+}
+
+const LAUNCH_TIMEOUT_MS = 30_000
+
+/** A fresh headless Chrome with the server's flags. `timeout` bounds its
+ *  start; `protocolTimeout` bounds every DevTools command (puppeteer's 180s
+ *  unless given). It talks over a pipe, which closes with this process: a
+ *  killed server takes its Chrome with it. Only `pipe: false` gives a
+ *  `wsEndpoint`. */
+export async function launchBrowser({
+  timeout = LAUNCH_TIMEOUT_MS,
   protocolTimeout,
   pipe = true,
-}: { timeout?: number; protocolTimeout?: number; pipe?: boolean } = {}): Promise<Browser> {
+}: LaunchOptions = {}): Promise<Browser> {
+  if (!pipe) return startBrowser({ timeout, protocolTimeout, pipe })
+  /* over a pipe puppeteer does not apply `timeout` to the first command */
+  const late = new AbortController()
+  const timer = setTimeout(() => late.abort(), timeout)
+  try {
+    return await startBrowser({ timeout, protocolTimeout, pipe, signal: late.signal })
+  } catch (error) {
+    if (late.signal.aborted) throw new TimeoutError(`The browser did not start within ${timeout}ms`)
+    /* over a pipe puppeteer drops what a failing Chrome printed; over a
+       websocket the same failure comes with it */
+    const browser = await startBrowser({ timeout, protocolTimeout, pipe: false })
+    await browser.close()
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function startBrowser(options: LaunchOptions & { signal?: AbortSignal }): Promise<Browser> {
   return puppeteer.launch({
+    ...options,
     executablePath: findBrowser(),
     headless: true,
-    timeout,
-    protocolTimeout,
-    pipe,
     args: [
       '--no-first-run',
       '--disable-extensions',
