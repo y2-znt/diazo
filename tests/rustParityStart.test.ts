@@ -241,6 +241,24 @@ describe.skipIf(!binary)('with Rust in front', () => {
     const [frame] = await frames()
     expect(frame?.html).toContain('the last word')
   })
+
+  it('does not wait for the pages open on Home', async () => {
+    const other = await startServer({ RUST_SERVER_BIN: launcher('home').file })
+    try {
+      const visitor = await new Client(other).signUp('home@example.com', 'Home')
+      expect(await answeredBy(other.port)).toBe('rust')
+      const home = await visitor.req('/api/me/events')
+      expect(home.headers.get('content-type')).toContain('text/event-stream')
+      const over = home.text().catch(() => {})
+      const asked = Date.now()
+      other.stop()
+      await Promise.all([other.stopped, over])
+      expect(Date.now() - asked).toBeLessThan(3_000)
+    } finally {
+      other.stop()
+    }
+  })
+
   it('does not leave a frozen Rust behind', async () => {
     const frozen = launcher('frozen')
     const other = await startServer({ RUST_SERVER_BIN: frozen.file, DOOP_RUNNER_GRACE_MS: '0' })

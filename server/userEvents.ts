@@ -15,8 +15,10 @@ import type { UserEvent } from '../shared/userEvents.ts'
 const HEARTBEAT_MS = 25_000
 
 const streams = new Map<string, Set<Response>>()
+let ended = false
 
 export function subscribe(req: Request, res: Response): void {
+  if (ended) return void res.destroy()
   const userId = req.user!.id
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -46,6 +48,7 @@ export function notifyUsers(userIds: Iterable<string>, event: UserEvent): void {
 
 /** Shutting down: each page opens its stream again on the next process. */
 export function endStreams(): void {
+  ended = true
   for (const set of streams.values()) for (const res of set) res.destroy()
 }
 

@@ -395,7 +395,11 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
       .catch((err) => console.error('runner drain on shutdown failed', err))
       // Rust first: the last requests it lets finish still need this server
-      .then(stopRust)
+      .then(() => {
+        // or it waits for the page of everyone who has Home open
+        userEvents.endStreams()
+        return stopRust()
+      })
       .then(() => closeHttp())
       .catch((err) => console.error('closing the http server on shutdown failed', err))
       .then(() => Promise.all([flushRuns(), flushRunFrames()]))
