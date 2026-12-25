@@ -52,9 +52,10 @@ let current: Running | undefined
 let sockets = ''
 let stopping = false
 
-/** Complete, or PGPORT and PGSSLMODE, set for another database, would fill it in. */
+/** Complete, or PGPORT, PGSSLMODE and PGSSLNEGOTIATION, set for another database,
+ *  would fill it in. */
 const address = (dir: string, database: string) =>
-  `postgres://${USER}@${encodeURIComponent(dir)}:${PORT}/${database}?sslmode=disable`
+  `postgres://${USER}@${encodeURIComponent(dir)}:${PORT}/${database}?sslmode=disable&sslnegotiation=postgres`
 
 export const postgresFolder = (data: string) => path.join(data, 'postgres')
 

@@ -574,8 +574,12 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     expect(await server.canvases()).toContain('Été')
   })
 
-  it('starts when PGPORT and PGSSLMODE are set for another database', async () => {
-    const server = await run(folder(install), { PGPORT: '6543', PGSSLMODE: 'require' })
+  it('starts when the PG variables are set for another database', async () => {
+    const server = await run(folder(install), {
+      PGPORT: '6543',
+      PGSSLMODE: 'require',
+      PGSSLNEGOTIATION: 'direct',
+    })
     await server.up()
     expect(server.log()).toMatch(/moved \d+ rows of \d+ tables/)
     expect(await server.canvases()).toContain('Été')
