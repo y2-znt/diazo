@@ -143,12 +143,14 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     }
   }
 
-  const lockLines = (dir: string) => readFileSync(path.join(dir, 'data/postgres/postmaster.pid'), 'utf8').split('\n')
-  const postmaster = (dir: string) => Number(lockLines(dir)[0])
-  const socketsOf = (dir: string) => lockLines(dir)[4] ?? ''
+  const lockLines = (dir: string, name = 'postgres') =>
+    readFileSync(path.join(dir, 'data', name, 'postmaster.pid'), 'utf8').split('\n')
+  const postmaster = (dir: string, name?: string) => Number(lockLines(dir, name)[0])
+  const socketsOf = (dir: string, name?: string) => lockLines(dir, name)[4] ?? ''
 
-  async function sql(dir: string): Promise<pg.Client> {
-    const client = new pg.Client({ connectionString: `postgres://diazo@${encodeURIComponent(socketsOf(dir))}/diazo` })
+  async function sql(dir: string, name?: string): Promise<pg.Client> {
+    const host = encodeURIComponent(socketsOf(dir, name))
+    const client = new pg.Client({ connectionString: `postgres://diazo@${host}/diazo` })
     client.on('error', () => {})
     await client.connect()
     return client
@@ -563,6 +565,22 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     await server.up()
     expect(server.log()).toContain('PGlite is used as before')
     expect(server.log()).toContain('added_by_hand')
+    expect(await server.canvases()).toContain('Été')
+    expect(readdirSync(path.join(dir, 'data')).filter((name) => /postgres|moving/.test(name))).toEqual([])
+  })
+
+  it('stays on PGlite when Postgres dies during the copy', async () => {
+    const dir = folder(install)
+    const server = await run(dir)
+    await server.says('moving the data')
+    const holder = await sql(dir, 'postgres.new')
+    await holder.query('begin; lock table canvases in access exclusive mode')
+    const waits = async () => (await holder.query('select 1 from pg_locks where not granted')).rowCount
+    await until(waits, 'the copy to wait for the table', 40_000)
+    process.kill(postmaster(dir, 'postgres.new'), 'SIGKILL')
+    await holder.end().catch(() => {})
+    await server.up()
+    expect(server.log()).toContain('PGlite is used as before')
     expect(await server.canvases()).toContain('Été')
     expect(readdirSync(path.join(dir, 'data')).filter((name) => /postgres|moving/.test(name))).toEqual([])
   })
