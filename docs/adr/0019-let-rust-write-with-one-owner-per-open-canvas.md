@@ -82,7 +82,7 @@ Any one of these results of the real instance, or the same seen on a real user b
 - any unexplained error;
 - a p95 `edit` more than 5 ms above the Node-only twin over the same period.
 
-The numbers that trigger this stop are those of the comparable periods: both instances measured, outside the heavy test load and the Mac crash. Heavy test load and the Mac crash happened during the week and were not decided as exclusions beforehand, so the results also give the numbers with those periods included, for information. A threshold missed only with them included is left to Yoni's judgment; one missed on the comparable periods stops the migration without judgment.
+The p95 `edit` threshold is read on the comparable periods only: both instances measured, outside the heavy test load and the Mac crash. The other three count over the whole week, whatever the load; only a failure whose cause is established outside Diazo (like the Mac crash) is set aside, with its reason. Heavy test load and the Mac crash happened during the week and were not decided as exclusions beforehand, so the results also give the numbers with those periods included. A p95 missed only with them included is left to Yoni's judgment; any lost edit, unexpected stop of Rust or unexplained error stops the migration without judgment.
 
 A failed round-trip trial on a copy (Confirmation, DIA-59), a write that cannot be confirmed landed, or a handover that does not complete, stops the flip and leaves the canvas owner as it was.
 
