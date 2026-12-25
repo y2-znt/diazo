@@ -125,6 +125,21 @@ async fn a_request_names_its_site() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn a_websocket_needs_http_11() -> Result<(), Box<dyn Error>> {
+    for (protocol, answered) in [("WebSocket", 426), ("h2c", 200)] {
+        let mut client = connect(front().await?).await?;
+        let head = format!(
+            "GET /ws HTTP/1.0\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {protocol}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await?;
+        let answer = until_closed(&mut client).await?;
+        let status = format!("HTTP/1.0 {answered}");
+        assert!(answer.starts_with(&status), "{protocol}: {answer}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_learns_who_asks() -> Result<(), Box<dyn Error>> {
     let cases: [(&str, Option<&str>, &[&str]); 8] = [
         ("203.0.113.9:4000", None, &["203.0.113.9"]),
@@ -217,6 +232,23 @@ async fn a_connection_without_a_whole_request_is_closed() -> Result<(), Box<dyn 
         client.write_all(sent.as_bytes()).await?;
         let answer = until_closed(&mut client).await?;
         assert_eq!(answer.starts_with("HTTP/1.1 200"), answered, "{sent:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_may_have_many_headers_but_fewer_than_node_drops() -> Result<(), Box<dyn Error>> {
+    for (count, status) in [(989, "200"), (990, "431")] {
+        let mut client = connect(Router::new().fallback(echo)).await?;
+        let many: String = (0..count).map(|n| format!("x-{n}: 1\r\n")).collect();
+        let head = format!("GET / HTTP/1.1\r\nHost: a\r\n{many}\r\n");
+        client.write_all(head.as_bytes()).await?;
+        let answer = until_closed(&mut client).await?;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+        assert_eq!(answer.contains("x-988: 1"), status == "200", "{answer}");
     }
     Ok(())
 }

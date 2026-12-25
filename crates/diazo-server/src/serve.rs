@@ -23,6 +23,10 @@ use tokio::{net::TcpListener, sync::watch};
 /// spent unused before them included. Node counts the two apart: 60 s and 5 s.
 pub const HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Node takes 1,000, and those we add must fit: older versions drop the rest
+/// without a word, and `X-Forwarded-For` comes last. hyper stops at 100.
+const HEADERS: usize = 990;
+
 /// `axum::serve`, which has no such limit: there, a client that never finishes
 /// its headers keeps its connection for ever.
 ///
@@ -35,7 +39,8 @@ pub async fn serve(
 ) {
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
-        .header_read_timeout(headers_timeout);
+        .header_read_timeout(headers_timeout)
+        .max_headers(HEADERS);
     // Small answers leave at once, as Node sends them.
     let mut listener = listener.tap_io(|connection| {
         let _ = connection.set_nodelay(true);
