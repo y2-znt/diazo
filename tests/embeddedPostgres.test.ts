@@ -244,6 +244,8 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     await server.up()
     const slow = await sql(dir)
     const canvas = await server.add('Drawing')
+    const written = async () => (await slow.query(`select 1 from canvases where name = 'Drawing'`)).rowCount
+    await until(written, 'the first canvas to be written', 40_000)
     await slow.query('begin; lock table canvases, frames in access exclusive mode')
     if (last === 'canvas') await server.add('Last')
     else await server.addFrame(canvas, 'Last')
