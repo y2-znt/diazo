@@ -2,11 +2,11 @@ import fs from 'node:fs'
 import { isResumable } from '../../shared/runs.ts'
 import path from 'node:path'
 import { nanoid } from 'nanoid'
-import { and, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, sql, type QueryPromise } from 'drizzle-orm'
 import { refusal } from './failure.ts'
 import { db } from './index.ts'
 import * as t from './schema.ts'
-import { landed as writesLanded, swallow } from './writeLog.ts'
+import { inOrder, landed as writesLanded, ordered, swallow } from './writeLog.ts'
 import { extractAssetIds } from '../assets.ts'
 import { canonicalAgentName, roleByAgentName } from '../../shared/agents.ts'
 import { isCommunityCategory } from '../../shared/types.ts'
@@ -58,6 +58,13 @@ import type {
  * Nothing on the live path (presence, cursors, reveal ticks) awaits the DB.
  */
 
+/** Mirror a change of a canvas, in the order it was made. `write` leaves the same
+ *  rows however often it runs. */
+function save(canvasId: string, write: QueryPromise<unknown> | (() => Promise<unknown>)) {
+  const run = typeof write === 'function' ? write : () => write.execute()
+  swallow(inOrder(canvasId, run), run)
+}
+
 /** every mutable canvas column, so insert and upsert can't drift apart */
 function canvasColumns(c: Canvas) {
   return {
@@ -79,7 +86,8 @@ function canvasColumns(c: Canvas) {
 
 export function saveCanvas(c: Canvas) {
   canvasChanged(c.id)
-  swallow(
+  save(
+    c.id,
     db
       .insert(t.canvases)
       .values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
@@ -172,12 +180,13 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
 
 export function saveMember(canvasId: string, userId: string, addedBy: string, addedAt: number) {
   canvasChanged(canvasId)
-  swallow(db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing())
+  save(canvasId, db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing())
 }
 
 export function deleteMember(canvasId: string, userId: string) {
   canvasChanged(canvasId)
-  swallow(
+  save(
+    canvasId,
     db.delete(t.canvasMembers).where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId))),
   )
 }
@@ -210,7 +219,8 @@ export function saveComponent(canvasId: string, def: ComponentDef) {
   canvasChanged(canvasId)
   const row = componentRow(canvasId, def)
   const { canvasId: _canvasId, id: _id, createdAt: _createdAt, ...set } = row
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.components)
       .values(row)
@@ -220,7 +230,7 @@ export function saveComponent(canvasId: string, def: ComponentDef) {
 
 export function deleteComponent(canvasId: string, id: string) {
   canvasChanged(canvasId)
-  swallow(db.delete(t.components).where(and(eq(t.components.canvasId, canvasId), eq(t.components.id, id))))
+  save(canvasId, db.delete(t.components).where(and(eq(t.components.canvasId, canvasId), eq(t.components.id, id))))
 }
 
 export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
@@ -235,7 +245,8 @@ export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
     x: doc.x ?? null,
     y: doc.y ?? null,
   }
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.guidelines)
       .values(row)
@@ -255,7 +266,8 @@ export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
 
 export function saveSkill(canvasId: string, skill: CanvasSkill) {
   const row = { canvasId, ...skill }
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.canvasSkills)
       .values(row)
@@ -272,7 +284,10 @@ export function saveSkill(canvasId: string, skill: CanvasSkill) {
 }
 
 export function deleteSkill(canvasId: string, name: string) {
-  swallow(db.delete(t.canvasSkills).where(and(eq(t.canvasSkills.canvasId, canvasId), eq(t.canvasSkills.name, name))))
+  save(
+    canvasId,
+    db.delete(t.canvasSkills).where(and(eq(t.canvasSkills.canvasId, canvasId), eq(t.canvasSkills.name, name))),
+  )
 }
 
 /* ---- Motion Studio: compositions, versions, render jobs ---- */
@@ -299,7 +314,8 @@ function compositionRow(c: Composition) {
 
 export function saveComposition(c: Composition) {
   canvasChanged(c.canvasId)
-  swallow(
+  save(
+    c.canvasId,
     db
       .insert(t.compositions)
       .values(compositionRow(c))
@@ -326,37 +342,34 @@ export function deleteComposition(canvasId: string, pageId: string) {
   canvasChanged(canvasId)
   /* versions and jobs go with the composition they belong to — the version
      delete reads the composition id, so it runs before the row delete */
-  swallow(
-    db
-      .delete(t.compositionVersions)
-      .where(
-        inArray(
-          t.compositionVersions.compositionId,
-          db
-            .select({ id: t.compositions.id })
-            .from(t.compositions)
-            .where(and(eq(t.compositions.canvasId, canvasId), eq(t.compositions.pageId, pageId))),
-        ),
-      )
-      .then(() =>
-        db.delete(t.compositions).where(and(eq(t.compositions.canvasId, canvasId), eq(t.compositions.pageId, pageId))),
-      ),
+  save(canvasId, async () => {
+    const ofPage = and(eq(t.compositions.canvasId, canvasId), eq(t.compositions.pageId, pageId))
+    const compositions = db.select({ id: t.compositions.id }).from(t.compositions).where(ofPage)
+    await db.delete(t.compositionVersions).where(inArray(t.compositionVersions.compositionId, compositions))
+    await db.delete(t.compositions).where(ofPage)
+  })
+  save(
+    canvasId,
+    db.delete(t.renderJobs).where(and(eq(t.renderJobs.canvasId, canvasId), eq(t.renderJobs.pageId, pageId))),
   )
-  swallow(db.delete(t.renderJobs).where(and(eq(t.renderJobs.canvasId, canvasId), eq(t.renderJobs.pageId, pageId))))
-  swallow(db.delete(t.sceneMedia).where(and(eq(t.sceneMedia.canvasId, canvasId), eq(t.sceneMedia.pageId, pageId))))
+  save(
+    canvasId,
+    db.delete(t.sceneMedia).where(and(eq(t.sceneMedia.canvasId, canvasId), eq(t.sceneMedia.pageId, pageId))),
+  )
 }
 
 export function deleteCompositions(canvasId: string) {
-  swallow(db.delete(t.compositions).where(eq(t.compositions.canvasId, canvasId)))
-  swallow(db.delete(t.compositionVersions).where(eq(t.compositionVersions.canvasId, canvasId)))
-  swallow(db.delete(t.renderJobs).where(eq(t.renderJobs.canvasId, canvasId)))
-  swallow(db.delete(t.sceneMedia).where(eq(t.sceneMedia.canvasId, canvasId)))
+  save(canvasId, db.delete(t.compositions).where(eq(t.compositions.canvasId, canvasId)))
+  save(canvasId, db.delete(t.compositionVersions).where(eq(t.compositionVersions.canvasId, canvasId)))
+  save(canvasId, db.delete(t.renderJobs).where(eq(t.renderJobs.canvasId, canvasId)))
+  save(canvasId, db.delete(t.sceneMedia).where(eq(t.sceneMedia.canvasId, canvasId)))
 }
 
 /* ---- scene_media: per-page media state (phase 3) ---- */
 
 export function saveSceneMedia(m: SceneMedia & { canvasId: string; createdAt: number; updatedAt: number }) {
-  swallow(
+  save(
+    m.canvasId,
     db
       .insert(t.sceneMedia)
       .values({
@@ -411,6 +424,7 @@ function mediaRow(r: typeof t.sceneMedia.$inferSelect): SceneMediaRow {
 }
 
 export async function listSceneMedia(canvasId: string, pageId: string): Promise<SceneMediaRow[]> {
+  await ordered(canvasId)
   const rows = await db
     .select()
     .from(t.sceneMedia)
@@ -419,6 +433,7 @@ export async function listSceneMedia(canvasId: string, pageId: string): Promise<
 }
 
 export async function getSceneMedia(canvasId: string, mediaId: string): Promise<SceneMediaRow | undefined> {
+  await ordered(canvasId)
   const rows = await db
     .select()
     .from(t.sceneMedia)
@@ -431,6 +446,7 @@ export async function findSceneMediaByAsset(
   pageId: string,
   assetId: string,
 ): Promise<SceneMediaRow | undefined> {
+  await ordered(canvasId)
   const rows = await db
     .select()
     .from(t.sceneMedia)
@@ -439,7 +455,7 @@ export async function findSceneMediaByAsset(
 }
 
 export function deleteSceneMedia(canvasId: string, mediaId: string) {
-  swallow(db.delete(t.sceneMedia).where(and(eq(t.sceneMedia.canvasId, canvasId), eq(t.sceneMedia.id, mediaId))))
+  save(canvasId, db.delete(t.sceneMedia).where(and(eq(t.sceneMedia.canvasId, canvasId), eq(t.sceneMedia.id, mediaId))))
 }
 
 /** a composition keeps its last 20 states (spec's undo budget) */
@@ -484,7 +500,7 @@ export function saveCompositionVersion(v: {
       )
     }
   }
-  swallow(write(), write)
+  save(v.canvasId, write)
 }
 
 /** The stored states of a composition, newest first (the undo history the
@@ -494,6 +510,7 @@ export async function listCompositionVersions(
   canvasId: string,
   compositionId: string,
 ): Promise<{ id: string; state: Composition; savedAt: number; savedBy: string; savedByKind: string | null }[]> {
+  await ordered(canvasId)
   return db
     .select({
       id: t.compositionVersions.id,
@@ -512,6 +529,7 @@ export async function getCompositionVersion(
   canvasId: string,
   versionId: string,
 ): Promise<{ id: string; compositionId: string; state: Composition } | undefined> {
+  await ordered(canvasId)
   const rows = await db
     .select({
       id: t.compositionVersions.id,
@@ -555,15 +573,15 @@ function jobRow(j: RenderJob) {
 
 export function saveRenderJob(j: RenderJob) {
   const row = jobRow(j)
-  swallow(db.insert(t.renderJobs).values(row).onConflictDoUpdate({ target: t.renderJobs.id, set: row }))
+  save(j.canvasId, db.insert(t.renderJobs).values(row).onConflictDoUpdate({ target: t.renderJobs.id, set: row }))
 }
 
-export function deleteRenderJob(id: string) {
-  swallow(db.delete(t.renderJobs).where(eq(t.renderJobs.id, id)))
+export function deleteRenderJob(canvasId: string, id: string) {
+  save(canvasId, db.delete(t.renderJobs).where(eq(t.renderJobs.id, id)))
 }
 
 export function deleteGuideline(canvasId: string, name: string) {
-  swallow(db.delete(t.guidelines).where(and(eq(t.guidelines.canvasId, canvasId), eq(t.guidelines.name, name))))
+  save(canvasId, db.delete(t.guidelines).where(and(eq(t.guidelines.canvasId, canvasId), eq(t.guidelines.name, name))))
 }
 
 function tokenRow(canvasId: string, token: DesignToken) {
@@ -580,31 +598,10 @@ function tokenRow(canvasId: string, token: DesignToken) {
   }
 }
 
-/* Writes to one token run in order: a rename followed by an edit of the
-   same row must not let the earlier write land last on a pooled connection. */
-const tokenWrites = new Map<string, Promise<unknown>>()
-
-function queueTokenWrite(canvasId: string, name: string, write: () => Promise<unknown>) {
-  const key = `${canvasId}\0${name}`
-  const prior = tokenWrites.get(key) ?? Promise.resolve()
-  const next = prior.then(write, write)
-  tokenWrites.set(key, next)
-  swallow(
-    next.finally(() => tokenWrites.get(key) === next && tokenWrites.delete(key)),
-    write,
-  )
-}
-
-/** Every queued token write of a canvas, settled: what a canvas delete waits
- *  for, so a save still in the queue cannot put a row back afterwards. */
-function pendingTokenWrites(canvasId: string): Promise<unknown> {
-  const prefix = `${canvasId}\0`
-  return Promise.allSettled([...tokenWrites].filter(([key]) => key.startsWith(prefix)).map(([, write]) => write))
-}
-
 export function saveToken(canvasId: string, token: DesignToken) {
   const row = tokenRow(canvasId, token)
-  queueTokenWrite(canvasId, token.name, () =>
+  save(
+    canvasId,
     db
       .insert(t.designTokens)
       .values(row)
@@ -624,7 +621,8 @@ export function saveToken(canvasId: string, token: DesignToken) {
 }
 
 export function deleteToken(canvasId: string, name: string) {
-  queueTokenWrite(canvasId, name, () =>
+  save(
+    canvasId,
     db.delete(t.designTokens).where(and(eq(t.designTokens.canvasId, canvasId), eq(t.designTokens.name, name))),
   )
 }
@@ -634,8 +632,7 @@ const MAX_GUIDELINE_VERSIONS = 50
 
 export function saveGuidelineVersion(canvasId: string, name: string, markdown: string, by: string, at: number) {
   const row = { id: nanoid(10), canvasId, name, markdown, savedAt: at, savedBy: by }
-  const write = () => appendGuidelineVersion(row)
-  swallow(write(), write)
+  save(canvasId, () => appendGuidelineVersion(row))
 }
 
 async function appendGuidelineVersion(row: typeof t.guidelineVersions.$inferInsert) {
@@ -658,7 +655,8 @@ async function appendGuidelineVersion(row: typeof t.guidelineVersions.$inferInse
 }
 
 /** Newest first. Cold path — read straight from the database on demand. */
-export function listGuidelineVersions(canvasId: string, name: string) {
+export async function listGuidelineVersions(canvasId: string, name: string) {
+  await ordered(canvasId)
   return db
     .select()
     .from(t.guidelineVersions)
@@ -669,7 +667,8 @@ export function listGuidelineVersions(canvasId: string, name: string) {
 /* Design memory: single-shot writes, like guidelines. */
 export function saveReference(canvasId: string, ref: MemoryReference) {
   canvasChanged(canvasId)
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.memoryReferences)
       .values({
@@ -687,8 +686,8 @@ export function saveReference(canvasId: string, ref: MemoryReference) {
   )
 }
 
-export function deleteReference(id: string) {
-  swallow(db.delete(t.memoryReferences).where(eq(t.memoryReferences.id, id)))
+export function deleteReference(canvasId: string, id: string) {
+  save(canvasId, db.delete(t.memoryReferences).where(eq(t.memoryReferences.id, id)))
 }
 
 export function saveDecision(canvasId: string, d: DesignDecision) {
@@ -704,7 +703,8 @@ export function saveDecision(canvasId: string, d: DesignDecision) {
     at: d.at,
     distilledAt: d.distilledAt ?? null,
   }
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.decisions)
       .values(row)
@@ -726,7 +726,8 @@ export function saveProposal(canvasId: string, p: MemoryProposal) {
     resolvedBy: p.resolvedBy ?? null,
     resolvedAt: p.resolvedAt ?? null,
   }
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.memoryProposals)
       .values(row)
@@ -746,38 +747,41 @@ const FRAME_DEBOUNCE_MS = 400
  * every copied frame land together or not at all, so a copy is never half
  * there after a crash. Like saveCanvasCopy, success means durable. */
 export async function savePageCopy(c: Canvas, frames: Frame[], compositions: Composition[] = []): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.update(t.canvases).set(canvasColumns(c)).where(eq(t.canvases.id, c.id))
-    if (compositions.length) {
-      await tx.insert(t.compositions).values(compositions.map((comp) => compositionRow(comp)))
-    }
-    if (!frames.length) return
-    await tx.insert(t.frames).values(
-      frames.map((frame) => ({
-        id: frame.id,
-        canvasId: frame.canvasId,
-        pageId: frame.pageId ?? null,
-        name: frame.name,
-        x: frame.x,
-        y: frame.y,
-        width: frame.width,
-        height: frame.height,
-        html: frame.html,
-        createdAt: frame.createdAt,
-        updatedAt: frame.updatedAt,
-        updatedBy: frame.updatedBy,
-        demo: frame.demo ?? null,
-        hidden: frame.hidden ?? null,
-        locked: frame.locked ?? null,
-        z: frame.z ?? null,
-        rotation: frame.rotation ?? null,
-      })),
-    )
-    const refs = frames.flatMap((frame) =>
-      [...extractAssetIds(frame.html)].map((assetId) => ({ assetId, frameId: frame.id })),
-    )
-    if (refs.length) await tx.insert(t.assetRefs).values(refs)
-  })
+  const columns = canvasColumns(c)
+  await inOrder(c.id, () =>
+    db.transaction(async (tx) => {
+      await tx.update(t.canvases).set(columns).where(eq(t.canvases.id, c.id))
+      if (compositions.length) {
+        await tx.insert(t.compositions).values(compositions.map((comp) => compositionRow(comp)))
+      }
+      if (!frames.length) return
+      await tx.insert(t.frames).values(
+        frames.map((frame) => ({
+          id: frame.id,
+          canvasId: frame.canvasId,
+          pageId: frame.pageId ?? null,
+          name: frame.name,
+          x: frame.x,
+          y: frame.y,
+          width: frame.width,
+          height: frame.height,
+          html: frame.html,
+          createdAt: frame.createdAt,
+          updatedAt: frame.updatedAt,
+          updatedBy: frame.updatedBy,
+          demo: frame.demo ?? null,
+          hidden: frame.hidden ?? null,
+          locked: frame.locked ?? null,
+          z: frame.z ?? null,
+          rotation: frame.rotation ?? null,
+        })),
+      )
+      const refs = frames.flatMap((frame) =>
+        [...extractAssetIds(frame.html)].map((assetId) => ({ assetId, frameId: frame.id })),
+      )
+      if (refs.length) await tx.insert(t.assetRefs).values(refs)
+    }),
+  )
 }
 
 /** Write the frame now and resolve once it is on disk, for a caller that
@@ -863,10 +867,12 @@ async function writeFrameRow(f: Frame) {
     checks: f.checks ?? null,
   }
   const { id, createdAt, ...set } = row
-  await db.insert(t.frames).values(row).onConflictDoUpdate({ target: t.frames.id, set })
-  /* a save made while this one was in flight keeps the frame dirty */
-  if (dirtyFrames.get(f.id) === generation) dirtyFrames.delete(f.id)
-  await syncAssetRefs(f.id, html)
+  await inOrder(f.canvasId, async () => {
+    await db.insert(t.frames).values(row).onConflictDoUpdate({ target: t.frames.id, set })
+    /* a save made while this one was in flight keeps the frame dirty */
+    if (dirtyFrames.get(f.id) === generation) dirtyFrames.delete(f.id)
+    await syncAssetRefs(f.id, html)
+  })
 }
 
 /** A frame whose latest state is not yet stored: waiting on its debounce,
@@ -884,12 +890,8 @@ export function retryFrameWrite(f: Frame) {
 
 /** Move a frame to another page without touching its html, for a frame
  *  whose canvas is not loaded (store.init's repair of an orphaned frame). */
-export function saveFramePage(frameId: string, pageId: string) {
-  swallow(writeFramePage(frameId, pageId))
-}
-
-async function writeFramePage(frameId: string, pageId: string) {
-  await db.update(t.frames).set({ pageId }).where(eq(t.frames.id, frameId))
+export function saveFramePage(canvasId: string, frameId: string, pageId: string) {
+  save(canvasId, db.update(t.frames).set({ pageId }).where(eq(t.frames.id, frameId)))
 }
 
 /** The html of every frame on a canvas, for store.load. */
@@ -1132,69 +1134,61 @@ async function syncAssetRefs(frameId: string, html: string) {
 export function deleteCanvas(canvasId: string) {
   canvasChanged(canvasId)
   /* refs must go before the frames rows the subquery reads */
-  swallow(
-    db
-      .delete(t.assetRefs)
-      .where(
-        inArray(
-          t.assetRefs.frameId,
-          db.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId)),
-        ),
-      )
-      .then(() => db.delete(t.frames).where(eq(t.frames.canvasId, canvasId))),
-  )
-  swallow(db.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId)))
-  swallow(db.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId)))
-  swallow(db.delete(t.comments).where(eq(t.comments.canvasId, canvasId)))
-  swallow(db.delete(t.reviews).where(eq(t.reviews.canvasId, canvasId)))
-  swallow(db.delete(t.activity).where(eq(t.activity.canvasId, canvasId)))
-  swallow(db.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)))
-  swallow(db.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId)))
+  save(canvasId, async () => {
+    const frames = db.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId))
+    await db.delete(t.assetRefs).where(inArray(t.assetRefs.frameId, frames))
+    await db.delete(t.frames).where(eq(t.frames.canvasId, canvasId))
+  })
+  save(canvasId, db.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId)))
+  save(canvasId, db.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId)))
+  save(canvasId, db.delete(t.comments).where(eq(t.comments.canvasId, canvasId)))
+  save(canvasId, db.delete(t.reviews).where(eq(t.reviews.canvasId, canvasId)))
+  save(canvasId, db.delete(t.activity).where(eq(t.activity.canvasId, canvasId)))
+  save(canvasId, db.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)))
+  save(canvasId, db.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId)))
   void deleteLibrary(canvasId)
-  swallow(db.delete(t.components).where(eq(t.components.canvasId, canvasId)))
-  swallow(db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
-  swallow(
-    pendingTokenWrites(canvasId).then(() => db.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId))),
-  )
-  swallow(
-    pendingVersionWrites((_, c) => c === canvasId).then(() =>
-      db.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId)),
-    ),
-  )
-  swallow(db.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId)))
+  save(canvasId, db.delete(t.components).where(eq(t.components.canvasId, canvasId)))
+  save(canvasId, db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
+  save(canvasId, db.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId)))
+  save(canvasId, async () => {
+    await pendingVersionWrites((_, c) => c === canvasId)
+    await db.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId))
+  })
+  save(canvasId, db.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId)))
   deleteCompositions(canvasId)
-  swallow(db.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId)))
-  swallow(db.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId)))
-  swallow(db.delete(t.agentRuns).where(eq(t.agentRuns.canvasId, canvasId)))
+  save(canvasId, db.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId)))
+  save(canvasId, db.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId)))
+  save(canvasId, db.delete(t.agentRuns).where(eq(t.agentRuns.canvasId, canvasId)))
   /* runs and their events (server/runs.ts) hold the model's words: they go
      with the canvas, the events before the runs the subquery reads */
-  swallow(
-    db
-      .delete(t.runEvents)
-      .where(inArray(t.runEvents.runId, db.select({ id: t.runs.id }).from(t.runs).where(eq(t.runs.canvasId, canvasId))))
-      .then(() => db.delete(t.runs).where(eq(t.runs.canvasId, canvasId))),
-  )
-  swallow(db.delete(t.runFrames).where(eq(t.runFrames.canvasId, canvasId)))
-  swallow(db.delete(t.modelDuels).where(eq(t.modelDuels.canvasId, canvasId)))
-  swallow(db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
+  save(canvasId, async () => {
+    const runs = db.select({ id: t.runs.id }).from(t.runs).where(eq(t.runs.canvasId, canvasId))
+    await db.delete(t.runEvents).where(inArray(t.runEvents.runId, runs))
+    await db.delete(t.runs).where(eq(t.runs.canvasId, canvasId))
+  })
+  save(canvasId, db.delete(t.runFrames).where(eq(t.runFrames.canvasId, canvasId)))
+  save(canvasId, db.delete(t.modelDuels).where(eq(t.modelDuels.canvasId, canvasId)))
+  save(canvasId, db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
   /* dev tasks and their stored handoff packs go with the canvas */
-  swallow(db.delete(t.frameDevTasks).where(eq(t.frameDevTasks.canvasId, canvasId)))
-  swallow(db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
+  save(canvasId, db.delete(t.frameDevTasks).where(eq(t.frameDevTasks.canvasId, canvasId)))
+  save(canvasId, db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
 }
 
-export function deleteFrame(frameId: string, { keepHistory = false }: { keepHistory?: boolean } = {}) {
+export function deleteFrame(
+  canvasId: string,
+  frameId: string,
+  { keepHistory = false }: { keepHistory?: boolean } = {},
+) {
   dirtyFrames.delete(frameId)
   const timer = frameTimers.get(frameId)
   if (timer) {
     clearTimeout(timer)
     frameTimers.delete(frameId)
   }
-  swallow(db.delete(t.frames).where(eq(t.frames.id, frameId)))
-  swallow(db.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId)))
+  save(canvasId, db.delete(t.frames).where(eq(t.frames.id, frameId)))
+  save(canvasId, db.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId)))
   if (keepHistory) return
-  queueVersionWrite(frameId, versionWrites.get(frameId)?.canvasId ?? '', () =>
-    db.delete(t.frameVersions).where(eq(t.frameVersions.frameId, frameId)),
-  )
+  queueVersionWrite(frameId, canvasId, () => db.delete(t.frameVersions).where(eq(t.frameVersions.frameId, frameId)))
 }
 
 /** The frame/element a prompt card was scoped to, or nothing when the row
@@ -1244,11 +1238,6 @@ function repoCardFields(kind: string | null, payload: string | null): Pick<Agent
   }
 }
 
-/* Task rows are written as whole snapshots and never awaited by callers, so
-   two quick edits could otherwise race on the pool and leave the older one
-   in the table. Writes to the same task queue behind each other instead. */
-const taskWrites = new Map<string, Promise<unknown>>()
-
 export function saveTask(canvasId: string, task: AgentTask) {
   const row = {
     id: task.id,
@@ -1278,7 +1267,8 @@ export function saveTask(canvasId: string, task: AgentTask) {
     routeAgent: task.route?.agent ?? null,
     heldTask: task.heldTask ?? null,
   }
-  const write = () =>
+  save(
+    canvasId,
     db
       .insert(t.tasks)
       .values(row)
@@ -1299,12 +1289,7 @@ export function saveTask(canvasId: string, task: AgentTask) {
           routeAgent: row.routeAgent,
           heldTask: row.heldTask,
         },
-      })
-  const queued = (taskWrites.get(task.id) ?? Promise.resolve()).then(write, write)
-  taskWrites.set(task.id, queued)
-  swallow(
-    queued.finally(() => taskWrites.get(task.id) === queued && taskWrites.delete(task.id)),
-    async () => write(),
+      }),
   )
 }
 
@@ -1326,7 +1311,8 @@ export function saveFeedback(fb: TaskFeedback) {
     failureReason: fb.failureReason ?? null,
     runner: fb.runner ? JSON.stringify(fb.runner) : null,
   }
-  swallow(
+  save(
+    fb.canvasId,
     db
       .insert(t.feedback)
       .values(row)
@@ -1386,45 +1372,47 @@ async function writeComment(c: ElementComment): Promise<void> {
     refs: c.refs ?? null,
     reviewId: c.reviewId ?? null,
   }
-  await db
-    .insert(t.comments)
-    .values(row)
-    .onConflictDoUpdate({
-      target: t.comments.id,
-      set: {
-        /* a moved thread keeps its id and takes a new anchor */
-        frameId: row.frameId,
-        elementId: row.elementId,
-        elementOrigin: row.elementOrigin,
-        selector: row.selector,
-        snippet: row.snippet,
-        pageId: row.pageId,
-        x: row.x,
-        y: row.y,
-        /* a request handed back to the person is no longer the agent's */
-        forAgent: row.forAgent,
-        claimedBy: row.claimedBy,
-        claimedAt: row.claimedAt,
-        failedAt: row.failedAt,
-        failureReason: row.failureReason,
-        resolvedBy: row.resolvedBy,
-        resolvedAt: row.resolvedAt,
-        timeStart: row.timeStart,
-        timeEnd: row.timeEnd,
-        /* a draft mark's note, intent and ink are edited in place */
-        text: row.text,
-        ink: row.ink,
-        intent: row.intent,
-        targets: row.targets,
-        refs: row.refs,
-        reviewId: row.reviewId,
-      },
-    })
+  await inOrder(c.canvasId, () =>
+    db
+      .insert(t.comments)
+      .values(row)
+      .onConflictDoUpdate({
+        target: t.comments.id,
+        set: {
+          /* a moved thread keeps its id and takes a new anchor */
+          frameId: row.frameId,
+          elementId: row.elementId,
+          elementOrigin: row.elementOrigin,
+          selector: row.selector,
+          snippet: row.snippet,
+          pageId: row.pageId,
+          x: row.x,
+          y: row.y,
+          /* a request handed back to the person is no longer the agent's */
+          forAgent: row.forAgent,
+          claimedBy: row.claimedBy,
+          claimedAt: row.claimedAt,
+          failedAt: row.failedAt,
+          failureReason: row.failureReason,
+          resolvedBy: row.resolvedBy,
+          resolvedAt: row.resolvedAt,
+          timeStart: row.timeStart,
+          timeEnd: row.timeEnd,
+          /* a draft mark's note, intent and ink are edited in place */
+          text: row.text,
+          ink: row.ink,
+          intent: row.intent,
+          targets: row.targets,
+          refs: row.refs,
+          reviewId: row.reviewId,
+        },
+      }),
+  )
 }
 
 /** Only a draft mark is ever deleted: drafts are their author's scratch. */
-export function deleteComment(id: string) {
-  swallow(db.delete(t.comments).where(eq(t.comments.id, id)))
+export function deleteComment(canvasId: string, id: string) {
+  save(canvasId, db.delete(t.comments).where(eq(t.comments.id, id)))
 }
 
 export function saveReview(r: Review) {
@@ -1439,7 +1427,8 @@ export function saveReview(r: Review) {
     sentAt: r.sentAt ?? null,
     doneAt: r.doneAt ?? null,
   }
-  swallow(
+  save(
+    r.canvasId,
     db
       .insert(t.reviews)
       .values(row)
@@ -1450,8 +1439,8 @@ export function saveReview(r: Review) {
   )
 }
 
-export function deleteReview(id: string) {
-  swallow(db.delete(t.reviews).where(eq(t.reviews.id, id)))
+export function deleteReview(canvasId: string, id: string) {
+  save(canvasId, db.delete(t.reviews).where(eq(t.reviews.id, id)))
 }
 
 export function saveChatMessage(m: ChatMessage) {
@@ -1476,7 +1465,8 @@ export function saveChatMessage(m: ChatMessage) {
     failureReason: m.failureReason ?? null,
     runner: m.runner ? JSON.stringify(m.runner) : null,
   }
-  swallow(
+  save(
+    m.canvasId,
     db
       .insert(t.chatMessages)
       .values(row)
@@ -1496,7 +1486,8 @@ export function saveChatMessage(m: ChatMessage) {
 }
 
 export function saveActivity(canvasId: string, item: ActivityItem) {
-  swallow(
+  save(
+    canvasId,
     db
       .insert(t.activity)
       .values({
@@ -1528,6 +1519,7 @@ export async function flush(getFrame: (id: string) => Frame | undefined): Promis
     }),
   )
   await pendingVersionWrites(() => true)
+  await ordered()
 }
 
 /** What a job's requests wrote is in the database: the frames of its canvas as
@@ -1764,9 +1756,10 @@ export async function hydrate(): Promise<Hydrated> {
     const failedAt = row.failedAt ?? (interruptedCard ? now : undefined)
     const failureReason = row.failureReason ?? (interruptedCard ? interruptedReason : undefined)
     const route = readCardRoute(row.route, row.routeAgent)
-    if (row.endedAt == null && !isOpenCard) swallow(db.update(t.tasks).set({ endedAt }).where(eq(t.tasks.id, row.id)))
+    if (row.endedAt == null && !isOpenCard)
+      save(row.canvasId, db.update(t.tasks).set({ endedAt }).where(eq(t.tasks.id, row.id)))
     if (interruptedCard && row.failedAt == null) {
-      swallow(db.update(t.tasks).set({ failedAt, failureReason }).where(eq(t.tasks.id, row.id)))
+      save(row.canvasId, db.update(t.tasks).set({ failedAt, failureReason }).where(eq(t.tasks.id, row.id)))
     }
     list.push({
       id: row.id,
@@ -1809,7 +1802,8 @@ export async function hydrate(): Promise<Hydrated> {
       row.failedAt == null
     const failedAt = row.failedAt ?? (interrupted ? now : undefined)
     const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted) swallow(db.update(t.feedback).set({ failedAt, failureReason }).where(eq(t.feedback.id, row.id)))
+    if (interrupted)
+      save(row.canvasId, db.update(t.feedback).set({ failedAt, failureReason }).where(eq(t.feedback.id, row.id)))
     list.push({
       id: row.id,
       taskId: row.taskId,
@@ -1866,7 +1860,8 @@ export async function hydrate(): Promise<Hydrated> {
     const interrupted = row.claimedBy != null && row.resolvedAt == null && row.failedAt == null
     const failedAt = row.failedAt ?? (interrupted ? now : undefined)
     const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted) swallow(db.update(t.comments).set({ failedAt, failureReason }).where(eq(t.comments.id, row.id)))
+    if (interrupted)
+      save(row.canvasId, db.update(t.comments).set({ failedAt, failureReason }).where(eq(t.comments.id, row.id)))
     list.push({
       id: row.id,
       canvasId: row.canvasId,
@@ -1914,7 +1909,10 @@ export async function hydrate(): Promise<Hydrated> {
     const failedAt = row.failedAt ?? (interrupted ? now : undefined)
     const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
     if (interrupted) {
-      swallow(db.update(t.chatMessages).set({ failedAt, failureReason }).where(eq(t.chatMessages.id, row.id)))
+      save(
+        row.canvasId,
+        db.update(t.chatMessages).set({ failedAt, failureReason }).where(eq(t.chatMessages.id, row.id)),
+      )
     }
     list.push({
       id: row.id,
@@ -2026,7 +2024,8 @@ export async function hydrate(): Promise<Hydrated> {
       ...(interrupted ? { finishedAt: row.finishedAt ?? now } : {}),
     }
     if (interrupted) {
-      swallow(
+      save(
+        row.canvasId,
         db
           .update(t.renderJobs)
           .set({ status: 'failed', error: job.error ?? null, finishedAt: now, updatedAt: now })

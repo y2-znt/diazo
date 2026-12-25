@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { QueryPromise } from 'drizzle-orm'
+import { env } from '../env.ts'
 import { loggable, refusal, WriteLost } from './failure.ts'
 
 /**
@@ -33,6 +34,32 @@ let mending: Promise<void> | undefined
 function prune() {
   if (mending) return
   while (writes[0]?.settled && !writes[0].refused) writes.shift()
+}
+
+/** the last write of each queue */
+const queues = new Map<string, Promise<void>>()
+
+/** Do this write once the ones asked for before it, under the same name, are
+ *  over. With DATABASE_URL there are several connections, and two queries sent
+ *  one after the other can cross; the other databases have a single one. */
+export function inOrder<T>(name: string, write: () => Promise<T>): Promise<T> {
+  const run = async () => write()
+  if (!env.DATABASE_URL) return run()
+  const done = queues.get(name)?.then(run) ?? run()
+  const over = done.then(
+    () => {},
+    () => {},
+  )
+  queues.set(name, over)
+  void over.then(() => {
+    if (queues.get(name) === over) queues.delete(name)
+  })
+  return done
+}
+
+/** Settles once every write asked for so far, or those of one queue, are over. */
+export async function ordered(name?: string): Promise<void> {
+  await (name === undefined ? Promise.all(queues.values()) : queues.get(name))
 }
 
 /** Let a write go on by itself. `again` repeats it, for one that is more than

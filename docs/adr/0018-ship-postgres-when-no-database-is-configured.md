@@ -56,7 +56,7 @@ Node uses one connection to this Postgres, as it has with PGlite. It does not wa
 - Same as today: the shipped database is version 18 and the hosted one version 16 (`docker-compose.yml`). The SQL must work on both.
 - Good: less memory at rest, and faster reads and saves of frames.
 - Bad: small writes are slower.
-- Bad: with one connection, a slow query of Node makes the others wait, as today. To use more, the writes of a canvas must first be put in order, which an install with `DATABASE_URL` needs too.
+- Bad: with one connection, a slow query of Node makes the others wait, as today. An install with `DATABASE_URL` has several: there, Node sends the writes of a canvas one at a time (`inOrder` in `server/db/writeLog.ts`). The same could be used here later.
 - Bad: the lock is not seen by a Diazo older than this one, nor between a Mac and the containers that run on it.
 - Bad: a larger Docker image, 29 MB more to download and 85 MB more on disk (arm64).
 - Bad: on Linux with Docker, the local install runs as the person's own user, which the image does not know (`--user` in `scripts/install-local.sh`). `initdb` then refuses to create the database. The image has `libnss_wrapper`, which lends that user a name, as the official Postgres image does. The installer does not change.

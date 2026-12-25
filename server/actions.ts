@@ -803,7 +803,7 @@ async function stampSaved(frameId: string, id: string): Promise<boolean> {
       .then(
         () => {
           /* deleted while the write was out: the write must not bring it back */
-          if (!store.getFrame(frameId)) persist.deleteFrame(frameId)
+          if (!store.getFrame(frameId)) persist.deleteFrame(frame.canvasId, frameId)
           for (const stamp of carried) pending.ids.delete(stamp)
           if (!pending.ids.size && unsavedStamps.get(frameId) === pending) unsavedStamps.delete(frameId)
         },
@@ -1549,7 +1549,7 @@ export function deleteMark(markId: string): boolean {
     list.filter((c) => !gone.includes(c)),
   )
   for (const c of gone) {
-    persist.deleteComment(c.id)
+    persist.deleteComment(mark.canvasId, c.id)
     broadcast(mark.canvasId, { type: 'comment:deleted', id: c.id })
   }
   if (!reviewMarks(review).length) {
@@ -1557,7 +1557,7 @@ export function deleteMark(markId: string): boolean {
       review.canvasId,
       getReviews(review.canvasId).filter((r) => r.id !== review.id),
     )
-    persist.deleteReview(review.id)
+    persist.deleteReview(review.canvasId, review.id)
   }
   return true
 }

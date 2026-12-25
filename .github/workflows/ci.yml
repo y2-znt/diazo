@@ -96,7 +96,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: echo "EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs)" >> "$GITHUB_ENV"
-      - run: bunx vitest run tests/embeddedPostgres.test.ts tests/agentKeys.test.ts
+      - run: bunx vitest run tests/embeddedPostgres.test.ts tests/writeOrder.test.ts tests/agentKeys.test.ts
 
   # One status that stands for every shard, so a required check or a merge
   # queue names "tests" rather than each "test (N)"; renumbering the matrix
