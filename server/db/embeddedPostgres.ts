@@ -16,6 +16,9 @@ import pg from 'pg'
 const USER = 'diazo'
 const DATABASE = 'diazo'
 const SOCKETS = 'diazo-pg-'
+/** Only the name of its socket: it does not listen on the network. */
+const PORT = '5432'
+const LONG_START_MS = 10_000
 const FIRST_WAIT_MS = 500
 const LONGEST_WAIT_MS = 30_000
 const STOP_TIMEOUT_MS = 60_000
@@ -26,6 +29,7 @@ const QUIT_AFTER_MS = 5_000
 
 const SETTINGS = {
   listen_addresses: '',
+  port: PORT,
   unix_socket_permissions: '0700',
   timezone: 'UTC',
   log_checkpoints: 'off',
@@ -48,7 +52,10 @@ let current: Running | undefined
 let sockets = ''
 let stopping = false
 
-const address = (dir: string, database: string) => `postgres://${USER}@${encodeURIComponent(dir)}/${database}`
+/** Complete, or PGPORT, PGSSLMODE and PGSSLNEGOTIATION, set for another database,
+ *  would fill it in. */
+const address = (dir: string, database: string) =>
+  `postgres://${USER}@${encodeURIComponent(dir)}:${PORT}/${database}?sslmode=disable&sslnegotiation=postgres`
 
 export const postgresFolder = (data: string) => path.join(data, 'postgres')
 
@@ -111,8 +118,8 @@ async function create(bin: string, dir: string, fill: () => Promise<void>): Prom
     )
     const running = await start(bin, draft)
     const client = await connect()
-    await client?.query(`create database ${DATABASE}`)
-    await client?.end()
+    await client.query(`create database ${DATABASE}`)
+    await client.end()
     await fill()
     running.child.kill('SIGINT')
     const reason = await running.gone
@@ -146,11 +153,22 @@ async function start(bin: string, dir: string): Promise<Running> {
   })
   const running: Running = { child, gone }
   current = running
+  const asked = Date.now()
+  let told = 0
   while (ended === undefined) {
-    const client = await connect()
-    if (client) {
+    try {
+      const client = await connect()
       await client.end()
       return running
+    } catch (error) {
+      const waited = Date.now() - asked
+      if (waited - told >= LONG_START_MS) {
+        told = waited
+        console.error(
+          `[postgres] no answer after ${Math.round(waited / 1000)} s, still waiting:`,
+          (error as Error).message,
+        )
+      }
     }
     await sleep(50)
   }
@@ -203,16 +221,12 @@ async function release(dir: string): Promise<void> {
   if (path.basename(left).startsWith(SOCKETS)) rmSync(left, { recursive: true, force: true })
 }
 
-/** Nothing while it does not answer. */
-async function connect(): Promise<pg.Client | undefined> {
+/** Throws while it does not answer. */
+async function connect(): Promise<pg.Client> {
   const client = new pg.Client({ connectionString: address(sockets, 'postgres') })
   client.on('error', () => {})
-  try {
-    await client.connect()
-    return client
-  } catch {
-    return undefined
-  }
+  await client.connect()
+  return client
 }
 
 /** Without a UTF-8 locale, `ps` on a Mac rewrites the accents of a path. */

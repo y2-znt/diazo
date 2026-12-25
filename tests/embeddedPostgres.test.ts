@@ -666,6 +666,31 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     expect(await server.canvases()).toContain('Été')
   })
 
+  it('starts when the PG variables are set for another database', async () => {
+    const server = await run(folder(install), {
+      PGPORT: '6543',
+      PGSSLMODE: 'require',
+      PGSSLNEGOTIATION: 'direct',
+    })
+    await server.up()
+    expect(server.log()).toMatch(/moved \d+ rows of \d+ tables/)
+    expect(await server.canvases()).toContain('Été')
+  })
+
+  it('says so when Postgres takes long to start', async () => {
+    const dir = folder()
+    const slow = folder()
+    symlinkSync(path.join(bin, '..', 'lib'), path.join(slow, 'lib'))
+    symlinkSync(path.join(bin, '..', 'share'), path.join(slow, 'share'))
+    mkdirSync(path.join(slow, 'bin'))
+    writeFileSync(path.join(slow, 'bin/initdb'), `#!/bin/sh\nexec '${bin}/initdb' "$@"\n`, { mode: 0o755 })
+    const postgres = `#!/bin/sh\n[ "$1" = -D ] && sleep 11\nexec '${bin}/postgres' "$@"\n`
+    writeFileSync(path.join(slow, 'bin/postgres'), postgres, { mode: 0o755 })
+    const server = await run(dir, { EMBEDDED_POSTGRES_BIN: path.join(slow, 'bin') })
+    await server.says('[postgres] no answer after 10 s, still waiting')
+    await server.up()
+  })
+
   it('does not open the old data once it has moved', async () => {
     const dir = folder(install)
     const moved = await run(dir)
