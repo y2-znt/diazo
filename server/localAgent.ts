@@ -38,9 +38,12 @@ const claudeCatalogSchema = z
   )
   .max(CLAUDE_CATALOG_MAX)
 
-/* Rust owns the preferences (ADR 0019); the runs and the polls stay here. */
-function notWhileRustIsAway(_req: Request, res: Response, next: NextFunction) {
-  if (rustAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+/* Rust owns the preferences (ADR 0019); the runs and the polls stay here.
+   An unknown agent is still a 404. */
+function notWhileRustIsAway(req: Request, res: Response, next: NextFunction) {
+  const { agent } = req.params
+  if ((agent === undefined || isAcpAgent(agent)) && rustAway())
+    return void res.status(503).json({ error: 'the server is not available, try again' })
   next()
 }
 

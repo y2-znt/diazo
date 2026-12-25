@@ -6,7 +6,7 @@
 //! asks it who is online, to stop the runs of an agent switched off, and to
 //! wake the work a change can make runnable.
 
-use std::{error::Error, sync::Arc};
+use std::{error::Error, sync::Arc, time::Duration};
 
 use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -14,6 +14,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use tokio::time::timeout;
 
 use crate::{
     database::{Database, Value as Param, reasons},
@@ -32,6 +33,9 @@ const SAVE_ACP: &str = include_str!("../queries/acp_agent_save.sql");
 
 /// `CLAUDE_EFFORTS` and `ACP_EFFORT_ORDER`; Grok's are the first four.
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Node answers who is online from memory; a stuck one must not hold the page.
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const AWAY: &str = "the server is not available, try again";
 
@@ -168,25 +172,31 @@ impl LocalAgents {
     }
 
     async fn say(&self, agent: Agent, user: &str, headers: &HeaderMap) -> Response {
-        let (preference, online) = tokio::join!(
-            self.read(agent, user),
-            self.node.has_desktop(user, agent.name())
-        );
-        let Ok(preference) = preference else {
-            return fail(
-                headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "local agent unavailable",
-            )
-            .await;
+        let (preference, online) =
+            tokio::join!(self.read(agent, user), self.is_online(agent, user));
+        let preference = match preference {
+            Ok(preference) => preference,
+            Err(error) => {
+                eprintln!("local agent not read: {}", reasons(&*error));
+                let status = StatusCode::INTERNAL_SERVER_ERROR;
+                return fail(headers, status, "local agent unavailable").await;
+            }
         };
-        let Ok(online) = online else {
-            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        let online = match online {
+            Ok(online) => online,
+            Err(error) => {
+                eprintln!("desktop not known, node did not answer: {error}");
+                return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+            }
         };
         match Json::of(&View { preference, online }).await {
             Ok(json) => json.answer(headers).await,
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
+    }
+
+    async fn is_online(&self, agent: Agent, user: &str) -> Result<bool, Failure> {
+        timeout(ONLINE_TIMEOUT, self.node.has_desktop(user, agent.name())).await?
     }
 
     async fn read(&self, agent: Agent, user: &str) -> Result<Preference, Failure> {

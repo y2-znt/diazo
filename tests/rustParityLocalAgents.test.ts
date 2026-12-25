@@ -98,6 +98,8 @@ describe.skipIf(!binary)('Node and Rust write the same local agent preferences',
     const polled = await user.post(`${url}/poll`, { deviceId: DEVICE, catalog: [] })
     expect(polled.status).toBe(200)
   }
+  /** A wake is sent in the background: one may still come from the test before. */
+  const stops = () => middle.asked.filter((url) => url.endsWith('/stop'))
   const stopped = (agent: string) => `/internal/users/${userId}/local-agents/${agent}/stop`
 
   beforeAll(async () => {
@@ -183,7 +185,7 @@ describe.skipIf(!binary)('Node and Rust write the same local agent preferences',
       await put(rust.port, url, { enabled: true, model })
       const wake = `/internal/users/${userId}/wake`
       await until(async () => middle.asked.includes(wake) || undefined, 'Rust wakes the work')
-      expect(middle.asked).toEqual([wake])
+      expect(stops()).toEqual([])
 
       await desktopPolls(url)
       expect(await online(url)).toBe(true)
@@ -194,8 +196,11 @@ describe.skipIf(!binary)('Node and Rust write the same local agent preferences',
       middle.asked.length = 0
       expect((await put(rust.port, url, { enabled: false, model })).status).toBe(200)
       expect(await online(url)).toBe(false)
-      await until(async () => middle.asked.includes(wake) || undefined, 'Rust wakes the work')
-      expect(middle.asked).toEqual([stopped(agent), wake])
+      expect(stops()).toEqual([stopped(agent)])
+      await until(
+        async () => middle.asked.lastIndexOf(wake) > middle.asked.indexOf(stopped(agent)) || undefined,
+        'Rust wakes the work after the stop',
+      )
     },
   )
 
@@ -216,6 +221,16 @@ describe.skipIf(!binary)('Node and Rust write the same local agent preferences',
     const saved = await put(rust.port, url, { enabled: true, model: 'opus' })
     expect(saved.status).toBe(200)
     expect((await rows())[0]).toMatchObject({ enabled: true, model: 'opus' })
+  })
+
+  it('answers 503 when Node takes too long to say who is online', async () => {
+    let release = () => {}
+    middle.holds = [{ match: /\/local-agents\/claude$/, release: new Promise((resolve) => (release = resolve)) }]
+    const read = await get(rust.port, CLAUDE.url)
+    release()
+    expect(read.status).toBe(503)
+    expect(JSON.parse(read.body)).toEqual(AWAY)
+    expect(rust.log()).toContain('desktop not known, node did not answer')
   })
 
   it('finishes switching off for a browser that left', async () => {
@@ -260,7 +275,7 @@ describe.skipIf(!binary)('Node and Rust write the same local agent preferences',
     }
     expect((await put(rust.port, url, '{"enabled":')).status).toBe(400)
     expect(await rows()).toEqual(before)
-    expect(middle.asked).toEqual([])
+    expect(stops()).toEqual([])
   })
 
   it('leaves the other addresses to Node, and its internal ones to who has the secret', async () => {
@@ -380,5 +395,6 @@ describe.skipIf(!binary)("with Rust in front, local agent preferences are Rust's
       expect(polled.status).toBe(200)
       expect(await polled.json()).toMatchObject({ enabled: true })
     }
+    expect((await user.get('/api/local-agent/acp/other')).status).toBe(404)
   })
 })
