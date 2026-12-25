@@ -15,6 +15,7 @@ import type { UserEvent } from '../shared/userEvents.ts'
 const HEARTBEAT_MS = 25_000
 
 const streams = new Map<string, Set<Response>>()
+let ended = false
 
 export function subscribe(req: Request, res: Response): void {
   const userId = req.user!.id
@@ -26,6 +27,8 @@ export function subscribe(req: Request, res: Response): void {
     'X-Accel-Buffering': 'no',
   })
   res.write('retry: 5000\n\n')
+  // cut without an answer, Rust would send a 502, and a page never retries one
+  if (ended) return void res.end()
   let set = streams.get(userId)
   if (!set) streams.set(userId, (set = new Set()))
   set.add(res)
@@ -46,6 +49,7 @@ export function notifyUsers(userIds: Iterable<string>, event: UserEvent): void {
 
 /** Shutting down: each page opens its stream again on the next process. */
 export function endStreams(): void {
+  ended = true
   for (const set of streams.values()) for (const res of set) res.destroy()
 }
 
