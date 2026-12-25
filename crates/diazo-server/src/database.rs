@@ -18,7 +18,8 @@ type Failure = Box<dyn Error + Send + Sync>;
 const TIMEOUT: Duration = Duration::from_millis(500);
 
 /// To open a connection, which may take several trips to a database far away.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Until then a database that hangs keeps every place, even once it is back.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 const CONNECTIONS: usize = 5;
 
