@@ -94,6 +94,15 @@ describe('when Rust does not start', () => {
     }
   })
 
+  it('answers when the path of the file ends with a slash', async () => {
+    const server = await startServer({ RUST_SERVER_BIN: `${launcher('slash').file}/` })
+    try {
+      expect(await answeredBy(server.port)).toBe('node')
+    } finally {
+      server.stop()
+    }
+  })
+
   it('answers while it tries again', async () => {
     const rust = launcher('fails')
     rust.breaks()
