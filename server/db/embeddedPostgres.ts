@@ -19,6 +19,10 @@ const SOCKETS = 'diazo-pg-'
 const FIRST_WAIT_MS = 500
 const LONGEST_WAIT_MS = 30_000
 const STOP_TIMEOUT_MS = 60_000
+/** Asked to stop while it repairs itself after a process of its own was killed,
+ *  Postgres never ends. SIGQUIT ends it at once: what was committed stays, and
+ *  the next start repairs. */
+const QUIT_AFTER_MS = 5_000
 
 const SETTINGS = {
   listen_addresses: '',
@@ -72,16 +76,22 @@ export async function startEmbedded(bin: string, data: string, fill: (url: strin
 
 export async function stopEmbedded(): Promise<void> {
   stopping = true
-  const running = current
-  running?.child.kill('SIGINT')
-  await running?.gone
+  await stop(current)
   process.off('exit', abandon)
   if (sockets) rmSync(sockets, { recursive: true, force: true })
 }
 
+async function stop(running: Running | undefined): Promise<void> {
+  if (!running) return
+  running.child.kill('SIGINT')
+  const quit = setTimeout(() => running.child.kill('SIGQUIT'), QUIT_AFTER_MS)
+  await running.gone
+  clearTimeout(quit)
+}
+
 /** Too late to wait: Postgres ends on its own after this. */
 function abandon(): void {
-  current?.child.kill('SIGINT')
+  current?.child.kill(stopping ? 'SIGQUIT' : 'SIGINT')
   rmSync(sockets, { recursive: true, force: true })
 }
 
@@ -109,8 +119,7 @@ async function create(bin: string, dir: string, fill: () => Promise<void>): Prom
     if (reason !== 'exit code 0') throw new Error(`Postgres did not stop cleanly (${reason})`)
     renameSync(draft, dir)
   } catch (error) {
-    current?.child.kill('SIGINT')
-    await current?.gone
+    await stop(current)
     rmSync(draft, { recursive: true, force: true })
     throw error
   }
@@ -183,9 +192,12 @@ async function release(dir: string): Promise<void> {
   /* another Postgres: this one refuses to start until that number is free */
   if (!commandLine(pid).includes(` -D ${dir} -k `)) return
   process.kill(pid, 'SIGINT')
-  const end = Date.now() + STOP_TIMEOUT_MS
+  const asked = Date.now()
+  let quit = false
   while (existsSync(lock) && processName(pid) === 'postgres') {
-    if (Date.now() > end) throw new Error(`the Postgres left on ${dir} (process ${pid}) does not stop`)
+    const waited = Date.now() - asked
+    if (waited > STOP_TIMEOUT_MS) throw new Error(`the Postgres left on ${dir} (process ${pid}) does not stop`)
+    if (!quit && waited > QUIT_AFTER_MS) quit = process.kill(pid, 'SIGQUIT')
     await sleep(50)
   }
   if (path.basename(left).startsWith(SOCKETS)) rmSync(left, { recursive: true, force: true })

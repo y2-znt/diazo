@@ -237,6 +237,44 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     expect(await next.canvases()).toContain('Before the kill')
   })
 
+  /** Frozen, it keeps Postgres from ending when it is asked to stop. */
+  async function freezeCheckpointer(dir: string) {
+    const client = await sql(dir)
+    const { rows } = await client.query(`select pid from pg_stat_activity where backend_type = 'checkpointer'`)
+    await client.end()
+    process.kill(rows[0].pid, 'SIGSTOP')
+  }
+
+  it('takes over from a Postgres that does not stop when asked', async () => {
+    const dir = folder(install)
+    const killed = await run(dir)
+    await killed.up()
+    await freezeCheckpointer(dir)
+    const pid = postmaster(dir)
+    killed.child.kill('SIGKILL')
+    await killed.exit
+
+    const next = await run(dir)
+    await next.up()
+    expect(alive(pid)).toBe(false)
+    expect(await next.canvases()).toContain('Été')
+  })
+
+  it('leaves no Postgres behind when it does not stop as asked', async () => {
+    const dir = folder(install)
+    const server = await run(dir)
+    await server.up()
+    await freezeCheckpointer(dir)
+    const pid = postmaster(dir)
+    server.child.kill('SIGTERM')
+    expect(await server.exit).toBe(0)
+    expect(alive(pid)).toBe(false)
+
+    const next = await run(dir)
+    await next.up()
+    expect(await next.canvases()).toContain('Été')
+  })
+
   it('starts Postgres again when it is killed', async () => {
     const dir = folder(install)
     const server = await run(dir)
