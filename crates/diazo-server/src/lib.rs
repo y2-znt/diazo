@@ -9,6 +9,7 @@ pub mod fresh;
 pub mod front;
 pub mod history;
 pub mod json;
+pub mod local_agents;
 pub mod node;
 pub mod notifications;
 pub mod preferences;

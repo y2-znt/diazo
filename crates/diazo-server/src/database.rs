@@ -32,6 +32,7 @@ pub(crate) enum Value<'a> {
     Text(&'a str),
     Bigint(i64),
     Bool(bool),
+    Nullable(Option<&'a str>),
 }
 
 pub struct Database(Pool);
@@ -94,6 +95,7 @@ impl Database {
                 Value::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
                 Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
                 Value::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
+                Value::Nullable(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
             })
             .collect();
         let deadline = Instant::now() + WRITE_TIMEOUT;
