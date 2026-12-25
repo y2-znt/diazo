@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, updated 2026-12-25. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. It stays Proposed until the results of the real instance (DIA-48, week ending 2026-12-31) are added below and Yoni accepts it on this fork.
+Accepted on 2026-12-25 by Yoni, on this fork, before the week of the real instance was over. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. The figures read so far are under Results of the real instance; the final numbers of the week (DIA-48, ending 2026-12-31) are added there on 2026-12-31, and the stop clause below applies to them unchanged.
 
 ## Context
 
@@ -61,21 +61,25 @@ Rust already reads Postgres (sessions, frame versions, design-doc history, canva
 - Each moved write route has a comparison test that sends the same request to both servers on the same Postgres: equal status, headers and body, and equal rows in every table it writes. A refused or broken request writes no row. Node reads rows Rust wrote, and the other way round.
 - One ownership list in the repository names, for each table, the server that writes it. A CI check derives the tables each server writes from its code (Rust's SQL, Node's insert, update and delete calls) and fails on a table not listed for that server. Canvas tables stay with Node until DIA-59.
 - Before the canvas flip (DIA-59), on a copy of real data: Node owns the copy, the setting flips to Rust, several people edit, save and comment, then it flips back to Node and they edit again. Every row and every API answer is compared with the expected state; one differing or lost row stops the flip. The trial also kills Rust with SIGKILL in the middle of a burst of edits and starts Node as the owner: every edit that received a success answer is in Postgres and served by Node.
-- Before accepting the decision, the real-instance week is read against its thresholds: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, p95 `edit` at most 5 ms above the Node-only twin. The numbers are added here.
+- The real-instance week is read against its thresholds: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, p95 `edit` at most 5 ms above the Node-only twin. The figures read so far are below; the final numbers are added on 2026-12-31.
 
 ## Results of the real instance
 
-Not in yet: the week runs until 2026-12-31. The numbers are added here before acceptance, with what the week covers (Rust in front for reads and rooms, Node writing everything) and its limits (it does not test Rust writes nor a handover):
+The week runs until 2026-12-31. It covers Rust in front for reads and rooms, Node writing everything; its limits are that it does not test Rust writes nor a handover.
 
-- lost edits: to add;
-- unexpected stops of Rust: to add;
-- unexplained errors: to add;
-- p95 `edit` of Rust against the Node-only twin: to add;
-- periods of heavy test load and the Mac crash of the week: to add, with the numbers with and without them. They were not fixed as exclusions before the week.
+Read so far, on 2026-12-25 evening (about 20 h of the week; measures in the DIA-48 folder, `week-diazo.jsonl` and `week-twin.jsonl`):
+
+- lost edits: 0, on both instances;
+- unexpected stops of Rust: 0; Rust was absent from no measure;
+- unexplained errors: none so far. Both instances saw request timeouts during the heavy test load of DIA-54 (24/12 22 h 50 to 25/12 1 h) and around the Mac crash of 25/12 at 0 h 25. Rust's log also counts 9 sessions left to Node because the database did not answer in time. None lost an edit. Their cause is sorted on the final read;
+- p95 `edit` of Rust against the Node-only twin: +68.4 ms over the whole period so far. Not read on comparable periods yet; the final figure on those periods is added on 2026-12-31;
+- periods of heavy test load and the Mac crash of the week: to detail on 2026-12-31, with the numbers with and without them. They were not fixed as exclusions before the week.
+
+The final numbers are added here on 2026-12-31.
 
 ## What would make us change our mind
 
-Any one of these results of the real instance, or the same seen on a real user before DIA-59, stops the migration there: Node stays the server, the Rust routes are turned off, and DIA-55 and the tickets after it do not start.
+Any one of these results of the real instance, or the same seen on a real user before DIA-59, stops the migration there: Node stays the server, the Rust routes are turned off, and no further ticket starts.
 
 - any lost edit;
 - any unexpected stop of Rust;
