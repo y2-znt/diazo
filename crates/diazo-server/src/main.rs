@@ -17,6 +17,7 @@ use diazo_server::{
     front::Parts,
     history::History,
     node::Node,
+    notifications::Notifications,
     preferences::Preferences,
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
@@ -57,11 +58,32 @@ async fn main() -> Result<(), Failure> {
         Some(url) => {
             let versions = variable("CANVAS_VERSIONS_FILE")?.map(PathBuf::from);
             let parts = match versions {
-                Some(versions) => Parts {
-                    rooms: Some(Rooms::new(&url, versions.clone())?),
-                    canvases: canvas_route(&url, versions.clone()),
-                    preferences: preferences_route(versions),
-                },
+                Some(versions) => {
+                    let rooms = Rooms::new(&url, versions.clone())?;
+                    let core = core()
+                        .inspect_err(|error| eprintln!("database left to node: {error}"))
+                        .ok();
+                    Parts {
+                        rooms: Some(rooms),
+                        canvases: core
+                            .as_ref()
+                            .map(|core| canvas_route(&url, versions.clone(), core)),
+                        preferences: core.as_ref().map(|core| {
+                            Preferences::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                versions.clone(),
+                            )
+                        }),
+                        notifications: core.as_ref().map(|core| {
+                            Notifications::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                variable("SMTP_HOST").ok().flatten().is_some(),
+                            )
+                        }),
+                    }
+                }
                 None => Parts::default(),
             };
             let app = diazo_server::front::router(&url, parts)
@@ -99,59 +121,41 @@ fn variable(name: &str) -> Result<Option<String>, Failure> {
     }
 }
 
-/// What is wrong with its settings takes nothing away: Node answers these
-/// routes too.
-fn canvas_route(node: &str, versions: PathBuf) -> Option<CanvasRoute> {
-    let build = || {
-        let needed = |name| -> Result<String, Failure> {
-            Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
-        };
-        let database = Arc::new(Database::new(
-            &needed("DATABASE_URL")?,
-            variable("PGSSLMODE")?.as_deref(),
-        )?);
-        let settings = Settings {
-            secret: &needed("BETTER_AUTH_SECRET")?,
-            origin: &needed("BETTER_AUTH_URL")?,
-        };
-        let sessions = Sessions::new(Arc::clone(&database), &settings);
-        let node = Arc::new(Node::new(node, versions));
-        Ok(CanvasRoute {
-            access: Access::new(sessions, Arc::clone(&node)),
-            canvases: Canvases::new(node, CANVASES),
-            history: History(database),
-        })
-    };
-    build()
-        .inspect_err(|error: &Failure| eprintln!("every canvas is left to node: {error}"))
-        .ok()
+/// What Rust writes needs Postgres and the sessions Node signs; without them,
+/// Node keeps every route and answers them as before.
+struct Core {
+    database: Arc<Database>,
+    sessions: Sessions,
 }
 
-/// The preferences a person stars or picks, written here (ADR 0019). Without
-/// the database settings they stay with Node.
-fn preferences_route(versions: PathBuf) -> Option<Preferences> {
-    let build = || -> Result<Preferences, Failure> {
-        let needed = |name| -> Result<String, Failure> {
-            Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
-        };
-        let database = Arc::new(Database::new(
-            &needed("DATABASE_URL")?,
-            variable("PGSSLMODE")?.as_deref(),
-        )?);
-        let secret = needed("BETTER_AUTH_SECRET")?;
-        let origin = needed("BETTER_AUTH_URL")?;
-        let sessions = Sessions::new(
-            Arc::clone(&database),
-            &Settings {
-                secret: &secret,
-                origin: &origin,
-            },
-        );
-        Ok(Preferences::new(database, sessions, versions))
+/// `None` when a setting is missing or wrong: the error says which.
+fn core() -> Result<Core, Failure> {
+    let needed = |name: &str| -> Result<String, Failure> {
+        Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
     };
-    build()
-        .inspect_err(|error| eprintln!("preferences stay with node: {error}"))
-        .ok()
+    let database = Arc::new(Database::new(
+        &needed("DATABASE_URL")?,
+        variable("PGSSLMODE")?.as_deref(),
+    )?);
+    let secret = needed("BETTER_AUTH_SECRET")?;
+    let origin = needed("BETTER_AUTH_URL")?;
+    let sessions = Sessions::new(
+        Arc::clone(&database),
+        &Settings {
+            secret: &secret,
+            origin: &origin,
+        },
+    );
+    Ok(Core { database, sessions })
+}
+
+fn canvas_route(node: &str, versions: PathBuf, core: &Core) -> CanvasRoute {
+    let node = Arc::new(Node::new(node, versions));
+    CanvasRoute {
+        access: Access::new(core.sessions.clone(), Arc::clone(&node)),
+        canvases: Canvases::new(node, CANVASES),
+        history: History(Arc::clone(&core.database)),
+    }
 }
 
 /// IPv6 and IPv4 at once, or IPv4 alone where there is no IPv6.

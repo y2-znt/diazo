@@ -31,7 +31,9 @@ use hyper_util::{
 use serde::Serialize;
 use tokio::io::copy_bidirectional;
 
-use crate::{canvas_route::CanvasRoute, preferences::Preferences, rooms::Rooms};
+use crate::{
+    canvas_route::CanvasRoute, notifications::Notifications, preferences::Preferences, rooms::Rooms,
+};
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
@@ -75,6 +77,7 @@ pub struct Parts {
     pub canvases: Option<CanvasRoute>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
+    pub notifications: Option<Notifications>,
 }
 
 #[derive(Serialize)]
@@ -159,7 +162,23 @@ async fn pass(
                     .answer(asked, &user, &parts.headers, &bytes)
                     .await
             }
-            Err(_) => Preferences::too_large(&parts.headers).await,
+            Err(_) => crate::preferences::too_large(&parts.headers).await,
+        };
+        return answer;
+    }
+    if protocol.is_none()
+        && let Some(notifications) = &front.parts.notifications
+        && let Some(asked) = crate::notifications::asked(request.method(), request.uri())
+        && let Some(user) = notifications.writer(request.headers()).await
+    {
+        let (parts, body) = request.into_parts();
+        let answer = match axum::body::to_bytes(body, crate::preferences::BODY_LIMIT).await {
+            Ok(bytes) => {
+                notifications
+                    .answer(asked, &user, &parts.headers, &bytes)
+                    .await
+            }
+            Err(_) => crate::preferences::too_large(&parts.headers).await,
         };
         return answer;
     }

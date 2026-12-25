@@ -31,6 +31,7 @@ pub struct Settings<'a> {
     pub origin: &'a str,
 }
 
+#[derive(Clone)]
 pub struct Sessions {
     database: Arc<Database>,
     secret: Secret,
