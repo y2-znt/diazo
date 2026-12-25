@@ -6,7 +6,7 @@ import { and, desc, eq, inArray, isNotNull, sql, type QueryPromise } from 'drizz
 import { refusal } from './failure.ts'
 import { db } from './index.ts'
 import * as t from './schema.ts'
-import { inOrder, landed as writesLanded, ordered, swallow } from './writeLog.ts'
+import { allLanded as writesAllLanded, inOrder, landed as writesLanded, ordered, swallow } from './writeLog.ts'
 import { extractAssetIds } from '../assets.ts'
 import { canonicalAgentName, roleByAgentName } from '../../shared/agents.ts'
 import { isCommunityCategory } from '../../shared/types.ts'
@@ -1525,6 +1525,16 @@ export async function flush(getFrame: (id: string) => Frame | undefined): Promis
   )
   await pendingVersionWrites(() => true)
   await ordered()
+}
+
+/** Everything written since `followAll` is in the database, and every frame as it
+ *  is now. It fails as `landed` in server/db/writeLog.ts does. The rows go first:
+ *  a frame needs that of its canvas. */
+export async function allLanded(getFrame: (id: string) => Frame | undefined): Promise<void> {
+  await writesAllLanded()
+  await Promise.all([...dirtyFrames.keys()].flatMap((id) => getFrame(id) ?? []).map(writeFrame)).catch((err: unknown) =>
+    Promise.reject(refusal(err)),
+  )
 }
 
 /** What a job's requests wrote is in the database: the frames of its canvas as

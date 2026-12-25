@@ -79,6 +79,8 @@ import { classifyDriftUrl } from '../shared/drift.ts'
 import { usageReport } from './agentRuns.ts'
 import { RUN_PAGE_MAX, findRun, flushRuns, getRun, hydrateRuns, listRuns, readRun, roomRuns, wireRuns } from './runs.ts'
 import * as externalRuns from './externalRuns.ts'
+import { LAST_SAVE_MS, saveAgain } from './lastSave.ts'
+import { followAll } from './db/writeLog.ts'
 import { flushRunFrames, hydrateRunFrames, pendingFrames, removedFrame, wireRunFrames } from './runFrames.ts'
 import { decide, refusalOf, reviewFrames, rollBackExecution } from './runReview.ts'
 import { hydrateOpenAsks, openAskOf } from './runLifecycle.ts'
@@ -389,9 +391,15 @@ process.on('unhandledRejection', (reason) => {
 let closeHttp = async () => {}
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.once(sig, () => {
-    const flush = () => persist.flush((id) => store.getFrame(id))
+    const ownPostgres = databaseUrl !== undefined && !env.DATABASE_URL
+    if (ownPostgres) followAll()
+    const flush = async () => {
+      await persist.flush((id) => store.getFrame(id))
+      if (ownPostgres) await saveAgain((id) => store.getFrame(id))
+    }
     const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
-    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + 1500).unref()
+    const lastSave = ownPostgres ? LAST_SAVE_MS : 0
+    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + lastSave + 1500).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
       .catch((err) => console.error('runner drain on shutdown failed', err))
       // Rust first: the last requests it lets finish still need this server

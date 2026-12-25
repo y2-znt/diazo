@@ -11,6 +11,7 @@ import { loggable, refusal, WriteLost } from './failure.ts'
  * enough for a run a worker executes (server/jobHost.ts), which is told that
  * its work is stored. So the writes asked for by a job's requests are followed:
  * `landed` makes the refused ones again, and throws while they are refused.
+ * So are all of them once the process stops: no next write will come.
  */
 
 interface Write {
@@ -30,6 +31,7 @@ const writes: Write[] = []
 const followed = new Set<string>()
 const asking = new AsyncLocalStorage<string>()
 let mending: Promise<void> | undefined
+let stopping = false
 
 function prune() {
   if (mending) return
@@ -90,7 +92,8 @@ export function swallow(query: Promise<unknown>, again?: () => Promise<unknown>)
         () => {},
         (error: unknown) => {
           console.error('[db] write failed', loggable(error))
-          if (job && followed.has(job)) write.refused = { error: repeat ? refusal(error) : new WriteLost(error) }
+          if (stopping || (job && followed.has(job)))
+            write.refused = { error: repeat ? refusal(error) : new WriteLost(error) }
         },
       )
       .then(() => {
@@ -106,14 +109,19 @@ export function follow(job: string) {
   followed.add(job)
 }
 
+/** From now on, `allLanded` answers for every write, those under way included. */
+export function followAll() {
+  stopping = true
+}
+
 /** Nobody waits for this job's writes any more: the refused ones are given up. */
 export function unfollow(job: string) {
   followed.delete(job)
-  giveUp(job)
+  giveUp(writes.filter((write) => write.job === job))
 }
 
-function giveUp(job: string) {
-  for (const write of writes) if (write.job === job) delete write.refused
+function giveUp(given: readonly Write[]) {
+  for (const write of given) delete write.refused
   prune()
 }
 
@@ -140,8 +148,12 @@ async function mend(): Promise<void> {
 
 /** Everything this job asked for is in the database. Throws when it is not, and
  *  may then be called again. A `WriteLost` is said once: that write is given up. */
-export async function landed(job: string): Promise<void> {
-  const mine = writes.filter((write) => write.job === job)
+export const landed = (job: string): Promise<void> => land(writes.filter((write) => write.job === job))
+
+/** The same for every write since `followAll`. */
+export const allLanded = (): Promise<void> => land([...writes])
+
+async function land(mine: readonly Write[]): Promise<void> {
   await Promise.all(mine.map((write) => write.done))
   if (!mine.some((write) => write.refused)) return
   mending ??= mend().finally(() => {
@@ -152,6 +164,6 @@ export async function landed(job: string): Promise<void> {
   const left = mine.flatMap((write) => write.refused ?? [])
   const passing = left.find(({ error }) => !(error instanceof WriteLost))
   if (passing) throw passing.error
-  giveUp(job)
+  giveUp(mine)
   if (left[0]) throw left[0].error
 }

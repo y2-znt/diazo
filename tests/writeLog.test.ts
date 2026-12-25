@@ -1,7 +1,7 @@
 import { DrizzleQueryError } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loggable, WriteLost } from '../server/db/failure.ts'
-import { asJob, follow, landed, swallow, unfollow } from '../server/db/writeLog.ts'
+import { allLanded, asJob, follow, followAll, landed, swallow, unfollow } from '../server/db/writeLog.ts'
 
 /**
  * The writes nobody waits for, when a worker has to be told that they are in
@@ -103,5 +103,21 @@ describe('any other write', () => {
     await landed('not followed')
     expect(made).toEqual([])
     expect(console.error).toHaveBeenCalledTimes(2)
+  })
+})
+
+/* last: there is no way back from a stop */
+describe('the writes of a process that stops', () => {
+  it('have all landed once the database is back, the one under way at the signal included', async () => {
+    away = gone()
+    write('under way')
+    followAll()
+    write('after')
+    await expect(allLanded()).rejects.toThrow('Connection terminated')
+    away = undefined
+    await allLanded()
+    expect(made).toEqual(['under way', 'after'])
+    await allLanded()
+    expect(made).toHaveLength(2)
   })
 })

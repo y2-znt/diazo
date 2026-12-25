@@ -132,7 +132,22 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
       async add(name: string) {
         const owner = new Client(server)
         owner.cookies = new Map(cookies)
-        expect((await owner.post('/api/canvases', { name })).status).toBeLessThan(300)
+        const response = await owner.post('/api/canvases', { name })
+        expect(response.status).toBeLessThan(300)
+        return ((await response.json()) as { id: string }).id
+      },
+      async addFrame(canvas: string, name: string) {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        const response = await owner.post(`/api/canvases/${canvas}/frames`, { name, html: '<p>Hi</p>' })
+        expect(response.status).toBeLessThan(300)
+      },
+      async frames(canvas: string) {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        const response = await owner.get(`/api/canvases/${canvas}`)
+        const { frames } = (await response.json()) as { frames: { name: string }[] }
+        return frames.map(({ name }) => name)
       },
       events() {
         const owner = new Client(server)
@@ -221,6 +236,31 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     const again = await run(dir)
     await again.up()
     expect(await again.canvases()).toContain('Answered for')
+  })
+
+  it.each(['canvas', 'frame'])('keeps the last %s when the signal reaches Postgres too', async (last) => {
+    const dir = folder(install)
+    const server = await run(dir)
+    await server.up()
+    const slow = await sql(dir)
+    const canvas = await server.add('Drawing')
+    await slow.query('begin; lock table canvases, frames in access exclusive mode')
+    if (last === 'canvas') await server.add('Last')
+    else await server.addFrame(canvas, 'Last')
+    const pid = postmaster(dir)
+    const { stdout } = await promisify(execFile)('ps', ['-A', '-o', 'pid=,ppid='])
+    const children = stdout
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/).map(Number))
+      .flatMap(([child, parent]) => (child && parent === pid ? [child] : []))
+    server.child.kill()
+    for (const one of [pid, ...children]) process.kill(one, 'SIGTERM')
+    await slow.end().catch(() => {})
+    expect(await server.exit).toBe(0)
+    expect(server.log()).toContain('[postgres] stopped')
+    const again = await run(dir)
+    await again.up()
+    expect(last === 'canvas' ? await again.canvases() : await again.frames(canvas)).toContain('Last')
   })
 
   it('accepts nothing after its last save, even with a Home tab open', async () => {
