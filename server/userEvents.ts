@@ -44,6 +44,11 @@ export function notifyUsers(userIds: Iterable<string>, event: UserEvent): void {
   for (const id of new Set(userIds)) for (const res of streams.get(id) ?? []) res.write(line)
 }
 
+/** Shutting down: each page opens its stream again on the next process. */
+export function endStreams(): void {
+  for (const set of streams.values()) for (const res of set) res.destroy()
+}
+
 /** Test seam: open streams for a user. */
 export function streamCount(userId: string): number {
   return streams.get(userId)?.size ?? 0

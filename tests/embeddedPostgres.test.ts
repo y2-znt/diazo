@@ -18,6 +18,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -133,6 +134,12 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
         owner.cookies = new Map(cookies)
         expect((await owner.post('/api/canvases', { name })).status).toBeLessThan(300)
       },
+      events() {
+        const owner = new Client(server)
+        owner.cookies = new Map(cookies)
+        return owner.get('/api/me/events')
+      },
+      port,
     }
   }
 
@@ -214,6 +221,40 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     const again = await run(dir)
     await again.up()
     expect(await again.canvases()).toContain('Answered for')
+  })
+
+  it('accepts nothing after its last save, even with a Home tab open', async () => {
+    const dir = folder(install)
+    const server = await run(dir)
+    await server.up()
+    const home = await server.events()
+    const slow = await sql(dir)
+    await slow.query('begin; lock table canvases in access exclusive mode')
+    await server.add('Accepted before the stop')
+    server.child.kill('SIGINT')
+    const during = server.add('Accepted during the stop').then(
+      () => true,
+      () => false,
+    )
+    const refused = () =>
+      new Promise<boolean>((resolve) => {
+        const socket = connect(server.port, '127.0.0.1')
+        socket.once('connect', () => {
+          socket.destroy()
+          resolve(false)
+        })
+        socket.once('error', () => resolve(true))
+      })
+    await until(refused, 'the server to refuse connections before its last save')
+    await slow.query('commit').catch(() => {})
+    await slow.end().catch(() => {})
+    expect(await server.exit).toBe(0)
+    await home.text().catch(() => {})
+    const again = await run(dir)
+    await again.up()
+    const kept = await again.canvases()
+    expect(kept).toContain('Accepted before the stop')
+    expect(kept.includes('Accepted during the stop')).toBe(await during)
   })
 
   it('takes over from a Diazo killed at once', async () => {

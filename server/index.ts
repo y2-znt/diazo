@@ -89,6 +89,7 @@ import { queueDeps } from './runQueue.ts'
 import { agentRunner, runnerMode } from './residentRunner.ts'
 import { openChannel, requestWake } from './runBridge.ts'
 import { JOBS_PATH } from './jobContract.ts'
+import { HTTP_CLOSE_MS, httpCloser } from './closeHttp.ts'
 import { agentJobsRouter, drainJobs, followJobs, forgetJobs, liveJobs } from './jobHost.ts'
 import { linkWorkers } from './workerLink.ts'
 import { runTimeline } from './runReplay.ts'
@@ -380,22 +381,27 @@ process.on('unhandledRejection', (reason) => {
 /* Shutting down: the runner starts nothing new and gives running runs up to
    DOOP_RUNNER_GRACE_MS, then ends their leases so the next process resumes
    them; what a worker asked for is answered and its next requests are sent
-   away until that process is up; then the debounced frame writes are flushed
+   away until that process is up; then the HTTP server closes, and only then
+   are the debounced writes flushed, so that nothing is accepted after them
    — with a hard-exit timeout so a wedged DB can never keep the process (and
    the port) alive */
+/** Set once the HTTP server exists. */
+let closeHttp = async () => {}
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.once(sig, () => {
     const flush = () => persist.flush((id) => store.getFrame(id))
     const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
-    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + 1500).unref()
+    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + 1500).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
       .catch((err) => console.error('runner drain on shutdown failed', err))
+      // Rust first: the last requests it lets finish still need this server
+      .then(stopRust)
+      .then(() => closeHttp())
+      .catch((err) => console.error('closing the http server on shutdown failed', err))
       .then(() => Promise.all([flushRuns(), flushRunFrames()]))
+      .catch((err) => console.error('saving the runs on shutdown failed', err))
       .then(flush)
       .catch((err) => console.error('flush on shutdown failed', err))
-      // the last requests Rust lets finish may have written too
-      .then(async () => (await stopRust()) && flush())
-      .catch((err) => console.error('flush after the last requests failed', err))
       .then(closeDb)
       .catch((err) => console.error('closing the database failed', err))
       .finally(() => process.exit(0))
@@ -5046,6 +5052,7 @@ const wss = new WebSocketServer({
     zlibDeflateOptions: { level: 3 },
   },
 })
+closeHttp = httpCloser(server, wss)
 wss.on('connection', (ws, req) => serveRoom(ws, fromNodeHeaders(req.headers)))
 server.on('upgrade', (req, socket, head) => {
   const secret = req.headers['x-diazo-secret']

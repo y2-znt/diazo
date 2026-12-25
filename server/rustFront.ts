@@ -28,6 +28,8 @@ interface Front {
 }
 
 let rust: ChildProcess | undefined
+/** Holds the public port while Rust is not there. */
+let direct: Server | undefined
 let stopping = false
 
 /** Where Node notes the changes of a canvas when no file is named. */
@@ -43,14 +45,14 @@ export function listenBehindRust(server: HttpServer, front: Front, ready: () => 
   server.listen(0, '127.0.0.1', () => void keepRustInFront(server, front, ready))
 }
 
-/** Rust finishes the requests it has. False when it was not there. */
-export async function stopRust(): Promise<boolean> {
+/** Rust finishes the requests it has, and nobody holds the public port any more. */
+export async function stopRust(): Promise<void> {
   stopping = true
-  if (!rust) return false
+  direct?.close()
+  if (!rust) return
   const gone = exited(rust)
   rust.kill('SIGTERM')
   await gone
-  return true
 }
 
 async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, ready: () => void): Promise<void> {
@@ -77,7 +79,8 @@ async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, re
     rust = undefined
     if (stopping) return
 
-    const direct = await listenDirectly(server, port)
+    direct = await listenDirectly(server, port)
+    if (stopping) return void direct.close()
     announce()
     if (Date.now() - since > LONGEST_WAIT_MS) wait = FIRST_WAIT_MS
     console.error(`[rust] ${started ? 'stopped' : 'did not start'} (${reason}): node answers, next try in ${wait} ms`)
@@ -91,8 +94,8 @@ async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, re
 /** The same HTTP server on a second port. One already taken stops the process,
  *  as it does without Rust. */
 function listenDirectly(server: HttpServer, port: number): Promise<Server> {
-  const direct = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => server.emit('connection', socket))
-  return new Promise((resolve) => direct.listen(port, () => resolve(direct)))
+  const listener = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => server.emit('connection', socket))
+  return new Promise((resolve) => listener.listen(port, () => resolve(listener)))
 }
 
 /** Why it ended, or never began. */
