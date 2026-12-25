@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, updated 2026-12-24. Amended by [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md) on what Rust writes and who owns an open canvas.
+Proposed, updated 2026-12-24. Amended by [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down.
 
 ## Context
 

@@ -13,7 +13,7 @@ Status: current, updated 2026-12-25
 - Status records the decision only: Proposed, Accepted, Superseded by NNNN, or Withdrawn. Implementation progress lives in the Stip evidence.
 - **Never edit an accepted ADR.** Write a new one that supersedes or amends it, then update both rows here. Only its Status line may change (Superseded by NNNN) and typos may be fixed.
 - A withdrawn number stays in this table as Withdrawn, with the reason.
-- Agents propose (Proposed). Bryan accepts.
+- Agents propose (Proposed). Bryan accepts in the upstream repository; on Yoni's fork, Yoni accepts.
 
 ADRs 0001 to 0012 record decisions Bryan made before this index existed; their dates are the day the decision was made or merged.
 

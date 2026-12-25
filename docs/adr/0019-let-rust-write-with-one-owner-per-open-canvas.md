@@ -4,76 +4,84 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, updated 2026-12-25. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes and who owns an open canvas. It stays Proposed until the results of the real instance (DIA-48, week ending 2026-12-31) are added below.
+Proposed, updated 2026-12-25. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. It stays Proposed until the results of the real instance (DIA-48, week ending 2026-12-31) are added below and Yoni accepts it on this fork.
 
 ## Context
 
 [ADR 0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) had Rust read and Node write every row. Yoni decided on 2026-12-23 that the server ends in Rust only: Node stays during the migration, the web app stays in TypeScript, and the agent worker moves last (DIA-72). Two questions are left: how Rust writes, and who owns an open canvas.
 
-Node is the source of truth of every canvas and frame: `server/store.ts` keeps them all in memory, loaded at boot from Postgres, and mirrors each change without waiting for the database (`server/db/persist.ts`, `server/db/writeLog.ts`, one queue per canvas). If Rust wrote the rows of a canvas Node keeps in memory, Node would not see the change and its next write would erase Rust's; the same holds the other way round. Only the server that holds a canvas may write it, and only one server at a time.
+Node is the source of truth of every canvas and frame metadata: `server/store.ts` keeps them all in memory, loaded at boot from Postgres, and mirrors each change without waiting for the database (`server/db/persist.ts`, `server/db/writeLog.ts`, one queue per canvas). Frame HTML is the exception: it loads per canvas and is evicted when idle. If Rust wrote the rows of a canvas Node keeps in memory, Node would not see the change and its next write would erase Rust's; the same holds the other way round. Only the server that holds a canvas may write it, and only one server at a time.
 
-Rust already reads Postgres (sessions, frame versions, design-doc history, canvas reads through Node) and holds the WebSocket connections of the rooms, while Node still decides everything about them. Since 2026-12-24 22:42, a real copy of Diazo runs with Rust in front of Node on port 4401 beside an identical Node-only twin, probed every 30 s for a week. Its thresholds were fixed before the results (`SEUILS.md`).
+Node also mirrors workspaces and their members in memory (`server/workspaces.ts`), and canvas access reads them. It writes some tables outside its routes too: ChatGPT token refresh in `model_accounts`, `last_used_at` of agent keys, secret resealing (`server/secretBackfill.ts`), account deletion. A table whose rows Node still writes from anywhere has two writers as soon as Rust writes it.
+
+Rust already reads Postgres (sessions, frame versions, design-doc history, canvas reads through Node) and holds the WebSocket connections of the rooms, while Node still decides everything about them. Since 2026-12-24 22:42, a real copy of Diazo runs with Rust in front of Node on port 4401 beside an identical Node-only twin, probed every 30 s for a week. On 2026-12-24, before any result, Yugi proposed these thresholds, still to be validated by Yoni: 0 lost edits; 0 unexpected stops of Rust (the SIGKILL of 2026-12-24 21:28 UTC was a planned test); 0 unexplained errors; p95 `edit` at most 5 ms above the Node-only twin. The week tests Rust in front for reads and rooms while Node writes everything; it does not test Rust writing nor a handover of ownership.
 
 ## Decision
 
-**Rust writes to Postgres itself, and one server owns each open canvas at a time.**
+**Rust writes to Postgres itself; one server owns each table and each open canvas at a time; a route Rust owns is answered only by Rust.**
 
 - **Rust writes directly.** A route that moves to Rust checks the session and the rights, validates, and writes the same Postgres tables in one transaction, with the same response as Node. No shadow table, no change feed, no call to Node to write. The Node handler of the route stops being called in the same change.
-- **One writer per table.** While both servers run, each table is written by one server only. Rust starts with the tables Node reads from Postgres on demand and does not keep in memory: personal settings and keys (DIA-55), workspaces and members (DIA-56), sessions and agent access (DIA-57, DIA-58). Node keeps writing the tables behind its in-memory store (canvases, frames, frame HTML, pages, guidelines, comments, chat, compositions and the rest of the canvas state) until the canvas step. Rust writes none of them before.
-- **A write never changes hands halfway.** A write route Rust answers commits or rolls back before answering; it is never passed to Node once Rust has begun writing. A request Rust cannot handle before writing anything may still go to Node untouched, as reads do today.
+- **One writer per table, from every entry point.** While both servers run, each table has exactly one server that writes it, and one list in the repository names that server. Routes, timers, jobs and background tasks all count: `model_accounts` has Node's token refresh and account deletion, `agent_keys` its `last_used_at` touch, every sealed column its reseal, `workspaces` and `workspace_members` Node's in-memory copy read for canvas rights. A table moves to Rust only in a change that also moves or stops every Node writer of it, or makes it ask Rust instead. So DIA-56 waits until Node no longer mirrors workspaces and members (or asks Rust), and DIA-55 moves, with the tables it starts with, the background writes those tables have on Node. Every ticket names the writers of the tables it moves.
+- **A write never changes hands halfway, and a Rust-owned route is only answered by Rust.** A write route Rust answers commits or rolls back before answering; it is never passed to Node once Rust has begun writing. Once a route belongs to Rust, Node never answers it, reads included, from its own memory: if Rust is down or fails before writing, Node answers 503. In particular, with `RUST_SERVER_BIN`, Node taking the public port back when Rust stops refuses every Rust-owned route with 503 instead of serving it with stale memory. This amends ADR 0017's "Node answers when Rust cannot" for routes Rust owns.
 - **One owner per open canvas.** The owner is the one server process that holds the canvas in memory as the truth: it applies edits one at a time in a task per canvas, decides its room, broadcasts, and writes its rows to Postgres in order. No other process writes that canvas or decides its room. In the end state Rust owns every open canvas: it loads one from Postgres on first request or connection, keeps it while it is used, and evicts it once all its writes are in Postgres. Diazo stays a single server process, as Node is today.
-- **From one owner to the other, and back.** During the migration all canvases have the same owner, and ownership moves only at a restart with a deployment setting, never while requests are in flight:
-  1. Before the canvas step, Node owns every canvas. The first canvas release (DIA-59) makes Rust the owner with a setting, off by default.
-  2. Node first stops taking canvas writes and waits until its pending writes have landed (`ordered()` in `server/db/writeLog.ts`), then the front stops giving it canvas routes. Rooms close and clients reconnect to Rust, as when Rust restarts today.
-  3. Rust loads each canvas from Postgres on first use; its task is now the only owner.
-  4. A Node route that still touches a canvas after the flip (those moved by DIA-60 to DIA-63) asks Rust, the owner, over an internal call; it never writes canvas state itself.
-  5. To go back, the same steps in reverse: Rust drains its requests and writes, and the previous release starts Node as the owner, which loads every canvas from Postgres at boot. No data changes in either direction.
+- **From one owner to the other, and back.** During the migration all canvases have the same owner, and ownership moves only at a restart with a deployment setting, never per canvas nor while requests are in flight:
+  1. Before the canvas tickets (DIA-59 to DIA-63), Node owns every canvas; the setting is off.
+  2. Node drains, verified: it stops taking canvas writes and new work (agent runs, jobs), flushes debounced frame writes, version writes and run frames (`persist.flush`, `flushRuns`, `flushRunFrames`), then waits until every write is confirmed landed and none was refused. The existing shutdown path is not enough: `flush` ignores failed writes, `ordered()` lets a write go after 10 s and tracks nothing without `DATABASE_URL`, and shutdown force-exits after a delay. If any write stays unconfirmed or failed, the handover is cancelled and Node stays the owner.
+  3. Flip: restart with the setting (`CANVAS_OWNER=rust`, off by default). Node serves no canvas route any more; rooms close and clients reconnect to Rust. Rust loads each canvas from Postgres on first use; its task is the only owner.
+  4. A Node route, job or timer that still touches a canvas after the flip (those moved by DIA-60 to DIA-63) asks Rust, the owner, over an internal call; it never writes canvas state itself.
+  5. Back: turn the setting back and restart, with the same verified drain on Rust's side: finish open requests, confirm every write landed, and stay the owner if one did not. The previous release, where Node owned canvases, starts and loads every canvas from Postgres at boot. No data changes. Node can be the owner again for a domain whose code is still in the tree, or from the last release that had it, as long as migrations are additive and keep what the previous release reads. Once Node's code for a domain is removed (DIA-70), going back means redeploying the last release before its removal.
 
 ## Alternatives rejected
 
 - Node keeps writing and Rust asks Node for every write (ADR 0017 as it stands). Rejected: the goal is a server without Node; each such route still depends on it.
 - Both servers write the same tables directly. Rejected: Node's memory and Rust's would overwrite each other, and row locks or triggers cannot tell the other server's memory to reload.
-- An outbox, a change feed or replication between the servers. Rejected: a second moving part and delay, for data that already shares one Postgres, and all of it would be removed at step 8.
+- An outbox, a change feed or replication between the servers. Rejected: a second moving part and delay, for data that already shares one Postgres; it would also have to tell Node's memory to reload, and all of it would be removed at DIA-70.
 - Moving one canvas at runtime between Node and Rust, with a lease. Rejected for now: coordination code and failure modes that exist only during the migration; a restart with the setting flipped does the same with a few seconds without canvas writes.
+- Keeping Node as automatic fallback for Rust-owned routes when Rust is down. Rejected: a second owner with stale memory would answer them; 503 until Rust returns or the setting is turned back loses nothing.
 - Several Rust replicas owning different canvases behind a load balancer. Rejected: Diazo runs as one server today; it would add a distributed failure mode before there is a reason for one.
 
 ## Consequences
 
 - Good: one server writes each row, so the two memories cannot overwrite each other.
-- Good: the data stays compatible in both directions; rolling back is redeploying the previous release.
-- Good: simple writes leave Node entirely, with no hop through it, so steps 4 and 5 make the Rust server useful every day.
-- Good: removing Express at step 8 deletes Node routes and their calls to Rust, with no data move.
-- Bad: until step 8, Node routes that still touch a Rust-owned canvas need an internal call to Rust, as `/internal/rooms` does in the other direction today.
-- Bad: a table family moves in one release; its setting is turned on only once the comparison tests for that family pass.
-- Bad: a handover cuts rooms and refuses canvas writes for a few seconds, as a restart does today.
+- Good: the data stays compatible in both directions; rolling back is redeploying or flipping the setting back.
+- Good: simple writes leave Node entirely, with no hop through it, so DIA-55 and its successors make the Rust server useful every day.
+- Good: removing Express at DIA-70 deletes Node routes and their calls to Rust, with no data move.
+- Bad: until DIA-70, Node routes that still touch a Rust-owned canvas or table need an internal call to Rust, as `/internal/rooms` does in the other direction today.
+- Bad: a table moves only with all its Node writers, so some tickets are larger or come later than their place in the list (DIA-56, parts of DIA-55).
+- Bad: a Rust-owned route returns 503 while Rust is down, even though Node runs; before, Node answered it.
+- Bad: a handover cuts rooms and refuses canvas writes for a restart's length, as a restart does today.
 - Bad: Rust must reproduce Node's validation, error messages and sealed-secret format (`server/secretBox.ts`) exactly while both exist; the comparison tests are the guard.
-- Bad: Node's write-through queue must be drained before a handover; skipping it would lose the last edits still in Node's memory.
+- Bad: the handover depends on a verified drain that Node does not have yet; it must exist before DIA-59 and the existing shutdown path cannot stand in for it.
 
 ## Confirmation
 
-- Each moved write route has a comparison test that sends the same request to both servers on the same Postgres: equal status, headers and body, and equal rows in every table it writes. A refused or broken request writes no row.
-- Rust write SQL may only target tables on the Rust-owned list; the list grows with each ticket, and canvas tables are absent until DIA-59. A CI check fails on an unknown table.
-- `server/store.ts` is the only writer of canvas tables until the canvas setting flips; after it, the Rust canvas store is.
+- Each moved write route has a comparison test that sends the same request to both servers on the same Postgres: equal status, headers and body, and equal rows in every table it writes. A refused or broken request writes no row. Node reads rows Rust wrote, and the other way round.
+- One ownership list in the repository names, for each table, the server that writes it. A CI check derives the tables each server writes from its code (Rust's SQL, Node's insert, update and delete calls) and fails on a table not listed for that server. Canvas tables stay with Node until DIA-59.
+- Before the canvas flip (DIA-59), on a copy of real data: Node owns the copy, the setting flips to Rust, several people edit, save and comment, then it flips back to Node and they edit again. Every row and every API answer is compared with the expected state; one differing or lost row stops the flip.
+- Before accepting the decision, the real-instance week is read against its thresholds: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, p95 `edit` at most 5 ms above the Node-only twin. The numbers are added here.
 
 ## Results of the real instance
 
-Not in yet: the week runs until 2026-12-31. The numbers are added here before acceptance, read against the thresholds fixed before the results:
+Not in yet: the week runs until 2026-12-31. The numbers are added here before acceptance, with what the week covers (Rust in front for reads and rooms, Node writing everything) and its limits (it does not test Rust writes nor a handover):
 
 - lost edits: to add;
 - unexpected stops of Rust: to add;
 - unexplained errors: to add;
-- p95 `edit` of Rust against the Node-only twin: to add.
+- p95 `edit` of Rust against the Node-only twin: to add;
+- periods of heavy test load and the Mac crash of the week: to add, with the numbers with and without them. They were not fixed as exclusions before the week.
 
 ## What would make us change our mind
 
-Any one of these results of the real instance, or the same seen on a real user before step 6, stops the migration there: Node stays the server, the Rust routes are turned off, and steps 4 to 8 do not start.
+Any one of these results of the real instance, or the same seen on a real user before DIA-59, stops the migration there: Node stays the server, the Rust routes are turned off, and DIA-55 and the tickets after it do not start.
 
 - any lost edit;
 - any unexpected stop of Rust;
 - any unexplained error;
 - a p95 `edit` more than 5 ms above the Node-only twin over the same period.
 
-The periods of announced test load and the Mac crash of the week are named with the results and excluded from the latency comparison, as the thresholds decided before the week.
+Heavy test load and the Mac crash happened during the week and were not decided as exclusions beforehand: the results are given with and without those periods, and Yoni judges them with the numbers.
+
+A failed round-trip trial on a copy (Confirmation, DIA-59), a write that cannot be confirmed landed, or a handover that does not complete, stops the flip and leaves the canvas owner as it was.
 
 ## Confidence
 
@@ -81,6 +89,6 @@ Medium. Revisit if the real instance misses a threshold, or if the canvas flip a
 
 ## Links
 
-- [ADR 0017](0017-try-rust-for-the-backend-one-route-at-a-time.md), amended on writes and canvas ownership by this one
+- [ADR 0017](0017-try-rust-for-the-backend-one-route-at-a-time.md), amended on writes, canvas ownership and the fallback by this one
 - [ADR 0018](0018-ship-postgres-when-no-database-is-configured.md), Postgres shipped with Diazo
 - [Backend baseline](../performance/backend-baseline.md) and [benchmarks](../../benchmarks/README.md)
