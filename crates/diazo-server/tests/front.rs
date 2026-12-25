@@ -222,14 +222,19 @@ async fn a_connection_without_a_whole_request_is_closed() -> Result<(), Box<dyn 
 }
 
 #[tokio::test]
-async fn a_request_may_have_many_headers() -> Result<(), Box<dyn Error>> {
-    let mut client = connect(Router::new().fallback(echo)).await?;
-    let many: String = (0..1000).map(|n| format!("x-{n}: 1\r\n")).collect();
-    let head = format!("GET / HTTP/1.1\r\nHost: a\r\n{many}\r\n");
-    client.write_all(head.as_bytes()).await?;
-    let answer = until_closed(&mut client).await?;
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    assert!(answer.contains("x-999: 1"), "{answer}");
+async fn a_request_may_have_many_headers_but_fewer_than_node_drops() -> Result<(), Box<dyn Error>> {
+    for (count, status) in [(989, "200"), (990, "431")] {
+        let mut client = connect(Router::new().fallback(echo)).await?;
+        let many: String = (0..count).map(|n| format!("x-{n}: 1\r\n")).collect();
+        let head = format!("GET / HTTP/1.1\r\nHost: a\r\n{many}\r\n");
+        client.write_all(head.as_bytes()).await?;
+        let answer = until_closed(&mut client).await?;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+        assert_eq!(answer.contains("x-988: 1"), status == "200", "{answer}");
+    }
     Ok(())
 }
 

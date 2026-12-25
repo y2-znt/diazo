@@ -23,8 +23,9 @@ use tokio::{net::TcpListener, sync::watch};
 /// spent unused before them included. Node counts the two apart: 60 s and 5 s.
 pub const HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// As many as Node takes. hyper stops at 100.
-const HEADERS: usize = 2000;
+/// Node takes 1,000, and those we add must fit: older versions drop the rest
+/// without a word, and `X-Forwarded-For` comes last. hyper stops at 100.
+const HEADERS: usize = 990;
 
 /// `axum::serve`, which has no such limit: there, a client that never finishes
 /// its headers keeps its connection for ever.
