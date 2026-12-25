@@ -48,6 +48,18 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
   let cookies: Client['cookies']
   const folders: string[] = []
   const ends: (() => Promise<unknown>)[] = []
+  const ports = new Set<number>()
+
+  /** A server takes seconds to listen: until then its port looks free to the
+   *  tests that run beside it. */
+  async function ownPort(): Promise<number> {
+    for (;;) {
+      const port = await freePort()
+      if (ports.has(port)) continue
+      ports.add(port)
+      return port
+    }
+  }
 
   beforeAll(async () => {
     const server = await boot({ EMBEDDED_POSTGRES_BIN: '' }, undefined)
@@ -73,7 +85,7 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
 
   /** The server itself, with its log, and without waiting for it. */
   async function run(dir: string, env: Record<string, string> = {}) {
-    const port = await freePort()
+    const port = await ownPort()
     const child = spawn(process.execPath, ['--import', TSX, path.resolve('server/index.ts')], {
       cwd: dir,
       env: {
@@ -102,7 +114,11 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
       exit,
       log: () => log,
       says: (words: string) => until(() => log.includes(words), `"${words}" in the log:\n${log}`, 40_000),
-      up: () => until(() => log.includes('diazo server    http'), 'the server to listen', 40_000),
+      async up() {
+        const listens = () => log.includes('diazo server    http')
+        await until(() => listens() || child.exitCode !== null, 'the server to listen', 40_000).catch(() => {})
+        if (!listens()) throw new Error(`the server does not listen (exit code ${child.exitCode}):\n${log}`)
+      },
       /** the names of the canvases the owner sees */
       async canvases() {
         const owner = new Client(server)
