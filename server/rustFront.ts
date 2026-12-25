@@ -63,20 +63,11 @@ async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, re
     ready()
   }
   while (!stopping) {
-    const child = spawn(bin, {
-      env: { ...env, PORT: String(port), NODE_SERVER_URL: node },
-      stdio: ['ignore', 'pipe', 'inherit'],
-    })
-    rust = child
-    const gone = exited(child)
-    const started = await says(child, 'diazo-server http')
-    if (started) {
+    const since = Date.now()
+    const { started, reason } = await runRust(bin, { ...env, PORT: String(port), NODE_SERVER_URL: node }, () => {
       console.log('⟡ rust server       in front of node')
       announce()
-    }
-    const since = Date.now()
-    const reason = await gone
-    rust = undefined
+    })
     if (stopping) return
 
     direct = await listenDirectly(server, port)
@@ -89,6 +80,25 @@ async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, re
     // The connections it has already accepted go on.
     if (!stopping) direct.close()
   }
+}
+
+/** Until it ends. `inFront` is called once it listens. */
+async function runRust(bin: string, env: Front['env'], inFront: () => void) {
+  let child: ChildProcess
+  try {
+    child = spawn(bin, { env, stdio: ['ignore', 'pipe', 'inherit'] })
+  } catch (error) {
+    // Only some failures are events: a path that ends with a slash, or a file
+    // still being copied, are thrown.
+    return { started: false, reason: (error as Error).message }
+  }
+  rust = child
+  const gone = exited(child)
+  const started = await says(child, 'diazo-server http')
+  if (started) inFront()
+  const reason = await gone
+  rust = undefined
+  return { started, reason }
 }
 
 /** The same HTTP server on a second port. One already taken stops the process,
