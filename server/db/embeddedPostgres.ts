@@ -142,12 +142,28 @@ async function create(bin: string, dir: string, fill: () => Promise<void>): Prom
   }
 }
 
+/** A folder this user cannot open or change: names the folder, the cause and
+ *  what to do instead of a bare EPERM. */
+export function folderDenied(error: unknown, dir: string): unknown {
+  const code = (error as NodeJS.ErrnoException).code
+  if (code !== 'EACCES' && code !== 'EPERM') return error
+  return new Error(
+    `Diazo cannot use the embedded Postgres folder ${dir}: it belongs to another user or is not writable by this one (${code}). ` +
+      'Give the folder to the user running Diazo (chown -R), or remove data/postgres to start a new database.',
+    { cause: error },
+  )
+}
+
 /** Resolves when it answers. A repair after a power cut can take a while. */
 async function start(bin: string, dir: string): Promise<Running> {
-  await release(dir)
-  /* Postgres refuses a folder others can open: a Kubernetes volume or a restored
-     backup can leave it like that */
-  if (statSync(dir).mode & 0o027) chmodSync(dir, 0o700)
+  try {
+    await release(dir)
+    /* Postgres refuses a folder others can open: a Kubernetes volume or a restored
+       backup can leave it like that */
+    if (statSync(dir).mode & 0o027) chmodSync(dir, 0o700)
+  } catch (error) {
+    throw folderDenied(error, dir)
+  }
   const settings = Object.entries(SETTINGS).flatMap(([name, value]) => ['-c', `${name}=${value}`])
   const child = spawn(path.join(bin, 'postgres'), ['-D', dir, '-k', sockets, ...settings], {
     /* its own group: Ctrl+C must not stop it before the last writes */

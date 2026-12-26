@@ -28,7 +28,7 @@ import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import pg from 'pg'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { startEmbedded, stopEmbedded } from '../server/db/embeddedPostgres.ts'
+import { folderDenied, startEmbedded, stopEmbedded } from '../server/db/embeddedPostgres.ts'
 import { movePglite } from '../server/db/movePglite.ts'
 import { boot, Client, freePort, TSX, until } from './harness.ts'
 
@@ -37,6 +37,23 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 const bin = process.env.EMBEDDED_POSTGRES_BIN ?? ''
 // The CI job made for these must not pass by skipping.
 if (!bin && process.env.GITHUB_JOB === 'embedded-postgres') throw new Error('EMBEDDED_POSTGRES_BIN is not set')
+
+describe('a folder that belongs to another user', () => {
+  it('says which folder, why, and what to do', () => {
+    const error = Object.assign(new Error('EPERM: operation not permitted, chmod'), { code: 'EPERM' })
+    const told = folderDenied(error, '/data/postgres') as Error
+    expect(told.message).toContain('/data/postgres')
+    expect(told.message).toContain('EPERM')
+    expect(told.message).toContain('chown -R')
+    expect(told.message).toContain('remove data/postgres')
+    expect(told.cause).toBe(error)
+  })
+
+  it('leaves any other error as it was', () => {
+    const error = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    expect(folderDenied(error, '/data/postgres')).toBe(error)
+  })
+})
 
 const alive = (pid: number) => {
   try {
