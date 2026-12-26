@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed on 2026-12-26. Amends [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md) on when a Rust write is committed, who keeps the tables when Rust opens no database, and the order of an account deletion.
+Accepted on 2026-12-26. Amends [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md) on when a Rust write is committed, who keeps the tables when Rust opens no database, and the order of an account deletion.
 
 ## Context
 
