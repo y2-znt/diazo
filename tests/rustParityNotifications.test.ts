@@ -253,7 +253,9 @@ describe.skipIf(!binary)("with Rust in front, notifications are Rust's", () => {
         DATABASE_URL: database.pg.url,
         BETTER_AUTH_SECRET: 'front-secret-front-secret-front-secret',
         CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
-        SMTP_HOST: '',
+        // Node must hand it to Rust, which says whether email is set up
+        SMTP_HOST: 'smtp.invalid.test',
+        REQUIRE_EMAIL_VERIFICATION: 'false',
       },
       undefined,
       inject('templateDir'),
@@ -268,11 +270,18 @@ describe.skipIf(!binary)("with Rust in front, notifications are Rust's", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  it('says email is set up when Node has SMTP_HOST', async () => {
+    const read = await user.get('/api/notifications')
+    expect(read.status).toBe(200)
+    expect(read.headers.get('x-powered-by')).toBeNull()
+    expect(await read.json()).toEqual({ commentEmails: true, emailConfigured: true })
+  })
+
   it('writes through Rust, then answers 503 from Node when Rust is away', async () => {
     const written = await user.put('/api/notifications', { commentEmails: false })
     expect(written.status).toBe(200)
     expect(written.headers.get('x-powered-by')).toBeNull()
-    expect(await written.json()).toEqual({ commentEmails: false, emailConfigured: false })
+    expect(await written.json()).toEqual({ commentEmails: false, emailConfigured: true })
 
     writeFileSync(broken, '')
     process.kill(Number(readFileSync(pids, 'utf8').trim().split('\n').at(-1)), 'SIGKILL')
