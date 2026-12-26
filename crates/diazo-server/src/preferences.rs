@@ -405,7 +405,7 @@ pub(crate) fn is_json(headers: &HeaderMap) -> bool {
 }
 
 /// `isRunnerProvider`: a known connection, or `custom:<id>`.
-fn runner_provider(value: &Value) -> Option<&str> {
+pub(crate) fn runner_provider(value: &Value) -> Option<&str> {
     let provider = value.as_str()?;
     if RUNNER_PROVIDERS.contains(&provider) {
         return Some(provider);

@@ -32,6 +32,7 @@ use serde::Serialize;
 use tokio::io::copy_bidirectional;
 
 use crate::{
+    agent_default::AgentDefault,
     canvas_route::CanvasRoute,
     local_agents::LocalAgents,
     notifications::Notifications,
@@ -83,6 +84,7 @@ pub struct Parts {
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
     pub local_agents: Option<LocalAgents>,
+    pub agent_default: Option<AgentDefault>,
 }
 
 #[derive(Serialize)]
@@ -182,6 +184,16 @@ async fn pass(
     {
         return match whole(request).await {
             Ok((headers, body)) => local_agents.answer(asked, &user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    if protocol.is_none()
+        && let Some(agent_default) = &front.parts.agent_default
+        && crate::agent_default::asked(request.method(), request.uri())
+        && let Some(user) = agent_default.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => agent_default.save(&user, &headers, &body).await,
             Err(refused) => refused,
         };
     }

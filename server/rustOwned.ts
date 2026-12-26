@@ -10,7 +10,7 @@ import { env } from './env.ts'
 import { rustIsInFront } from './rustFront.ts'
 
 /** Settings Rust writes itself, in front and with Postgres: `agent_preferences`, `notification_prefs`,
- *  `local_agent_preferences`, `acp_agent_preferences`. */
+ *  `local_agent_preferences`, `acp_agent_preferences`, `agent_defaults`. */
 export function rustOwnsSettings(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl)
 }

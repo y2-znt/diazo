@@ -209,7 +209,6 @@ import * as githubApp from './githubApp.ts'
 import { seed } from './seed.ts'
 import * as allowance from './allowance.ts'
 import * as modelAccounts from './modelAccounts.ts'
-import { getLocalAgentPreference } from './localAgentPreferences.ts'
 import { serverTierInfo } from './agentModel.ts'
 import { imageModelAvailability, serverImageGenEnabled } from './imageGen.ts'
 import { setImagePref } from './imagePrefs.ts'
@@ -225,10 +224,8 @@ import {
   parseCustomProviderConfig,
   CUSTOM_API_TYPES,
 } from '../shared/customProvider.ts'
-import { setStoredDefault } from './agentDefaults.ts'
-import { getAcpPreference } from './acpAgentPreferences.ts'
-import { acpAgentOf, isAcpRunnerProvider } from '../shared/acpAgent.ts'
-import { isRunnerProvider, parseRunnerPick } from '../shared/agentRunner.ts'
+import { agentDefaultInternalRouter, agentDefaultRouter } from './agentDefaultRoutes.ts'
+import { parseRunnerPick } from '../shared/agentRunner.ts'
 import { findInCanvas } from './canvasFind.ts'
 import { findInLibrary } from './libraryQueries.ts'
 import type { CanvasFindResult } from '../shared/canvasFind.ts'
@@ -661,7 +658,7 @@ if (versionsFile) {
     if (role) res.set({ 'X-Canvas-Role': role, 'X-Canvas-Id': id })
     res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
   }
-  app.use('/internal/users', localAgentInternalRouter)
+  app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
   app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
   app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
   app.get('/internal/canvases/:id', async (req, res, next) => {
@@ -1893,27 +1890,8 @@ app.get('/api/agent-runners', (req, res) => {
     .catch(() => res.status(500).json({ error: 'runners unavailable' }))
 })
 
-/* which connection comments, @mentions and automations run on; it has to be
-   one that is connected and on right now */
-app.put('/api/agent-runners/default', async (req, res) => {
-  const provider: unknown = req.body?.provider
-  if (!isRunnerProvider(provider)) return res.status(400).json({ error: 'unknown connection' })
-  try {
-    const userId = req.user!.id
-    const usable =
-      provider === 'claude-local'
-        ? (await getLocalAgentPreference(userId)).enabled
-        : isAcpRunnerProvider(provider)
-          ? (await getAcpPreference(userId, acpAgentOf(provider))).enabled
-          : (await modelAccounts.getAccount(userId, provider))?.enabled
-    if (!usable) return res.status(400).json({ error: 'connect and switch that on first' })
-    await setStoredDefault(userId, provider)
-    res.json(await accountsView(userId))
-    wakeUserWork(userId)
-  } catch {
-    res.status(500).json({ error: 'could not change the default' })
-  }
-})
+/* which connection comments, @mentions and automations run on */
+app.use('/api/agent-runners/default', agentDefaultRouter)
 
 /* ---- the user's own model account: what keeps the Doop Agent running once
    the free tasks are gone. Tokens live server-side and are never returned. */

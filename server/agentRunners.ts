@@ -210,8 +210,8 @@ export interface AccountsView {
   customProviders: boolean
 }
 
-export async function accountsView(userId: string): Promise<AccountsView> {
-  const connections = await readConnections(userId)
+export async function accountsView(userId: string, marked?: RunnerProvider): Promise<AccountsView> {
+  const connections = await readConnections(userId, marked)
   return {
     accounts: connections.accounts.map(statusOf),
     ...(connections.default ? { default: connections.default } : {}),
@@ -222,4 +222,11 @@ export async function accountsView(userId: string): Promise<AccountsView> {
     },
     customProviders: customProvidersEnabled(),
   }
+}
+
+/** The view once `provider` is the default, or null when it cannot be: it has
+ *  to be connected and on right now. */
+export async function viewWithDefault(userId: string, provider: RunnerProvider): Promise<AccountsView | null> {
+  const view = await accountsView(userId, provider)
+  return view.default === provider ? view : null
 }

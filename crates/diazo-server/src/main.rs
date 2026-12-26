@@ -11,6 +11,7 @@ use std::{
 use axum::Router;
 use diazo_server::{
     access::Access,
+    agent_default::AgentDefault,
     canvas_route::CanvasRoute,
     canvases::Canvases,
     database::Database,
@@ -86,6 +87,13 @@ async fn main() -> Result<(), Failure> {
                         }),
                         local_agents: core.as_ref().map(|core| {
                             LocalAgents::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
+                            )
+                        }),
+                        agent_default: core.as_ref().map(|core| {
+                            AgentDefault::new(
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
                                 Arc::clone(&node),

@@ -7,11 +7,12 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use axum::{
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     http::{HeaderName, HeaderValue, Method, Request, StatusCode},
     response::Response,
 };
@@ -39,6 +40,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Bytes of an answer that says one thing.
 const SHORT_ANSWER: usize = 1024;
+
+/// Bytes of a Settings view: a person may list many models of their own.
+const LARGEST_VIEW: usize = 10 * 1024 * 1024;
+
+/// What a person is told when Node does not answer.
+pub(crate) const AWAY: &str = "the server is not available, try again";
 
 pub struct Node {
     origin: String,
@@ -108,9 +115,34 @@ impl Node {
         .await
     }
 
-    /// Looks again at the work waiting on the canvases this person can edit.
-    pub(crate) async fn wake(&self, user: &str) -> Result<(), Failure> {
-        self.tell(&format!("users/{}/wake", encoded(user))).await
+    /// The Settings view of this person's accounts once `provider` is their
+    /// default, as Node writes it, or `None` when they cannot use it now.
+    pub(crate) async fn view_with_default(
+        &self,
+        user: &str,
+        provider: &str,
+    ) -> Result<Option<Bytes>, Failure> {
+        let path = format!("users/{}/default/{}", encoded(user), encoded(provider));
+        let response = self.send(Method::GET, &path).await?;
+        match response.status() {
+            StatusCode::OK => {
+                let view = to_bytes(Body::new(response.into_body()), LARGEST_VIEW).await?;
+                Ok(Some(view))
+            }
+            StatusCode::CONFLICT => Ok(None),
+            status => Err(format!("node answered {status}").into()),
+        }
+    }
+
+    /// Has Node look again, in the background, at the work waiting on the
+    /// canvases this person can edit.
+    pub(crate) fn wake(self: &Arc<Self>, user: &str) {
+        let (node, path) = (Arc::clone(self), format!("users/{}/wake", encoded(user)));
+        tokio::spawn(async move {
+            if let Err(error) = node.tell(&path).await {
+                eprintln!("waiting work not woken, node did not answer: {error}");
+            }
+        });
     }
 
     async fn tell(&self, path: &str) -> Result<(), Failure> {
