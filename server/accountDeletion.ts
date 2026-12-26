@@ -14,6 +14,7 @@ import {
   notificationPrefs,
   slackOAuthStates,
 } from './db/schema.ts'
+import { cancelDeviceAuth } from './modelAccounts.ts'
 import { forgetSettingsInRust, rustOwnsSettings } from './rustOwned.ts'
 import { store } from './store.ts'
 import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
@@ -28,6 +29,8 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   /* Rust owns the settings tables (ADR 0019): ask it before deleting
      anything, so a refused deletion has changed nothing yet. */
   if (rustOwnsSettings()) await forgetSettingsInRust(userId)
+  /* approved later, a pending ChatGPT sign-in would write its account back */
+  cancelDeviceAuth(userId)
   /* The agent installations go first: left behind, a Slack or Linear
      installation keeps its bot token, keeps queueing work billed to the
      vanished account, and blocks anyone else from connecting that workspace.
