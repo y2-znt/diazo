@@ -15,7 +15,7 @@ import {
   slackOAuthStates,
 } from './db/schema.ts'
 import { cancelDeviceAuth } from './modelAccounts.ts'
-import { forgetSettingsInRust, rustOwnsSettings } from './rustOwned.ts'
+import { forgetSettingsInRust, rustAway, rustOwnsSettings } from './rustOwned.ts'
 import { store } from './store.ts'
 import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
 
@@ -26,9 +26,9 @@ import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts
  * in a workspace stay with them, with the user removed from the member list.
  */
 export async function purgeUserData(userId: string): Promise<{ deletedCanvases: number }> {
-  /* Rust owns the settings tables (ADR 0019): ask it before deleting
-     anything, so a refused deletion has changed nothing yet. */
-  if (rustOwnsSettings()) await forgetSettingsInRust(userId)
+  /* Rust owns the settings tables (ADR 0019): with it away they cannot be
+     emptied, so refuse before deleting anything. */
+  if (rustAway()) throw new Error('Rust owns the settings and is not answering')
   /* approved later, a pending ChatGPT sign-in would write its account back */
   cancelDeviceAuth(userId)
   /* The agent installations go first: left behind, a Slack or Linear
@@ -59,7 +59,9 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
   /* the keys it holds to model providers */
   await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
-  if (!rustOwnsSettings()) await forgetSettings(userId)
+  /* Last: a step that fails above leaves an account that keeps its settings
+     and its keys. */
+  await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
   return { deletedCanvases }
 }
 

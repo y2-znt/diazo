@@ -56,6 +56,8 @@ async fn main() -> Result<(), Failure> {
         Err(env::VarError::NotPresent) => DEFAULT_PORT,
         Err(error) => return Err(error.into()),
     };
+    // Said on the line that says it listens: Node then writes what Rust would.
+    let mut left = "";
     // In front it takes the place of Node, which listens on every address.
     let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
@@ -65,7 +67,10 @@ async fn main() -> Result<(), Failure> {
                     let rooms = Rooms::new(&url, versions.clone())?;
                     let node = Arc::new(Node::new(&url, versions.clone()));
                     let core = core()
-                        .inspect_err(|error| eprintln!("database left to node: {error}"))
+                        .inspect_err(|error| {
+                            eprintln!("database left to node: {error}");
+                            left = ", database left to node";
+                        })
                         .ok();
                     Parts {
                         rooms: Some(rooms),
@@ -119,7 +124,7 @@ async fn main() -> Result<(), Failure> {
     };
     // Before the line below: whoever reads it may stop the server at once.
     let shutdown = shutdown_signal()?;
-    println!("diazo-server http://{}", listener.local_addr()?);
+    println!("diazo-server http://{}{left}", listener.local_addr()?);
     let (stop, stopped) = oneshot::channel::<()>();
     let server = serve(listener, app, HEADERS_TIMEOUT, async {
         let _ = stopped.await;

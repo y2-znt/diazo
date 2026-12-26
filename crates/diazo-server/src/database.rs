@@ -18,7 +18,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 const TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A write has no Node to hand the request to: it waits as long as a person
-/// would, and its rollback follows when the connection closes.
+/// would, and is not committed past that.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// To open a connection, which may take several trips to a database far away.
@@ -80,35 +80,34 @@ impl Database {
         Ok(rows?)
     }
 
-    /// Runs one statement, and returns the rows it changed. A statement is
-    /// already its own transaction. A connection that does not answer in time
-    /// is closed, never returned to the pool: its statement may still be on
-    /// its way and the server rolls it back when the connection goes.
+    /// Runs one statement in a transaction, and returns the rows it changed.
+    /// Postgres finishes a statement it has begun even when its client is gone,
+    /// and commits one that stands on its own. `COMMIT` is therefore only sent
+    /// once the statement has answered: a write given up on, or cut by the end
+    /// of this process, is rolled back. A connection that does not answer in
+    /// time is closed, never returned to the pool.
     pub(crate) async fn write(
         &self,
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<u64, Failure> {
-        let typed = typed(parameters);
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        let pool = self.0.clone();
-        let opening = tokio::spawn(async move { pool.get().await });
-        let client = timeout_at(deadline, opening).await???;
-        let done = timeout_at(deadline, client.execute_typed(query, &typed)).await;
-        match done {
-            Ok(result) => Ok(result?),
-            Err(_) => {
-                drop(Object::take(client));
-                Err("no answer in time".into())
-            }
-        }
+        self.transaction(None, query, parameters).await
     }
 
     /// The same, once no other transaction holds the lock. It is a statement of
     /// its own: the one after it then sees what the previous holder wrote.
     pub(crate) async fn write_locked(
         &self,
-        (lock, name): (&str, &str),
+        lock: (&str, &str),
+        query: &str,
+        parameters: &[Value<'_>],
+    ) -> Result<u64, Failure> {
+        self.transaction(Some(lock), query, parameters).await
+    }
+
+    async fn transaction(
+        &self,
+        lock: Option<(&str, &str)>,
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<u64, Failure> {
@@ -119,9 +118,11 @@ impl Database {
         let mut client = timeout_at(deadline, opening).await???;
         let done = timeout_at(deadline, async {
             let transaction = client.transaction().await?;
-            transaction
-                .execute_typed(lock, &[(&name, Type::TEXT)])
-                .await?;
+            if let Some((lock, name)) = lock {
+                transaction
+                    .execute_typed(lock, &[(&name, Type::TEXT)])
+                    .await?;
+            }
             let changed = transaction.execute_typed(query, &typed).await?;
             transaction.commit().await?;
             Ok(changed)
@@ -215,6 +216,54 @@ mod tests {
         assert!(database.rows("", &[]).await.is_err());
         sleep(TIMEOUT).await;
         assert!(database.rows("", &[]).await?.is_empty());
+        Ok(())
+    }
+
+    /// A Postgres whose statement outlasts the wait, as behind a locked row. It
+    /// keeps what Postgres would: a statement outside a transaction once it has
+    /// run, one inside only on `COMMIT`.
+    #[tokio::test]
+    async fn a_write_given_up_on_is_not_committed() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("postgres://u@{}/db", listener.local_addr()?);
+        let postgres = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await?;
+            let _ = client.read(&mut [0; 1024]).await?;
+            client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
+            let (mut open, mut kept) = (false, false);
+            while let Ok(tag) = client.read_u8().await {
+                let mut body = vec![0; client.read_u32().await? as usize - 4];
+                client.read_exact(&mut body).await?;
+                let answer: &[u8] = match tag {
+                    b'Q' if body.starts_with(b"COMMIT") => {
+                        kept = true;
+                        open = false;
+                        b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I"
+                    }
+                    b'Q' if body.starts_with(b"ROLLBACK") => {
+                        open = false;
+                        b"C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I"
+                    }
+                    b'Q' => {
+                        open = true;
+                        b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T"
+                    }
+                    b'S' => {
+                        sleep(WRITE_TIMEOUT + TIMEOUT).await;
+                        kept |= !open;
+                        b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
+                            C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T"
+                    }
+                    _ => continue,
+                };
+                // The client may have left: what it sent before still counts.
+                let _ = client.write_all(answer).await;
+            }
+            Ok::<_, std::io::Error>(kept)
+        });
+        let database = Database::new(&url, None)?;
+        assert!(database.write("truncate t", &[]).await.is_err());
+        assert!(!postgres.await??);
         Ok(())
     }
 
