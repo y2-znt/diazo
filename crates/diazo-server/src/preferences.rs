@@ -54,7 +54,7 @@ const RUNNER_PROVIDERS: [&str; 11] = [
 const READ: &str = include_str!("../queries/preferences_read.sql");
 const SAVE_FAVORITES: &str = include_str!("../queries/preferences_save_favorites.sql");
 const SAVE_LAST_PICK: &str = include_str!("../queries/preferences_save_last_pick.sql");
-const FORGET: &str = include_str!("../queries/preferences_forget.sql");
+const FORGET: &str = include_str!("../queries/settings_forget.sql");
 
 pub struct Preferences {
     database: Arc<Database>,
@@ -157,7 +157,8 @@ impl Preferences {
         }
     }
 
-    /// `purgeUserData` asks this before the account goes: the table is Rust's.
+    /// `purgeUserData` asks this before the account goes. It empties every settings table
+    /// Rust owns, in one statement: all of them or none.
     pub async fn forget(&self, headers: &HeaderMap, user: &str) -> Response {
         let said = self.secret_matches(headers);
         if !said {
