@@ -50,11 +50,8 @@ export function isAgentKeySecret(bearer: string): boolean {
   return bearer.startsWith(PREFIX)
 }
 
-/** null = the account is at MAX_KEYS. The ceiling is enforced by the insert
- *  itself (guarded INSERT ... SELECT, the same shape as allowance.ts's
- *  guarded upsert): counting first and inserting after would let concurrent
- *  requests each see room and all take it. An empty `returning` is the
- *  database refusing, and the column order below must match the schema's. */
+/** null = the account is at MAX_KEYS. Counted and inserted under a per-account
+ *  lock, so two requests racing at 24 cannot both see room for the last one. */
 export async function createAgentKey(
   userId: string,
   name: string,
@@ -67,15 +64,13 @@ export async function createAgentKey(
     createdAt: Date.now(),
     lastUsedAt: null,
   }
-  const inserted = await db
-    .insert(agentKeys)
-    .select(
-      sql`select ${info.id}::text, ${hash(secret)}::text, ${userId}::text, ${info.name}::text, ${info.start}::text,
-          ${info.createdAt}::bigint, null::bigint
-          where (select count(*) from ${agentKeys} where ${agentKeys.userId} = ${userId}) < ${MAX_KEYS}`,
-    )
-    .returning({ id: agentKeys.id })
-  if (!inserted.length) return null
+  const created = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`agent-keys:${userId}`}))`)
+    if ((await tx.$count(agentKeys, eq(agentKeys.userId, userId))) >= MAX_KEYS) return false
+    await tx.insert(agentKeys).values({ ...info, userId, secretHash: hash(secret) })
+    return true
+  })
+  if (!created) return null
   return { ...info, secret }
 }
 

@@ -217,7 +217,7 @@ function pruneHistory(canvasId: string) {
   for (const job of finished.slice(JOB_HISTORY)) {
     jobs.delete(job.id)
     list.splice(list.indexOf(job), 1)
-    persist.deleteRenderJob(job.id)
+    persist.deleteRenderJob(job.canvasId, job.id)
   }
 }
 
@@ -306,7 +306,7 @@ export function cancelRenderJob(job: RenderJob): RenderJob {
     jobs.delete(job.id)
     const list = byCanvas.get(job.canvasId)
     if (list) list.splice(list.indexOf(job), 1)
-    persist.deleteRenderJob(job.id)
+    persist.deleteRenderJob(job.canvasId, job.id)
     return job
   }
   job.status = 'canceled'

@@ -89,6 +89,15 @@ jobs:
       # would run Bun's own runner against the same files
       - run: bun run test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
+  embedded-postgres:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: echo "EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs)" >> "$GITHUB_ENV"
+      - run: bunx vitest run tests/embeddedPostgres.test.ts tests/writeOrder.test.ts tests/agentKeys.test.ts
+
   # One status that stands for every shard, so a required check or a merge
   # queue names "tests" rather than each "test (N)"; renumbering the matrix
   # never silently drops a protection.

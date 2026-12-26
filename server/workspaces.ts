@@ -3,9 +3,11 @@ import express from 'express'
 import { and, eq, inArray } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
+import { inOrder, swallow, waitedFor } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
+import { canvasChanged } from './canvasVersions.ts'
 import * as billing from './billing.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { dropWorkspaceFonts } from './fonts.ts'
@@ -73,8 +75,9 @@ const members = new Map<string, Map<string, Membership>>()
 
 const ORIGIN = env.BETTER_AUTH_URL
 
-function swallow(p: Promise<unknown>) {
-  p.catch((err) => console.error('[workspaces] write failed', err))
+/** `write` leaves the same rows however often it runs. */
+function save(workspaceId: string, write: () => Promise<unknown>) {
+  swallow(inOrder(workspaceId, write), write)
 }
 
 export async function hydrateWorkspaces(): Promise<void> {
@@ -120,6 +123,12 @@ function membersOf(workspaceId: string): Map<string, Membership> {
   let map = members.get(workspaceId)
   if (!map) members.set(workspaceId, (map = new Map()))
   return map
+}
+
+/** Its members or its frame statuses changed, and so did what its canvases
+ *  answer (./canvasVersions.ts). In the same turn as the change. */
+function canvasesChanged(workspaceId: string): void {
+  for (const canvas of store.allCanvases()) if (canvas.workspaceId === workspaceId) canvasChanged(canvas.id)
 }
 
 /* ---- reads ---- */
@@ -243,12 +252,13 @@ export function createWorkspace(name: string, ownerId: string): WorkspaceRecord 
   }
   records.set(ws.id, ws)
   membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
-  swallow(
+  save(ws.id, () =>
     db.transaction(async (tx) => {
-      await tx.insert(t.workspaces).values(ws)
+      await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
       await tx
         .insert(t.workspaceMembers)
         .values({ workspaceId: ws.id, userId: ownerId, role: 'owner', addedBy: ownerId, addedAt: now })
+        .onConflictDoNothing()
     }),
   )
   return ws
@@ -271,9 +281,10 @@ export function setFrameStatuses(id: string, statuses: FrameStatus[] | null): Wo
   ws.frameStatuses = statuses
   ws.updatedAt = Date.now()
   rememberFrameStatuses(id, statuses)
-  swallow(
+  save(id, () =>
     db.update(t.workspaces).set({ frameStatuses: statuses, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)),
   )
+  canvasesChanged(id)
   statusesChanged(id)
   return ws
 }
@@ -283,7 +294,7 @@ export function renameWorkspace(id: string, name: string): WorkspaceRecord | und
   if (!ws) return undefined
   ws.name = name
   ws.updatedAt = Date.now()
-  swallow(db.update(t.workspaces).set({ name, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)))
+  save(id, () => db.update(t.workspaces).set({ name, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)))
   return ws
 }
 
@@ -298,11 +309,13 @@ export async function deleteWorkspace(id: string): Promise<void> {
   const former = [...(members.get(id)?.keys() ?? [])]
   members.delete(id)
   notifyUsers(former, { type: 'canvases' })
-  await db.transaction(async (tx) => {
-    await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
-    await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
-    await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
-  })
+  await waitedFor(id, () =>
+    db.transaction(async (tx) => {
+      await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
+      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
+      await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
+    }),
+  )
   await dropWorkspaceFonts(id)
 }
 
@@ -366,7 +379,7 @@ export function setCustomer(id: string, stripeCustomerId: string): void {
   const ws = records.get(id)
   if (!ws || ws.stripeCustomerId === stripeCustomerId) return
   ws.stripeCustomerId = stripeCustomerId
-  swallow(db.update(t.workspaces).set({ stripeCustomerId }).where(eq(t.workspaces.id, id)))
+  save(id, () => db.update(t.workspaces).set({ stripeCustomerId }).where(eq(t.workspaces.id, id)))
 }
 
 /** Keep Stripe's quantity equal to the member count, in the background:
@@ -400,7 +413,10 @@ export function addMember(workspaceId: string, userId: string, role: WorkspaceRo
   if (map.has(userId)) return false
   const addedAt = Date.now()
   map.set(userId, { role, addedAt })
-  swallow(db.insert(t.workspaceMembers).values({ workspaceId, userId, role, addedBy, addedAt }).onConflictDoNothing())
+  canvasesChanged(workspaceId)
+  save(workspaceId, () =>
+    db.insert(t.workspaceMembers).values({ workspaceId, userId, role, addedBy, addedAt }).onConflictDoNothing(),
+  )
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
   return true
@@ -424,7 +440,7 @@ export function setRole(workspaceId: string, userId: string, role: WorkspaceRole
   const entry = members.get(workspaceId)?.get(userId)
   if (!entry) return false
   entry.role = role
-  swallow(
+  save(workspaceId, () =>
     db
       .update(t.workspaceMembers)
       .set({ role })
@@ -440,10 +456,13 @@ export async function removeMember(workspaceId: string, userId: string): Promise
   const ws = records.get(workspaceId)
   const map = members.get(workspaceId)
   if (!ws || !map?.has(userId)) return false
-  await db
-    .delete(t.workspaceMembers)
-    .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
+  await waitedFor(workspaceId, () =>
+    db
+      .delete(t.workspaceMembers)
+      .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
+  )
   map.delete(userId)
+  canvasesChanged(workspaceId)
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
   return true
@@ -497,16 +516,19 @@ async function acceptInvite(
 ): Promise<void> {
   const role: WorkspaceRole = isWorkspaceRole(invite.role) ? invite.role : 'member'
   const addedAt = Date.now()
-  await db.transaction(async (tx) => {
-    await tx
-      .insert(t.workspaceMembers)
-      .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
-      .onConflictDoNothing()
-    await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
-  })
+  await waitedFor(ws.id, () =>
+    db.transaction(async (tx) => {
+      await tx
+        .insert(t.workspaceMembers)
+        .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
+        .onConflictDoNothing()
+      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
+    }),
+  )
   const map = membersOf(ws.id)
   if (!map.has(userId)) {
     map.set(userId, { role, addedAt })
+    canvasesChanged(ws.id)
     reconcileSeats(ws)
     notifyUsers([userId], { type: 'canvases' })
   }

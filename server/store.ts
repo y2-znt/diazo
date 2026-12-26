@@ -3,6 +3,7 @@ import type { LibraryInfo } from '../shared/library.ts'
 import type { CanvasSkill } from '../shared/skills.ts'
 import { nanoid } from 'nanoid'
 import { canvasPages, copyPageName, pageFrames, samePages } from '../shared/pages.ts'
+import { canvasChanged } from './canvasVersions.ts'
 import * as persist from './db/persist.ts'
 import type { LinkAccess } from '../shared/canvasRole.ts'
 import { MAX_GUIDES } from '../shared/guides.ts'
@@ -115,7 +116,7 @@ class Store {
         if (!f.pageId || !c.pages.some((page) => page.id === f.pageId)) {
           f.pageId = c.pages[0]!.id
           if (htmlLoaded(f)) persist.saveFrame(f, true)
-          else persist.saveFramePage(f.id, f.pageId)
+          else persist.saveFramePage(c.id, f.id, f.pageId)
         }
         this.frameIndex.set(f.id, c.id)
       }
@@ -560,6 +561,7 @@ class Store {
     if (guides.length) canvas.guides = [...(canvas.guides ?? []), ...guides]
     if (composition) canvas.compositions = [...(canvas.compositions ?? []), composition]
     canvas.updatedAt = Math.max(canvas.updatedAt, now)
+    canvasChanged(canvasId)
     if (!samePages(canvas.pages, next) || copied) persist.saveCanvas(canvas)
     return { source, page, pages: canvas.pages, frames, guides, composition }
   }
@@ -1147,7 +1149,8 @@ class Store {
     const idx = c?.references?.findIndex((r) => r.id === id) ?? -1
     if (!c || idx === -1) return undefined
     const [ref] = c.references!.splice(idx, 1)
-    persist.deleteReference(id)
+    persist.deleteReference(canvasId, id)
+    canvasChanged(canvasId)
     return ref
   }
 
@@ -1307,6 +1310,7 @@ class Store {
     if (!c) return
     if (info) c.library = info
     else delete c.library
+    canvasChanged(canvasId)
   }
 
   /** Listen for canvases copied or deleted, for what lives beside a canvas
@@ -1357,7 +1361,7 @@ class Store {
     const [frame] = c.frames.splice(idx, 1)
     c.updatedAt = Date.now()
     this.frameIndex.delete(frameId)
-    persist.deleteFrame(frameId, { keepHistory })
+    persist.deleteFrame(canvasId, frameId, { keepHistory })
     persist.saveCanvas(c)
     this.emitFrameWrite(canvasId, frameId, 'delete')
     return frame

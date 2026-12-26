@@ -145,7 +145,9 @@ describe('duelView', () => {
     const [a, b] = duel.entries
     store.getFrame(a!.frameId)!.lint = { score: 92, errors: 0, warnings: 1 } as never
     actions.failCard('c1', b!.cardId, 'model gone')
-    vi.spyOn(duelDeps, 'frameRuns').mockImplementation(async (frameId) => (frameId === a!.frameId ? ['run-a'] : []))
+    vi.spyOn(duelDeps, 'frameRuns').mockImplementation(async (_canvasId, frameId) =>
+      frameId === a!.frameId ? ['run-a'] : [],
+    )
     vi.spyOn(duelDeps, 'run').mockResolvedValue({
       costUsd: 0.12,
       costEstimated: true,

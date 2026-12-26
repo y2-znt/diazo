@@ -5,6 +5,7 @@ import { isIP } from 'node:net'
 import { eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
+import { inOrder, swallow } from './db/writeLog.ts'
 import { webhooks as table } from './db/schema.ts'
 import { store } from './store.ts'
 import { hasDurableCanvasAccess } from './access.ts'
@@ -68,8 +69,9 @@ const hooks = new Map<string, WebhookRecord>()
 /** User input the route turns into a 400. */
 export class WebhookInputError extends Error {}
 
-function swallow(p: Promise<unknown>) {
-  p.catch((err) => console.error('[webhooks] write failed', err))
+/** `write` leaves the same row however often it runs. */
+function save(hookId: string, write: () => Promise<unknown>) {
+  swallow(inOrder(hookId, write), write)
 }
 
 function info(hook: WebhookRecord): WebhookInfo {
@@ -316,7 +318,7 @@ export async function updateWebhook(
       next.lastError = null
     }
   }
-  await db.update(table).set(next).where(eq(table.id, hook.id))
+  await inOrder(hook.id, () => db.update(table).set(next).where(eq(table.id, hook.id)))
   Object.assign(hook, next)
   return info(hook)
 }
@@ -325,7 +327,7 @@ export async function updateWebhook(
 export async function deleteWebhook(userId: string, id: string, canvasId?: string): Promise<boolean> {
   const hook = canvasId === undefined ? owned(userId, id) : onCanvas(userId, canvasId, id)
   if (!hook) return false
-  await db.delete(table).where(eq(table.id, id))
+  await inOrder(id, () => db.delete(table).where(eq(table.id, id)))
   hooks.delete(id)
   return true
 }
@@ -334,7 +336,7 @@ export async function rotateWebhookSecret(userId: string, id: string): Promise<s
   const hook = owned(userId, id)
   if (!hook) return undefined
   const secret = `whsec_${nanoid(32)}`
-  await db.update(table).set({ secret }).where(eq(table.id, id))
+  await inOrder(id, () => db.update(table).set({ secret }).where(eq(table.id, id)))
   hook.secret = secret
   return secret
 }
@@ -504,7 +506,7 @@ function record(hook: WebhookRecord, ticket: number, result: WebhookDeliveryResu
     hook.enabled = false
     hook.lastError = `paused after ${DISABLE_AFTER_FAILURES} failed deliveries in a row (last: ${hook.lastError})`
   }
-  swallow(
+  save(hook.id, () =>
     db
       .update(table)
       .set({

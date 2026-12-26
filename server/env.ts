@@ -113,10 +113,17 @@ const nonNegativeInt = int(0)
 const schema = {
   NODE_ENV: str({ choices: ['development', 'test', 'production'], default: 'development' }),
   PORT: port({ default: 4400 }),
+  RUST_SERVER_URL: origin({ default: undefined }),
+  RUST_SERVER_BIN: str({ default: undefined }),
+  CANVAS_VERSIONS_FILE: str({ default: undefined }),
   /* the interface language for anyone who has not picked one in Settings */
   DEFAULT_LOCALE: str({ choices: LOCALES, default: FALLBACK_LOCALE }),
   /* unset = embedded Postgres (PGlite) under ./data/pg */
   DATABASE_URL: str({ default: undefined }),
+  /* node-postgres reads it by itself, for an address without `sslmode` */
+  PGSSLMODE: str({ default: undefined }),
+  /* the folder with `postgres` and `initdb`: used instead of PGlite (ADR 0018) */
+  EMBEDDED_POSTGRES_BIN: str({ default: undefined }),
 
   /* ---------------------------------------------------------- auth */
   BETTER_AUTH_SECRET: str({

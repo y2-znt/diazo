@@ -56,12 +56,16 @@ export interface PgServer {
   query<T>(sql: string, params?: unknown[]): Promise<T[]>
   /** drop every connection, as a database that restarts does */
   cut(): void
+  /** stop answering on the connections open now, without closing them, as a
+      network that loses them does */
+  silence(): void
   stop(): Promise<void>
 }
 
 export async function startPgServer(dataDir: string): Promise<PgServer> {
   const pg = await PGlite.create(dataDir)
   const clients = new Map<Socket, Set<string>>()
+  const silenced = new WeakSet<Socket>()
   /** one batch, or one transaction, at a time */
   let turn: Promise<void> = Promise.resolve()
   const takeTurn = (): Promise<() => void> => {
@@ -116,6 +120,7 @@ export async function startPgServer(dataDir: string): Promise<PgServer> {
       })
     })
     client.on('data', (chunk: Buffer) => {
+      if (silenced.has(client)) return
       bytes = Buffer.concat([bytes, chunk])
       while (!greeted && bytes.length >= 8 && bytes.length >= bytes.readInt32BE(0)) {
         const code = bytes.readInt32BE(4)
@@ -159,6 +164,9 @@ export async function startPgServer(dataDir: string): Promise<PgServer> {
       }
     },
     cut,
+    silence() {
+      for (const client of clients.keys()) silenced.add(client)
+    },
     async stop() {
       cut()
       await new Promise<void>((resolve) => server.close(() => resolve()))

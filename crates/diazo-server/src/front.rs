@@ -1,0 +1,331 @@
+//! Standing in front of the Node server: every request goes to it, and its
+//! answer comes back as it is sent, WebSocket included. The canvas route and
+//! the rooms, when they are there, take what they can before that.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Once},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes, HttpBody, to_bytes},
+    extract::{ConnectInfo, Path, Request, State},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
+        header::{
+            CONNECTION, FORWARDED, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
+            TRANSFER_ENCODING, UPGRADE, VIA,
+        },
+        uri::Scheme,
+    },
+    response::{IntoResponse, Response},
+    routing::delete,
+};
+use hyper::upgrade::{self, OnUpgrade};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use serde::Serialize;
+use tokio::io::copy_bidirectional;
+
+use crate::{
+    agent_default::AgentDefault,
+    canvas_route::CanvasRoute,
+    local_agents::LocalAgents,
+    notifications::Notifications,
+    preferences::{BODY_LIMIT, Preferences, too_large},
+    rooms::Rooms,
+};
+
+const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// `server/rustForward.ts` looks for this name, so that the two servers never
+/// send one request back and forth.
+const NAME: HeaderValue = HeaderValue::from_static("1.1 diazo-server");
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Node closes a connection unused for 5 s. Reusing it at that moment would
+/// lose the request, so it is given up first.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// They speak about one connection, and there are two here.
+const HOP_BY_HOP: [HeaderName; 9] = [
+    CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION,
+    TE,
+    TRAILER,
+    TRANSFER_ENCODING,
+    UPGRADE,
+];
+
+/// Node decides who asks, and for which site, from these: a client may not have
+/// them removed by naming them in `Connection`.
+const NEVER_STRIPPED: [HeaderName; 3] = [HOST, FORWARDED, FORWARDED_FOR];
+
+#[derive(Clone)]
+struct Front {
+    node: Uri,
+    client: Client<HttpConnector, Body>,
+    parts: Arc<Parts>,
+}
+
+/// What this server does itself. Without them, it is all for Node.
+#[derive(Default)]
+pub struct Parts {
+    pub canvases: Option<CanvasRoute>,
+    pub rooms: Option<Arc<Rooms>>,
+    pub preferences: Option<Preferences>,
+    pub notifications: Option<Notifications>,
+    pub local_agents: Option<LocalAgents>,
+    pub agent_default: Option<AgentDefault>,
+}
+
+#[derive(Serialize)]
+struct Unavailable {
+    error: &'static str,
+}
+
+/// `node` is the origin of the Node server, `http://127.0.0.1:4400`.
+/// It needs the `ConnectInfo` that [`crate::serve::serve`] adds.
+pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
+    let refused = || format!("not an http origin: {node}");
+    let origin: Uri = node.parse().map_err(|_| refused())?;
+    let bare = matches!(origin.path(), "" | "/") && origin.query().is_none();
+    if origin.scheme() != Some(&Scheme::HTTP) || !bare {
+        return Err(refused());
+    }
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    let client = Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(IDLE_TIMEOUT)
+        .build(connector);
+    let front = Front {
+        node: origin,
+        client,
+        parts: Arc::new(parts),
+    };
+    let mut router = Router::new();
+    if front.parts.preferences.is_some() {
+        router = router.route("/internal/users/{user}/agent-preferences", delete(forget));
+    }
+    Ok(router.fallback(pass).with_state(front))
+}
+
+/// `purgeUserData` on Node, before an account goes: the table is Rust's.
+async fn forget(
+    State(front): State<Front>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(preferences) = &front.parts.preferences else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    preferences.forget(&headers, &user).await
+}
+
+async fn pass(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+) -> Response {
+    // Our own request to Node always has one, which would hide its absence.
+    if request.version() == Version::HTTP_11 && !request.headers().contains_key(HOST) {
+        return (StatusCode::BAD_REQUEST, [(CONNECTION, "close")]).into_response();
+    }
+    let Some(uri) = on_node(&front.node, request.uri()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let protocol = asked_protocol(request.headers());
+    if request.version() == Version::HTTP_10 && protocol.as_ref().is_some_and(is_websocket) {
+        return needs_http_11();
+    }
+    if let Some(canvases) = &front.parts.canvases
+        && protocol.is_none()
+        && request.body().is_end_stream()
+    {
+        let (method, uri, headers) = (request.method(), request.uri(), request.headers());
+        if let Some(answer) = canvases.answer(method, uri, headers).await {
+            return answer;
+        }
+    }
+    if protocol.is_none()
+        && let Some(preferences) = &front.parts.preferences
+        && let Some(asked) = crate::preferences::asked(request.method(), request.uri())
+        && let Some(user) = preferences.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => preferences.answer(asked, &user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    if protocol.is_none()
+        && let Some(notifications) = &front.parts.notifications
+        && let Some(asked) = crate::notifications::asked(request.method(), request.uri())
+        && let Some(user) = notifications.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => notifications.answer(asked, &user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    if protocol.is_none()
+        && let Some(local_agents) = &front.parts.local_agents
+        && let Some(asked) = crate::local_agents::asked(request.method(), request.uri())
+        && let Some(user) = local_agents.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => local_agents.answer(asked, &user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    if protocol.is_none()
+        && let Some(agent_default) = &front.parts.agent_default
+        && crate::agent_default::asked(request.method(), request.uri())
+        && let Some(user) = agent_default.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => agent_default.save(&user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    let rooms = front.parts.rooms.as_ref();
+    let entrance = rooms.and_then(|rooms| rooms.entrance(&request));
+    let from_client = protocol.as_ref().map(|_| upgrade::on(&mut request));
+
+    *request.uri_mut() = uri;
+    *request.version_mut() = Version::HTTP_11;
+    let headers = request.headers_mut();
+    strip_hop_by_hop(headers);
+    name_the_client(headers, peer.ip());
+    headers.append(VIA, NAME);
+    let from_client = match (entrance, from_client) {
+        (Some(entrance), Some(browser)) => return entrance.open(browser, headers),
+        (_, from_client) => from_client,
+    };
+    if let Some(protocol) = protocol {
+        switch_to(headers, protocol);
+    }
+
+    let mut response = match front.client.request(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("node did not answer: {error:?}");
+            let body = Unavailable {
+                error: "the server is not available, try again",
+            };
+            return (StatusCode::BAD_GATEWAY, Json(body)).into_response();
+        }
+    };
+
+    let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let protocol = asked_protocol(response.headers()).filter(|_| switched);
+    strip_hop_by_hop(response.headers_mut());
+    if let (Some(from_client), Some(protocol)) = (from_client, protocol) {
+        switch_to(response.headers_mut(), protocol);
+        tokio::spawn(join(from_client, upgrade::on(&mut response)));
+    }
+    response.map(Body::new)
+}
+
+/// The headers and the body of a request answered here, as far as Express reads.
+async fn whole(request: Request) -> Result<(HeaderMap, Bytes), Response> {
+    let (parts, body) = request.into_parts();
+    match to_bytes(body, BODY_LIMIT).await {
+        Ok(body) => Ok((parts.headers, body)),
+        Err(_) => Err(too_large(&parts.headers).await),
+    }
+}
+
+fn is_websocket(protocol: &HeaderValue) -> bool {
+    protocol.as_bytes().eq_ignore_ascii_case(b"websocket")
+}
+
+/// Node switches protocols for HTTP/1.0 too, hyper does not. Browsers never ask
+/// so: it is a proxy, and only its settings can change that.
+fn needs_http_11() -> Response {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "a WebSocket was asked for over HTTP/1.0, so no canvas can open: \
+             set `proxy_http_version 1.1;` in nginx, or the same in the proxy in front"
+        );
+    });
+    let headers = [(CONNECTION, "upgrade"), (UPGRADE, "websocket")];
+    (StatusCode::UPGRADE_REQUIRED, headers).into_response()
+}
+
+/// The same path and query, byte for byte, on the Node server.
+fn on_node(node: &Uri, asked: &Uri) -> Option<Uri> {
+    let mut parts = asked.clone().into_parts();
+    parts.scheme = node.scheme().cloned();
+    parts.authority = node.authority().cloned();
+    Uri::from_parts(parts).ok()
+}
+
+/// What `Upgrade` names, when `Connection` says it is meant.
+fn asked_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+    connection_names(headers)
+        .any(|name| name.eq_ignore_ascii_case("upgrade"))
+        .then(|| headers.get(UPGRADE).cloned())
+        .flatten()
+}
+
+fn switch_to(headers: &mut HeaderMap, protocol: HeaderValue) {
+    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(UPGRADE, protocol);
+}
+
+fn connection_names(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = connection_names(headers)
+        .filter_map(|name| name.parse().ok())
+        .filter(|name| !NEVER_STRIPPED.contains(name))
+        .collect();
+    for name in HOP_BY_HOP.iter().chain(&named) {
+        headers.remove(name);
+    }
+}
+
+/// Node takes the client from the last hop of `X-Forwarded-For`, or from the
+/// connection, which is now ours. A proxy before us has already named the
+/// client. One on this machine stays unnamed, as it is without us: Node treats
+/// a direct local caller apart (`isSameMachine`), and nobody else may pass for it.
+fn name_the_client(headers: &mut HeaderMap, peer: IpAddr) {
+    let peer = peer.to_canonical();
+    // For Node an empty one names nobody, and the caller is then our own address.
+    let named = headers
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .any(|value| !value.as_bytes().iter().all(|byte| b" \t,".contains(byte)));
+    if named || peer.is_loopback() {
+        return;
+    }
+    if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
+        headers.insert(FORWARDED_FOR, peer);
+    }
+}
+
+async fn join(client: OnUpgrade, node: OnUpgrade) {
+    let (Ok(client), Ok(node)) = tokio::join!(client, node) else {
+        return;
+    };
+    // An error is one side leaving without a goodbye. Both are closed after it.
+    let _ = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(node)).await;
+}

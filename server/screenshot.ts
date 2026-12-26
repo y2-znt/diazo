@@ -1,7 +1,7 @@
 import { env, windowsBrowserDirectories } from './env.ts'
 import fs from 'node:fs'
 import path from 'node:path'
-import puppeteer, { type Browser, type Page } from 'puppeteer-core'
+import puppeteer, { TimeoutError, type Browser, type Page } from 'puppeteer-core'
 import type { Frame } from '../shared/types.ts'
 import { servedAssetResponse } from './assets.ts'
 import { guardPublicPageRequests, type fetchPinnedPublicUrl } from './publicUrl.ts'
@@ -63,16 +63,50 @@ function findBrowser(): string {
   return path
 }
 
-/** A fresh headless Chrome with the server's flags. `timeout` bounds the wait
- *  for its DevTools endpoint (puppeteer's default, 30s, unless given);
- *  `protocolTimeout` bounds every DevTools command (puppeteer's 180s unless
- *  given). */
-export function launchBrowser(timeout?: number, protocolTimeout?: number): Promise<Browser> {
-  return puppeteer.launch({
-    executablePath: findBrowser(),
-    headless: true,
+interface LaunchOptions {
+  timeout?: number
+  protocolTimeout?: number
+  pipe?: boolean
+}
+
+const LAUNCH_TIMEOUT_MS = 30_000
+
+/** A fresh headless Chrome with the server's flags. `timeout` bounds its
+ *  start; `protocolTimeout` bounds every DevTools command (puppeteer's 180s
+ *  unless given). It talks over a pipe, which closes with this process: a
+ *  killed server takes its Chrome with it. Only `pipe: false` gives a
+ *  `wsEndpoint`. */
+export async function launchBrowser({ pipe = true, ...options }: LaunchOptions = {}): Promise<Browser> {
+  try {
+    return await startBrowser({ ...options, pipe })
+  } catch (error) {
+    if (!pipe || error instanceof TimeoutError) throw error
+    /* over a pipe puppeteer drops what a failing Chrome printed; over a
+       websocket the same failure comes with it */
+    const browser = await startBrowser({ ...options, pipe: false })
+    await browser.close().catch(() => {})
+    throw error
+  }
+}
+
+/** Puppeteer waits without a limit for some steps of a start, even once its
+ *  Chrome is dead: the deadline here ends both the wait and the process. */
+async function startBrowser({ timeout = LAUNCH_TIMEOUT_MS, ...options }: LaunchOptions): Promise<Browser> {
+  const executablePath = findBrowser()
+  const late = new AbortController()
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new TimeoutError(`The browser did not start within ${timeout}ms`))
+      late.abort()
+    }, timeout)
+  })
+  const starting = puppeteer.launch({
+    ...options,
     timeout,
-    protocolTimeout,
+    signal: late.signal,
+    executablePath,
+    headless: true,
     args: [
       '--no-first-run',
       '--disable-extensions',
@@ -84,6 +118,11 @@ export function launchBrowser(timeout?: number, protocolTimeout?: number): Promi
       ...(env.CHROME_NO_SANDBOX ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
     ],
   })
+  try {
+    return await Promise.race([starting, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /* a stuck DevTools command fails in a minute rather than puppeteer's three,
@@ -131,7 +170,7 @@ const renderer = createRenderer({
   launch: () =>
     remoteBrowserUrl
       ? connectRemoteBrowser(remoteBrowserUrl, env.REMOTE_BROWSER_TOKEN)
-      : launchBrowser(undefined, PROTOCOL_TIMEOUT_MS),
+      : launchBrowser({ protocolTimeout: PROTOCOL_TIMEOUT_MS }),
   tuning: {
     maxConcurrent,
     maxBackground: backgroundConcurrency,

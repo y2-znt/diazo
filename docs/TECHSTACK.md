@@ -304,7 +304,21 @@ Status: current, updated 2026-12-22
   run whose only work was arranging counts as delivered (`arrangeWrites`). Tests: the page cases
   in `mcp-tools.test.ts`, `residentPageTools.test.ts`.
 - `ws` 8.18.0 - WebSocket server for realtime multiplayer (cursors, presence, frame edits,
-  activity feed) over one room per canvas.
+  activity feed) over one room per canvas. A broadcast is written once per variant (a member, a
+  member who may not see costs, a guest), not once per person. The Rust server in front can hold the
+  connections instead (ADR 0017, off by default): `server/roomLink.ts` gives the room a
+  `RoomSocket` for each, `crates/diazo-server/src/rooms.rs` is the other end. Tests:
+  `rustParityRooms.test.ts`.
+- The Rust server's SQL lives in `crates/diazo-server/queries/`, one file per query:
+  `rustParityQueries.test.ts` runs each on the migrated schema, so a column renamed or removed on
+  the Node side fails there, with the name of the file.
+- A GET route of the Rust server checks who asks with one line, `access.role(headers, On::Canvas(id)).await?`
+  or `On::Frame(id)` (`crates/diazo-server/src/access.rs`): the session from Postgres, the role from
+  Node, kept until the canvas changes. A refusal or a failure is `None`, and Node answers, so its status and words are
+  the only ones. It does not see "view as", which may not write. Tests: `rustParityAccess.test.ts`.
+- The Rust server reads a version of a frame and the past of a design doc in Postgres itself
+  (`crates/diazo-server/src/history.rs`). The list of a frame's versions stays on Node, which waits
+  for the ones it has yet to write. Tests: `rustParityHistory.test.ts`.
 - Big canvases (`shared/frameHtml.ts`, `server/index.ts`, `src/lib/ws.ts`): a canvas opens on one
   page. The web client's `join` carries `deferHtml: true` plus the page it is on (a reconnect) or
   the `?page=` / `?frame=` its link names, and `init` answers with `pageId` and the HTML of that

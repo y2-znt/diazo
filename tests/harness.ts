@@ -1,12 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { inject } from 'vitest'
 import WebSocket from 'ws'
+import { freePort } from './freePort.ts'
+import { startRust } from './rustParityRig.ts'
+
+export { freePort }
 
 /**
  * Shared rig for the integration tests: a REAL server, spawned as a child
@@ -46,28 +49,6 @@ export interface Server {
   crash(): Promise<void>
 }
 
-const isFree = (port: number) =>
-  new Promise<boolean>((resolve) => {
-    const probe = createServer()
-    probe.once('error', () => resolve(false))
-    probe.listen(port, () => probe.close(() => resolve(true)))
-  })
-
-/**
- * A port nobody uses, for a child to bind, and to bind again after a restart.
- * The system draws the ports of its own connections and of every `listen(0)`
- * from 32768 up (49152 on a Mac): one of those can be gone before a server is
- * back. So these are lower. The remainder by 16 is the number of the test
- * process: two that run together never draw the same port.
- */
-export async function freePort(): Promise<number> {
-  const own = Number(process.env.VITEST_POOL_ID ?? 0) % 16
-  for (;;) {
-    const port = 12_000 + 16 * Math.floor(Math.random() * 1_290) + own
-    if (await isFree(port)) return port
-  }
-}
-
 /**
  * Boot a server on a free port (or `env.PORT`, for a caller that had to know
  * it first). `env` overrides the process environment; BETTER_AUTH_URL
@@ -76,6 +57,11 @@ export async function freePort(): Promise<number> {
  *
  * With DOOP_TEST_RUNNER=separate in the shell the same tests run on separate
  * mode: every server gets a Postgres and a worker beside it (./workerRig.ts).
+ *
+ * With DIAZO_FRONT_BIN naming the Rust binary they run through it (ADR 0017):
+ * it takes the port of the server and holds the rooms, and Node answers behind
+ * it on another. With separate mode too, Rust has a Postgres to read and opens
+ * the canvases itself.
  */
 export async function startServer(env: Record<string, string> = {}, reuseDir?: string): Promise<Server> {
   if (process.env.DOOP_TEST_RUNNER === 'separate') {
@@ -99,6 +85,15 @@ export async function boot(
      the BETTER_AUTH_URL baked into its sessions) stay valid across it */
   const portFile = path.join(dataDir, 'port')
   const fixed = env.PORT ?? (reuseDir ? readFileSync(portFile, 'utf8') : undefined)
+  const front = process.env.DIAZO_FRONT_BIN
+  const shared: Record<string, string> = front
+    ? {
+        /* Node's own, in development */
+        BETTER_AUTH_SECRET: 'doop-dev-secret-not-for-production',
+        CANVAS_VERSIONS_FILE: path.join(dataDir, 'versions'),
+        ...env,
+      }
+    : env
   /* The server must know its origin before it binds (BETTER_AUTH_URL is baked
      into responses), so the port is picked up front. Between that pick and
      the bind something else can take it; the child's own "bound" log line is
@@ -107,11 +102,12 @@ export async function boot(
   for (let attempt = 1; ; attempt++) {
     const port = fixed ? Number(fixed) : await freePort()
     const base = `http://localhost:${port}`
+    const nodePort = front ? await freePort() : port
     const proc: ChildProcess = spawn(process.execPath, ['--import', TSX, path.join(ROOT, 'server', 'index.ts')], {
       cwd: dataDir, // PGlite persists to <cwd>/data — isolated per run
       env: {
         ...process.env,
-        PORT: String(port),
+        PORT: String(nodePort),
         NODE_ENV: undefined as unknown as string,
         BETTER_AUTH_URL: base,
         /* always the embedded PGlite in dataDir, never a DATABASE_URL
@@ -128,13 +124,34 @@ export async function boot(
         OPENAI_MODELS_URL: 'http://127.0.0.1:9/models',
         GEMINI_MODELS_URL: 'http://127.0.0.1:9/models',
         CHATGPT_MODELS_URL: 'http://127.0.0.1:9/models',
-        ...env,
+        ...shared,
+        ...(front ? { PORT: String(nodePort) } : {}),
       },
       stdio: ['ignore', 'pipe', 'ignore'],
     })
-    const stopped = new Promise<void>((resolve) => proc.once('exit', () => resolve()))
+    const processes = [proc]
+    const kill = (signal?: NodeJS.Signals) => processes.forEach((child) => child.kill(signal))
+    let stopped = exited(proc)
     exits.set(dataDir, stopped)
-    const bound = await waitForBind(proc, port)
+    let bound = await waitForBind(proc, nodePort)
+    if (bound && front) {
+      const rust = await startRust(front, {
+        env: {
+          BETTER_AUTH_URL: base,
+          ...shared,
+          PORT: String(port),
+          NODE_SERVER_URL: `http://127.0.0.1:${nodePort}`,
+        },
+      }).catch(() => undefined)
+      if (rust) {
+        processes.push(rust.child)
+        stopped = Promise.all([stopped, exited(rust.child)]).then(() => {})
+        exits.set(dataDir, stopped)
+      } else {
+        kill()
+        bound = false
+      }
+    }
     if (!bound) {
       if (fixed || attempt >= 5) throw new Error(`server did not bind port ${port}`)
       continue
@@ -157,16 +174,19 @@ export async function boot(
       dataDir,
       stopped,
       stop({ keepData }: { keepData?: boolean } = {}) {
-        proc.kill()
-        if (!keepData) rmSync(dataDir, { recursive: true, force: true })
+        kill()
+        /* a Postgres of its own (EMBEDDED_POSTGRES_BIN) still writes as it stops */
+        if (!keepData) rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
       },
       async crash() {
-        proc.kill('SIGKILL')
+        kill('SIGKILL')
         await stopped
       },
     }
   }
 }
+
+const exited = (child: ChildProcess) => new Promise<void>((resolve) => child.once('exit', () => resolve()))
 
 /** Resolves true once the child logs that it is listening on `port`, false if
  *  it exits first. The log keeps draining afterwards so a full pipe can

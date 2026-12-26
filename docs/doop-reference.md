@@ -110,7 +110,10 @@ The built-in [Doop Agent](#the-doop-agent) runs once a user connects a model acc
 yourself over MCP need no key.
 
 Production build without Docker: `bun run build && bun run start` (single server on :4400 serving
-everything). Set `DATABASE_URL` to use a real Postgres — same code path as PGlite.
+everything). Set `DATABASE_URL` to use a real Postgres — same code path as PGlite. Experimental:
+`EMBEDDED_POSTGRES_BIN` makes the server start a Postgres of its own ([.env.example](../.env.example)).
+Under systemd, add `KillMode=mixed` to the `[Service]` section: the stop signal then goes to the server
+alone, which stops its Postgres after the last save.
 
 Once you sign in, Home is where you start: describe what you want and Doop makes a canvas with
 drafts queued for the Doop Agent, or pick up one of your canvases, workspaces and connected agents.

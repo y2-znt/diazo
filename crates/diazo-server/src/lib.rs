@@ -1,0 +1,48 @@
+//! The part of the backend that answers from Rust (ADR 0017).
+
+pub mod access;
+pub mod agent_default;
+pub mod backgrounds;
+pub mod canvas_route;
+pub mod canvases;
+pub mod database;
+pub mod fresh;
+pub mod front;
+pub mod history;
+pub mod json;
+pub mod local_agents;
+pub mod node;
+pub mod notifications;
+pub mod preferences;
+pub mod rooms;
+pub mod serve;
+pub mod session;
+mod websocket;
+
+use axum::{
+    Json, Router,
+    http::header::{self, HeaderName},
+    routing::get,
+};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Health {
+    ok: bool,
+}
+
+/// Every route this server answers. Express keeps all the others.
+pub fn app() -> Router {
+    // Express matches with and without the trailing slash.
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/healthz/", get(healthz))
+}
+
+/// Liveness only: the `runner` counters the Node server adds belong to the
+/// process that runs the agent.
+async fn healthz() -> ([(HeaderName, &'static str); 1], Json<Health>) {
+    // The exact value Express sends.
+    let json = (header::CONTENT_TYPE, "application/json; charset=utf-8");
+    ([json], Json(Health { ok: true }))
+}

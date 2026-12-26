@@ -23,7 +23,7 @@ export interface Worker {
 }
 
 /** A copy of the migrated database, served to every process that asks. */
-async function startDatabase(): Promise<{ pg: PgServer; remove(): Promise<void> }> {
+export async function startDatabase(): Promise<{ pg: PgServer; remove(): Promise<void> }> {
   const dir = mkdtempSync(path.join(tmpdir(), 'doop-test-pg-'))
   cpSync(path.join(inject('templateDir'), 'data', 'pg'), dir, { recursive: true })
   const pg = await startPgServer(dir)

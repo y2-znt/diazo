@@ -12,6 +12,8 @@ import { wireLibraryDescribe } from './libraryDescribe.ts'
 import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
+import { forwardToRust } from './rustForward.ts'
+import { listenBehindRust, RUST_DRAIN_MS, stopRust, temporaryVersionsFile } from './rustFront.ts'
 import {
   changeInstances,
   componentDetail,
@@ -40,7 +42,8 @@ import { lintDocKey } from '../shared/lintDocument.ts'
 import type { CommentAnchorInput } from '../shared/comments.ts'
 import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
-import { localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
+import { localAgentInternalRouter, localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
+import { canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
 import { FrameHtmlNotLoadedError } from './frameHtml.ts'
 import { deleteLink, linkFor, localRepo, localRepoRouter, putLink } from './localRepo.ts'
 import {
@@ -76,6 +79,8 @@ import { classifyDriftUrl } from '../shared/drift.ts'
 import { usageReport } from './agentRuns.ts'
 import { RUN_PAGE_MAX, findRun, flushRuns, getRun, hydrateRuns, listRuns, readRun, roomRuns, wireRuns } from './runs.ts'
 import * as externalRuns from './externalRuns.ts'
+import { LAST_SAVE_MS, saveAgain } from './lastSave.ts'
+import { followAll } from './db/writeLog.ts'
 import { flushRunFrames, hydrateRunFrames, pendingFrames, removedFrame, wireRunFrames } from './runFrames.ts'
 import { decide, refusalOf, reviewFrames, rollBackExecution } from './runReview.ts'
 import { hydrateOpenAsks, openAskOf } from './runLifecycle.ts'
@@ -86,6 +91,7 @@ import { queueDeps } from './runQueue.ts'
 import { agentRunner, runnerMode } from './residentRunner.ts'
 import { openChannel, requestWake } from './runBridge.ts'
 import { JOBS_PATH } from './jobContract.ts'
+import { HTTP_CLOSE_MS, httpCloser } from './closeHttp.ts'
 import { agentJobsRouter, drainJobs, followJobs, forgetJobs, liveJobs } from './jobHost.ts'
 import { linkWorkers } from './workerLink.ts'
 import { runTimeline } from './runReplay.ts'
@@ -102,6 +108,7 @@ import { eq, inArray } from 'drizzle-orm'
 import { toNodeHandler, fromNodeHeaders } from 'better-auth/node'
 import { oAuthDiscoveryMetadata } from 'better-auth/plugins'
 import { WebSocketServer, WebSocket } from 'ws'
+import { RoomLink, sendToAll, sendWithCanvas, type RoomSocket } from './roomLink.ts'
 import { GuideLimitError, maxPages, PageLimitError, store } from './store.ts'
 import { parseGuide } from '../shared/guides.ts'
 import { getImage, getLayerSvg } from './previews.ts'
@@ -138,7 +145,7 @@ import {
   isAdmin,
   roomMessageNeeds,
 } from './access.ts'
-import { isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
+import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, isBanned, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
@@ -154,7 +161,7 @@ import { isSignOff, requestedStatus } from '../shared/frameStatuses.ts'
 import * as billing from './billing.ts'
 import * as demo from './demo.ts'
 import { loggable } from './db/failure.ts'
-import { db, initDb } from './db/index.ts'
+import { closeDb, databaseUrl, db, initDb } from './db/index.ts'
 import { resealSecrets } from './secretBackfill.ts'
 import { encryptionConfigured } from './secretBox.ts'
 import * as authSchema from './db/auth-schema.ts'
@@ -202,7 +209,6 @@ import * as githubApp from './githubApp.ts'
 import { seed } from './seed.ts'
 import * as allowance from './allowance.ts'
 import * as modelAccounts from './modelAccounts.ts'
-import { getLocalAgentPreference } from './localAgentPreferences.ts'
 import { serverTierInfo } from './agentModel.ts'
 import { imageModelAvailability, serverImageGenEnabled } from './imageGen.ts'
 import { setImagePref } from './imagePrefs.ts'
@@ -218,10 +224,8 @@ import {
   parseCustomProviderConfig,
   CUSTOM_API_TYPES,
 } from '../shared/customProvider.ts'
-import { setStoredDefault } from './agentDefaults.ts'
-import { getAcpPreference } from './acpAgentPreferences.ts'
-import { acpAgentOf, isAcpRunnerProvider } from '../shared/acpAgent.ts'
-import { isRunnerProvider, parseRunnerPick } from '../shared/agentRunner.ts'
+import { agentDefaultInternalRouter, agentDefaultRouter } from './agentDefaultRoutes.ts'
+import { parseRunnerPick } from '../shared/agentRunner.ts'
 import { findInCanvas } from './canvasFind.ts'
 import { findInLibrary } from './libraryQueries.ts'
 import type { CanvasFindResult } from '../shared/canvasFind.ts'
@@ -271,6 +275,8 @@ let data = await persist.hydrate()
 if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
   data = await persist.hydrate()
 }
+const versionsFile = env.CANVAS_VERSIONS_FILE ?? (env.RUST_SERVER_BIN && temporaryVersionsFile())
+if (versionsFile) openCanvasVersions(versionsFile)
 store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await libraries.hydrateLibraries() // canvas.library, before the first canvas is sent
@@ -374,17 +380,44 @@ process.on('unhandledRejection', (reason) => {
 /* Shutting down: the runner starts nothing new and gives running runs up to
    DOOP_RUNNER_GRACE_MS, then ends their leases so the next process resumes
    them; what a worker asked for is answered and its next requests are sent
-   away until that process is up; then the debounced frame writes are flushed
+   away until that process is up; then the HTTP server closes, and only then
+   are the debounced writes flushed, so that nothing is accepted after them
    — with a hard-exit timeout so a wedged DB can never keep the process (and
    the port) alive */
+/** Set once the HTTP server exists. */
+let closeHttp = async () => {}
+let shuttingDown = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(sig, () => {
-    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + 1500).unref()
+  /* on, not once: Ctrl+C reaches this process twice when it runs under tsx, and
+     without a handler the second one would end it during the stop */
+  process.on(sig, () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    const ownPostgres = databaseUrl !== undefined && !env.DATABASE_URL
+    if (ownPostgres) followAll()
+    const flush = async () => {
+      await persist.flush((id) => store.getFrame(id))
+      if (ownPostgres) await saveAgain((id) => store.getFrame(id))
+    }
+    const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
+    const lastSave = ownPostgres ? LAST_SAVE_MS : 0
+    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + lastSave + 1500).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
-      .catch((err) => console.error('runner drain on shutdown failed', err))
+      .catch((err) => console.error('runner drain on shutdown failed', loggable(err)))
+      // Rust first: the last requests it lets finish still need this server
+      .then(() => {
+        // or it waits for the page of everyone who has Home open
+        userEvents.endStreams()
+        return stopRust()
+      })
+      .then(() => closeHttp())
+      .catch((err) => console.error('closing the http server on shutdown failed', loggable(err)))
       .then(() => Promise.all([flushRuns(), flushRunFrames()]))
-      .then(() => persist.flush((id) => store.getFrame(id)))
-      .catch((err) => console.error('flush on shutdown failed', err))
+      .catch((err) => console.error('saving the runs on shutdown failed', loggable(err)))
+      .then(flush)
+      .catch((err) => console.error('flush on shutdown failed', loggable(err)))
+      .then(closeDb)
+      .catch((err) => console.error('closing the database failed', loggable(err)))
       .finally(() => process.exit(0))
   })
 }
@@ -392,7 +425,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 /* ------------------------------------------------- realtime rooms */
 
 interface Conn {
-  ws: WebSocket
+  ws: RoomSocket
   canvasId: string
   /** the session's user — the role is re-read from it on every message, so
    *  a link changed mid-visit takes effect without a reconnect. Unset for a
@@ -440,16 +473,16 @@ function forGuest(msg: ServerMessage): ServerMessage | null {
   return msg.type === 'presence:join' ? { ...msg, presence: guestPresence(msg.presence) } : msg
 }
 
-const conns = new Map<WebSocket, Conn>()
+const conns = new Map<RoomSocket, Conn>()
 
 function room(canvasId: string): Conn[] {
   return [...conns.values()].filter((c) => c.canvasId === canvasId)
 }
 
 /* a workspace changed its frame statuses: its open canvases hear the new list */
-workspaces.onFrameStatusesChanged((workspaceId) =>
-  actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId))),
-)
+workspaces.onFrameStatusesChanged((workspaceId) => {
+  actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId)))
+})
 
 /** A changed profile photo reaches every room the person is in: their
  *  presence is re-announced with the new face (a join for a known clientId
@@ -489,8 +522,8 @@ function refreshRoomRoles(canvasId: string) {
   }
 }
 
-function send(ws: WebSocket, msg: ServerMessage) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
+function send(ws: RoomSocket, msg: ServerMessage) {
+  if (ws.readyState === WebSocket.OPEN) sendToAll([ws], JSON.stringify(msg))
 }
 
 /** A room message as this member may see it: what a run cost is for editors.
@@ -501,11 +534,18 @@ function forMember(conn: Conn, msg: ServerMessage, priceless: ServerMessage): Se
 
 function broadcast(canvasId: string, msg: ServerMessage, excludeClientId?: string) {
   const priceless = messageWithoutCost(msg)
+  const guest = forGuest(msg)
+  /* a message is written once, however many see the same */
+  const readers = new Map<ServerMessage, RoomSocket[]>()
   for (const c of room(canvasId)) {
     if (excludeClientId && c.presence.clientId === excludeClientId) continue
-    const shown = c.userId ? forMember(c, msg, priceless) : forGuest(msg)
-    if (shown) send(c.ws, shown)
+    const shown = c.userId ? forMember(c, msg, priceless) : guest
+    if (!shown) continue
+    const sockets = readers.get(shown)
+    if (sockets) sockets.push(c.ws)
+    else readers.set(shown, [c.ws])
   }
+  for (const [shown, sockets] of readers) sendToAll(sockets, JSON.stringify(shown))
 }
 
 /* Agents show up in presence while they are actively calling tools. */
@@ -600,11 +640,41 @@ const app = express()
 app.set('trust proxy', 1)
 
 /* `runner`: who executes the agent's runs here and how many it holds now */
-app.get('/healthz', (_req, res) => {
+app.get('/healthz', forwardToRust, (_req, res) => {
   const { cap, executing, waiting, held, draining } = agentRunner.stats()
   const workers = runnerMode === 'separate' ? { onWorkers: liveJobs() } : {}
   res.json({ ok: true, runner: { mode: runnerMode, cap, executing, waiting, held, draining, ...workers } })
 })
+
+/* For the Rust server (ADR 0017): what a person may do on a canvas or on a
+   frame, then the canvas as that role sees it. The version is read with the
+   answer, so the two always belong together. */
+if (versionsFile) {
+  const sayRole = (req: express.Request, res: express.Response, id: string) => {
+    const { user } = req.query
+    if (!readsVersions(req.get('x-diazo-secret')) || typeof user !== 'string') return res.status(404).end()
+    const canvas = store.getCanvas(id)
+    const role = canvas && canvasRole(user, canvas)
+    if (role) res.set({ 'X-Canvas-Role': role, 'X-Canvas-Id': id })
+    res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
+  }
+  app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
+  app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
+  app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
+  app.get('/internal/canvases/:id', async (req, res, next) => {
+    const { id } = req.params
+    const { role, pageId } = req.query
+    if (!readsVersions(req.get('x-diazo-secret')) || !isCanvasRole(role)) return res.status(404).end()
+    try {
+      const canvas = await store.load(id)
+      res.set('X-Canvas-Version', canvasVersion(id))
+      if (canvas) sendCanvas(res, canvas, role, pageId)
+      else res.status(404).json({ error: 'not found' })
+    } catch (err) {
+      next(err)
+    }
+  })
+}
 
 /* how many canvases have their frame HTML in memory (store.load / evictIdle) */
 app.get('/healthz/store', (_req, res) => {
@@ -1820,27 +1890,8 @@ app.get('/api/agent-runners', (req, res) => {
     .catch(() => res.status(500).json({ error: 'runners unavailable' }))
 })
 
-/* which connection comments, @mentions and automations run on; it has to be
-   one that is connected and on right now */
-app.put('/api/agent-runners/default', async (req, res) => {
-  const provider: unknown = req.body?.provider
-  if (!isRunnerProvider(provider)) return res.status(400).json({ error: 'unknown connection' })
-  try {
-    const userId = req.user!.id
-    const usable =
-      provider === 'claude-local'
-        ? (await getLocalAgentPreference(userId)).enabled
-        : isAcpRunnerProvider(provider)
-          ? (await getAcpPreference(userId, acpAgentOf(provider))).enabled
-          : (await modelAccounts.getAccount(userId, provider))?.enabled
-    if (!usable) return res.status(400).json({ error: 'connect and switch that on first' })
-    await setStoredDefault(userId, provider)
-    res.json(await accountsView(userId))
-    wakeUserWork(userId)
-  } catch {
-    res.status(500).json({ error: 'could not change the default' })
-  }
-})
+/* which connection comments, @mentions and automations run on */
+app.use('/api/agent-runners/default', agentDefaultRouter)
 
 /* ---- the user's own model account: what keeps the Doop Agent running once
    the free tasks are gone. Tokens live server-side and are never returned. */
@@ -2269,17 +2320,19 @@ app.post('/api/canvases/:id/duplicate', async (req, res) => {
 /* `?pageId=<id>` opens the canvas on one page: only its frames carry their HTML,
    the rest arrive `htmlDeferred` (GET /api/frames/:id has the HTML of any). With
    no `pageId` every frame is complete, as it always was. */
+function sendCanvas(res: express.Response, c: Canvas, role: CanvasRole | null, pageId: unknown) {
+  const frameStatuses = actions.frameStatusesFor(c.id)
+  if (pageId === undefined) return res.json({ ...c, role, frameStatuses })
+  if (typeof pageId !== 'string' || !canvasPages(c).some((page) => page.id === pageId))
+    return res.status(400).json({ error: 'page not found' })
+  res.json({ ...canvasOpenedOn(c, pageId), role, frameStatuses })
+}
 app.get('/api/canvases/:id', (req, res) => {
   const c = requireCanvasOrRenderGrant(req, res, req.params.id)
   if (!c) return
   /* the caller's own role rides along, so the editor knows to go read-only */
   const role = req.renderGrant ? ('view' as const) : canvasRole(req.user!.id, c)
-  const frameStatuses = actions.frameStatusesFor(c.id)
-  const { pageId } = req.query
-  if (pageId === undefined) return res.json({ ...c, role, frameStatuses })
-  if (typeof pageId !== 'string' || !canvasPages(c).some((page) => page.id === pageId))
-    return res.status(400).json({ error: 'page not found' })
-  res.json({ ...canvasOpenedOn(c, pageId), role, frameStatuses })
+  sendCanvas(res, c, role, req.query.pageId)
 })
 
 /* Community gallery listing — the owner's call alone, like link access.
@@ -4986,7 +5039,7 @@ const server = http.createServer(app)
    per socket for the life of the connection, and the messages worth
    compressing are big enough to fill a window on their own. */
 const wss = new WebSocketServer({
-  server,
+  noServer: true,
   path: '/ws',
   perMessageDeflate: {
     threshold: 1024,
@@ -4995,13 +5048,34 @@ const wss = new WebSocketServer({
     zlibDeflateOptions: { level: 3 },
   },
 })
+closeHttp = httpCloser(server, wss)
+wss.on('connection', (ws, req) => serveRoom(ws, fromNodeHeaders(req.headers)))
+server.on('upgrade', (req, socket, head) => {
+  const secret = req.headers['x-diazo-secret']
+  if (req.url !== '/internal/rooms' || typeof secret !== 'string' || !readsVersions(secret)) {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
+    return
+  }
+  /* the Rust server, for the connections it holds (ADR 0017) */
+  req.socket.setTimeout(0).setNoDelay(true)
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: diazo-rooms\r\n\r\n')
+  if (head.length) socket.unshift(head)
+  new RoomLink(socket, serveRoom)
+})
+
+/** The canvas shown depends on who opens it and where, and on nothing else but
+ *  what moves its version, as for `GET /internal/canvases/:id`. */
+function sendInit(ws: RoomSocket, who: 'guest' | 'member', msg: Extract<ServerMessage, { type: 'init' }>) {
+  const { id, role } = msg.canvas
+  sendWithCanvas(ws, msg, { key: JSON.stringify([id, who, role, msg.pageId]), version: canvasVersion(id) })
+}
 
 /* A signed-out visitor on a link-shared canvas watches it as a guest
    (guestCanvasRole): view only, silent like a view-as session (no presence,
    no cursor, nothing it sends is relayed) and without the team's
    conversation (GUEST_HIDDEN). Anything else — a private canvas, a missing
    one — is the same 4401, so the sign-in screen does not reveal which. */
-function joinAsGuest(ws: WebSocket, canvasId: string, clientId: string, canvas: Canvas | undefined) {
+function joinAsGuest(ws: RoomSocket, canvasId: string, clientId: string, canvas: Canvas | undefined) {
   const role = canvas && guestCanvasRole(canvas)
   if (!canvas || !role) {
     ws.close(4401, 'unauthorized')
@@ -5010,7 +5084,7 @@ function joinAsGuest(ws: WebSocket, canvasId: string, clientId: string, canvas: 
   const presence: Presence = { clientId, name: '', color: colorFor(clientId), kind: 'user', activeFrameId: null }
   conns.set(ws, { ws, canvasId, presence, silent: true })
   const { guidelines: _guidelines, skills: _skills, references: _references, memberIds: _memberIds, ...shown } = canvas
-  send(ws, {
+  sendInit(ws, 'guest', {
     type: 'init',
     canvas: { ...shown, role, frameStatuses: actions.frameStatusesFor(canvasId) },
     presences: [
@@ -5051,10 +5125,10 @@ function sendFrameHtml(conn: Conn, msg: Extract<ClientMessage, { type: 'frames:l
   for (const batch of frameHtmlBatches(frames)) send(conn.ws, { type: 'frames:html', frames: batch })
 }
 
-wss.on('connection', (ws, upgradeReq) => {
+function serveRoom(ws: RoomSocket, headers: Headers) {
   ws.on('error', () => {})
   /* the session cookie rides the upgrade request; resolve it once */
-  const sessionPromise = auth.api.getSession({ headers: fromNodeHeaders(upgradeReq.headers) }).catch(() => null)
+  const sessionPromise = auth.api.getSession({ headers }).catch(() => null)
 
   ws.on('message', async (raw) => {
     let msg: ClientMessage
@@ -5129,7 +5203,7 @@ wss.on('connection', (ws, upgradeReq) => {
         .map((c) => c.presence)
       const agents = [...(agentPresences.get(msg.canvasId)?.values() ?? [])]
       const pageId = msg.deferHtml === true ? openingPageId(canvas, msg) : undefined
-      send(ws, {
+      sendInit(ws, 'member', {
         type: 'init',
         ...(pageId === undefined ? {} : { pageId }),
         canvas: {
@@ -5245,9 +5319,22 @@ wss.on('connection', (ws, upgradeReq) => {
     if (conn.silent) return // never announced a join, so nothing to leave
     broadcast(conn.canvasId, { type: 'presence:leave', clientId: conn.presence.clientId })
   })
-})
+}
 
-server.listen(PORT, () => {
+const listen = (ready: () => void) => {
+  if (!env.RUST_SERVER_BIN) return void server.listen(PORT, ready)
+  const { PGSSLMODE, BETTER_AUTH_SECRET, BETTER_AUTH_URL } = env
+  const shared = {
+    DATABASE_URL: databaseUrl,
+    PGSSLMODE,
+    BETTER_AUTH_SECRET,
+    BETTER_AUTH_URL,
+    CANVAS_VERSIONS_FILE: versionsFile,
+  }
+  listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)
+}
+
+listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
   /* frame HTML is loaded per canvas; a canvas nobody has used for
      CANVAS_IDLE_MS gives it back, unless a room, agent or stream is on it.

@@ -1,0 +1,213 @@
+//! Reading the Postgres of the Node server, which owns the schema. Each query is
+//! a file of `queries/`, tested on it by `tests/rustParityQueries.test.ts`.
+
+use std::{error::Error, iter::successors, time::Duration};
+
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use tokio::time::{Instant, timeout_at};
+use tokio_postgres::{
+    Config, Row,
+    config::{SslMode, SslNegotiation},
+    types::{ToSql, Type},
+};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+/// Past this Node answers, sooner than a person would notice.
+const TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A write has no Node to hand the request to: it waits as long as a person
+/// would, and its rollback follows when the connection closes.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// To open a connection, which may take several trips to a database far away.
+/// Until then a database that hangs keeps every place, even once it is back.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
+const CONNECTIONS: usize = 5;
+
+/// One value given to a write query.
+pub(crate) enum Value<'a> {
+    Text(&'a str),
+    Bigint(i64),
+    Bool(bool),
+    Nullable(Option<&'a str>),
+}
+
+pub struct Database(Pool);
+
+impl Database {
+    /// Opens no connection yet: a database that is down leaves each request to Node.
+    /// `ssl_mode` is `PGSSLMODE`.
+    pub fn new(url: &str, ssl_mode: Option<&str>) -> Result<Self, Failure> {
+        let manager = Manager::from_config(
+            connection(url, ssl_mode)?,
+            MakeRustlsConnect::with_webpki_roots(),
+            ManagerConfig {
+                // The others ask the database first, which doubles the trips.
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager)
+            .max_size(CONNECTIONS)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(TIMEOUT))
+            .create_timeout(Some(OPEN_TIMEOUT))
+            .build()?;
+        Ok(Self(pool))
+    }
+
+    pub(crate) async fn rows(&self, query: &str, parameters: &[&str]) -> Result<Vec<Row>, Failure> {
+        // Typed here, so one trip and no named statement: behind a shared
+        // pooler, that name could be another client's.
+        let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
+            .iter()
+            .map(|parameter| (parameter as _, Type::TEXT))
+            .collect();
+        let deadline = Instant::now() + TIMEOUT;
+        // On its own, or each request would give up the connection it opens, and
+        // the next one start again. This way a later request finds it open.
+        let pool = self.0.clone();
+        let opening = tokio::spawn(async move { pool.get().await });
+        let client = timeout_at(deadline, opening).await???;
+        let Ok(rows) = timeout_at(deadline, client.query_typed(query, &typed)).await else {
+            // Its other end may be gone without a word: back in the pool, it
+            // would make the next requests wait too.
+            drop(Object::take(client));
+            return Err("no answer in time".into());
+        };
+        Ok(rows?)
+    }
+
+    /// Runs one statement, and returns the rows it changed. A statement is
+    /// already its own transaction. A connection that does not answer in time
+    /// is closed, never returned to the pool: its statement may still be on
+    /// its way and the server rolls it back when the connection goes.
+    pub(crate) async fn write(
+        &self,
+        query: &str,
+        parameters: &[Value<'_>],
+    ) -> Result<u64, Failure> {
+        let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+                Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
+                Value::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
+                Value::Nullable(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+            })
+            .collect();
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let pool = self.0.clone();
+        let opening = tokio::spawn(async move { pool.get().await });
+        let client = timeout_at(deadline, opening).await???;
+        let done = timeout_at(deadline, client.execute_typed(query, &typed)).await;
+        match done {
+            Ok(result) => Ok(result?),
+            Err(_) => {
+                drop(Object::take(client));
+                Err("no answer in time".into())
+            }
+        }
+    }
+}
+
+/// node-postgres verifies the certificate under every `sslmode` that asks for
+/// TLS, reads `PGSSLMODE` when the address has none, and uses no TLS without
+/// either. rustls always verifies, but tokio-postgres does not know the
+/// `verify-` names, and tries TLS unasked.
+fn connection(url: &str, ssl_mode: Option<&str>) -> Result<Config, Failure> {
+    let known = url
+        .replace("sslmode=verify-ca", "sslmode=require")
+        .replace("sslmode=verify-full", "sslmode=require");
+    let mut config: Config = known.parse()?;
+    let asked =
+        known.contains("sslmode=") || config.get_ssl_negotiation() == SslNegotiation::Direct;
+    if !asked {
+        config.ssl_mode(match ssl_mode {
+            None | Some("disable") => SslMode::Disable,
+            Some("prefer" | "require" | "verify-ca" | "verify-full") => SslMode::Require,
+            Some(other) => return Err(format!("PGSSLMODE={other} is not supported").into()),
+        });
+    } else if config.get_ssl_mode() == SslMode::Prefer {
+        config.ssl_mode(SslMode::Require);
+    }
+    Ok(config)
+}
+
+/// The error and its causes. Not as `{:?}` writes them: Postgres may add what it
+/// was asked for, and that is someone's session.
+pub(crate) fn reasons(error: &(dyn Error + 'static)) -> String {
+    let causes = successors(Some(error), |&error| error.source());
+    let causes: Vec<_> = causes.map(ToString::to_string).collect();
+    causes.join(": ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::sleep,
+    };
+
+    /// A Postgres that takes longer than a request may wait to let someone in.
+    /// Every query then finds nothing.
+    #[tokio::test]
+    async fn a_connection_slow_to_open_serves_the_next_request() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("postgres://u@{}/db", listener.local_addr()?);
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut asked = [0; 1024];
+                    let _ = client.read(&mut asked).await?;
+                    sleep(TIMEOUT * 3 / 2).await;
+                    client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
+                    while client.read(&mut asked).await? > 0 {
+                        let nothing = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
+                            C\0\0\0\x0dSELECT 0\0Z\0\0\0\x05I";
+                        client.write_all(nothing).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
+        let database = Database::new(&url, None)?;
+        assert!(database.rows("", &[]).await.is_err());
+        sleep(TIMEOUT).await;
+        assert!(database.rows("", &[]).await?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn tls_is_required_when_asked_for_and_not_tried_otherwise() -> Result<(), Failure> {
+        let mode_with = |query: &str, variable: Option<&str>| {
+            connection(&format!("postgres://u:p@host/db{query}"), variable)
+                .map(|config| config.get_ssl_mode())
+        };
+        let mode = |query: &str| mode_with(query, None);
+        assert_eq!(mode("")?, SslMode::Disable);
+        assert_eq!(mode("?sslmode=disable")?, SslMode::Disable);
+        for asked in ["prefer", "require", "verify-ca", "verify-full"] {
+            let query = format!("?sslmode={asked}");
+            assert_eq!(mode(&query)?, SslMode::Require, "{asked}");
+            assert_eq!(mode_with("", Some(asked))?, SslMode::Require, "{asked}");
+        }
+        assert!(mode("?sslmode=no-verify").is_err());
+
+        assert_eq!(mode_with("", Some("disable"))?, SslMode::Disable);
+        assert!(mode_with("", Some("no-verify")).is_err());
+        assert_eq!(
+            mode_with("?sslmode=disable", Some("require"))?,
+            SslMode::Disable
+        );
+        assert_eq!(
+            mode_with("?sslmode=require", Some("disable"))?,
+            SslMode::Require
+        );
+        Ok(())
+    }
+}
