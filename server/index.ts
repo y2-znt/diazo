@@ -5330,12 +5330,13 @@ function serveRoom(ws: RoomSocket, headers: Headers) {
 
 const listen = (ready: () => void) => {
   if (!env.RUST_SERVER_BIN) return void server.listen(PORT, ready)
-  const { PGSSLMODE, BETTER_AUTH_SECRET, BETTER_AUTH_URL } = env
+  const { PGSSLMODE, BETTER_AUTH_SECRET, BETTER_AUTH_URL, SMTP_HOST } = env
   const shared = {
     DATABASE_URL: databaseUrl,
     PGSSLMODE,
     BETTER_AUTH_SECRET,
     BETTER_AUTH_URL,
+    SMTP_HOST,
     CANVAS_VERSIONS_FILE: versionsFile,
   }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)
