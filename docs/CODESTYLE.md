@@ -47,11 +47,13 @@
   (no-unused-expressions off, unused-vars allows caught errors) rather than the TS-project rules.
 - Run `bun run lint` / `bun run lint:fix` (`lint:fix` lets oxlint autofix; review its edits).
 
-## Pre-commit (Husky + lint-staged)
+## Git hooks (Husky + lint-staged)
 
 - `.husky/pre-commit` runs `bunx lint-staged`.
 - `*.{ts,tsx,js}` -> `oxlint --type-aware`, `eslint`, then `prettier --write`.
 - `*.{json,css,md,html}` -> `prettier --write`.
+- `.husky/pre-push` runs `scripts/pull-request-rules.mjs` on Node, so that a push does not need Bun.
+  It refuses a new branch whose name breaks the rule ([CONTRIBUTING.md](../CONTRIBUTING.md#branches)).
 
 ## Commits
 

@@ -1,0 +1,38 @@
+name: Pull request
+
+# The name of the branch and the description, by the rules of CONTRIBUTING.md.
+# On its own, so that editing a description does not run ci.yml again.
+#
+# `pull_request`, never `pull_request_target`: this runs code from the pull
+# request, which can come from a fork, so it gets read-only rights and no secret.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+
+# The latest edit is the one that counts.
+concurrency:
+  group: pull-request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Bun alone, in the version of package.json: no package is installed.
+      - uses: oven-sh/setup-bun@v2
+      # Via env, never inlined into the script: anyone can write these.
+      - name: Check the branch name and the description
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: bun scripts/pull-request-rules.mjs check
