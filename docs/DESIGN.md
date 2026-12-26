@@ -7,7 +7,12 @@ rather than hand-rolling primitives; it writes into `src/components/ui` per the 
 
 ## Source of truth
 
-The UI follows **Abyss** (December 2026): the rules, tokens, glass recipe, motion and the jellyfish
+**The interface is being rebuilt.** The new one was approved on 2026-12-24. Its rules, colours and
+measures are in [docs/design/interface.md](design/interface.md), and the lots are in
+[ROADMAP.md](ROADMAP.md#the-new-interface). This page describes the app as it is today. Each issue of
+a lot updates here the part it changes.
+
+Until a screen is rebuilt, it follows **Abyss** (December 2026): the rules, tokens, glass recipe, motion and the jellyfish
 are in [docs/design/abyss.md](design/abyss.md), the validated mockups in the Abyss canvas page
 "Refonte". The direction: the canvas is deep water, the chrome thin glass that appears when needed,
 one blue action colour, cyan life for the agent only, dark first with a real light theme. Abyss

@@ -1,7 +1,7 @@
 # AGENTS.md: Diazo
 
 Entry point for coding agents working in this repository. Bryan reads it too.
-Status: current, updated 2026-12-22
+Status: current, updated 2026-12-25
 
 Diazo is a free, self-hosted multiplayer design canvas for humans and AI agents, forked from doop (`kgoedecke/doop`, AGPL-3.0). A canvas (`/c/<id>`) holds frames that render real HTML in sandboxed iframes. People edit in the browser or the desktop app, agents through the built-in MCP server, and everyone sees one WebSocket room per canvas.
 
@@ -32,7 +32,7 @@ Before a commit: `bun run typecheck && bun run lint` and the tests you touched, 
 ## Workflow: Stip
 
 - Work is planned in Linear (team `DIA`, project `diazo/dev`), and an issue's state lives there. [docs/ROADMAP.md](docs/ROADMAP.md) is the public summary. GitHub issues are off: someone outside the team opens a draft pull request that states the problem and the outcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
-- **An issue is enough** for a fix, a test, a refactor, a document, a screen that follows the design rules, or one step of a plan already written down. The same pull request updates the standing doc it changes (`docs/runs.md`, `docs/design/abyss.md`).
+- **An issue is enough** for a fix, a test, a refactor, a document, a screen that follows the design rules, or one step of a plan already written down. The same pull request updates the standing doc it changes (`docs/runs.md`, `docs/design/interface.md`).
 - **A spec comes first** when the feature is new and nothing says how it must behave, when it brings in a language, a service or a dependency the project will rely on, or when the issue asks for one. The reasons are in [ADR 0016](docs/adr/0016-plan-in-linear-and-write-specs-when-needed.md).
 - With a spec: `stip-explore`, then `stip-validate`, before `stip-apply`. It lives in `.workflow/changes/<id>/`: proposal.md, spec.md (`- AC-n` criteria), tasks.md, evidence.md, state.json.
 - `stip-check` marks each AC-n passed, failed or unverified, with the evidence location. Merged is not verified.
@@ -41,8 +41,8 @@ Before a commit: `bun run typecheck && bun run lint` and the tests you touched, 
 
 ## Branches and pull requests
 
-- Work on `feat/*`, `fix/*`, `docs/*` or `chore/*`, with the issue number in the name (`fix/dia-12-short-topic`). Open a pull request into `dev`; `dev` goes to `staging` (deployed to the VPS for testing), then to `main` (public: the curl installers and the `:main` / `:latest` image). See [ADR 0006](docs/adr/0006-merge-through-dev-staging-and-main.md).
-- One pull request per issue. Its description says `Fixes DIA-n`; then check that the issue shows the pull request.
+- Name the branch by [CONTRIBUTING.md, Branches](CONTRIBUTING.md#branches): a hook refuses a wrong name. Open a pull request into `dev`; `dev` goes to `staging` (deployed to the VPS for testing), then to `main` (public: the curl installers and the `:main` / `:latest` image). See [ADR 0006](docs/adr/0006-merge-through-dev-staging-and-main.md).
+- One pull request per issue. Fill in the parts of the template, by [CONTRIBUTING.md, Pull requests](CONTRIBUTING.md#pull-requests): a GitHub check reads them. Then check that the issue shows the pull request.
 - Never push to `dev`, `staging` or `main` directly. An agent that works for Bryan writes each pull request as a local draft for him to read first. For anyone else, a draft pull request is enough.
 - `origin` is `BRYANN2K/diazo`. Never push to `upstream` (`kgoedecke/doop`); take its work with [docs/runbooks/upstream-resync.md](docs/runbooks/upstream-resync.md).
 - Commits and pull request titles: Conventional Commits with a lowercase subject, one idea per commit (`feat(canvas): add snap guides`). Commitlint enforces it.
@@ -52,6 +52,7 @@ Before a commit: `bun run typecheck && bun run lint` and the tests you touched, 
 
 - Code, commits and technical docs in English. Short sentences, one idea each.
 - TypeScript 5.9 strict, React 19, Express 4, drizzle on Postgres 16, Tauri 2 (Rust) for the desktop shell, Bun as package manager and script runner, Node and `tsx` as the server runtime.
+- The interface is being rebuilt, lot by lot. Read [docs/design/interface.md](docs/design/interface.md) before you touch a screen; one that is not rebuilt yet still follows [docs/design/abyss.md](docs/design/abyss.md).
 - Screens compose `src/components/ui`; type sizes, radii, weights and colours come from the named tokens in `docs/DESIGN.md` (ESLint enforces it).
 - `process.env` is read only in `server/env.ts`.
 - A new fork feature gets a line in [docs/FEATURES.md](docs/FEATURES.md) and, if user-visible, in the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md).
