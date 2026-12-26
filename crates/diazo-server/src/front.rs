@@ -210,8 +210,18 @@ async fn used(State(front): State<Front>, Path(id): Path<String>, headers: Heade
 async fn pass(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    mut request: Request,
+    request: Request,
 ) -> Response {
+    if Own::of(&front.parts, request.method(), request.uri()).is_none() {
+        return route(front, peer, request).await;
+    }
+    // A browser that leaves drops this future. On rows this server owns, what
+    // was asked is still carried out, as Node does.
+    let done = tokio::spawn(route(front, peer, request)).await;
+    done.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response {
     // Our own request to Node always has one, which would hide its absence.
     if request.version() == Version::HTTP_11 && !request.headers().contains_key(HOST) {
         return (StatusCode::BAD_REQUEST, [(CONNECTION, "close")]).into_response();
