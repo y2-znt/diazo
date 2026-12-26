@@ -20,20 +20,17 @@ export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
 }
 
-/** `purgeUserData` asks Rust to forget the person's preferences; throws when Rust does not answer. */
-export async function forgetPreferencesInRust(userId: string): Promise<void> {
+/** `purgeUserData` asks Rust to forget the person's settings; throws when Rust does not answer. */
+export async function forgetSettingsInRust(userId: string): Promise<void> {
   const secret = versionsSecret()
-  if (!secret || !rustIsInFront()) throw new Error('Rust owns agent preferences and is not answering')
+  if (!secret || !rustIsInFront()) throw new Error('Rust owns the settings and is not answering')
   let answer: Response
   try {
-    answer = await fetch(
-      `http://127.0.0.1:${env.PORT}/internal/users/${encodeURIComponent(userId)}/agent-preferences`,
-      {
-        method: 'DELETE',
-        headers: { 'x-diazo-secret': secret },
-        signal: AbortSignal.timeout(5_000),
-      },
-    )
+    answer = await fetch(`http://127.0.0.1:${env.PORT}/internal/users/${encodeURIComponent(userId)}/settings`, {
+      method: 'DELETE',
+      headers: { 'x-diazo-secret': secret },
+      signal: AbortSignal.timeout(5_000),
+    })
   } catch (error) {
     throw new Error(`Rust did not answer: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }

@@ -115,12 +115,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     };
     let mut router = Router::new();
     if front.parts.preferences.is_some() {
-        router = router.route("/internal/users/{user}/agent-preferences", delete(forget));
+        router = router.route("/internal/users/{user}/settings", delete(forget));
     }
     Ok(router.fallback(pass).with_state(front))
 }
 
-/// `purgeUserData` on Node, before an account goes: the table is Rust's.
+/// `purgeUserData` on Node, before an account goes: the tables are Rust's.
 async fn forget(
     State(front): State<Front>,
     Path(user): Path<String>,
