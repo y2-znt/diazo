@@ -225,6 +225,29 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     expect(existsSync(path.join(dir, 'data/pg'))).toBe(false)
   })
 
+  it('ignores what PGOPTIONS and the other PG variables say about another database', async () => {
+    const dir = folder(install)
+    const server = await run(dir, {
+      PGOPTIONS: '-c search_path=elsewhere',
+      PGHOST: '/nonexistent',
+      PGPORT: '1',
+      PGUSER: 'other',
+      PGDATABASE: 'other',
+      PGPASSWORD: 'wrong',
+      PGSSLMODE: 'require',
+      PGSSLNEGOTIATION: 'direct',
+      PGCLIENTENCODING: 'LATIN1',
+      PGAPPNAME: 'other',
+      PGCONNECT_TIMEOUT: '1',
+      PGTZ: 'America/New_York',
+    })
+    await server.up()
+    expect(existsSync(path.join(dir, 'data/postgres'))).toBe(true)
+    expect(server.log()).not.toContain('PGlite is used as before')
+    expect(await server.canvases()).toContain('Été')
+    await server.add('With PG variables')
+  })
+
   it('does not stop Postgres before the last writes on Ctrl+C', async () => {
     const dir = folder(install)
     const server = await run(dir)

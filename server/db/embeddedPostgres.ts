@@ -234,9 +234,31 @@ async function release(dir: string): Promise<void> {
   if (path.basename(left).startsWith(SOCKETS)) rmSync(left, { recursive: true, force: true })
 }
 
+/** What pg needs for the embedded Postgres, field by field. pg fills any
+ *  missing one from PGUSER, PGPASSWORD, PGHOST, PGPORT, PGDATABASE, PGOPTIONS,
+ *  PGSSLMODE, PGSSLNEGOTIATION, PGCLIENTENCODING, PGAPPNAME or
+ *  PGCONNECT_TIMEOUT, which may belong to another database. `options` is set
+ *  because pg reads PGOPTIONS when it is empty, and `connectionTimeoutMillis`
+ *  because it reads PGCONNECT_TIMEOUT only when that is undefined. */
+export function embeddedClientConfig(database = DATABASE): pg.ClientConfig {
+  return {
+    host: sockets,
+    port: Number(PORT),
+    user: USER,
+    password: USER,
+    database,
+    ssl: false,
+    sslnegotiation: 'postgres',
+    options: '-c timezone=UTC',
+    client_encoding: 'UTF8',
+    application_name: 'diazo',
+    connectionTimeoutMillis: 0,
+  }
+}
+
 /** Throws while it does not answer. */
 async function connect(): Promise<pg.Client> {
-  const client = new pg.Client({ connectionString: address(sockets, 'postgres') })
+  const client = new pg.Client(embeddedClientConfig('postgres'))
   client.on('error', () => {})
   await client.connect()
   return client
