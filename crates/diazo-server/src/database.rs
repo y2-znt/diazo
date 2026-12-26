@@ -89,15 +89,7 @@ impl Database {
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<u64, Failure> {
-        let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
-            .iter()
-            .map(|value| match value {
-                Value::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
-                Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
-                Value::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
-                Value::Nullable(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
-            })
-            .collect();
+        let typed = typed(parameters);
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let pool = self.0.clone();
         let opening = tokio::spawn(async move { pool.get().await });
@@ -111,6 +103,50 @@ impl Database {
             }
         }
     }
+
+    /// The same, once no other transaction holds the lock. It is a statement of
+    /// its own: the one after it then sees what the previous holder wrote.
+    pub(crate) async fn write_locked(
+        &self,
+        (lock, name): (&str, &str),
+        query: &str,
+        parameters: &[Value<'_>],
+    ) -> Result<u64, Failure> {
+        let typed = typed(parameters);
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let pool = self.0.clone();
+        let opening = tokio::spawn(async move { pool.get().await });
+        let mut client = timeout_at(deadline, opening).await???;
+        let done = timeout_at(deadline, async {
+            let transaction = client.transaction().await?;
+            transaction
+                .execute_typed(lock, &[(&name, Type::TEXT)])
+                .await?;
+            let changed = transaction.execute_typed(query, &typed).await?;
+            transaction.commit().await?;
+            Ok(changed)
+        })
+        .await;
+        match done {
+            Ok(result) => result,
+            Err(_) => {
+                drop(Object::take(client));
+                Err("no answer in time".into())
+            }
+        }
+    }
+}
+
+fn typed<'a>(parameters: &'a [Value<'_>]) -> Vec<(&'a (dyn ToSql + Sync), Type)> {
+    parameters
+        .iter()
+        .map(|value| match value {
+            Value::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+            Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
+            Value::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
+            Value::Nullable(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+        })
+        .collect()
 }
 
 /// node-postgres verifies the certificate under every `sslmode` that asks for

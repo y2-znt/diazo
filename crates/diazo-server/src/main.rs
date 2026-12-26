@@ -12,6 +12,7 @@ use axum::Router;
 use diazo_server::{
     access::Access,
     agent_default::AgentDefault,
+    agent_keys::AgentKeys,
     canvas_route::CanvasRoute,
     canvases::Canvases,
     database::Database,
@@ -97,6 +98,13 @@ async fn main() -> Result<(), Failure> {
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
                                 Arc::clone(&node),
+                            )
+                        }),
+                        agent_keys: core.as_ref().map(|core| {
+                            AgentKeys::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                versions.clone(),
                             )
                         }),
                     }

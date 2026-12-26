@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod agent_default;
+pub mod agent_keys;
 pub mod backgrounds;
 pub mod canvas_route;
 pub mod canvases;
