@@ -13,11 +13,12 @@ use axum::{
     body::{Body, Bytes, HttpBody, to_bytes},
     extract::{ConnectInfo, Path, Request, State},
     http::{
-        HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
         header::{
             CONNECTION, FORWARDED, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
             TRANSFER_ENCODING, UPGRADE, VIA,
         },
+        request,
         uri::Scheme,
     },
     response::{IntoResponse, Response},
@@ -32,12 +33,12 @@ use serde::Serialize;
 use tokio::io::copy_bidirectional;
 
 use crate::{
-    agent_default::AgentDefault,
-    agent_keys::AgentKeys,
+    agent_default::{self, AgentDefault},
+    agent_keys::{self, AgentKeys},
     canvas_route::CanvasRoute,
-    local_agents::LocalAgents,
-    notifications::Notifications,
-    preferences::{BODY_LIMIT, Preferences, too_large},
+    local_agents::{self, LocalAgents},
+    notifications::{self, Notifications},
+    preferences::{self, BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
 };
 
@@ -87,6 +88,67 @@ pub struct Parts {
     pub local_agents: Option<LocalAgents>,
     pub agent_default: Option<AgentDefault>,
     pub agent_keys: Option<AgentKeys>,
+}
+
+/// A request on rows this server owns, and the part that answers it.
+enum Own<'a> {
+    Preferences(&'a Preferences, preferences::Asked),
+    Notifications(&'a Notifications, notifications::Asked),
+    LocalAgents(&'a LocalAgents, local_agents::Asked),
+    AgentDefault(&'a AgentDefault),
+    AgentKeys(&'a AgentKeys, agent_keys::Asked),
+}
+
+impl<'a> Own<'a> {
+    fn of(parts: &'a Parts, method: &Method, uri: &Uri) -> Option<Self> {
+        if let Some(part) = &parts.preferences
+            && let Some(asked) = preferences::asked(method, uri)
+        {
+            return Some(Self::Preferences(part, asked));
+        }
+        if let Some(part) = &parts.notifications
+            && let Some(asked) = notifications::asked(method, uri)
+        {
+            return Some(Self::Notifications(part, asked));
+        }
+        if let Some(part) = &parts.local_agents
+            && let Some(asked) = local_agents::asked(method, uri)
+        {
+            return Some(Self::LocalAgents(part, asked));
+        }
+        if let Some(part) = &parts.agent_default
+            && agent_default::asked(method, uri)
+        {
+            return Some(Self::AgentDefault(part));
+        }
+        if let Some(part) = &parts.agent_keys
+            && let Some(asked) = agent_keys::asked(method, uri)
+        {
+            return Some(Self::AgentKeys(part, asked));
+        }
+        None
+    }
+
+    /// The user of a request answered here, or `None` when it is Node's.
+    async fn writer(&self, headers: &HeaderMap) -> Option<String> {
+        match self {
+            Self::Preferences(part, _) => part.writer(headers).await,
+            Self::Notifications(part, _) => part.writer(headers).await,
+            Self::LocalAgents(part, _) => part.writer(headers).await,
+            Self::AgentDefault(part) => part.writer(headers).await,
+            Self::AgentKeys(part, _) => part.writer(headers).await,
+        }
+    }
+
+    async fn answer(self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+        match self {
+            Self::Preferences(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::Notifications(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::LocalAgents(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::AgentDefault(part) => part.save(user, headers, body).await,
+            Self::AgentKeys(part, asked) => part.answer(asked, user, headers, body).await,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -171,54 +233,21 @@ async fn pass(
         }
     }
     if protocol.is_none()
-        && let Some(preferences) = &front.parts.preferences
-        && let Some(asked) = crate::preferences::asked(request.method(), request.uri())
-        && let Some(user) = preferences.writer(request.headers()).await
+        && let Some(own) = Own::of(&front.parts, request.method(), request.uri())
+        && let Some(user) = own.writer(request.headers()).await
     {
-        return match whole(request).await {
-            Ok((headers, body)) => preferences.answer(asked, &user, &headers, &body).await,
-            Err(refused) => refused,
+        let body_to_come = !request.body().is_end_stream();
+        let (parts, body) = match whole(request).await {
+            Ok(whole) => whole,
+            Err(refused) => return refused,
         };
-    }
-    if protocol.is_none()
-        && let Some(notifications) = &front.parts.notifications
-        && let Some(asked) = crate::notifications::asked(request.method(), request.uri())
-        && let Some(user) = notifications.writer(request.headers()).await
-    {
-        return match whole(request).await {
-            Ok((headers, body)) => notifications.answer(asked, &user, &headers, &body).await,
-            Err(refused) => refused,
-        };
-    }
-    if protocol.is_none()
-        && let Some(local_agents) = &front.parts.local_agents
-        && let Some(asked) = crate::local_agents::asked(request.method(), request.uri())
-        && let Some(user) = local_agents.writer(request.headers()).await
-    {
-        return match whole(request).await {
-            Ok((headers, body)) => local_agents.answer(asked, &user, &headers, &body).await,
-            Err(refused) => refused,
-        };
-    }
-    if protocol.is_none()
-        && let Some(agent_default) = &front.parts.agent_default
-        && crate::agent_default::asked(request.method(), request.uri())
-        && let Some(user) = agent_default.writer(request.headers()).await
-    {
-        return match whole(request).await {
-            Ok((headers, body)) => agent_default.save(&user, &headers, &body).await,
-            Err(refused) => refused,
-        };
-    }
-    if protocol.is_none()
-        && let Some(agent_keys) = &front.parts.agent_keys
-        && let Some(asked) = crate::agent_keys::asked(request.method(), request.uri())
-        && let Some(user) = agent_keys.writer(request.headers()).await
-    {
-        return match whole(request).await {
-            Ok((headers, body)) => agent_keys.answer(asked, &user, &headers, &body).await,
-            Err(refused) => refused,
-        };
+        // The session may have been closed while the body was on its way, and
+        // Node reads it after. When it no longer says the same person, the
+        // request goes to Node, which refuses or writes as it would alone.
+        if !body_to_come || own.writer(&parts.headers).await.as_ref() == Some(&user) {
+            return own.answer(&user, &parts.headers, &body).await;
+        }
+        request = Request::from_parts(parts, Body::from(body));
     }
     let rooms = front.parts.rooms.as_ref();
     let entrance = rooms.and_then(|rooms| rooms.entrance(&request));
@@ -259,11 +288,11 @@ async fn pass(
     response.map(Body::new)
 }
 
-/// The headers and the body of a request answered here, as far as Express reads.
-async fn whole(request: Request) -> Result<(HeaderMap, Bytes), Response> {
+/// The head and the body of a request answered here, as far as Express reads.
+async fn whole(request: Request) -> Result<(request::Parts, Bytes), Response> {
     let (parts, body) = request.into_parts();
     match to_bytes(body, BODY_LIMIT).await {
-        Ok(body) => Ok((parts.headers, body)),
+        Ok(body) => Ok((parts, body)),
         Err(_) => Err(too_large(&parts.headers).await),
     }
 }
