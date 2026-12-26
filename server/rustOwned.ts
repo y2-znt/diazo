@@ -10,7 +10,7 @@ import { env } from './env.ts'
 import { rustIsInFront } from './rustFront.ts'
 
 /** Settings Rust writes itself, in front and with Postgres: `agent_preferences`, `notification_prefs`,
- *  `local_agent_preferences`, `acp_agent_preferences`, `agent_defaults`. */
+ *  `local_agent_preferences`, `acp_agent_preferences`, `agent_defaults`, `agent_keys`. */
 export function rustOwnsSettings(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl)
 }
@@ -20,20 +20,26 @@ export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
 }
 
-/** `purgeUserData` asks Rust to forget the person's preferences; throws when Rust does not answer. */
-export async function forgetPreferencesInRust(userId: string): Promise<void> {
+/** `purgeUserData` asks Rust to forget the person's settings; throws when Rust does not answer. */
+export function forgetSettingsInRust(userId: string): Promise<void> {
+  return askRust('DELETE', `/internal/users/${encodeURIComponent(userId)}/settings`)
+}
+
+/** `verifyAgentKey` asks Rust to note that a key was used; throws when Rust does not answer. */
+export function noteAgentKeyUseInRust(keyId: string): Promise<void> {
+  return askRust('POST', `/internal/agent-keys/${encodeURIComponent(keyId)}/used`)
+}
+
+async function askRust(method: string, path: string): Promise<void> {
   const secret = versionsSecret()
-  if (!secret || !rustIsInFront()) throw new Error('Rust owns agent preferences and is not answering')
+  if (!secret || !rustIsInFront()) throw new Error('Rust owns the settings and is not answering')
   let answer: Response
   try {
-    answer = await fetch(
-      `http://127.0.0.1:${env.PORT}/internal/users/${encodeURIComponent(userId)}/agent-preferences`,
-      {
-        method: 'DELETE',
-        headers: { 'x-diazo-secret': secret },
-        signal: AbortSignal.timeout(5_000),
-      },
-    )
+    answer = await fetch(`http://127.0.0.1:${env.PORT}${path}`, {
+      method,
+      headers: { 'x-diazo-secret': secret },
+      signal: AbortSignal.timeout(5_000),
+    })
   } catch (error) {
     throw new Error(`Rust did not answer: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }

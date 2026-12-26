@@ -3,6 +3,7 @@ import { and, desc, eq, sql } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
 import { agentKeys } from './db/schema.ts'
+import { noteAgentKeyUseInRust, rustOwnsSettings } from './rustOwned.ts'
 
 /**
  * Agent keys: account-scoped bearer credentials for the /mcp endpoint.
@@ -104,10 +105,12 @@ export async function verifyAgentKey(secret: string): Promise<{ userId: string }
   const now = Date.now()
   if (now - (touched.get(key.id) ?? 0) > TOUCH_INTERVAL_MS) {
     touched.set(key.id, now)
-    db.update(agentKeys)
-      .set({ lastUsedAt: now })
-      .where(eq(agentKeys.id, key.id))
-      .catch((err: unknown) => console.error('[agent-keys] lastUsedAt write failed', err))
+    noteUse(key.id, now).catch((err: unknown) => console.error('[agent-keys] lastUsedAt write failed', err))
   }
   return { userId: key.userId }
+}
+
+async function noteUse(id: string, now: number): Promise<void> {
+  if (rustOwnsSettings()) return noteAgentKeyUseInRust(id)
+  await db.update(agentKeys).set({ lastUsedAt: now }).where(eq(agentKeys.id, id))
 }

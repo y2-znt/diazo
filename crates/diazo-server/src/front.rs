@@ -21,7 +21,7 @@ use axum::{
         uri::Scheme,
     },
     response::{IntoResponse, Response},
-    routing::delete,
+    routing::{delete, post},
 };
 use hyper::upgrade::{self, OnUpgrade};
 use hyper_util::{
@@ -33,6 +33,7 @@ use tokio::io::copy_bidirectional;
 
 use crate::{
     agent_default::AgentDefault,
+    agent_keys::AgentKeys,
     canvas_route::CanvasRoute,
     local_agents::LocalAgents,
     notifications::Notifications,
@@ -85,6 +86,7 @@ pub struct Parts {
     pub notifications: Option<Notifications>,
     pub local_agents: Option<LocalAgents>,
     pub agent_default: Option<AgentDefault>,
+    pub agent_keys: Option<AgentKeys>,
 }
 
 #[derive(Serialize)]
@@ -115,12 +117,15 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     };
     let mut router = Router::new();
     if front.parts.preferences.is_some() {
-        router = router.route("/internal/users/{user}/agent-preferences", delete(forget));
+        router = router.route("/internal/users/{user}/settings", delete(forget));
+    }
+    if front.parts.agent_keys.is_some() {
+        router = router.route("/internal/agent-keys/{id}/used", post(used));
     }
     Ok(router.fallback(pass).with_state(front))
 }
 
-/// `purgeUserData` on Node, before an account goes: the table is Rust's.
+/// `purgeUserData` on Node, before an account goes: the tables are Rust's.
 async fn forget(
     State(front): State<Front>,
     Path(user): Path<String>,
@@ -130,6 +135,14 @@ async fn forget(
         return StatusCode::NOT_FOUND.into_response();
     };
     preferences.forget(&headers, &user).await
+}
+
+/// `verifyAgentKey` on Node, when an agent comes with this key.
+async fn used(State(front): State<Front>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let Some(agent_keys) = &front.parts.agent_keys else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    agent_keys.used(&headers, &id).await
 }
 
 async fn pass(
@@ -194,6 +207,16 @@ async fn pass(
     {
         return match whole(request).await {
             Ok((headers, body)) => agent_default.save(&user, &headers, &body).await,
+            Err(refused) => refused,
+        };
+    }
+    if protocol.is_none()
+        && let Some(agent_keys) = &front.parts.agent_keys
+        && let Some(asked) = crate::agent_keys::asked(request.method(), request.uri())
+        && let Some(user) = agent_keys.writer(request.headers()).await
+    {
+        return match whole(request).await {
+            Ok((headers, body)) => agent_keys.answer(asked, &user, &headers, &body).await,
             Err(refused) => refused,
         };
     }
