@@ -32,9 +32,13 @@ let rust: ChildProcess | undefined
 let direct: Server | undefined
 let stopping = false
 let inFront = false
+let leavesDatabase = false
 
 /** Whether Rust holds the public port now: what Node hears came through it. */
 export const rustIsInFront = () => inFront
+
+/** Whether Rust said, the last time it listened, that it opens no database. */
+export const rustLeavesDatabase = () => leavesDatabase
 
 /** Where Node notes the changes of a canvas when no file is named. */
 export function temporaryVersionsFile(): string {
@@ -131,7 +135,12 @@ function says(child: ChildProcess, words: string): Promise<boolean> {
       resolve(found)
     }
     const timer = setTimeout(() => answer(false), START_TIMEOUT_MS)
-    child.stdout?.once('data', (chunk: Buffer) => answer(chunk.toString().startsWith(words)))
+    child.stdout?.once('data', (chunk: Buffer) => {
+      const line = chunk.toString()
+      const listens = line.startsWith(words)
+      if (listens) leavesDatabase = line.includes('database left to node')
+      answer(listens)
+    })
     child.once('error', () => answer(false))
     child.once('exit', () => answer(false))
   })

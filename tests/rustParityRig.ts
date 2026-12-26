@@ -88,7 +88,7 @@ export async function startRust(
     child.once('error', reject)
     child.once('exit', (code) => reject(new Error(`the Rust server exited with ${code}`)))
     child.stdout.once('data', (chunk: Buffer) => {
-      const port = /:(\d+)\s*$/.exec(chunk.toString())?.[1]
+      const port = /:(\d+)(?:, database left to node)?\s*$/.exec(chunk.toString())?.[1]
       if (port) resolve({ child, port: Number(port), log: () => log })
       else {
         child.kill()
