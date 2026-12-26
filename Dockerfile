@@ -112,5 +112,5 @@ VOLUME ["/app/data"]
 
 EXPOSE 4400
 HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://localhost:'+process.env.PORT+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-# the installed binary rather than npx: npm is not what resolves packages here
-CMD ["node_modules/.bin/tsx", "server/index.ts"]
+# Keep the shutdown handler in the process that receives stop signals.
+CMD ["node", "--import", "tsx", "server/index.ts"]
