@@ -1,14 +1,20 @@
 import { eq } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import {
+  acpAgentPreferences,
+  agentDefaults,
+  agentKeys,
   agentPreferences,
   frameDevTasks,
   linearOAuthStates,
   liveActivities,
   liveActivityStarters,
+  localAgentPreferences,
+  modelAccounts,
+  notificationPrefs,
   slackOAuthStates,
 } from './db/schema.ts'
-import { forgetPreferencesInRust, rustOwnsSettings } from './rustOwned.ts'
+import { forgetSettingsInRust, rustOwnsSettings } from './rustOwned.ts'
 import { store } from './store.ts'
 import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
 
@@ -19,9 +25,9 @@ import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts
  * in a workspace stay with them, with the user removed from the member list.
  */
 export async function purgeUserData(userId: string): Promise<{ deletedCanvases: number }> {
-  /* Rust owns the preferences table (ADR 0019): ask it before deleting
+  /* Rust owns the settings tables (ADR 0019): ask it before deleting
      anything, so a refused deletion has changed nothing yet. */
-  if (rustOwnsSettings()) await forgetPreferencesInRust(userId)
+  if (rustOwnsSettings()) await forgetSettingsInRust(userId)
   /* The agent installations go first: left behind, a Slack or Linear
      installation keeps its bot token, keeps queueing work billed to the
      vanished account, and blocks anyone else from connecting that workspace.
@@ -48,6 +54,18 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
   await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
-  if (!rustOwnsSettings()) await db.delete(agentPreferences).where(eq(agentPreferences.userId, userId))
+  /* the keys to this account, and the ones it holds to model providers */
+  await db.delete(agentKeys).where(eq(agentKeys.userId, userId))
+  await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
+  if (!rustOwnsSettings()) await forgetSettings(userId)
   return { deletedCanvases }
+}
+
+/** The tables `settings_forget.sql` empties when Rust owns them. */
+async function forgetSettings(userId: string): Promise<void> {
+  await db.delete(agentPreferences).where(eq(agentPreferences.userId, userId))
+  await db.delete(notificationPrefs).where(eq(notificationPrefs.userId, userId))
+  await db.delete(localAgentPreferences).where(eq(localAgentPreferences.userId, userId))
+  await db.delete(acpAgentPreferences).where(eq(acpAgentPreferences.userId, userId))
+  await db.delete(agentDefaults).where(eq(agentDefaults.userId, userId))
 }
