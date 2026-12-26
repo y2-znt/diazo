@@ -201,6 +201,7 @@ import { exportComposition } from './motionTools.ts'
 import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
+import { rustAway } from './rustOwned.ts'
 import * as mcpConnections from './mcpConnections.ts'
 import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
@@ -2168,7 +2169,13 @@ app.put('/api/image-model', async (req, res) => {
 /* ---- Agent keys: account-scoped bearer credentials for /mcp, the headless
    agent path (see server/agentKeys.ts). The secret appears exactly once, in
    the create response; the list carries only each key's start. The /api
-   session gate above means impersonating admins can look but not mint. */
+   session gate above means impersonating admins can look but not mint. Rust
+   owns the table when it stands in front (ADR 0019). */
+
+app.use('/api/agent-keys', (_req, res, next) => {
+  if (rustAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+})
 
 app.get('/api/agent-keys', async (req, res) => {
   res.json(await agentKeys.listAgentKeys(req.user!.id))

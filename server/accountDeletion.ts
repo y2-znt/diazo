@@ -54,8 +54,7 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
   await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
-  /* the keys to this account, and the ones it holds to model providers */
-  await db.delete(agentKeys).where(eq(agentKeys.userId, userId))
+  /* the keys it holds to model providers */
   await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
   if (!rustOwnsSettings()) await forgetSettings(userId)
   return { deletedCanvases }
@@ -68,4 +67,5 @@ async function forgetSettings(userId: string): Promise<void> {
   await db.delete(localAgentPreferences).where(eq(localAgentPreferences.userId, userId))
   await db.delete(acpAgentPreferences).where(eq(acpAgentPreferences.userId, userId))
   await db.delete(agentDefaults).where(eq(agentDefaults.userId, userId))
+  await db.delete(agentKeys).where(eq(agentKeys.userId, userId))
 }
