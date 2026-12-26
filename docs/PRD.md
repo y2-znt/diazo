@@ -99,7 +99,7 @@ The full feature list is in [FEATURES.md](FEATURES.md).
 
 ## Open questions
 
-- Q1: Does the fork keep the iOS app, the Chrome extension and the editor plugins it inherited, or retire them? — blocks: nothing.
+- Q1: Does the fork keep the Chrome extension and the editor plugins it inherited, or retire them? The iOS app stays (2026-12-24): it shows the web pages and adds the lock screen. — blocks: nothing.
 - Q2: Is the inherited Team plan (Stripe) removed, or kept dormant? — blocks: nothing.
 - Q3: Does the fork still resync from upstream doop, or only cherry-pick? — blocks: nothing. See [runbooks/upstream-resync.md](runbooks/upstream-resync.md).
 
