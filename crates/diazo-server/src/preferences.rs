@@ -20,6 +20,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use tokio_postgres::Row;
 
 use crate::{
     database::{Database, Value as Param},
@@ -188,22 +189,7 @@ impl Preferences {
     }
 
     async fn read(&self, user: &str) -> Result<View, Failure> {
-        let rows = self.database.rows(READ, &[user]).await?;
-        let Some(row) = rows.first() else {
-            return Ok(View {
-                favorites: Vec::new(),
-                last_pick: None,
-            });
-        };
-        let stored_favorites: Option<String> = row.try_get("favorites")?;
-        let stored_pick: Option<String> = row.try_get("last_pick")?;
-        Ok(View {
-            favorites: stored_favorites
-                .as_deref()
-                .map(read_favorites)
-                .unwrap_or_default(),
-            last_pick: stored_pick.as_deref().and_then(read_last_pick),
-        })
+        view_of(&self.database.rows(READ, &[user]).await?)
     }
 
     async fn save_favorites(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
@@ -237,15 +223,7 @@ impl Preferences {
                 ],
             )
             .await;
-        if done.is_err() {
-            return fail(
-                headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not save the favourites",
-            )
-            .await;
-        }
-        match self.read(user).await {
+        match done.and_then(|rows| view_of(&rows)) {
             Ok(view) => self.ok_changed(&view, headers).await,
             Err(_) => {
                 fail(
@@ -296,15 +274,7 @@ impl Preferences {
                 ],
             )
             .await;
-        if done.is_err() {
-            return fail(
-                headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not save the pick",
-            )
-            .await;
-        }
-        match self.read(user).await {
+        match done.and_then(|rows| view_of(&rows)) {
             Ok(view) => self.ok_changed(&view, headers).await,
             Err(_) => {
                 fail(
@@ -338,6 +308,25 @@ impl Preferences {
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
+}
+
+/// The row a read finds, or the one a save leaves.
+fn view_of(rows: &[Row]) -> Result<View, Failure> {
+    let Some(row) = rows.first() else {
+        return Ok(View {
+            favorites: Vec::new(),
+            last_pick: None,
+        });
+    };
+    let stored_favorites: Option<String> = row.try_get("favorites")?;
+    let stored_pick: Option<String> = row.try_get("last_pick")?;
+    Ok(View {
+        favorites: stored_favorites
+            .as_deref()
+            .map(read_favorites)
+            .unwrap_or_default(),
+        last_pick: stored_pick.as_deref().and_then(read_last_pick),
+    })
 }
 
 /// A body past the limit Express reads.

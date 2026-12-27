@@ -31,8 +31,8 @@ export function noteAgentKeyUseInRust(keyId: string): Promise<void> {
   return askRust('POST', `/internal/agent-keys/${encodeURIComponent(keyId)}/used`)
 }
 
-/** Longer than a write of Rust may take (5 s), to hear how it ended. */
-const ANSWER_TIMEOUT_MS = 6_000
+/** Longer than a write of Rust may take (5 s, then 10 s for its commit), to hear how it ended. */
+const ANSWER_TIMEOUT_MS = 16_000
 
 async function askRust(method: string, path: string): Promise<void> {
   const secret = versionsSecret()
