@@ -14,7 +14,9 @@ import { NODE_WITHOUT_RUST, TABLE_OWNERS } from '../server/db/tableOwners.ts'
 
 const root = path.resolve(import.meta.dirname, '..')
 const SQL_WRITE =
-  /\b(?:insert\s+into|update(?!\s+(?:set|of|skip|nowait)\b)|delete\s+from|merge\s+into|truncate(?:\s+table)?|copy)\s+(?:only\s+)?(?:public\.)?"?([a-z_]+)"?/gi
+  /\b(?:insert\s+into|update(?!\s+(?:set|of|skip|nowait)\b)|delete\s+from|merge\s+into|truncate(?:\s+table)?|copy)\s+(?:only\s+)?(?:\\?"?public\\?"?\.)?\\?"?([a-z_]+)/gi
+
+const SQL_VERB = /\b(?:insert\s+into|update|delete\s+from|merge\s+into|truncate(?:\s+table)?|copy)\s+(?:only\s+)?$/i
 
 /** `resealSecrets` goes over a list of tables, which types cannot name. */
 const ANY_TABLE = ['server/secretBackfill.ts']
@@ -44,7 +46,7 @@ const rustWrites = () =>
   ['.sql', '.rs'].flatMap((extension) =>
     filesIn('crates/diazo-server', extension)
       .filter((file) => !file.startsWith('crates/diazo-server/tests/'))
-      .flatMap((file) => sqlWrites(readFileSync(path.join(root, file), 'utf8'), file)),
+      .flatMap((file) => sqlWrites(readFileSync(path.join(root, file), 'utf8').replace(/^\s*\/\/.*$/gm, ''), file)),
   )
 
 function nodeWrites(): { writes: Write[]; unnamed: string[] } {
@@ -70,6 +72,13 @@ function nodeWrites(): { writes: Write[]; unnamed: string[] } {
     return [literal?.isStringLiteral() ? literal.value : undefined]
   }
 
+  const addTables = (expression: ts.Expression, file: string): void => {
+    for (const table of tablesOf(checker.getTypeAtLocation(expression), expression) ?? []) {
+      if (table) writes.push({ table, file })
+      else unnamed.push(file)
+    }
+  }
+
   for (const file of files) {
     const source = program.getSourceFile(path.join(root, file))!
     const visit = (node: ts.Node): void => {
@@ -79,14 +88,17 @@ function nodeWrites(): { writes: Write[]; unnamed: string[] } {
         ['insert', 'update', 'delete'].includes(node.expression.name.text) &&
         node.arguments.length === 1
       ) {
-        const argument = node.arguments[0]!
-        for (const table of tablesOf(checker.getTypeAtLocation(argument), argument) ?? []) {
-          if (table) writes.push({ table, file })
-          else unnamed.push(file)
-        }
+        addTables(node.arguments[0]!, file)
       }
       if (ts.isStringLiteralLike(node)) writes.push(...sqlWrites(node.text, file))
-      if (ts.isTemplateExpression(node)) writes.push(...sqlWrites(node.getText(source), file))
+      if (ts.isTemplateExpression(node)) {
+        writes.push(...sqlWrites(node.getText(source), file))
+        let before = node.head.text
+        for (const { expression, literal } of node.templateSpans) {
+          if (SQL_VERB.test(before)) addTables(expression, file)
+          before = literal.text
+        }
+      }
       ts.forEachChild(node, visit)
     }
     visit(source)
