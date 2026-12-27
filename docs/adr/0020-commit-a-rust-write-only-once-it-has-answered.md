@@ -13,7 +13,7 @@ ADR 0019 says a write Rust answers commits or rolls back before answering. A lon
 ## Decision
 
 - **Rust sends `COMMIT` only once the statement has answered.** A write it gives up on, or that its death cuts, is rolled back.
-- **Postgres gives a statement up after 4 s, sooner than Rust (5 s)**, so nothing keeps waiting for a lock for nobody. Rust then waits up to 10 s more for the answer to `COMMIT`, because nothing takes it back.
+- **Postgres gives a statement up after 4 s, sooner than Rust (5 s)**, so none waits for a lock more than 4 s, even for nobody. Rust then waits up to 10 s more for the answer to `COMMIT`, because nothing takes it back.
 - **When Rust says it opens no database, Node keeps the tables** Rust would own.
 - **An account deletion is refused while Rust is away, and empties the settings and the agent keys last.**
 

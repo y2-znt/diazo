@@ -124,7 +124,8 @@ impl Database {
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let pool = self.0.clone();
         let opening = tokio::spawn(async move { pool.get().await });
-        let client = timeout_at(deadline, opening).await???;
+        let mut open = Open(Some(timeout_at(deadline, opening).await???));
+        let client = open.0.as_ref().ok_or("no connection")?;
         let ran = timeout_at(deadline, async {
             client.batch_execute(BEGIN).await?;
             if let Some((lock, name)) = lock {
@@ -135,15 +136,29 @@ impl Database {
         .await;
         let failure: Failure = match ran {
             Ok(Ok(rows)) => match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
-                Ok(Ok(())) => return Ok(rows),
+                Ok(Ok(())) => {
+                    drop(open.0.take());
+                    return Ok(rows);
+                }
                 Ok(Err(error)) => error.into(),
                 Err(_) => "no answer to the commit, the write may have been made".into(),
             },
             Ok(Err(error)) => error.into(),
             Err(_) => "no answer in time".into(),
         };
-        drop(Object::take(client));
         Err(failure)
+    }
+}
+
+/// A connection whose transaction may still be open. Dropped with it, also when
+/// the request is given up midway, it is closed, not returned to the pool.
+struct Open(Option<Object>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(Object::take(client));
+        }
     }
 }
 
@@ -269,6 +284,25 @@ mod tests {
         let database = Database::new(&url, None)?;
         assert!(database.write("truncate t", &[]).await.is_err());
         assert!(!postgres.await??);
+        Ok(())
+    }
+
+    /// As when Node stops waiting: the future is dropped midway.
+    #[tokio::test]
+    async fn a_write_dropped_midway_closes_its_connection() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("postgres://u@{}/db", listener.local_addr()?);
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await?;
+            let mut asked = [0; 1024];
+            let _ = client.read(&mut asked).await?;
+            client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
+            while client.read(&mut asked).await? > 0 {}
+            Ok::<_, std::io::Error>(())
+        });
+        let database = Database::new(&url, None)?;
+        assert!(timeout(TIMEOUT, database.write("", &[])).await.is_err());
+        assert_eq!(database.0.status().size, 0);
         Ok(())
     }
 
