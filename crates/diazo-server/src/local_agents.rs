@@ -199,9 +199,11 @@ impl LocalAgents {
 
     async fn read(&self, agent: Agent, user: &str) -> Result<Preference, Failure> {
         let rows = match agent {
-            Agent::Claude => self.database.rows(READ_CLAUDE, &[user]).await?,
+            Agent::Claude => self.database.owned_rows(READ_CLAUDE, &[user]).await?,
             Agent::Devin | Agent::Grok => {
-                self.database.rows(READ_ACP, &[user, agent.name()]).await?
+                self.database
+                    .owned_rows(READ_ACP, &[user, agent.name()])
+                    .await?
             }
         };
         let Some(row) = rows.first() else {

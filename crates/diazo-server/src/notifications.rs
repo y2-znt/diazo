@@ -102,7 +102,7 @@ impl Notifications {
     }
 
     async fn read(&self, user: &str) -> Result<bool, Failure> {
-        let rows = self.database.rows(READ, &[user]).await?;
+        let rows = self.database.owned_rows(READ, &[user]).await?;
         match rows.first() {
             None => Ok(true),
             Some(row) => Ok(row.try_get("comment_emails")?),

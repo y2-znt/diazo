@@ -186,7 +186,7 @@ impl Preferences {
     }
 
     async fn read(&self, user: &str) -> Result<View, Failure> {
-        view_of(&self.database.rows(READ, &[user]).await?)
+        view_of(&self.database.owned_rows(READ, &[user]).await?)
     }
 
     async fn save_favorites(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
