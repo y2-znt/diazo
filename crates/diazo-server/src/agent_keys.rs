@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     database::{Database, Value as Param, reasons},
     json::Json,
-    preferences::{fail, parsed_body, secret_matches},
+    preferences::{fail, is_js_space, parsed_body, secret_matches},
     session::{Sessions, now_ms},
 };
 
@@ -263,11 +263,6 @@ fn name_of(body: &Value) -> String {
         return "Agent key".to_owned();
     }
     String::from_utf16_lossy(&units)
-}
-
-/// What `trim` removes in JavaScript, which is not quite Unicode's white space.
-fn is_js_space(letter: char) -> bool {
-    letter == '\u{feff}' || (letter.is_whitespace() && letter != '\u{85}')
 }
 
 #[cfg(test)]

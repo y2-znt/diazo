@@ -14,7 +14,7 @@ use std::{
 use axum::{
     http::{
         HeaderMap, Method, StatusCode, Uri,
-        header::{CONTENT_ENCODING, CONTENT_TYPE},
+        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
     },
     response::{IntoResponse, Response},
 };
@@ -377,25 +377,31 @@ pub(crate) fn secret_matches(versions: &Path, headers: &HeaderMap) -> bool {
 
 /// The body as `express.json()` gives it to the route: `{}` when the body is
 /// empty; only a JSON content type is read. `Err` is a body it refuses, except
-/// that Express also reads gzip, deflate, the other `utf-` charsets and JSON
-/// nested deeper than serde_json allows (127 levels).
+/// that Express also reads gzip, deflate, the other `utf-` charsets, and what
+/// serde_json does not: more than 127 levels, half of an emoji (`"\ud83d"`),
+/// a number past the largest double.
 pub(crate) fn parsed_body(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Value, (StatusCode, &'static str)> {
-    if !is_json(headers) {
+    let Some(charset) = json_charset(headers) else {
         return Ok(Value::Null);
-    }
-    if body.is_empty() {
+    };
+    // Express looks no further when nothing announces a body.
+    if !headers.contains_key(CONTENT_LENGTH) && !headers.contains_key(TRANSFER_ENCODING) {
         return Ok(serde_json::json!({}));
     }
-    if charset(headers).is_some_and(|charset| charset != "utf-8") {
+    if charset != b"utf-8" {
         return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported charset"));
     }
-    if headers
-        .get(CONTENT_ENCODING)
-        .is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
-    {
+    let encodings: Vec<_> = headers.get_all(CONTENT_ENCODING).iter().collect();
+    let plain = match encodings[..] {
+        [] => true,
+        [one] => one.is_empty() || one.as_bytes().eq_ignore_ascii_case(b"identity"),
+        // Node joins them, and knows no such encoding.
+        _ => false,
+    };
+    if !plain {
         let message = "unsupported content encoding";
         return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
     }
@@ -412,30 +418,64 @@ pub(crate) fn parsed_body(
     serde_json::from_str(trimmed).map_err(|_| invalid)
 }
 
-fn charset(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
-    value.split(';').skip(1).find_map(|parameter| {
-        let (name, value) = parameter.split_once('=')?;
-        name.trim()
-            .eq_ignore_ascii_case("charset")
-            .then(|| value.trim().trim_matches('"').to_ascii_lowercase())
-    })
+/// The charset of a JSON body, in lower case, and `None` for a body of another
+/// type. One whose parameters are malformed is not JSON for Express either.
+fn json_charset(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let value = headers.get(CONTENT_TYPE)?.as_bytes();
+    let end = value.iter().position(|&byte| byte == b';');
+    let (media, mut rest) = value.split_at(end.unwrap_or(value.len()));
+    let (kind, after) = spaces(media).split_at_checked(b"application/json".len())?;
+    if !kind.eq_ignore_ascii_case(b"application/json") || !spaces(after).is_empty() {
+        return None;
+    }
+    let mut charset = Vec::new();
+    while !rest.is_empty() {
+        let (name, after) = token(spaces(rest.strip_prefix(b";")?))?;
+        let after = spaces(spaces(after).strip_prefix(b"=")?);
+        let (value, after) = quoted(after).or_else(|| token(after))?;
+        if name.eq_ignore_ascii_case(b"charset") {
+            charset = value.to_ascii_lowercase();
+        }
+        rest = spaces(after);
+    }
+    if charset.is_empty() {
+        charset = b"utf-8".to_vec();
+    }
+    Some(charset)
 }
 
-pub(crate) fn is_json(headers: &HeaderMap) -> bool {
-    let Some(value) = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let media = value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    media == "application/json"
+fn spaces(text: &[u8]) -> &[u8] {
+    let end = text.iter().position(|&byte| byte != b' ');
+    &text[end.unwrap_or(text.len())..]
+}
+
+/// A word of a header, and what follows it.
+fn token(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let end = text
+        .iter()
+        .position(|byte| !byte.is_ascii_alphanumeric() && !b"!#$%&'*+-.^_`|~".contains(byte))
+        .unwrap_or(text.len());
+    (end > 0).then(|| (text[..end].to_vec(), &text[end..]))
+}
+
+/// A text between quotes, without them nor its escapes, and what follows it.
+fn quoted(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut rest = text.strip_prefix(b"\"")?;
+    let mut value = Vec::new();
+    loop {
+        let (&first, after) = rest.split_first()?;
+        rest = after;
+        value.push(match first {
+            b'"' => return Some((value, rest)),
+            b'\\' => {
+                let (&escaped, after) = rest.split_first()?;
+                rest = after;
+                matches!(escaped, b' '..=b'~').then_some(escaped)?
+            }
+            b'\t' => return None,
+            byte => byte,
+        });
+    }
 }
 
 /// `isRunnerProvider`: a known connection, or `custom:<id>`.
@@ -457,7 +497,12 @@ pub(crate) fn runner_provider(value: &Value) -> Option<&str> {
 
 /// JavaScript's `String.prototype.trim`.
 fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+    text.trim_matches(is_js_space)
+}
+
+/// What `trim` removes in JavaScript, which is not quite Unicode's white space.
+pub(crate) fn is_js_space(letter: char) -> bool {
+    letter == '\u{feff}' || (letter.is_whitespace() && letter != '\u{85}')
 }
 
 /// JavaScript's `string.length`, in UTF-16 code units.
@@ -725,6 +770,7 @@ mod tests {
         let json_header = |value: &'static str| {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, value.parse().expect("a header"));
+            headers.insert(CONTENT_LENGTH, 0.into());
             headers
         };
         let plain = HeaderMap::new();
@@ -759,5 +805,9 @@ mod tests {
             parsed_body(&json_header("application/json; charset=latin1"), b"{}"),
             Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported charset"))
         );
+        let mut unannounced = json_header("application/json; charset=latin1");
+        unannounced.remove(CONTENT_LENGTH);
+        assert_eq!(parsed_body(&unannounced, b""), Ok(json!({})));
+        assert_eq!(js_trim("\u{85} a\u{feff}"), "\u{85} a");
     }
 }

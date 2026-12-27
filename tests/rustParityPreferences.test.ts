@@ -269,6 +269,18 @@ describe.skipIf(!binary)('Node and Rust write the same model preferences', () =>
       ['an unknown encoding', 415, { 'content-type': type, 'content-encoding': 'zstd' }, favorites('zstd')],
       ['two byte order marks', 400, { 'content-type': type }, `\ufeff\ufeff${favorites('two')}`],
       ['only spaces', 400, { 'content-type': type }, '  '],
+      ['an empty charset', 200, { 'content-type': `${type}; charset=""` }, favorites('empty')],
+      ['the last charset', 200, { 'content-type': `${type}; charset=latin1; charset=utf-8` }, favorites('last')],
+      ['an escaped charset', 200, { 'content-type': `${type}; charset="utf\\-8"` }, favorites('escaped')],
+      ['a charset inside a value', 200, { 'content-type': `${type}; x="a;charset=latin1"` }, favorites('inside')],
+      ['a value past ASCII', 200, { 'content-type': `${type}; x="é"` }, favorites('past')],
+      ['an empty encoding', 200, { 'content-type': type, 'content-encoding': '' }, favorites('no-encoding')],
+      ['two encodings', 415, { 'content-type': type, 'Content-Encoding': ['identity', 'gzip'] }, favorites('both')],
+      ['a last semicolon', 400, { 'content-type': `${type};` }, favorites('semicolon')],
+      ['a charset without a value', 400, { 'content-type': `${type}; charset=` }, favorites('no-value')],
+      ['a tab after the type', 400, { 'content-type': `${type}\t; charset=utf-8` }, favorites('tab')],
+      ['no body in latin1', 415, { 'content-type': `${type}; charset=latin1`, 'content-length': '0' }, ''],
+      ['no body', 400, { 'content-type': type, 'content-length': '0' }, ''],
     ]
     for (const [name, status, headers, body] of cases) {
       const seen = []
