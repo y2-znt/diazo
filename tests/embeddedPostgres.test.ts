@@ -240,6 +240,7 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
       PGAPPNAME: 'other',
       PGCONNECT_TIMEOUT: '1',
       PGTZ: 'America/New_York',
+      PGREPLICATION: 'database',
     })
     await server.up()
     expect(existsSync(path.join(dir, 'data/postgres'))).toBe(true)

@@ -236,11 +236,10 @@ async function release(dir: string): Promise<void> {
 
 /** What pg needs for the embedded Postgres, field by field. pg fills any
  *  missing one from PGUSER, PGPASSWORD, PGHOST, PGPORT, PGDATABASE, PGOPTIONS,
- *  PGSSLMODE, PGSSLNEGOTIATION, PGCLIENTENCODING, PGAPPNAME or
- *  PGCONNECT_TIMEOUT, which may belong to another database. `options` is set
- *  because pg reads PGOPTIONS when it is empty, and `connectionTimeoutMillis`
- *  because it reads PGCONNECT_TIMEOUT only when that is undefined. */
-export function embeddedClientConfig(database = DATABASE): pg.ClientConfig {
+ *  PGSSLMODE, PGSSLNEGOTIATION, PGCLIENTENCODING, PGAPPNAME, PGREPLICATION or
+ *  PGCONNECT_TIMEOUT, which may belong to another database. An empty `options`
+ *  or a false `replication` counts as missing. */
+export function embeddedClientConfig(database = DATABASE): pg.ClientConfig & { replication: string } {
   return {
     host: sockets,
     port: Number(PORT),
@@ -253,6 +252,7 @@ export function embeddedClientConfig(database = DATABASE): pg.ClientConfig {
     client_encoding: 'UTF8',
     application_name: 'diazo',
     connectionTimeoutMillis: 0,
+    replication: 'false',
   }
 }
 
