@@ -3,8 +3,8 @@
 
 use std::{error::Error, iter::successors, time::Duration};
 
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
-use tokio::time::{Instant, timeout_at};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime, Timeouts};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::{
     Config, Row,
     config::{SslMode, SslNegotiation},
@@ -17,9 +17,18 @@ type Failure = Box<dyn Error + Send + Sync>;
 /// Past this Node answers, sooner than a person would notice.
 const TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A write has no Node to hand the request to: it waits as long as a person
-/// would, and is not committed past that.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A write, or a read of what Rust owns, has no Node to hand the request to: it
+/// waits as long as a person would. A write is not committed past that.
+const OWNED_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Once `COMMIT` is sent nothing takes the write back: an error would be wrong
+/// about it. `ANSWER_TIMEOUT_MS` of `server/rustOwned.ts` covers both waits.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Postgres gives a statement up sooner than its client does, or it would go on
+/// waiting for a lock for nobody. In one trip, and for this transaction only: a
+/// shared pooler may give the connection to someone else next.
+const BEGIN: &str = "begin; set local statement_timeout = '4s'";
 
 /// To open a connection, which may take several trips to a database far away.
 /// Until then a database that hangs keeps every place, even once it is back.
@@ -52,45 +61,74 @@ impl Database {
         let pool = Pool::builder(manager)
             .max_size(CONNECTIONS)
             .runtime(Runtime::Tokio1)
-            .wait_timeout(Some(TIMEOUT))
             .create_timeout(Some(OPEN_TIMEOUT))
             .build()?;
         Ok(Self(pool))
     }
 
+    /// For a request that goes to Node when this fails.
     pub(crate) async fn rows(&self, query: &str, parameters: &[&str]) -> Result<Vec<Row>, Failure> {
+        self.read(query, parameters, TIMEOUT).await
+    }
+
+    /// For a request only this server answers.
+    pub(crate) async fn owned_rows(
+        &self,
+        query: &str,
+        parameters: &[&str],
+    ) -> Result<Vec<Row>, Failure> {
+        self.read(query, parameters, OWNED_TIMEOUT).await
+    }
+
+    async fn read(
+        &self,
+        query: &str,
+        parameters: &[&str],
+        limit: Duration,
+    ) -> Result<Vec<Row>, Failure> {
         // Typed here, so one trip and no named statement: behind a shared
         // pooler, that name could be another client's.
         let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
             .iter()
             .map(|parameter| (parameter as _, Type::TEXT))
             .collect();
-        let deadline = Instant::now() + TIMEOUT;
-        // On its own, or each request would give up the connection it opens, and
-        // the next one start again. This way a later request finds it open.
-        let pool = self.0.clone();
-        let opening = tokio::spawn(async move { pool.get().await });
-        let client = timeout_at(deadline, opening).await???;
+        let deadline = Instant::now() + limit;
+        let client = self.connection(deadline).await?;
         let Ok(rows) = timeout_at(deadline, client.query_typed(query, &typed)).await else {
             // Its other end may be gone without a word: back in the pool, it
-            // would make the next requests wait too.
-            drop(Object::take(client));
+            // would make the next requests wait too. One just opened may only
+            // have come late: the next request finds it ready.
+            if Object::metrics(&client).recycle_count > 0 {
+                drop(Object::take(client));
+            }
             return Err("no answer in time".into());
         };
         Ok(rows?)
     }
 
-    /// Runs one statement in a transaction, and returns the rows it changed.
+    /// Opened on its own, or each request would give up the connection it opens,
+    /// and the next one start again. This way a later request finds it open.
+    async fn connection(&self, deadline: Instant) -> Result<Object, Failure> {
+        let pool = self.0.clone();
+        let timeouts = Timeouts {
+            wait: Some(deadline - Instant::now()),
+            ..pool.timeouts()
+        };
+        let opening = tokio::spawn(async move { pool.timeout_get(&timeouts).await });
+        Ok(timeout_at(deadline, opening).await???)
+    }
+
+    /// Runs one statement in a transaction, and returns its `returning` rows.
     /// Postgres finishes a statement it has begun even when its client is gone,
     /// and commits one that stands on its own. `COMMIT` is therefore only sent
     /// once the statement has answered: a write given up on, or cut by the end
-    /// of this process, is rolled back. A connection that does not answer in
-    /// time is closed, never returned to the pool.
+    /// of this process, is rolled back. A connection whose transaction did not
+    /// end is closed, which rolls it back, never returned to the pool.
     pub(crate) async fn write(
         &self,
         query: &str,
         parameters: &[Value<'_>],
-    ) -> Result<u64, Failure> {
+    ) -> Result<Vec<Row>, Failure> {
         self.transaction(None, query, parameters).await
     }
 
@@ -101,7 +139,7 @@ impl Database {
         lock: (&str, &str),
         query: &str,
         parameters: &[Value<'_>],
-    ) -> Result<u64, Failure> {
+    ) -> Result<Vec<Row>, Failure> {
         self.transaction(Some(lock), query, parameters).await
     }
 
@@ -110,30 +148,43 @@ impl Database {
         lock: Option<(&str, &str)>,
         query: &str,
         parameters: &[Value<'_>],
-    ) -> Result<u64, Failure> {
+    ) -> Result<Vec<Row>, Failure> {
         let typed = typed(parameters);
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        let pool = self.0.clone();
-        let opening = tokio::spawn(async move { pool.get().await });
-        let mut client = timeout_at(deadline, opening).await???;
-        let done = timeout_at(deadline, async {
-            let transaction = client.transaction().await?;
+        let deadline = Instant::now() + OWNED_TIMEOUT;
+        let mut open = Open(Some(self.connection(deadline).await?));
+        let client = open.0.as_ref().ok_or("no connection")?;
+        let ran = timeout_at(deadline, async {
+            client.batch_execute(BEGIN).await?;
             if let Some((lock, name)) = lock {
-                transaction
-                    .execute_typed(lock, &[(&name, Type::TEXT)])
-                    .await?;
+                client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
             }
-            let changed = transaction.execute_typed(query, &typed).await?;
-            transaction.commit().await?;
-            Ok(changed)
+            client.query_typed(query, &typed).await
         })
         .await;
-        match done {
-            Ok(result) => result,
-            Err(_) => {
-                drop(Object::take(client));
-                Err("no answer in time".into())
-            }
+        let failure: Failure = match ran {
+            Ok(Ok(rows)) => match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
+                Ok(Ok(())) => {
+                    drop(open.0.take());
+                    return Ok(rows);
+                }
+                Ok(Err(error)) => error.into(),
+                Err(_) => "no answer to the commit, the write may have been made".into(),
+            },
+            Ok(Err(error)) => error.into(),
+            Err(_) => "no answer in time".into(),
+        };
+        Err(failure)
+    }
+}
+
+/// A connection whose transaction may still be open. Dropped with it, also when
+/// the request is given up midway, it is closed, not returned to the pool.
+struct Open(Option<Object>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(Object::take(client));
         }
     }
 }
@@ -183,6 +234,8 @@ pub(crate) fn reasons(error: &(dyn Error + 'static)) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -190,10 +243,9 @@ mod tests {
         time::sleep,
     };
 
-    /// A Postgres that takes longer than a request may wait to let someone in.
-    /// Every query then finds nothing.
-    #[tokio::test]
-    async fn a_connection_slow_to_open_serves_the_next_request() -> Result<(), Failure> {
+    /// A Postgres that takes `opens` to let someone in, then `answers` to find
+    /// nothing for each query.
+    async fn slow_postgres(opens: Duration, answers: Duration) -> Result<Database, Failure> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("postgres://u@{}/db", listener.local_addr()?);
         tokio::spawn(async move {
@@ -201,9 +253,10 @@ mod tests {
                 tokio::spawn(async move {
                     let mut asked = [0; 1024];
                     let _ = client.read(&mut asked).await?;
-                    sleep(TIMEOUT * 3 / 2).await;
+                    sleep(opens).await;
                     client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
                     while client.read(&mut asked).await? > 0 {
+                        sleep(answers).await;
                         let nothing = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
                             C\0\0\0\x0dSELECT 0\0Z\0\0\0\x05I";
                         client.write_all(nothing).await?;
@@ -212,10 +265,70 @@ mod tests {
                 });
             }
         });
-        let database = Database::new(&url, None)?;
+        Database::new(&url, None)
+    }
+
+    #[tokio::test]
+    async fn a_connection_slow_to_open_serves_the_next_request() -> Result<(), Failure> {
+        let database = slow_postgres(TIMEOUT * 3 / 2, Duration::ZERO).await?;
         assert!(database.rows("", &[]).await.is_err());
         sleep(TIMEOUT).await;
         assert!(database.rows("", &[]).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_open_just_in_time_serves_the_next_request() -> Result<(), Failure> {
+        let database = slow_postgres(TIMEOUT * 2 / 5, TIMEOUT * 2 / 3).await?;
+        assert!(database.rows("", &[]).await.is_err());
+        assert!(database.rows("", &[]).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_that_never_answers_is_kept_only_once() -> Result<(), Failure> {
+        let database = slow_postgres(Duration::ZERO, OWNED_TIMEOUT).await?;
+        assert!(database.rows("", &[]).await.is_err());
+        assert_eq!(database.0.status().size, 1);
+        assert!(database.rows("", &[]).await.is_err());
+        assert_eq!(database.0.status().size, 0);
+        Ok(())
+    }
+
+    /// The second half waits for the first, and has too little time left to tell
+    /// a dead connection from a slow one: kept, dead ones would never leave.
+    #[tokio::test]
+    async fn a_used_connection_that_came_late_is_closed() -> Result<(), Failure> {
+        let database = Arc::new(slow_postgres(Duration::ZERO, TIMEOUT * 3 / 5).await?);
+        let reads: Vec<_> = (0..CONNECTIONS * 2)
+            .map(|_| {
+                let database = Arc::clone(&database);
+                tokio::spawn(async move { database.rows("", &[]).await.is_ok() })
+            })
+            .collect();
+        let mut answered = 0;
+        for read in reads {
+            answered += usize::from(read.await?);
+        }
+        assert_eq!(answered, CONNECTIONS);
+        assert_eq!(database.0.status().size, 0);
+        Ok(())
+    }
+
+    /// More of them than there are connections, each longer than Node would be
+    /// waited for.
+    #[tokio::test]
+    async fn a_read_only_this_server_answers_waits_for_its_turn() -> Result<(), Failure> {
+        let database = Arc::new(slow_postgres(Duration::ZERO, TIMEOUT * 3 / 2).await?);
+        let reads: Vec<_> = (0..CONNECTIONS * 3)
+            .map(|_| {
+                let database = Arc::clone(&database);
+                tokio::spawn(async move { database.owned_rows("", &[]).await })
+            })
+            .collect();
+        for read in reads {
+            assert!(read.await??.is_empty());
+        }
         Ok(())
     }
 
@@ -235,21 +348,17 @@ mod tests {
                 let mut body = vec![0; client.read_u32().await? as usize - 4];
                 client.read_exact(&mut body).await?;
                 let answer: &[u8] = match tag {
-                    b'Q' if body.starts_with(b"COMMIT") => {
+                    b'Q' if body.starts_with(b"commit") => {
                         kept = true;
                         open = false;
                         b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I"
-                    }
-                    b'Q' if body.starts_with(b"ROLLBACK") => {
-                        open = false;
-                        b"C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I"
                     }
                     b'Q' => {
                         open = true;
                         b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T"
                     }
                     b'S' => {
-                        sleep(WRITE_TIMEOUT + TIMEOUT).await;
+                        sleep(OWNED_TIMEOUT + TIMEOUT).await;
                         kept |= !open;
                         b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
                             C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T"
@@ -264,6 +373,25 @@ mod tests {
         let database = Database::new(&url, None)?;
         assert!(database.write("truncate t", &[]).await.is_err());
         assert!(!postgres.await??);
+        Ok(())
+    }
+
+    /// As when Node stops waiting: the future is dropped midway.
+    #[tokio::test]
+    async fn a_write_dropped_midway_closes_its_connection() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("postgres://u@{}/db", listener.local_addr()?);
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await?;
+            let mut asked = [0; 1024];
+            let _ = client.read(&mut asked).await?;
+            client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
+            while client.read(&mut asked).await? > 0 {}
+            Ok::<_, std::io::Error>(())
+        });
+        let database = Database::new(&url, None)?;
+        assert!(timeout(TIMEOUT, database.write("", &[])).await.is_err());
+        assert_eq!(database.0.status().size, 0);
         Ok(())
     }
 

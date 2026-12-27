@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     database::{Database, Value as Param, reasons},
     json::Json,
-    preferences::{fail, parsed_body, secret_matches},
+    preferences::{fail, is_js_space, parsed_body, secret_matches},
     session::{Sessions, now_ms},
 };
 
@@ -152,7 +152,7 @@ impl AgentKeys {
 
     async fn read(&self, user: &str) -> Result<Json, Failure> {
         let mut keys = Vec::new();
-        for row in self.database.rows(LIST, &[user]).await? {
+        for row in self.database.owned_rows(LIST, &[user]).await? {
             keys.push(Key {
                 id: row.try_get("id")?,
                 name: row.try_get("name")?,
@@ -167,7 +167,7 @@ impl AgentKeys {
     async fn create(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         match self.insert(user, name_of(&value)).await {
             Ok(Some(json)) => json.changed_status(headers, StatusCode::OK).await,
@@ -211,13 +211,15 @@ impl AgentKeys {
             .database
             .write_locked((LOCK, user), CREATE, &values)
             .await?;
-        Ok((rows > 0).then_some(json))
+        Ok((!rows.is_empty()).then_some(json))
     }
 
     async fn delete(&self, user: &str, id: &str, headers: &HeaderMap) -> Response {
         let values = [Param::Text(user), Param::Text(id)];
         match self.database.write(DELETE, &values).await {
-            Ok(0) => fail(headers, StatusCode::NOT_FOUND, "agent key not found").await,
+            Ok(rows) if rows.is_empty() => {
+                fail(headers, StatusCode::NOT_FOUND, "agent key not found").await
+            }
             Ok(_) => match Json::of(&Done { ok: true }).await {
                 Ok(json) => json.changed_status(headers, StatusCode::OK).await,
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -263,11 +265,6 @@ fn name_of(body: &Value) -> String {
         return "Agent key".to_owned();
     }
     String::from_utf16_lossy(&units)
-}
-
-/// What `trim` removes in JavaScript, which is not quite Unicode's white space.
-fn is_js_space(letter: char) -> bool {
-    letter == '\u{feff}' || (letter.is_whitespace() && letter != '\u{85}')
 }
 
 #[cfg(test)]

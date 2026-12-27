@@ -102,7 +102,7 @@ impl Notifications {
     }
 
     async fn read(&self, user: &str) -> Result<bool, Failure> {
-        let rows = self.database.rows(READ, &[user]).await?;
+        let rows = self.database.owned_rows(READ, &[user]).await?;
         match rows.first() {
             None => Ok(true),
             Some(row) => Ok(row.try_get("comment_emails")?),
@@ -112,7 +112,7 @@ impl Notifications {
     async fn save(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         let Some(comment_emails) = comment_emails_of(&value) else {
             return fail(

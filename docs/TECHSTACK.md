@@ -1,6 +1,6 @@
 # TECHSTACK - Diazo
 
-Status: current, updated 2026-12-22
+Status: current, updated 2026-12-26
 
 ## 1. Language and Runtime
 
@@ -8,7 +8,9 @@ Status: current, updated 2026-12-22
   `bun run typecheck` uses `tsgo` (`@typescript/native-preview`, the TypeScript 7 Go compiler) for
   speed; the JS `typescript` package serves editors and the ESLint parser.
 - Node.js - runtime; `tsx` 4.23.9 runs server TypeScript directly with no build step, both in dev
-  (`tsx watch`) and prod (`NODE_ENV=production tsx server/index.ts`).
+  (`tsx watch`) and prod (`NODE_ENV=production node --import tsx server/index.ts`).
+  Production loads `tsx` inside Node so the server receives stop signals directly and can flush
+  pending edits even when its event loop is briefly busy.
 - Bun 1.3.10 - pinned via `packageManager` in `package.json`; used as the package manager and
   script runner, not as the server runtime.
 - Rust (stable) - `desktop/src-tauri`, the Tauri desktop shell.

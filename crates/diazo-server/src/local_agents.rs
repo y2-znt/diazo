@@ -199,9 +199,11 @@ impl LocalAgents {
 
     async fn read(&self, agent: Agent, user: &str) -> Result<Preference, Failure> {
         let rows = match agent {
-            Agent::Claude => self.database.rows(READ_CLAUDE, &[user]).await?,
+            Agent::Claude => self.database.owned_rows(READ_CLAUDE, &[user]).await?,
             Agent::Devin | Agent::Grok => {
-                self.database.rows(READ_ACP, &[user, agent.name()]).await?
+                self.database
+                    .owned_rows(READ_ACP, &[user, agent.name()])
+                    .await?
             }
         };
         let Some(row) = rows.first() else {
@@ -218,7 +220,7 @@ impl LocalAgents {
     async fn save(&self, agent: Agent, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         let Some(preference) = preference_of(agent, &value) else {
             return fail(

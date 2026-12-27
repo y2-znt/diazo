@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import type { PoolClient } from 'pg'
-import { postgresFolder, startEmbedded, stopEmbedded } from './embeddedPostgres.ts'
+import { embeddedClientConfig, postgresFolder, startEmbedded, stopEmbedded } from './embeddedPostgres.ts'
 import { FolderInUse, FolderNotLockable, lockFolder } from './folderLock.ts'
 import * as schema from './schema.ts'
 
@@ -48,7 +48,7 @@ export async function initDb(options: { migrate?: boolean } = {}): Promise<void>
   const data = path.join(process.cwd(), 'data')
   databaseUrl = env.DATABASE_URL ?? (await openEmbedded(data))
   if (databaseUrl) {
-    const opened = await openPostgres(databaseUrl, options.migrate !== false)
+    const opened = await openPostgres(databaseUrl, options.migrate !== false, !env.DATABASE_URL)
     const pool = opened.$client
     unfinished = () => pool.waitingCount + pool.totalCount - pool.idleCount
     db = opened
@@ -68,11 +68,12 @@ export async function closeDb(): Promise<void> {
   await stopEmbedded()
 }
 
-async function openPostgres(url: string, migrated: boolean) {
+async function openPostgres(url: string, migrated: boolean, embedded: boolean) {
   const { drizzle } = await import('drizzle-orm/node-postgres')
   /* one connection for our own Postgres, as PGlite has: the writes nobody waits
      for (writeLog.ts) must land in the order they were asked for */
-  const pool = drizzle({ connection: { connectionString: url, ...(env.DATABASE_URL ? {} : { max: 1 }) }, schema })
+  const connection = embedded ? { ...embeddedClientConfig(), max: 1 } : { connectionString: url }
+  const pool = drizzle({ connection, schema })
   /* a connection Postgres closes while nothing uses it (it restarted): the
      pool opens another, but without a listener the error ends the process */
   pool.$client.on('error', (err) => {
@@ -142,7 +143,7 @@ async function openEmbedded(data: string): Promise<string | undefined> {
 
 /** Only a copy of the old folder is opened: the old one stays as it is. */
 async function fill(url: string, data: string): Promise<void> {
-  const target = await openPostgres(url, true)
+  const target = await openPostgres(url, true, true)
   await target.$client.end()
   const old = path.join(data, 'pg')
   if (!fs.existsSync(path.join(old, 'PG_VERSION'))) return
@@ -156,7 +157,7 @@ async function fill(url: string, data: string): Promise<void> {
     await fs.promises.cp(old, copy, { recursive: true, mode: fs.constants.COPYFILE_FICLONE })
     const { client } = await openPglite(copy)
     const { movePglite } = await import('./movePglite.ts')
-    const { tables, rows } = await movePglite(client, url, scratch).finally(() => client.close())
+    const { tables, rows } = await movePglite(client, embeddedClientConfig(), scratch).finally(() => client.close())
     console.log(`[db] moved ${rows} rows of ${tables} tables in ${Math.round((Date.now() - started) / 1000)} s`)
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true })
