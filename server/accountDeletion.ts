@@ -41,6 +41,9 @@ const ROLLBACK = Symbol('roll back the deletion preflight')
 /** Accounts whose rows committed; the auth route turns a repeated delete's
  *  failure into the success it is. */
 const committed = new Set<string>()
+/** The attempt currently holding each account's closing marks: an older
+ *  background retry must not release the marks of a newer attempt. */
+const deletionTokens = new Map<string, symbol>()
 
 export function deletionCommitted(userId: string): boolean {
   return committed.has(userId)
@@ -135,6 +138,8 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
   cancelDeviceAuth(userId)
   /* Shared or moved into a workspace during the dry run: the share counts,
      the canvas and its keys stay. Re-read and close without yielding. */
+  const token = Symbol('account deletion')
+  deletionTokens.set(userId, token)
   const canvases = privateCanvasesOf(userId)
   const privateIds = canvases.map((canvas) => canvas.id)
   for (const canvas of canvases) store.beginCanvasDeletion(canvas.id)
@@ -152,11 +157,12 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
     try {
       accountThere = await accountStillThere(userId)
     } catch {
-      void settleLater(userId, canvases)
+      void settleLater(userId, canvases, token)
       throw error
     }
     if (accountThere) {
       releaseCanvases(canvases)
+      if (deletionTokens.get(userId) === token) deletionTokens.delete(userId)
       throw error
     }
     stopped = { slack: [], linear: [] }
@@ -178,6 +184,7 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
   /* Written through the per-canvas queue: pending edits land first, then the
      deletion runs after them and bumps the versions Rust caches. */
   const deletedCanvases = deleteEmptiedCanvases(userId, canvases, true)
+  if (deletionTokens.get(userId) === token) deletionTokens.delete(userId)
   return { deletedCanvases }
 }
 
@@ -189,12 +196,20 @@ async function accountStillThere(userId: string): Promise<boolean> {
   })
 }
 
-/** The database could not say whether the deletion landed: asks until it does. */
-async function settleLater(userId: string, canvases: Canvas[]): Promise<void> {
+/** The database could not say whether the deletion landed: asks until it does.
+ *  A newer attempt owns the marks by then, so this one leaves them alone. */
+async function settleLater(userId: string, canvases: Canvas[], token: symbol): Promise<void> {
   for (let wait = 250; ; wait = Math.min(wait * 2, 30_000)) {
     await new Promise((resolve) => setTimeout(resolve, wait).unref())
+    if (deletionTokens.get(userId) !== token) return
     try {
-      if (await accountStillThere(userId)) return releaseCanvases(canvases)
+      const accountThere = await accountStillThere(userId)
+      if (deletionTokens.get(userId) !== token) return
+      if (accountThere) {
+        releaseCanvases(canvases)
+        deletionTokens.delete(userId)
+        return
+      }
       try {
         await forgetWebhooks(userId)
       } catch (error) {
@@ -202,6 +217,7 @@ async function settleLater(userId: string, canvases: Canvas[]): Promise<void> {
       }
       for (const workspaceId of workspaceIdsFor(userId)) forgetMemberLocally(workspaceId, userId)
       deleteEmptiedCanvases(userId, canvases, true)
+      deletionTokens.delete(userId)
       return
     } catch {
       /* still unreachable */
