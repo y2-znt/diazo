@@ -59,7 +59,7 @@ Rust already reads Postgres (sessions, frame versions, design-doc history, canva
 ## Confirmation
 
 - Each moved write route has a comparison test that sends the same request to both servers on the same Postgres: equal status, headers and body, and equal rows in every table it writes. A refused or broken request writes no row. Node reads rows Rust wrote, and the other way round.
-- One ownership list in the repository names, for each table, the server that writes it. A CI check derives the tables each server writes from its code (Rust's SQL, Node's insert, update and delete calls) and fails on a table not listed for that server. Canvas tables stay with Node until DIA-59.
+- One ownership list in the repository (`server/db/tableOwners.ts`) names, for each table, the server that writes it. A CI check (`tests/tableOwners.test.ts`) derives the tables each server writes from its code (Rust's SQL, Node's insert, update and delete calls) and fails on a table not listed for that server. Canvas tables stay with Node until DIA-59.
 - Before the canvas flip (DIA-59), on a copy of real data: Node owns the copy, the setting flips to Rust, several people edit, save and comment, then it flips back to Node and they edit again. Every row and every API answer is compared with the expected state; one differing or lost row stops the flip. The trial also kills Rust with SIGKILL in the middle of a burst of edits and starts Node as the owner: every edit that received a success answer is in Postgres and served by Node.
 - The real-instance week is read against its thresholds: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, p95 `edit` at most 5 ms above the Node-only twin. The figures read so far are below; the final numbers are added on 2026-12-31.
 
