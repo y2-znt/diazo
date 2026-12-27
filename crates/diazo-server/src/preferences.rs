@@ -12,7 +12,10 @@ use std::{
 };
 
 use axum::{
-    http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
+    http::{
+        HeaderMap, Method, StatusCode, Uri,
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+    },
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -206,7 +209,7 @@ impl Preferences {
     async fn save_favorites(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         let favorites = match parse_favorites(&value) {
             Ok(favorites) => favorites,
@@ -258,7 +261,7 @@ impl Preferences {
     async fn save_last_pick(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         let pick = match parse_pick_body(&value) {
             Some(pick) => pick,
@@ -373,20 +376,50 @@ pub(crate) fn secret_matches(versions: &Path, headers: &HeaderMap) -> bool {
 }
 
 /// The body as `express.json()` gives it to the route: `{}` when the body is
-/// empty; only a JSON content type is read. `Err` is a body it refuses.
-pub(crate) fn parsed_body(headers: &HeaderMap, body: &[u8]) -> Result<Value, ()> {
+/// empty; only a JSON content type is read. `Err` is a body it refuses, except
+/// that Express also reads gzip, deflate, the other `utf-` charsets and JSON
+/// nested deeper than serde_json allows (127 levels).
+pub(crate) fn parsed_body(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Value, (StatusCode, &'static str)> {
     if !is_json(headers) {
         return Ok(Value::Null);
     }
-    let text = std::str::from_utf8(body).map_err(|_| ())?;
-    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\r']);
-    if trimmed.is_empty() {
+    if body.is_empty() {
         return Ok(serde_json::json!({}));
     }
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return Err(());
+    if charset(headers).is_some_and(|charset| charset != "utf-8") {
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported charset"));
     }
-    serde_json::from_str(trimmed).map_err(|_| ())
+    if headers
+        .get(CONTENT_ENCODING)
+        .is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        let message = "unsupported content encoding";
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+    }
+    let text = String::from_utf8_lossy(body);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if text.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let invalid = (StatusCode::BAD_REQUEST, "invalid JSON");
+    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return Err(invalid);
+    }
+    serde_json::from_str(trimmed).map_err(|_| invalid)
+}
+
+fn charset(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    value.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"').to_ascii_lowercase())
+    })
 }
 
 pub(crate) fn is_json(headers: &HeaderMap) -> bool {
@@ -715,5 +748,16 @@ mod tests {
             Ok(Value::Null)
         );
         assert_eq!(parsed_body(&plain, b"{}"), Ok(Value::Null));
+        assert_eq!(
+            parsed_body(
+                &json_header("application/json"),
+                b"\xef\xbb\xbf{\"a\":\"\xe9\"}"
+            ),
+            Ok(json!({"a": "\u{fffd}"}))
+        );
+        assert_eq!(
+            parsed_body(&json_header("application/json; charset=latin1"), b"{}"),
+            Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported charset"))
+        );
     }
 }

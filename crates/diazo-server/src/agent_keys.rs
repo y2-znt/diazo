@@ -167,7 +167,7 @@ impl AgentKeys {
     async fn create(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         match self.insert(user, name_of(&value)).await {
             Ok(Some(json)) => json.changed_status(headers, StatusCode::OK).await,

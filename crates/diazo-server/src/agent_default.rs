@@ -61,7 +61,7 @@ impl AgentDefault {
     pub async fn save(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         let Some(provider) = value.get("provider").and_then(runner_provider) else {
             return fail(headers, StatusCode::BAD_REQUEST, "unknown connection").await;
