@@ -15,13 +15,37 @@ const gate = vi.hoisted(() => {
     const finishPromise = new Promise<void>((resolve) => (finish = resolve))
     return { started: startedPromise, finish: finishPromise, release: () => started(), releaseFinish: () => finish() }
   }
-  const g = { id: '', ...deferred(), reset: () => Object.assign(g, { id: '', ...deferred() }) }
+  const g = {
+    id: '',
+    loseCommitOn: 0,
+    transactions: 0,
+    ...deferred(),
+    reset: () => Object.assign(g, { id: '', loseCommitOn: 0, transactions: 0, ...deferred() }),
+  }
   return g
 })
 vi.mock('../server/db/index.ts', async () => {
   const { PGlite } = await import('@electric-sql/pglite')
   const { drizzle } = await import('drizzle-orm/pglite')
-  return { db: drizzle(new PGlite()) }
+  const real = drizzle(new PGlite())
+  const transaction = real.transaction as unknown as <T>(fn: (tx: unknown) => Promise<T>) => Promise<T>
+  const db = new Proxy(real, {
+    get(target, prop, receiver) {
+      if (prop === 'transaction') {
+        return async <T>(fn: (tx: unknown) => Promise<T>) => {
+          gate.transactions += 1
+          const result = await transaction.call(real, fn)
+          if (gate.transactions === gate.loseCommitOn) {
+            gate.loseCommitOn = 0
+            throw new Error('connection lost after COMMIT')
+          }
+          return result
+        }
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  return { db }
 })
 vi.mock('../server/db/persist.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../server/db/persist.ts')>()
@@ -36,8 +60,16 @@ vi.mock('../server/db/persist.ts', async (importOriginal) => {
   }
 })
 vi.mock('../server/workspaces.ts', () => ({ workspaceIdsFor: () => [] }))
-vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
-vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
+vi.mock('../server/slack/jobs.ts', () => ({
+  disconnectAgent: vi.fn(),
+  disconnectAgentIn: vi.fn(async () => []),
+  stopDisconnectedAgent: vi.fn(),
+}))
+vi.mock('../server/linear/jobs.ts', () => ({
+  disconnectAgent: vi.fn(),
+  disconnectAgentIn: vi.fn(async () => []),
+  stopDisconnectedAgent: vi.fn(),
+}))
 vi.mock('../server/webhooks.ts', () => ({ forgetWebhooks: vi.fn() }))
 
 beforeAll(async () => {
@@ -64,6 +96,17 @@ it('removes a copy whose write finishes after both passes', async () => {
   expect(await db.select({ id: canvases.id }).from(canvases).where(eq(canvases.ownerId, 'alice'))).toEqual([])
   expect(await db.select({ id: frames.id }).from(frames).where(eq(frames.canvasId, gate.id))).toEqual([])
   expect(store.getCanvas(gate.id)).toBeUndefined()
+}, 60_000)
+
+it('treats a lost answer after COMMIT as a deleted account', async () => {
+  await db.insert(user).values({ id: 'gone', name: 'Gone', email: 'gone@test.dev' })
+  const mine = store.createCanvas('Mine', 'gone')
+  gate.loseCommitOn = 2
+  const result = await purgeUserData('gone')
+
+  expect(result.deletedCanvases).toBe(1)
+  expect(store.getCanvas(mine.id)).toBeUndefined()
+  expect(await db.select({ id: user.id }).from(user).where(eq(user.id, 'gone'))).toEqual([])
 }, 60_000)
 
 it('hides a copy being written and undoes it once the deletion starts', async () => {

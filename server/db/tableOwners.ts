@@ -95,16 +95,20 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */
 export const NODE_WITHOUT_RUST: string[] = [
-  'acp_agent_preferences in server/accountDeletion.ts',
   'acp_agent_preferences in server/acpAgentPreferences.ts',
-  'agent_defaults in server/accountDeletion.ts',
   'agent_defaults in server/agentDefaults.ts',
-  'agent_keys in server/accountDeletion.ts',
   'agent_keys in server/agentKeys.ts',
-  'agent_preferences in server/accountDeletion.ts',
   'agent_preferences in server/agentPreferences.ts',
-  'local_agent_preferences in server/accountDeletion.ts',
   'local_agent_preferences in server/localAgentPreferences.ts',
-  'notification_prefs in server/accountDeletion.ts',
   'notification_prefs in server/notificationPrefs.ts',
+]
+
+/** Node's account deletion deletes the six settings Rust owns with the rest of the account, in one transaction (ADR 0021). */
+export const NODE_ACCOUNT_DELETION: string[] = [
+  'acp_agent_preferences in server/accountDeletion.ts',
+  'agent_defaults in server/accountDeletion.ts',
+  'agent_keys in server/accountDeletion.ts',
+  'agent_preferences in server/accountDeletion.ts',
+  'local_agent_preferences in server/accountDeletion.ts',
+  'notification_prefs in server/accountDeletion.ts',
 ]

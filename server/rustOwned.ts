@@ -21,11 +21,6 @@ export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
 }
 
-/** `purgeUserData` asks Rust to forget the person's settings; throws when Rust does not answer. */
-export function forgetSettingsInRust(userId: string): Promise<void> {
-  return askRust('DELETE', `/internal/users/${encodeURIComponent(userId)}/settings`)
-}
-
 /** `verifyAgentKey` asks Rust to note that a key was used; throws when Rust does not answer. */
 export function noteAgentKeyUseInRust(keyId: string): Promise<void> {
   return askRust('POST', `/internal/agent-keys/${encodeURIComponent(keyId)}/used`)

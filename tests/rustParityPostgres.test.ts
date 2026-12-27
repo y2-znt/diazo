@@ -165,6 +165,47 @@ describe.skipIf(!binary || !bin)('Rust on a slow Postgres', () => {
     }
   })
 
+  it('removes a private canvas edited while its owner deletes the account', async () => {
+    const { client, id } = await signUp('edited-during-deletion')
+    const created = (await (await client.post('/api/canvases', { name: 'mine' })).json()) as { id: string }
+    expect((await client.post(`/api/canvases/${created.id}/frames`, { name: 'f0', html: '<p>x</p>' })).status).toBe(200)
+    await database.query('create sequence hold_owner_seq')
+    await database.query(
+      `create function hold_owner() returns trigger language plpgsql as $$
+       begin
+         if old.id = '${id}' then
+           perform nextval('hold_owner_seq');
+           perform pg_sleep(0.6);
+         end if;
+         return old;
+       end $$`,
+    )
+    await database.query('create trigger hold_owner before delete on "user" for each row execute function hold_owner()')
+    try {
+      const deletion = client.post('/api/auth/delete-user', { password: 'password12345' })
+      await until(async () => {
+        const [row] = (await database.query('select is_called, last_value::int as n from hold_owner_seq')).rows as {
+          is_called: boolean
+          n: number
+        }[]
+        return (row?.is_called && row.n >= 2) || undefined
+      }, 'the real deletion holds the user row')
+      await Promise.all([
+        client.patch(`/api/canvases/${created.id}`, { name: 'renamed late' }),
+        client.post(`/api/canvases/${created.id}/frames`, { name: 'late frame', html: '<p>LATE</p>' }),
+      ])
+      const deleted = await deletion
+      expect(deleted.status).toBe(200)
+      await until(async () => {
+        const canvases = await database.query('select 1 from canvases where id = $1', [created.id])
+        const frames = await database.query('select 1 from frames where canvas_id = $1', [created.id])
+        return (canvases.rowCount === 0 && frames.rowCount === 0) || undefined
+      }, 'the late edits and the canvas to be gone')
+    } finally {
+      await database.query('drop function hold_owner() cascade')
+    }
+  })
+
   it('stops at 25 keys when they are created at once', async () => {
     const { client, id } = await signUp('limit')
     await database.query(

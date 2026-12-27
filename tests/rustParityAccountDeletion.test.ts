@@ -621,6 +621,28 @@ describe.skipIf(!binary).each([
     expect(attempts?.is_called).toBe(false)
   })
 
+  it('stops serving a deleted private canvas that was opened by link', async () => {
+    const owner = await signUp('cache-owner')
+    const guest = await signUp('cache-guest')
+    const created = (await (await owner.client.post('/api/canvases', { name: 'Linked' })).json()) as { id: string }
+    expect(
+      (await owner.client.post(`/api/canvases/${created.id}/frames`, { name: 'secretframe', html: '<p>SECRET</p>' }))
+        .status,
+    ).toBe(200)
+    expect((await owner.client.patch(`/api/canvases/${created.id}`, { linkAccess: 'view' })).status).toBe(200)
+    expect((await guest.client.get(`/api/canvases/${created.id}`)).status).toBe(200)
+    expect((await guest.client.get(`/api/canvases/${created.id}`)).status).toBe(200)
+    const deleted = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+
+    expect(deleted.status).toBe(200)
+    await until(
+      async () => (await guest.client.get(`/api/canvases/${created.id}`)).status === 404 || undefined,
+      'the deleted canvas to stop being served',
+      5000,
+    )
+    expect(await database.pg.query('select 1 from canvases where id = $1', [created.id])).toEqual([])
+  }, 60_000)
+
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
     const { client, id } = await signUp('refused')
     const created = await client.post('/api/canvases', { name: 'Own' })

@@ -63,8 +63,8 @@ async function deleteUserRows(
   slack: Awaited<ReturnType<SlackJobs['disconnectAgentIn']>>
   linear: Awaited<ReturnType<LinearJobs['disconnectAgentIn']>>
 }> {
-  const stoppedSlack = await disconnectSlackIn(slack, tx, userId)
-  const stoppedLinear = await disconnectLinearIn(linear, tx, userId)
+  const stoppedSlack = await slack.disconnectAgentIn(tx, userId)
+  const stoppedLinear = await linear.disconnectAgentIn(tx, userId)
   await tx.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await tx.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
   /* dev tasks on canvases that outlive the account (shared, workspace):
@@ -83,31 +83,6 @@ async function deleteUserRows(
   await tx.delete(account).where(eq(account.userId, userId))
   await tx.delete(user).where(eq(user.id, userId))
   return { slack: stoppedSlack, linear: stoppedLinear }
-}
-
-type StoppedSlack = Awaited<ReturnType<SlackJobs['disconnectAgentIn']>>
-type StoppedLinear = Awaited<ReturnType<LinearJobs['disconnectAgentIn']>>
-
-/** The mocked jobs module of a unit test only has `disconnectAgent`; the real
- *  one runs its writes in the caller's transaction. */
-async function disconnectSlackIn(slack: SlackJobs, tx: Writer, userId: string): Promise<StoppedSlack> {
-  try {
-    if (typeof slack.disconnectAgentIn === 'function') return await slack.disconnectAgentIn(tx, userId)
-  } catch (error) {
-    if (!(error instanceof Error && /No "disconnectAgentIn" export/.test(error.message))) throw error
-  }
-  await slack.disconnectAgent(userId)
-  return []
-}
-
-async function disconnectLinearIn(linear: LinearJobs, tx: Writer, userId: string): Promise<StoppedLinear> {
-  try {
-    if (typeof linear.disconnectAgentIn === 'function') return await linear.disconnectAgentIn(tx, userId)
-  } catch (error) {
-    if (!(error instanceof Error && /No "disconnectAgentIn" export/.test(error.message))) throw error
-  }
-  await linear.disconnectAgent(userId)
-  return []
 }
 
 /** The same deletes, rolled back: a refusal (constraint, trigger, deferred
@@ -170,8 +145,21 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
       return deleteUserRows(tx, userId, privateIds, slack, linear)
     })
   } catch (error) {
-    releaseCanvases(canvases)
-    throw error
+    /* The COMMIT may have landed and only its answer got lost: look at the
+       user row. Gone means the deletion holds; there means nothing changed;
+       unreadable keeps the canvases closed for another try. */
+    let accountThere: boolean
+    try {
+      const [row] = await db.select({ id: user.id }).from(user).where(eq(user.id, userId))
+      accountThere = Boolean(row)
+    } catch {
+      throw error
+    }
+    if (accountThere) {
+      releaseCanvases(canvases)
+      throw error
+    }
+    stopped = { slack: [], linear: [] }
   }
   committed.add(userId)
   /* Committed: the rows are gone. An error here cannot bring the account back. */
@@ -179,9 +167,7 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
     slack.stopDisconnectedAgent(stopped.slack)
     linear.stopDisconnectedAgent(stopped.linear)
   } catch (error) {
-    if (!(error instanceof Error && /No "stopDisconnectedAgent" export/.test(error.message))) {
-      console.error('[account] could not stop the disconnected agent cards', error)
-    }
+    console.error('[account] could not stop the disconnected agent cards', error)
   }
   try {
     await forgetWebhooks(userId)
@@ -189,7 +175,9 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
     console.error('[account] could not clear the webhooks of a deleted account', error)
   }
   for (const workspaceId of workspaceIdsFor(userId)) forgetMemberLocally(workspaceId, userId)
-  const deletedCanvases = deleteEmptiedCanvases(userId, canvases, false)
+  /* Written through the per-canvas queue: pending edits land first, then the
+     deletion runs after them and bumps the versions Rust caches. */
+  const deletedCanvases = deleteEmptiedCanvases(userId, canvases, true)
   return { deletedCanvases }
 }
 
