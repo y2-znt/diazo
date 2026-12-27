@@ -211,13 +211,15 @@ impl AgentKeys {
             .database
             .write_locked((LOCK, user), CREATE, &values)
             .await?;
-        Ok((rows > 0).then_some(json))
+        Ok((!rows.is_empty()).then_some(json))
     }
 
     async fn delete(&self, user: &str, id: &str, headers: &HeaderMap) -> Response {
         let values = [Param::Text(user), Param::Text(id)];
         match self.database.write(DELETE, &values).await {
-            Ok(0) => fail(headers, StatusCode::NOT_FOUND, "agent key not found").await,
+            Ok(rows) if rows.is_empty() => {
+                fail(headers, StatusCode::NOT_FOUND, "agent key not found").await
+            }
             Ok(_) => match Json::of(&Done { ok: true }).await {
                 Ok(json) => json.changed_status(headers, StatusCode::OK).await,
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
