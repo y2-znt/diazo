@@ -328,6 +328,43 @@ describe.skipIf(!binary).each([
     }
   })
 
+  it('keeps every canvas when a secret of one cannot be deleted', async () => {
+    const { client, id } = await signUp('refused-second')
+    const first = ((await (await client.post('/api/canvases', { name: 'First private' })).json()) as { id: string }).id
+    const second = ((await (await client.post('/api/canvases', { name: 'Second private' })).json()) as { id: string })
+      .id
+    await database.pg.query(ON_CANVAS.sync_keys, [first, id])
+    await database.pg.query(ON_CANVAS.sync_keys, [second, id])
+    await database.pg.query(
+      `create function refuse_second() returns trigger language plpgsql as $$
+       begin
+         if old.canvas_id = '${second}' then raise exception 'refused'; end if;
+         return old;
+       end $$`,
+    )
+    await database.pg.query(
+      'create trigger refuse_second before delete on sync_keys for each row execute function refuse_second()',
+    )
+    const failed = await client.post('/api/auth/delete-user', { password: 'password12345' })
+    await database.pg.query('drop trigger refuse_second on sync_keys')
+    await database.pg.query('drop function refuse_second()')
+    const statuses = await Promise.all(
+      ['/api/me', `/api/canvases/${first}`, `/api/canvases/${second}`].map(
+        async (path) => (await client.get(path)).status,
+      ),
+    )
+    const friend = await signUp('after-failure')
+    const invited = await client.post(`/api/canvases/${second}/members`, { email: 'after-failure@test.dev' })
+    const rows = await database.pg.query('select 1 from canvases where id in ($1, $2)', [first, second])
+    const retried = await client.post('/api/auth/delete-user', { password: 'password12345' })
+    const keys = await friend.client.get(`/api/canvases/${second}/sync-keys`)
+
+    expect([failed.status, ...statuses]).toEqual([500, 200, 200, 200])
+    expect(rows).toHaveLength(2)
+    expect([invited.status, retried.status, keys.status]).toEqual([200, 200, 200])
+    expect(await keys.json()).toHaveLength(1)
+  })
+
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
     const { client, id } = await signUp('refused')
     const created = await client.post('/api/canvases', { name: 'Own' })

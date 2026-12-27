@@ -94,6 +94,9 @@ class Store {
   /** canvases whose secrets an account deletion is emptying: no one can join
    *  or file them elsewhere meanwhile, or they would stay without their keys */
   private closing = new Set<string>()
+  /** copies whose first write has not landed yet: not readable yet, but an
+   *  account deletion has to find them */
+  private copies = new Map<string, Canvas>()
   /** rooms, agents and streams the store cannot see (wired by index.ts) */
   private inUse: (canvasId: string) => boolean = () => false
   private canvasListeners: CanvasEventListener[] = []
@@ -350,6 +353,11 @@ class Store {
     return [...this.canvases.values()]
   }
 
+  /** Copies still being written, for account deletion only. */
+  pendingCanvases(): Canvas[] {
+    return [...this.copies.values()]
+  }
+
   listAllCanvases(limit = 200) {
     const all = [...this.canvases.values()].sort((a, b) => b.updatedAt - a.updatedAt)
     return {
@@ -461,29 +469,24 @@ class Store {
           }
         : {}),
     }
-    const forgetLocal = () => {
-      for (const frame of frames) this.frameIndex.delete(frame.id)
-      if (this.canvases.get(canvas.id) === canvas) {
-        this.canvases.delete(canvas.id)
-        this.loaded.delete(canvas.id)
-      }
-    }
-    /* in memory before it is durable: an account deletion running meanwhile
-       finds it and takes it; a copy started for an account already gone is
-       refused by `saveCanvasCopy` */
-    this.canvases.set(canvas.id, canvas)
-    this.loaded.set(canvas.id, Date.now())
-    for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
+    /* kept apart until durable: an account deletion running meanwhile finds
+       it in `pendingCanvases` and takes it, but no one can list it, rename it
+       or add a key to it before its rows exist */
+    this.copies.set(canvas.id, canvas)
     try {
       await persist.saveCanvasCopy(canvas)
     } catch (error) {
-      forgetLocal()
+      if (this.copies.get(canvas.id) === canvas) this.copies.delete(canvas.id)
       throw error
     }
-    if (this.canvases.get(canvas.id) !== canvas) {
+    if (this.copies.get(canvas.id) !== canvas) {
       await persist.forgetCanvasCopy(canvas.id)
       throw new Error('this account was deleted')
     }
+    this.copies.delete(canvas.id)
+    this.canvases.set(canvas.id, canvas)
+    this.loaded.set(canvas.id, Date.now())
+    for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
     this.emitCanvasEvent({ kind: 'copied', from: id, to: canvas.id })
     return canvas
   }
@@ -770,6 +773,11 @@ class Store {
   /** Remove a canvas and its frames from memory + database. */
   deleteCanvas(id: string): Canvas | undefined {
     this.closing.delete(id)
+    const pending = this.copies.get(id)
+    if (pending) {
+      this.copies.delete(id)
+      return pending
+    }
     const c = this.canvases.get(id)
     if (!c) return undefined
     for (const f of c.frames) this.frameIndex.delete(f.id)
