@@ -365,6 +365,47 @@ describe.skipIf(!binary).each([
     expect(await keys.json()).toHaveLength(1)
   })
 
+  it.each(['integrations', 'github_connections'])(
+    'keeps its canvases when deleting its %s is refused',
+    async (table) => {
+      const owner = await signUp(`refused-${table}`)
+      const guest = await signUp(`guest-refused-${table}`)
+      const make = async (name: string) =>
+        ((await (await owner.client.post('/api/canvases', { name })).json()) as { id: string }).id
+      const first = await make('Design')
+      const second = await make('Prototype')
+      const shared = await make('Shared')
+      expect(
+        (await owner.client.post(`/api/canvases/${shared}/members`, { email: `guest-refused-${table}@test.dev` }))
+          .status,
+      ).toBe(200)
+      if (table === 'integrations') await database.pg.query(PERSONAL.integrations, [owner.id])
+      else await database.pg.query(ON_CANVAS.github_connections, [shared, owner.id])
+      await database.pg.query(
+        "create function refuse_personal() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
+      )
+      await database.pg.query(
+        `create trigger refuse_personal before delete on ${table} for each row execute function refuse_personal()`,
+      )
+      const failed = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+      await database.pg.query('drop function refuse_personal() cascade')
+      const statuses = await Promise.all(
+        [
+          owner.client.get('/api/me'),
+          owner.client.get(`/api/canvases/${first}`),
+          owner.client.get(`/api/canvases/${second}`),
+          guest.client.get(`/api/canvases/${shared}`),
+        ].map(async (request) => (await request).status),
+      )
+      const rows = await database.pg.query('select 1 from canvases where id in ($1, $2)', [first, second])
+      const retried = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+
+      expect([failed.status, ...statuses]).toEqual([500, 200, 200, 200, 200])
+      expect(rows).toHaveLength(2)
+      expect(retried.status).toBe(200)
+    },
+  )
+
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
     const { client, id } = await signUp('refused')
     const created = await client.post('/api/canvases', { name: 'Own' })

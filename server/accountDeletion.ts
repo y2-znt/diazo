@@ -49,19 +49,26 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await disconnectAgents(userId)
   await db.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await db.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
-  const deletedCanvases = await leaveCanvases(userId)
-  /* dev tasks on canvases that outlive the account (shared, workspace):
-     the stored briefs must not — the rows on deleted canvases
-     already went with them */
-  await db.delete(frameDevTasks).where(eq(frameDevTasks.requestedByUserId, userId))
-  for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
-  await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
-  await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
-  await forgetSecrets(userId)
-  /* Last: a step that fails above leaves an account that keeps its settings
-     and its keys. */
-  await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
-  return { deletedCanvases }
+  /* The canvases are emptied and closed, not deleted yet: an error below or
+     in the settings leaves an account with all its canvases to try again. */
+  const emptied = await emptyPrivateCanvases(userId)
+  try {
+    /* dev tasks on canvases that outlive the account (shared, workspace):
+       the stored briefs must not — the rows on deleted canvases
+       already went with them */
+    await db.delete(frameDevTasks).where(eq(frameDevTasks.requestedByUserId, userId))
+    for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
+    await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
+    await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
+    await forgetSecrets(userId)
+    /* Last: a step that fails above leaves an account that keeps its settings
+       and its keys. */
+    await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
+  } catch (error) {
+    releaseCanvases(emptied)
+    throw error
+  }
+  return { deletedCanvases: deleteEmptiedCanvases(userId, emptied) }
 }
 
 /** Once the user row is gone: what a request still running wrote after its
@@ -69,17 +76,17 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
  *  (`undoIfAccountGone`). */
 export async function forgetLatecomers(userId: string): Promise<void> {
   await disconnectAgents(userId)
-  await leaveCanvases(userId)
+  const emptied = await emptyPrivateCanvases(userId)
+  deleteEmptiedCanvases(userId, emptied)
   await forgetSecrets(userId)
   await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
 }
 
-async function leaveCanvases(userId: string): Promise<number> {
-  /* Waited for, while the canvases are still there to try again: what
-     `deleteCanvas` writes is not, and its failures are only logged. Each
-     canvas is closed while its secrets go, so it cannot be joined or moved
-     into a workspace and stay without its keys; none is deleted until every
-     secret is gone, so a failure leaves the account and all its canvases. */
+/** Waits for the secrets of the person's own canvases to go, and closes each
+ *  canvas while it does: joined or moved into a workspace meanwhile, it would
+ *  stay without its keys. Nothing is deleted yet, so a failure leaves every
+ *  canvas to try again; the caller deletes them once all its steps passed. */
+async function emptyPrivateCanvases(userId: string): Promise<Canvas[]> {
   const emptied: Canvas[] = []
   const marked: string[] = []
   try {
@@ -94,6 +101,14 @@ async function leaveCanvases(userId: string): Promise<number> {
     for (const id of marked) store.cancelCanvasDeletion(id)
     throw error
   }
+  return emptied
+}
+
+function releaseCanvases(canvases: Canvas[]): void {
+  for (const canvas of canvases) store.cancelCanvasDeletion(canvas.id)
+}
+
+function deleteEmptiedCanvases(userId: string, emptied: Canvas[]): number {
   let deleted = 0
   for (const canvas of emptied) if (store.deleteCanvas(canvas.id)) deleted += 1
   for (const canvas of store.allCanvases()) {
