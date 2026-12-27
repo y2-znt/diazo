@@ -26,6 +26,7 @@ vi.mock('../server/db/index.ts', () => {
   })
   return { db: chain }
 })
+vi.mock('../server/accountGone.ts', () => ({ undoIfAccountGone: async () => {} }))
 vi.mock('../server/access.ts', () => ({ hasDurableCanvasAccess: mocks.access }))
 vi.mock('../server/store.ts', () => ({
   store: {

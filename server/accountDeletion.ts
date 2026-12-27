@@ -23,6 +23,8 @@ import {
   syncKeys,
   syncLinks,
 } from './db/schema.ts'
+import type { Canvas } from '../shared/types.ts'
+import { forgetCanvasSecrets } from './db/persist.ts'
 import { cancelDeviceAuth } from './modelAccounts.ts'
 import { forgetSettingsInRust, rustAway, rustOwnsSettings } from './rustOwned.ts'
 import { store } from './store.ts'
@@ -43,17 +45,16 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   cancelDeviceAuth(userId)
   /* The agent installations go first: left behind, a Slack or Linear
      installation keeps its bot token, keeps queueing work billed to the
-     vanished account, and blocks anyone else from connecting that workspace.
-     Both job modules import auth.ts, which imports this module — hence lazy. */
-  const [slack, linear] = await Promise.all([import('./slack/jobs.ts'), import('./linear/jobs.ts')])
-  await slack.disconnectAgent(userId)
-  await linear.disconnectAgent(userId)
+     vanished account, and blocks anyone else from connecting that workspace. */
+  await disconnectAgents(userId)
   await db.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await db.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
+  /* Waited for, while the canvases are still there to try again: what
+     `deleteCanvas` writes is not, and its failures are only logged. */
+  for (const canvas of store.allCanvases()) if (onlyFor(userId, canvas)) await forgetCanvasSecrets(canvas.id)
   let deletedCanvases = 0
   for (const canvas of store.allCanvases()) {
-    const others = (canvas.memberIds ?? []).filter((id) => id !== userId)
-    if (canvas.ownerId === userId && others.length === 0 && !canvas.workspaceId) {
+    if (onlyFor(userId, canvas)) {
       store.deleteCanvas(canvas.id)
       deletedCanvases += 1
     } else if (canvas.memberIds?.includes(userId)) {
@@ -67,8 +68,6 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
   await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
-  /* the keys it holds to model providers */
-  await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
   await forgetSecrets(userId)
   /* Last: a step that fails above leaves an account that keeps its settings
      and its keys. */
@@ -76,11 +75,33 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   return { deletedCanvases }
 }
 
+/** Once the user row is gone: what a request still running wrote after its
+ *  table was emptied. One that writes later sees the row gone
+ *  (`undoIfAccountGone`). */
+export async function forgetLatecomers(userId: string): Promise<void> {
+  await disconnectAgents(userId)
+  await forgetSecrets(userId)
+  await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
+}
+
+function onlyFor(userId: string, canvas: Canvas): boolean {
+  return canvas.ownerId === userId && !canvas.workspaceId && !canvas.memberIds?.some((id) => id !== userId)
+}
+
+/** Both job modules import auth.ts, which imports this module — hence lazy. */
+async function disconnectAgents(userId: string): Promise<void> {
+  const [slack, linear] = await Promise.all([import('./slack/jobs.ts'), import('./linear/jobs.ts')])
+  await slack.disconnectAgent(userId)
+  await linear.disconnectAgent(userId)
+}
+
 /** What gives access to a service or to Diazo in this person's name. On a canvas
  *  that stays, their GitHub access goes, but not its deploy hook nor its sync
  *  keys: the canvas works through them for everyone, and its members can revoke
  *  them. Those of a canvas that is deleted go with it (`persist.deleteCanvas`). */
 async function forgetSecrets(userId: string): Promise<void> {
+  /* the keys it holds to model providers */
+  await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
   await forgetWebhooks(userId)
   await db.delete(integrations).where(eq(integrations.userId, userId))
   await db.delete(githubConnections).where(eq(githubConnections.createdBy, userId))

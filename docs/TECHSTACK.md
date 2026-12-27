@@ -1356,7 +1356,10 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   The secrets of the person go too: webhooks, integrations, GitHub connections, MCP tokens and
   consents, custom speech models. A shared canvas that stays keeps its deploy hook and its sync
   keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
-  and sync keys.
+  and sync keys. Those go before the canvases, so that a failure leaves the account and its
+  canvases, and the person can ask again. A request that was still running may write a secret late:
+  `afterDelete` cleans once more, and `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes
+  after that. A new place that stores a secret for a person calls it.
   Tests: `accountDeletion.test.ts`, `rustParityAccountDeletion.test.ts`, `deleteAccount.test.tsx`.
 
 - Sign-in policy (`shared/instanceSettings.ts`, `server/instanceSettings.ts`): instance admins set,

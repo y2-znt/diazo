@@ -4,6 +4,7 @@ import { modelLine, newestOfLines } from '../shared/modelLines.ts'
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { and, asc, eq, like, sql } from 'drizzle-orm'
+import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
 import { modelAccounts } from './db/schema.ts'
 import {
@@ -473,6 +474,7 @@ async function save(account: Omit<ModelAccount, 'connectedAt' | 'enabled'>): Pro
         updatedAt: row.updatedAt,
       },
     })
+  await undoIfAccountGone(row.userId, () => disconnect(row.userId, row.kind))
 }
 
 export async function disconnect(userId: string, kind: AccountKind): Promise<void> {

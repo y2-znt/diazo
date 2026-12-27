@@ -79,6 +79,18 @@ async function startOpenAI() {
   return { state, url: `http://127.0.0.1:${(http.address() as AddressInfo).port}`, close: () => http.close() }
 }
 
+/** GitHub, which keeps its answers back while `held` is a list. */
+async function startGitHub() {
+  const state: { held?: (() => void)[] } = {}
+  const http = createServer((_req, res) => {
+    const answer = () => res.writeHead(200, { 'content-type': 'application/json' }).end('{"default_branch":"main"}')
+    if (state.held) state.held.push(answer)
+    else answer()
+  })
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+  return { state, url: `http://127.0.0.1:${(http.address() as AddressInfo).port}`, close: () => http.close() }
+}
+
 describe.skipIf(!binary).each([
   { name: 'Node alone', bin: undefined },
   { name: 'Rust in front', bin: binary },
@@ -87,6 +99,7 @@ describe.skipIf(!binary).each([
   let database: Awaited<ReturnType<typeof startDatabase>>
   let server: Server
   let openai: Awaited<ReturnType<typeof startOpenAI>>
+  let github: Awaited<ReturnType<typeof startGitHub>>
   let pids: string
   let broken: string
 
@@ -118,10 +131,12 @@ describe.skipIf(!binary).each([
     chmodSync(launcher, 0o755)
     database = await startDatabase()
     openai = await startOpenAI()
+    github = await startGitHub()
     server = await boot(
       {
         ...(bin ? { RUST_SERVER_BIN: launcher } : {}),
         CHATGPT_OAUTH_ISSUER: openai.url,
+        GITHUB_API_URL: github.url,
         DATABASE_URL: database.pg.url,
         BETTER_AUTH_SECRET: 'deletion-secret-deletion-secret-deletion',
         CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
@@ -135,6 +150,7 @@ describe.skipIf(!binary).each([
     server?.stop()
     await server?.stopped
     openai?.close()
+    github?.close()
     await database?.remove()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -230,6 +246,54 @@ describe.skipIf(!binary).each([
     await until(async () => (await connected(staying.id)).length > 0 || undefined, 'the other sign-in connects')
     await new Promise((resolve) => setTimeout(resolve, 1_500))
     expect(await tablesNaming(leaving.id)).toEqual([])
+  })
+
+  it('keeps no access that was being created during the deletion', async () => {
+    const leaving = await signUp('leaving-midway')
+    const created = await leaving.client.post('/api/canvases', { name: 'Shared' })
+    const { id: canvas } = (await created.json()) as { id: string }
+    await signUp('staying-midway')
+    await leaving.client.post(`/api/canvases/${canvas}/members`, { email: 'staying-midway@test.dev' })
+    const held: (() => void)[] = []
+    github.state.held = held
+    const connecting = leaving.client.post(`/api/canvases/${canvas}/github`, { repo: 'o/r', token: 'pat' })
+    await until(async () => held.length > 0 || undefined, 'GitHub is asked')
+    let over = false
+    const hooks = (async () => {
+      while (!over) {
+        await leaving.client.post('/api/webhooks', { url: 'https://1.1.1.1/', events: ['comment.created'] })
+      }
+    })()
+
+    const deleted = await leaving.client.post('/api/auth/delete-user', { password: 'password12345' })
+    over = true
+    await hooks
+    delete github.state.held
+    for (const answer of held) answer()
+
+    expect(deleted.status).toBe(200)
+    expect((await connecting).status).toBeGreaterThanOrEqual(400)
+    expect(await database.pg.query('select 1 from github_connections where created_by = $1', [leaving.id])).toEqual([])
+    expect(await database.pg.query('select 1 from webhooks where user_id = $1', [leaving.id])).toEqual([])
+  })
+
+  it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
+    const { client, id } = await signUp('refused')
+    const created = await client.post('/api/canvases', { name: 'Own' })
+    const { id: canvas } = (await created.json()) as { id: string }
+    await database.pg.query(ON_CANVAS.built_hooks, [canvas, id])
+    await database.pg.query(
+      "create function refuse() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
+    )
+    await database.pg.query('create trigger refuse before delete on built_hooks for each row execute function refuse()')
+
+    const refused = await client.post('/api/auth/delete-user', { password: 'password12345' })
+    const still = await client.get(`/api/canvases/${canvas}`)
+    await database.pg.query('drop function refuse cascade')
+    const deleted = await client.post('/api/auth/delete-user', { password: 'password12345' })
+
+    expect([refused.status, still.status, deleted.status]).toEqual([500, 200, 200])
+    expect(await database.pg.query('select 1 from built_hooks where canvas_id = $1', [canvas])).toEqual([])
   })
 
   it.runIf(bin)('deletes nothing while Rust is away', async () => {

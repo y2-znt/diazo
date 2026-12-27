@@ -13,6 +13,7 @@ vi.mock('../server/db/persist.ts', () => {
     deleteFrame: noop,
     deleteGuideline: noop,
     deleteToken: noop,
+    forgetCanvasSecrets: noop,
     deleteMember: noop,
     deleteReference: noop,
     saveCanvas: noop,

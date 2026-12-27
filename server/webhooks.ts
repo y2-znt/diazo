@@ -4,6 +4,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
+import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
 import { inOrder, swallow } from './db/writeLog.ts'
 import { webhooks as table } from './db/schema.ts'
@@ -263,6 +264,7 @@ async function insertWebhook(userId: string, input: NewWebhook): Promise<{ info:
     createdByAgent: input.agent?.name ?? null,
   }
   await db.insert(table).values(hook)
+  await undoIfAccountGone(userId, () => db.delete(table).where(eq(table.id, hook.id)))
   hooks.set(hook.id, hook)
   if (input.agent) void emailAgentWebhook(userId, hook)
   return { info: info(hook), secret: hook.secret }
