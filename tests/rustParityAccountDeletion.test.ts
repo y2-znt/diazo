@@ -318,7 +318,8 @@ describe.skipIf(!binary).each([
       })
       const deleted = await deletion
       const read = await staying.client.get(`/api/canvases/${canvas}`)
-      expect([invited.status, deleted.status, read.status]).toEqual([404, 200, 404])
+      expect([404, 401]).toContain(invited.status)
+      expect([deleted.status, read.status]).toEqual([200, 404])
       await until(
         async () => !(await database.pg.query('select 1 from canvases where id = $1', [canvas])).length || undefined,
         'the canvas row to go',
@@ -471,6 +472,91 @@ describe.skipIf(!binary).each([
       expect(seats).toHaveLength(1)
     },
   )
+
+  it.each(['session', 'user', 'workspace_members'])(
+    'rolls everything back when Postgres refuses %s at commit',
+    async (table) => {
+      const owner = await signUp(`commit-refused-${table}`)
+      const guest = await signUp(`guest-commit-refused-${table}`)
+      const workspace = (await (await guest.client.post('/api/workspaces', { name: 'Team' })).json()) as { id: string }
+      expect(
+        (
+          await guest.client.post(`/api/workspaces/${workspace.id}/members`, {
+            email: `commit-refused-${table}@test.dev`,
+          })
+        ).status,
+      ).toBeLessThan(300)
+      const first = ((await (await owner.client.post('/api/canvases', { name: 'Design' })).json()) as { id: string }).id
+      const second = (
+        (await (await owner.client.post('/api/canvases', { name: 'Prototype' })).json()) as { id: string }
+      ).id
+      const team = (
+        (await (
+          await guest.client.post('/api/canvases', { name: 'Team board', workspaceId: workspace.id })
+        ).json()) as {
+          id: string
+        }
+      ).id
+      await database.pg.query(
+        "create function refuse_commit() returns trigger language plpgsql as $$ begin raise exception 'refused at commit'; end $$",
+      )
+      await database.pg.query(
+        `create constraint trigger refuse_commit after delete on "${table}" deferrable initially deferred for each row execute function refuse_commit()`,
+      )
+      const failed = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+      await database.pg.query('drop function refuse_commit() cascade')
+      const fresh = new Client(server)
+      const login = await fresh.post('/api/auth/sign-in/email', {
+        email: `commit-refused-${table}@test.dev`,
+        password: 'password12345',
+      })
+      const active = login.ok ? fresh : owner.client
+      const statuses = await Promise.all(
+        [
+          active.get('/api/me'),
+          active.get(`/api/canvases/${first}`),
+          active.get(`/api/canvases/${second}`),
+          active.get(`/api/canvases/${team}`),
+          guest.client.get(`/api/canvases/${team}`),
+        ].map(async (request) => (await request).status),
+      )
+      const rows = await database.pg.query('select 1 from canvases where id in ($1, $2)', [first, second])
+      const seats = await database.pg.query('select 1 from workspace_members where user_id = $1', [owner.id])
+
+      expect([failed.status, login.status, ...statuses]).toEqual([500, 200, 200, 200, 200, 200, 200])
+      expect(rows).toHaveLength(2)
+      expect(seats).toHaveLength(1)
+    },
+  )
+
+  it('keeps a copied canvas when Postgres refuses to delete it, then deletes on a second try', async () => {
+    const owner = await signUp('copy-refused')
+    const source = (await (await owner.client.post('/api/canvases', { name: 'Source' })).json()) as { id: string }
+    expect((await owner.client.post(`/api/canvases/${source.id}/frames`, { name: 'original' })).status).toBe(200)
+    const copied = await owner.client.post(`/api/canvases/${source.id}/duplicate`)
+    expect(copied.status).toBe(200)
+    const copy = (await copied.json()) as { id: string }
+    await database.pg.query(
+      `create function refuse_copy() returns trigger language plpgsql as $$
+       begin
+         if old.id = '${copy.id}' then raise exception 'copy refused'; end if;
+         return old;
+       end $$`,
+    )
+    await database.pg.query(
+      'create trigger refuse_copy before delete on canvases for each row execute function refuse_copy()',
+    )
+    const failed = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+    const people = await database.pg.query('select 1 from "user" where id = $1', [owner.id])
+    const rows = await database.pg.query('select 1 from canvases where id = $1', [copy.id])
+    const frames = await database.pg.query('select 1 from frames where canvas_id = $1', [copy.id])
+    await database.pg.query('drop function refuse_copy() cascade')
+    const retried = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+
+    expect([failed.status, people.length, rows.length, frames.length]).toEqual([500, 1, 1, 1])
+    expect(retried.status).toBe(200)
+    expect(await database.pg.query('select 1 from canvases where id = $1', [copy.id])).toEqual([])
+  })
 
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
     const { client, id } = await signUp('refused')

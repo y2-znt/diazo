@@ -1356,17 +1356,18 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   The secrets of the person go too: webhooks, integrations, GitHub connections, MCP tokens and
   consents, custom speech models. A shared canvas that stays keeps its deploy hook and its sync
   keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
-  and sync keys. Before changing anything, a dry run in a rolled-back transaction checks that the
-  database accepts every delete the deletion will make, better-auth's user, session and account rows
-  included; a refusal answers 500 and leaves the account as it was. The canvases are emptied and
-  closed in `beforeDelete`, but deleted, and removed from shared canvases and workspaces, only in
-  `afterDelete` once the user row is gone; a failure before that releases the marks and keeps every
-  canvas and workspace access. A canvas whose secrets are being deleted cannot be joined or moved
-  into a workspace meanwhile: it would stay without its keys. A request that was still running may
-  write a secret or a copy of a canvas late: `afterDelete` cleans once more, new canvases included,
-  a copy stays out of the lists until its write lands and is removed if it lands after the deletion
-  (`forgetCanvasCopy`), and `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes after
-  that. A new place that stores a secret for a person calls it.
+  and sync keys. Before changing anything, a dry run in a rolled-back transaction runs every delete
+  the deletion will make (the person's secrets, canvases and settings, workspace and canvas
+  memberships, and better-auth's user, session and account rows). The same deletes then run in one
+  transaction with the account; a refusal, even at commit, rolls everything back, answers 500 and
+  leaves the account, its canvases, its workspace access and its settings as they were. Once it
+  commits, the canvases leave memory and the workspaces lose the member. A canvas whose secrets are
+  being deleted cannot be joined or moved into a workspace meanwhile: it would stay without its
+  keys. A request that was still running may write a secret or a copy of a canvas late:
+  `afterDelete` cleans once more, new canvases included, a copy stays out of the lists until its
+  write lands and is removed if it lands after the deletion (`forgetCanvasCopy`), and
+  `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes after that. A new place that
+  stores a secret for a person calls it.
   Tests: `accountDeletion.test.ts`, `accountDeletionCopy.test.ts`, `rustParityAccountDeletion.test.ts`,
   `customProviderAccountGone.test.ts`, `deleteAccount.test.tsx`.
 

@@ -771,8 +771,9 @@ class Store {
     this.closing.delete(id)
   }
 
-  /** Remove a canvas and its frames from memory + database. */
-  deleteCanvas(id: string): Canvas | undefined {
+  /** Remove a canvas and its frames from memory, and from the database when
+   *  `write` is true (account deletion deleted the rows in its transaction). */
+  deleteCanvas(id: string, write = true): Canvas | undefined {
     this.closing.delete(id)
     const pending = this.copies.get(id)
     if (pending) {
@@ -784,7 +785,7 @@ class Store {
     for (const f of c.frames) this.frameIndex.delete(f.id)
     this.canvases.delete(id)
     this.loaded.delete(id)
-    persist.deleteCanvas(id)
+    if (write) persist.deleteCanvas(id)
     this.emitCanvasEvent({ kind: 'deleted', canvasId: id })
     return c
   }
@@ -895,12 +896,12 @@ class Store {
     return c
   }
 
-  removeMember(canvasId: string, userId: string): boolean {
+  removeMember(canvasId: string, userId: string, write = true): boolean {
     const c = this.canvases.get(canvasId)
     const idx = c?.memberIds?.indexOf(userId) ?? -1
     if (!c || idx === -1) return false
     c.memberIds!.splice(idx, 1)
-    persist.deleteMember(canvasId, userId)
+    if (write) persist.deleteMember(canvasId, userId)
     return true
   }
 

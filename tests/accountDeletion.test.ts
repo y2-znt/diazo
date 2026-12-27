@@ -16,6 +16,7 @@ vi.mock('../server/db/persist.ts', () => {
     forgetCanvasSecrets: noop,
     deleteMember: noop,
     deleteReference: noop,
+    deleteCanvasRows: noop,
     saveCanvas: noop,
     saveCanvasCopy: noop,
     saveFrame: noop,
@@ -35,15 +36,33 @@ vi.mock('../server/db/index.ts', () => {
         },
       }),
       select,
-      transaction: async (fn: (tx: object) => Promise<unknown>) =>
-        fn({ delete: () => ({ where: async () => undefined }), select }),
+      transaction: async (fn: (tx: object) => Promise<unknown>) => {
+        const before = rig.dbDeletes
+        try {
+          return await fn({
+            delete: () => ({
+              where: async () => {
+                rig.dbDeletes += 1
+              },
+            }),
+            select,
+          })
+        } catch (error) {
+          rig.dbDeletes = before
+          throw error
+        }
+      },
     },
   }
 })
-vi.mock('../server/workspaces.ts', () => ({
-  workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
-  removeMember: (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false,
-}))
+vi.mock('../server/workspaces.ts', () => {
+  const drop = (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false
+  return {
+    workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
+    removeMember: drop,
+    forgetMemberLocally: drop,
+  }
+})
 vi.mock('../server/webhooks.ts', () => ({ forgetWebhooks: vi.fn() }))
 vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
 vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
@@ -79,8 +98,9 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   expect(rig.workspaces.get('ws1')?.has('bob')).toBe(true)
   // the settings tables, agent keys, model accounts, dev task handoffs, Slack and Linear OAuth handoffs,
   // live activity tokens, provider integrations, GitHub links, MCP tokens and consents, speech models,
-  // and the built hooks and sync keys (with links and edges) of canvases deleted earlier
-  expect(rig.dbDeletes).toBe(21)
+  // the built hooks and sync keys (with links and edges) of canvases deleted earlier, the workspace and
+  // canvas memberships, webhooks, and better-auth's sessions, accounts and user row
+  expect(rig.dbDeletes).toBe(27)
 })
 
 it('disconnects the Slack and Linear agents, so no installation outlives its installer', async () => {

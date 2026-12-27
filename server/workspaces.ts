@@ -461,6 +461,14 @@ export async function removeMember(workspaceId: string, userId: string): Promise
       .delete(t.workspaceMembers)
       .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
   )
+  return forgetMemberLocally(workspaceId, userId)
+}
+
+/** Drop a membership from memory once its row went (account deletion). */
+export function forgetMemberLocally(workspaceId: string, userId: string): boolean {
+  const ws = records.get(workspaceId)
+  const map = members.get(workspaceId)
+  if (!ws || !map?.has(userId)) return false
   map.delete(userId)
   canvasesChanged(workspaceId)
   reconcileSeats(ws)
