@@ -16,9 +16,19 @@ export function rustOwnsSettings(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
 }
 
+/** Workspaces, their members and invites, written by Rust under the same rules as the settings. */
+export function rustOwnsWorkspaces(): boolean {
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
+}
+
 /** Node holds the public port while Rust owns this route: it must not answer it. */
 export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
+}
+
+/** The same, for the workspace routes. */
+export function workspacesAway(): boolean {
+  return rustOwnsWorkspaces() && !rustIsInFront()
 }
 
 /** `purgeUserData` asks Rust to forget the person's settings; throws when Rust does not answer. */
@@ -31,21 +41,98 @@ export function noteAgentKeyUseInRust(keyId: string): Promise<void> {
   return askRust('POST', `/internal/agent-keys/${encodeURIComponent(keyId)}/used`)
 }
 
+/** A membership removed by Node itself (account deletion); throws when Rust does not answer. */
+export async function removeWorkspaceMemberInRust(workspaceId: string, userId: string): Promise<boolean> {
+  const said = await askRustJson<{ removed: boolean }>(
+    'DELETE',
+    `/internal/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+  )
+  return said.removed
+}
+
+/** A member added by Node itself (the default workspace on signup). */
+export async function addWorkspaceMemberInRust(
+  workspaceId: string,
+  userId: string,
+  role: string,
+  addedBy: string,
+  addedAt: number,
+): Promise<boolean> {
+  const said = await askRustJson<{ inserted: boolean }>(
+    'POST',
+    `/internal/workspaces/${encodeURIComponent(workspaceId)}/members`,
+    { userId, role, addedBy, addedAt },
+  )
+  return said.inserted
+}
+
+/** An invite accepted by Node itself (signup hooks). */
+export async function acceptWorkspaceInviteInRust(
+  workspaceId: string,
+  inviteId: string,
+  userId: string,
+  role: string,
+  invitedBy: string,
+  addedAt: number,
+): Promise<boolean> {
+  const said = await askRustJson<{ inserted: boolean }>(
+    'POST',
+    `/internal/workspaces/${encodeURIComponent(workspaceId)}/invites/${encodeURIComponent(inviteId)}/accept`,
+    { userId, role, invitedBy, addedAt },
+  )
+  return said.inserted
+}
+
+/** An invite left on file after its workspace is gone. */
+export async function deleteWorkspaceInviteInRust(inviteId: string): Promise<void> {
+  await askRustJson('DELETE', `/internal/workspace-invites/${encodeURIComponent(inviteId)}`)
+}
+
+/** The billing mirror Stripe sends, written by Rust when it owns the workspace row. */
+export async function writeWorkspaceBillingInRust(
+  workspaceId: string,
+  patch: Record<string, unknown> & { updatedAt: number },
+): Promise<void> {
+  await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/billing`, patch)
+}
+
+export async function setWorkspaceCustomerInRust(workspaceId: string, stripeCustomerId: string): Promise<void> {
+  await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/customer`, { stripeCustomerId })
+}
+
+export async function setWorkspaceSeatsInRust(workspaceId: string, seats: number): Promise<void> {
+  await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/seats`, { seats })
+}
+
 /** Longer than a write of Rust may take (5 s, then 10 s for its commit), to hear how it ended. */
 const ANSWER_TIMEOUT_MS = 16_000
 
-async function askRust(method: string, path: string): Promise<void> {
+async function askRust(method: string, path: string, body?: unknown): Promise<void> {
+  await askRustResponse(method, path, body)
+}
+
+async function askRustResponse(method: string, path: string, body?: unknown): Promise<Response> {
   const secret = versionsSecret()
   if (!secret || !rustIsInFront()) throw new Error('Rust owns the settings and is not answering')
+  const headers: Record<string, string> = { 'x-diazo-secret': secret }
+  if (body !== undefined) headers['content-type'] = 'application/json'
   let answer: Response
   try {
     answer = await fetch(`http://127.0.0.1:${env.PORT}${path}`, {
       method,
-      headers: { 'x-diazo-secret': secret },
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
     })
   } catch (error) {
     throw new Error(`Rust did not answer: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
   if (!answer.ok) throw new Error(`Rust answered ${answer.status}`)
+  return answer
+}
+
+async function askRustJson<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const answer = await askRustResponse(method, path, body)
+  const text = await answer.text()
+  return (text ? JSON.parse(text) : undefined) as T
 }

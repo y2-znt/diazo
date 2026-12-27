@@ -485,6 +485,11 @@ workspaces.onFrameStatusesChanged((workspaceId) => {
   actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId)))
 })
 
+/* a workspace lost or gained a member: open rooms re-read who may stay */
+workspaces.onCanvasesAccessChanged((canvasIds) => {
+  for (const canvasId of canvasIds) refreshRoomRoles(canvasId)
+})
+
 /** A changed profile photo reaches every room the person is in: their
  *  presence is re-announced with the new face (a join for a known clientId
  *  is an update on the client). */
@@ -660,6 +665,7 @@ if (versionsFile) {
     res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
   }
   app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
+  app.use('/internal/workspaces', workspaces.workspaceInternalRouter)
   app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
   app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
   app.get('/internal/canvases/:id', async (req, res, next) => {
@@ -5330,13 +5336,15 @@ function serveRoom(ws: RoomSocket, headers: Headers) {
 
 const listen = (ready: () => void) => {
   if (!env.RUST_SERVER_BIN) return void server.listen(PORT, ready)
-  const { PGSSLMODE, BETTER_AUTH_SECRET, BETTER_AUTH_URL, SMTP_HOST } = env
+  const { PGSSLMODE, BETTER_AUTH_SECRET, BETTER_AUTH_URL, SMTP_HOST, NODE_ENV } = env
   const shared = {
     DATABASE_URL: databaseUrl,
     PGSSLMODE,
     BETTER_AUTH_SECRET,
     BETTER_AUTH_URL,
     SMTP_HOST,
+    NODE_ENV,
+    BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
     CANVAS_VERSIONS_FILE: versionsFile,
   }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)

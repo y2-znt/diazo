@@ -19,6 +19,7 @@ pub mod rooms;
 pub mod serve;
 pub mod session;
 mod websocket;
+pub mod workspaces;
 
 use axum::{
     Json, Router,

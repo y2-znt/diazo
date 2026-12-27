@@ -149,7 +149,17 @@ impl Database {
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<Vec<Row>, Failure> {
-        let typed = typed(parameters);
+        let mut all = self.write_steps(lock, &[(query, parameters)]).await?;
+        Ok(all.pop().unwrap_or_default())
+    }
+
+    /// Several statements in one transaction, under the same rules as `write`.
+    /// Each keeps the rows of its `returning`, in the order given.
+    pub(crate) async fn write_steps(
+        &self,
+        lock: Option<(&str, &str)>,
+        statements: &[(&str, &[Value<'_>])],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
         let deadline = Instant::now() + OWNED_TIMEOUT;
         let mut open = Open(Some(self.connection(deadline).await?));
         let client = open.0.as_ref().ok_or("no connection")?;
@@ -158,7 +168,12 @@ impl Database {
             if let Some((lock, name)) = lock {
                 client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
             }
-            client.query_typed(query, &typed).await
+            let mut results = Vec::with_capacity(statements.len());
+            for (query, parameters) in statements {
+                let typed = typed(parameters);
+                results.push(client.query_typed(query, &typed).await?);
+            }
+            Ok::<_, tokio_postgres::Error>(results)
         })
         .await;
         let failure: Failure = match ran {

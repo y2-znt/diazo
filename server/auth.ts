@@ -477,7 +477,7 @@ function buildAuth() {
         if (mayPromote({ email: user.email, emailVerified: true })) await promote(user.id, user.email)
         /* a verified address is the moment a workspace invite may be honoured */
         await acceptInvites(user.id, user.email)
-        joinDefaultWorkspace(user.id, defaultWorkspaceId())
+        void joinDefaultWorkspace(user.id, defaultWorkspaceId())
       },
       sendVerificationEmail: async ({ user, url }) => {
         await sendMail({
@@ -525,7 +525,7 @@ function buildAuth() {
             /* the default workspace is a membership like an invite, so it
                waits for a proven address the same way; a provider sign-up
                (SSO, Google) arrives verified and joins at once */
-            if (!mailerConfigured || user.emailVerified) joinDefaultWorkspace(user.id, defaultWorkspaceId())
+            if (!mailerConfigured || user.emailVerified) void joinDefaultWorkspace(user.id, defaultWorkspaceId())
           },
         },
       },

@@ -1,0 +1,715 @@
+/*
+ * Workspaces and their members, written by Rust (ADR 0019): Node and Rust
+ * give the same answers and write the same rows for every role, a removed
+ * member loses their canvases and open rooms at once, and two simultaneous
+ * changes never leave a workspace without its owner.
+ *
+ * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
+ */
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { request, type OutgoingHttpHeaders } from 'node:http'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
+import WebSocket from 'ws'
+import { boot, Client, until, type Server } from './harness.ts'
+import { differences, rustBinary, startRust, writtenBy, type Answer, type RustServer } from './rustParityRig.ts'
+import { startDatabase } from './workerRig.ts'
+
+const binary = rustBinary()
+
+/* waiting for Rust to come back and for Node to take the port */
+vi.setConfig({ testTimeout: 60_000 })
+
+const ONLY_EXPRESS = ['header:x-powered-by']
+const AWAY = { error: 'the server is not available, try again' }
+const DEFAULT_STATUSES = [
+  { id: 'draft', name: 'Draft', color: '#9298a2', category: 'draft' },
+  { id: 'changes', name: 'Changes requested', color: '#e5322d', category: 'draft' },
+  { id: 'review', name: 'Ready for review', color: '#d97706', category: 'review' },
+  { id: 'approved', name: 'Approved', color: '#16a34a', category: 'approved' },
+  { id: 'done', name: 'Implemented', color: '#1f5fff', category: 'done' },
+]
+const CUSTOM_STATUSES = [
+  { id: 'todo', name: '  To   do ', color: '#9298A2', category: 'draft' },
+  { id: 'review', name: 'Review', color: '#d97706', category: 'review' },
+  { id: 'ship', name: 'Shipped', color: '#1F5FFF', category: 'done' },
+  { id: 'ok', name: 'Approved', color: '#16a34a', category: 'approved' },
+]
+
+type Database = Awaited<ReturnType<typeof startDatabase>>
+
+function ask(
+  port: number,
+  method: string,
+  url: string,
+  cookie: string,
+  body?: unknown,
+  headers: OutgoingHttpHeaders = {},
+): Promise<Answer> {
+  return new Promise((resolve, reject) => {
+    const outgoing = request(
+      {
+        host: '127.0.0.1',
+        port,
+        method,
+        path: url,
+        headers: { cookie, ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+      },
+      (res) => {
+        let text = ''
+        res.setEncoding('latin1')
+        res.on('data', (chunk: string) => (text += chunk))
+        res.on('error', reject)
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }))
+      },
+    )
+    outgoing.on('error', reject)
+    outgoing.end(body === undefined || typeof body === 'string' ? body : JSON.stringify(body))
+  })
+}
+
+const json = <T = Record<string, unknown>>(answer: Answer) =>
+  JSON.parse(Buffer.from(answer.body, 'latin1').toString()) as T
+const idOf = async (client: Client) => ((await (await client.get('/api/me')).json()) as { id: string }).id
+
+describe.skipIf(!binary)('Node and Rust write the same workspaces', () => {
+  let dir: string
+  let database: Database
+  let node: Server
+  let rust: RustServer
+  let owner: Client
+  let admin: Client
+  let member: Client
+  let viewer: Client
+  let stranger: Client
+  let ownerId: string
+  let adminId: string
+  let memberId: string
+  let viewerId: string
+  let strangerId: string
+
+  const clearWorkspaces = async () => {
+    await database.pg.query('delete from workspace_invites')
+    await database.pg.query('delete from workspace_members')
+    await database.pg.query('delete from workspaces')
+  }
+
+  const snapshot = async (workspaceId: string) => {
+    const workspace = await database.pg.query<Record<string, unknown>>(
+      `select name, owner_id, status, plan, interval, seats, stripe_customer_id, stripe_subscription_id,
+              current_period_end, cancel_at_period_end, billing_event_at, frame_statuses::text as frame_statuses
+       from workspaces where id = $1`,
+      [workspaceId],
+    )
+    const members = await database.pg.query<Record<string, unknown>>(
+      `select user_id, role, added_by from workspace_members where workspace_id = $1 order by user_id`,
+      [workspaceId],
+    )
+    const invites = await database.pg.query<Record<string, unknown>>(
+      `select email, role, invited_by from workspace_invites where workspace_id = $1 order by email`,
+      [workspaceId],
+    )
+    members.sort((a, b) => String(a.user_id).localeCompare(String(b.user_id)))
+    return { workspace, members, invites }
+  }
+
+  /** A time or a generated id differs by range, never by shape. */
+  const normalize = (value: unknown, workspaceId: string, inviteIds: string[] = []): unknown => {
+    if (Array.isArray(value)) return value.map((item) => normalize(item, workspaceId, inviteIds))
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        if (['createdAt', 'updatedAt', 'addedAt'].includes(key) && typeof item === 'number') out[key] = 0
+        else out[key] = normalize(item, workspaceId, inviteIds)
+      }
+      return out
+    }
+    if (typeof value === 'string') {
+      if (value === workspaceId) return '<workspace>'
+      if (inviteIds.includes(value)) return '<invite>'
+    }
+    return value
+  }
+
+  /** The same sequence on either server; every answer and the rows it wrote. */
+  async function runFlow(
+    port: number,
+    cookies: {
+      owner: string
+      admin: string
+      member: string
+      viewer: string
+      stranger: string
+    },
+  ) {
+    const steps: { label: string; status: number; body: unknown }[] = []
+    const created = await ask(port, 'POST', '/api/workspaces', cookies.owner, { name: 'Studio' })
+    expect(created.status).toBe(200)
+    const workspaceId = json<{ id: string }>(created).id
+    const inviteIds: string[] = []
+    const saveNormalized = async (label: string, answer: Answer) => {
+      const body = json(answer)
+      if (body && typeof body === 'object' && 'invite' in body) {
+        const invite = (body as { invite: { id: string } }).invite
+        inviteIds.push(invite.id)
+      }
+      steps.push({ label, status: answer.status, body: normalize(body, workspaceId, inviteIds) })
+      return answer
+    }
+    await saveNormalized('create', created)
+    const base = `/api/workspaces/${workspaceId}`
+    const run = async (label: string, method: string, url: string, cookie: string, body?: unknown) =>
+      saveNormalized(label, await ask(port, method, url, cookie, body))
+
+    await run('owner sees the new workspace', 'GET', base, cookies.owner)
+    await run('stranger does not', 'GET', base, cookies.stranger)
+    await run('owner adds admin', 'POST', `${base}/members`, cookies.owner, {
+      email: 'ws-admin@test.dev',
+      role: 'admin',
+    })
+    await run('owner adds member', 'POST', `${base}/members`, cookies.owner, { email: 'ws-member@test.dev' })
+    await run('owner adds viewer', 'POST', `${base}/members`, cookies.owner, { email: 'ws-viewer@test.dev' })
+    await run('owner invites a new email', 'POST', `${base}/members`, cookies.owner, {
+      email: 'Later@Test.dev',
+      role: 'admin',
+    })
+    await run('inviting again keeps one invite', 'POST', `${base}/members`, cookies.owner, {
+      email: 'later@test.dev',
+      role: 'member',
+    })
+    await run('a bad email is refused', 'POST', `${base}/members`, cookies.owner, { email: 'nope' })
+    await run('owner already a member', 'POST', `${base}/members`, cookies.owner, { email: 'ws-owner@test.dev' })
+    await run('owner sees everyone and invites', 'GET', base, cookies.owner)
+    await run('a member sees people, not invites', 'GET', base, cookies.member)
+    await run('a member cannot rename', 'PATCH', base, cookies.member, { name: 'Nope' })
+    await run('a member cannot invite', 'POST', `${base}/members`, cookies.viewer, {
+      email: 'ws-stranger@test.dev',
+    })
+    await run('a member cannot change a role', 'PATCH', `${base}/members/${viewerId}`, cookies.member, {
+      role: 'admin',
+    })
+    await run('a member cannot remove someone', 'DELETE', `${base}/members/${viewerId}`, cookies.member)
+    await run('renaming needs a name', 'PATCH', base, cookies.owner, { name: '   ' })
+    await run('owner renames', 'PATCH', base, cookies.owner, { name: '  Studio   Two ' })
+    await run('admin renames', 'PATCH', base, cookies.admin, { name: 'Studio Three' })
+    await run('role must be admin or member', 'PATCH', `${base}/members/${viewerId}`, cookies.admin, {
+      role: 'owner',
+    })
+    await run('the owner keeps the owner role', 'PATCH', `${base}/members/${ownerId}`, cookies.owner, {
+      role: 'member',
+    })
+    await run('admin promotes member', 'PATCH', `${base}/members/${memberId}`, cookies.admin, { role: 'admin' })
+    await run('admin demotes viewer and back', 'PATCH', `${base}/members/${viewerId}`, cookies.admin, {
+      role: 'admin',
+    })
+    await run('admin demotes viewer', 'PATCH', `${base}/members/${viewerId}`, cookies.admin, { role: 'member' })
+    await run('not a member cannot change role', 'PATCH', `${base}/members/nobody`, cookies.owner, {
+      role: 'member',
+    })
+    await run('a new member signs up and joins', 'POST', `${base}/members`, cookies.owner, {
+      email: 'ws-later@test.dev',
+    })
+    await run('admin removes viewer', 'DELETE', `${base}/members/${viewerId}`, cookies.admin)
+    await run('removed viewer is gone', 'GET', base, cookies.viewer)
+    await run('owner adds viewer back', 'POST', `${base}/members`, cookies.owner, { email: 'ws-viewer@test.dev' })
+    await run('viewer leaves', 'DELETE', `${base}/members/${viewerId}`, cookies.viewer)
+    await run('owner cannot leave', 'DELETE', `${base}/members/${ownerId}`, cookies.owner)
+    await run('admin cannot remove the owner', 'DELETE', `${base}/members/${ownerId}`, cookies.admin)
+    await run('a member cannot delete the workspace', 'DELETE', base, cookies.member)
+    await run('an admin cannot delete the workspace', 'DELETE', base, cookies.admin)
+    await run('invalid statuses are refused', 'PUT', `${base}/frame-statuses`, cookies.owner, {
+      statuses: [{ id: 'x', name: 'X', color: '#000000', category: 'draft' }],
+    })
+    await run('custom statuses are saved', 'PUT', `${base}/frame-statuses`, cookies.owner, {
+      statuses: CUSTOM_STATUSES,
+    })
+    await run('statuses back to defaults', 'PUT', `${base}/frame-statuses`, cookies.owner, { statuses: null })
+    const detail = await ask(port, 'GET', base, cookies.owner)
+    steps.push({
+      label: 'detail with the invite left',
+      status: detail.status,
+      body: normalize(json(detail), workspaceId, inviteIds),
+    })
+    const invite = (json<{ invites: { id: string; email: string }[] }>(detail).invites ?? []).find(
+      (candidate) => candidate.email === 'later@test.dev',
+    )
+    if (invite) await run('admin deletes the invite', 'DELETE', `${base}/invites/${invite.id}`, cookies.admin)
+    await run('owner deletes the workspace', 'DELETE', base, cookies.owner)
+    await run('deleted workspace is gone', 'GET', base, cookies.owner)
+    return { workspaceId, steps }
+  }
+
+  beforeAll(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-workspaces-'))
+    database = await startDatabase()
+    const env = {
+      DATABASE_URL: database.pg.url,
+      BETTER_AUTH_SECRET: 'parity-secret-parity-secret-parity',
+      CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+      SMTP_HOST: '',
+    }
+    node = await boot(env, undefined, inject('templateDir'))
+    owner = new Client(node)
+    admin = new Client(node)
+    member = new Client(node)
+    viewer = new Client(node)
+    stranger = new Client(node)
+    await owner.signUp('ws-owner@test.dev', 'Owner')
+    await admin.signUp('ws-admin@test.dev', 'Admin')
+    await member.signUp('ws-member@test.dev', 'Member')
+    await viewer.signUp('ws-viewer@test.dev', 'Viewer')
+    await stranger.signUp('ws-stranger@test.dev', 'Stranger')
+    ownerId = await idOf(owner)
+    adminId = await idOf(admin)
+    memberId = await idOf(member)
+    viewerId = await idOf(viewer)
+    strangerId = await idOf(stranger)
+    rust = await startRust(binary as string, {
+      env: { ...env, BETTER_AUTH_URL: node.base, NODE_SERVER_URL: node.base },
+    })
+  }, 240_000)
+
+  afterAll(async () => {
+    rust?.child.kill()
+    node?.stop()
+    await node?.stopped
+    await database?.remove()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('answers the same list and detail, byte for byte', async () => {
+    await clearWorkspaces()
+    /* clean Node's memory too: fresh rows are loaded through a new workspace
+       created by each server, after which both see the same two rows. */
+    const byNode = await ask(node.port, 'POST', '/api/workspaces', owner.header(), { name: 'Studio' })
+    expect(byNode.status).toBe(200)
+    expect(writtenBy(byNode)).toBe('node')
+    const nodeWs = json<{ id: string }>(byNode).id
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const byRust = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Studio' })
+    expect(byRust.status).toBe(200)
+    expect(writtenBy(byRust)).toBe('rust')
+    const rustWs = json<{ id: string }>(byRust).id
+
+    const body = json<Record<string, unknown>>(byRust)
+    expect(Object.keys(body)).toEqual([
+      'id',
+      'name',
+      'ownerId',
+      'role',
+      'status',
+      'active',
+      'plan',
+      'interval',
+      'seats',
+      'memberCount',
+      'canvasCount',
+      'cancelAtPeriodEnd',
+      'frameStatuses',
+      'frameStatusesCustom',
+      'createdAt',
+      'updatedAt',
+    ])
+    expect(body).toMatchObject({
+      name: 'Studio',
+      ownerId,
+      role: 'owner',
+      status: 'inactive',
+      active: true,
+      plan: null,
+      interval: null,
+      seats: 0,
+      memberCount: 1,
+      canvasCount: 0,
+      cancelAtPeriodEnd: false,
+      frameStatuses: DEFAULT_STATUSES,
+      frameStatusesCustom: false,
+    })
+    expect(await snapshot(rustWs)).toMatchObject({
+      workspace: [
+        {
+          name: 'Studio',
+          owner_id: ownerId,
+          status: 'inactive',
+          plan: null,
+          interval: null,
+          seats: 0,
+          frame_statuses: null,
+        },
+      ],
+      members: [{ user_id: ownerId, role: 'owner', added_by: ownerId }],
+      invites: [],
+    })
+
+    for (const ws of [nodeWs, rustWs]) {
+      const [fromNode, fromRust] = await Promise.all([
+        ask(node.port, 'GET', `/api/workspaces/${ws}`, owner.header()),
+        ask(rust.port, 'GET', `/api/workspaces/${ws}`, owner.header()),
+      ])
+      expect(fromNode.status).toBe(200)
+      expect(fromRust.status).toBe(200)
+      expect(writtenBy(fromRust)).toBe('rust')
+      expect(differences(fromNode, fromRust)).toEqual(ONLY_EXPRESS)
+      expect(Object.keys(json(fromRust))).toEqual([...Object.keys(body), 'members', 'invites', 'billing'])
+    }
+    const [listNode, listRust] = await Promise.all([
+      ask(node.port, 'GET', '/api/workspaces', owner.header()),
+      ask(rust.port, 'GET', '/api/workspaces', owner.header()),
+    ])
+    expect(writtenBy(listRust)).toBe('rust')
+    expect(differences(listNode, listRust)).toEqual(ONLY_EXPRESS)
+    expect(json(listRust)).toEqual({ workspaces: expect.any(Array), billing: { enabled: false } })
+    expect(json<{ workspaces: { id: string }[] }>(listRust).workspaces.map((w) => w.id)).toEqual([nodeWs, rustWs])
+
+    await ask(rust.port, 'DELETE', `/api/workspaces/${nodeWs}`, owner.header())
+    await ask(rust.port, 'DELETE', `/api/workspaces/${rustWs}`, owner.header())
+  })
+
+  it('gives every role the same answers and writes the same rows', async () => {
+    const nodeFlow = await runFlow(node.port, {
+      owner: owner.header(),
+      admin: admin.header(),
+      member: member.header(),
+      viewer: viewer.header(),
+      stranger: stranger.header(),
+    })
+    const rustFlow = await runFlow(rust.port, {
+      owner: owner.header(),
+      admin: admin.header(),
+      member: member.header(),
+      viewer: viewer.header(),
+      stranger: stranger.header(),
+    })
+    expect(rustFlow.steps.map(({ label, status, body }) => ({ label, status, body }))).toEqual(
+      nodeFlow.steps.map(({ label, status, body }) => ({ label, status, body })),
+    )
+    expect(rustFlow.steps.find((step) => step.label === 'a member cannot rename')).toMatchObject({
+      status: 403,
+      body: { error: 'only workspace admins can do that' },
+    })
+    expect(rustFlow.steps.find((step) => step.label === 'stranger does not')).toMatchObject({
+      status: 404,
+      body: { error: 'workspace not found' },
+    })
+    expect(rustFlow.steps.find((step) => step.label === 'the owner keeps the owner role')).toMatchObject({
+      status: 400,
+      body: { error: 'the owner keeps the owner role' },
+    })
+    expect(rustFlow.steps.find((step) => step.label === 'owner cannot leave')).toMatchObject({
+      status: 400,
+      body: { error: 'delete the workspace instead of leaving it' },
+    })
+    expect(rustFlow.steps.find((step) => step.label === 'a member cannot delete the workspace')).toMatchObject({
+      status: 403,
+      body: { error: 'only workspace owners can do that' },
+    })
+    const custom = rustFlow.steps.find((step) => step.label === 'custom statuses are saved')
+    expect(custom?.body).toMatchObject({
+      frameStatusesCustom: true,
+      frameStatuses: [
+        { id: 'todo', name: 'To do', color: '#9298a2', category: 'draft' },
+        { id: 'review', name: 'Review', color: '#d97706', category: 'review' },
+        { id: 'ok', name: 'Approved', color: '#16a34a', category: 'approved' },
+        { id: 'ship', name: 'Shipped', color: '#1f5fff', category: 'done' },
+      ],
+    })
+    expect(await snapshot(nodeFlow.workspaceId)).toEqual(await snapshot(rustFlow.workspaceId))
+    expect(await snapshot(rustFlow.workspaceId)).toEqual({ workspace: [], members: [], invites: [] })
+  })
+
+  it('adds an existing account and keeps the invite rows', async () => {
+    const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Invites' })
+    const workspaceId = json<{ id: string }>(created).id
+    const base = `/api/workspaces/${workspaceId}`
+    const added = await ask(rust.port, 'POST', `${base}/members`, owner.header(), {
+      email: 'ws-stranger@test.dev',
+    })
+    expect(added.status).toBe(200)
+    expect(json<{ member: { userId: string; role: string; name: string } }>(added).member).toMatchObject({
+      userId: strangerId,
+      role: 'member',
+      name: 'Stranger',
+    })
+    const invite = await ask(rust.port, 'POST', `${base}/members`, owner.header(), {
+      email: 'ws-future@test.dev',
+      role: 'admin',
+    })
+    expect(invite.status).toBe(200)
+    expect(json<{ emailed: boolean }>(invite).emailed).toBe(false)
+    expect(await snapshot(workspaceId)).toEqual({
+      workspace: [
+        {
+          name: 'Invites',
+          owner_id: ownerId,
+          status: 'inactive',
+          plan: null,
+          interval: null,
+          seats: 0,
+          stripe_customer_id: null,
+          stripe_subscription_id: null,
+          current_period_end: null,
+          cancel_at_period_end: false,
+          billing_event_at: null,
+          frame_statuses: null,
+        },
+      ],
+      members: [
+        { user_id: ownerId, role: 'owner', added_by: ownerId },
+        { user_id: strangerId, role: 'member', added_by: ownerId },
+      ].sort((a, b) => a.user_id.localeCompare(b.user_id)),
+      invites: [{ email: 'ws-future@test.dev', role: 'admin', invited_by: ownerId }],
+    })
+    expect((await ask(rust.port, 'DELETE', base, owner.header())).status).toBe(200)
+  })
+
+  it('a removed member loses their canvases at once, open rooms included', async () => {
+    const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Rooms' })
+    const workspaceId = json<{ id: string }>(created).id
+    const base = `/api/workspaces/${workspaceId}`
+    expect(
+      (await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'ws-viewer@test.dev' })).status,
+    ).toBe(200)
+    const canvas = await owner.post('/api/canvases', { name: 'Shared room', workspaceId })
+    expect(canvas.status).toBe(200)
+    const canvasId = ((await canvas.json()) as { id: string }).id
+
+    const room = await openRoom(rust.port, viewer.header(), canvasId)
+    try {
+      expect(await viewer.joinWs(canvasId)).toEqual({ kind: 'init' })
+      const removed = await ask(rust.port, 'DELETE', `${base}/members/${viewerId}`, owner.header())
+      expect(removed.status).toBe(200)
+      expect(writtenBy(removed)).toBe('rust')
+      expect(await room.closed).toBe(4403)
+      const access = await ask(rust.port, 'GET', `/api/canvases/${canvasId}`, viewer.header())
+      expect(access.status).toBe(403)
+      const list = await ask(rust.port, 'GET', '/api/workspaces', viewer.header())
+      expect(json<{ workspaces: unknown[] }>(list).workspaces).toEqual([])
+    } finally {
+      room.ws.close()
+    }
+    expect((await ask(rust.port, 'GET', `/api/canvases/${canvasId}`, owner.header())).status).toBe(200)
+  })
+
+  it('deleting a workspace closes the rooms of its former members', async () => {
+    const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Closing' })
+    const workspaceId = json<{ id: string }>(created).id
+    const base = `/api/workspaces/${workspaceId}`
+    expect(
+      (await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'ws-viewer@test.dev' })).status,
+    ).toBe(200)
+    const canvasId = (await (await owner.post('/api/canvases', { name: 'Team room', workspaceId })).json()).id as string
+    const room = await openRoom(rust.port, viewer.header(), canvasId)
+    try {
+      const deleted = await ask(rust.port, 'DELETE', base, owner.header())
+      expect(deleted.status).toBe(200)
+      expect(writtenBy(deleted)).toBe('rust')
+      expect(await room.closed).toBe(4403)
+      expect((await ask(rust.port, 'GET', `/api/canvases/${canvasId}`, viewer.header())).status).toBe(403)
+      const owned = await ask(rust.port, 'GET', `/api/canvases/${canvasId}`, owner.header())
+      expect(owned.status).toBe(200)
+      expect(json<{ workspaceId?: string }>(owned).workspaceId).toBeUndefined()
+    } finally {
+      room.ws.close()
+    }
+  })
+
+  it('two simultaneous changes never leave a workspace without an owner', async () => {
+    const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Race' })
+    const workspaceId = json<{ id: string }>(created).id
+    const base = `/api/workspaces/${workspaceId}`
+    expect(
+      (await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'ws-admin@test.dev', role: 'admin' }))
+        .status,
+    ).toBe(200)
+    expect(
+      (await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'ws-member@test.dev' })).status,
+    ).toBe(200)
+    expect(
+      (await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'ws-viewer@test.dev' })).status,
+    ).toBe(200)
+
+    const requests: Promise<Answer>[] = []
+    for (let i = 0; i < 12; i += 1) {
+      requests.push(ask(rust.port, 'DELETE', `${base}/members/${ownerId}`, owner.header()))
+      requests.push(ask(rust.port, 'DELETE', `${base}/members/${ownerId}`, admin.header()))
+      requests.push(ask(rust.port, 'PATCH', `${base}/members/${ownerId}`, owner.header(), { role: 'member' }))
+      requests.push(
+        ask(rust.port, 'PATCH', `${base}/members/${memberId}`, admin.header(), { role: i % 2 ? 'admin' : 'member' }),
+      )
+      requests.push(
+        ask(rust.port, 'PATCH', `${base}/members/${viewerId}`, owner.header(), { role: i % 2 ? 'member' : 'admin' }),
+      )
+      if (i % 3 === 0) requests.push(ask(rust.port, 'DELETE', `${base}/members/${viewerId}`, owner.header()))
+      if (i % 3 === 1)
+        requests.push(ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'ws-viewer@test.dev' }))
+      if (i % 4 === 0) requests.push(ask(rust.port, 'PATCH', base, admin.header(), { name: `Race ${i}` }))
+    }
+    const answers = await Promise.all(requests)
+    expect(answers.filter((answer) => answer.status >= 500)).toEqual([])
+    const ownerRow = await database.pg.query(
+      'select role from workspace_members where workspace_id = $1 and user_id = $2',
+      [workspaceId, ownerId],
+    )
+    expect(ownerRow).toEqual([{ role: 'owner' }])
+    const workspaceRow = await database.pg.query('select owner_id from workspaces where id = $1', [workspaceId])
+    expect(workspaceRow).toEqual([{ owner_id: ownerId }])
+
+    for (let round = 0; round < 8; round += 1) {
+      const made = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: `Delete race ${round}` })
+      const id = json<{ id: string }>(made).id
+      const pathBase = `/api/workspaces/${id}`
+      expect(
+        (
+          await ask(rust.port, 'POST', `${pathBase}/members`, owner.header(), {
+            email: 'ws-admin@test.dev',
+            role: 'admin',
+          })
+        ).status,
+      ).toBe(200)
+      const together = await Promise.all([
+        ask(rust.port, 'DELETE', pathBase, owner.header()),
+        ask(rust.port, 'POST', `${pathBase}/members`, admin.header(), { email: 'ws-viewer@test.dev' }),
+        ask(rust.port, 'PATCH', pathBase, admin.header(), { name: 'Renamed during delete' }),
+        ask(rust.port, 'PATCH', `${pathBase}/members/${adminId}`, admin.header(), { role: 'member' }),
+      ])
+      expect(together.filter((answer) => answer.status >= 500)).toEqual([])
+      const kept = await database.pg.query('select owner_id from workspaces where id = $1', [id])
+      if (kept.length) {
+        expect(kept).toEqual([{ owner_id: ownerId }])
+        const owner = await database.pg.query(
+          'select role from workspace_members where workspace_id = $1 and user_id = $2',
+          [id, ownerId],
+        )
+        expect(owner).toEqual([{ role: 'owner' }])
+      } else {
+        const members = await database.pg.query('select 1 from workspace_members where workspace_id = $1', [id])
+        const invites = await database.pg.query('select 1 from workspace_invites where workspace_id = $1', [id])
+        expect(members).toEqual([])
+        expect(invites).toEqual([])
+      }
+    }
+  })
+})
+
+describe.skipIf(!binary)("with Rust in front, the workspaces are Rust's", () => {
+  let dir: string
+  let database: Database
+  let server: Server
+  let pids: string
+  let broken: string
+  let owner: Client
+  let member: Client
+  let ownerId: string
+  let memberId: string
+
+  beforeAll(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-workspaces-front-'))
+    database = await startDatabase()
+    pids = path.join(dir, 'pids')
+    broken = path.join(dir, 'broken')
+    const launcher = path.join(dir, 'rust')
+    writeFileSync(
+      launcher,
+      `#!/bin/sh\necho $$ >> '${pids}'\n[ -e '${broken}' ] && exit 1\nexec '${path.resolve(binary as string)}'\n`,
+    )
+    chmodSync(launcher, 0o755)
+    server = await boot(
+      {
+        RUST_SERVER_BIN: launcher,
+        DATABASE_URL: database.pg.url,
+        BETTER_AUTH_SECRET: 'front-secret-front-secret-front-secret',
+        CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+        SMTP_HOST: '',
+      },
+      undefined,
+      inject('templateDir'),
+    )
+    owner = new Client(server)
+    member = new Client(server)
+    await owner.signUp('front-owner@test.dev', 'Front Owner')
+    await member.signUp('front-member@test.dev', 'Front Member')
+    ownerId = await idOf(owner)
+    memberId = await idOf(member)
+  }, 240_000)
+
+  afterAll(async () => {
+    server?.stop()
+    await server?.stopped
+    await database?.remove()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('answers workspace routes in Rust and revokes at once, then answers 503 without Rust', async () => {
+    const created = await owner.post('/api/workspaces', { name: 'Front Co' })
+    expect(created.status).toBe(200)
+    expect(created.headers.get('x-powered-by')).toBeNull()
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const base = `/api/workspaces/${workspaceId}`
+    const added = await owner.post(`${base}/members`, { email: 'front-member@test.dev' })
+    expect(added.status).toBe(200)
+    const canvas = await owner.post('/api/canvases', { name: 'Front canvas', workspaceId })
+    const canvasId = ((await canvas.json()) as { id: string }).id
+    const room = await openRoom(server.port, member.header(), canvasId)
+    try {
+      const removed = await owner.delete(`${base}/members/${memberId}`)
+      expect(removed.status).toBe(200)
+      expect(removed.headers.get('x-powered-by')).toBeNull()
+      expect(await room.closed).toBe(4403)
+      expect((await member.get(`/api/canvases/${canvasId}`)).status).toBe(403)
+    } finally {
+      room.ws.close()
+    }
+    expect(ownerId).toBeTruthy()
+
+    const again = await owner.post('/api/workspaces', { name: 'Kept' })
+    const keptId = ((await again.json()) as { id: string }).id
+    writeFileSync(broken, '')
+    process.kill(Number(readFileSync(pids, 'utf8').trim().split('\n').at(-1)), 'SIGKILL')
+    const away = await until(async () => {
+      const res = await owner.get('/api/workspaces').catch(() => undefined)
+      return res?.status === 503 ? res : undefined
+    }, 'Node answers 503')
+    expect(await away.json()).toEqual(AWAY)
+    for (const [method, path, body] of [
+      ['POST', '/api/workspaces', { name: 'Late' }],
+      ['GET', `/api/workspaces/${keptId}`, undefined],
+      ['PATCH', `/api/workspaces/${keptId}`, { name: 'Late' }],
+      ['DELETE', `/api/workspaces/${keptId}`, undefined],
+      ['POST', `/api/workspaces/${keptId}/members`, { email: 'front-member@test.dev' }],
+      ['DELETE', `/api/workspaces/${keptId}/members/${ownerId}`, undefined],
+    ] as const) {
+      const res = await owner.req(path, {
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+      expect(res.status, `${method} ${path}`).toBe(503)
+      expect(await res.json(), `${method} ${path}`).toEqual(AWAY)
+    }
+    const kept = await database.pg.query('select name from workspaces where id = $1', [keptId])
+    expect(kept).toEqual([{ name: 'Kept' }])
+    const untouched = await database.pg.query('select role from workspace_members where workspace_id = $1', [keptId])
+    expect(untouched).toEqual([{ role: 'owner' }])
+  })
+})
+
+function openRoom(port: number, cookie: string, canvasId: string) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Cookie: cookie } })
+  const messages: ({ type: string } & Record<string, unknown>)[] = []
+  let resolveClosed!: (code: number) => void
+  const closed = new Promise<number>((resolve) => (resolveClosed = resolve))
+  ws.on('error', () => {})
+  ws.on('message', (data) => messages.push(JSON.parse(String(data)) as { type: string }))
+  ws.on('close', (code) => resolveClosed(code))
+  ws.on('open', () =>
+    ws.send(JSON.stringify({ type: 'join', canvasId, clientId: `t-${Math.random()}`, name: 't', kind: 'user' })),
+  )
+  return until(() => messages.some((message) => message.type === 'init'), 'the room to open').then(() => ({
+    ws,
+    messages,
+    closed: Promise.race([
+      closed,
+      new Promise<number>((_, reject) => setTimeout(() => reject(new Error('room stayed open')), 5_000)),
+    ]),
+  }))
+}
