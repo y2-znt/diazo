@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import { beforeEach, expect, it, vi } from 'vitest'
 
 const rig = vi.hoisted(() => ({
@@ -30,12 +31,14 @@ vi.mock('../server/db/index.ts', () => ({
         rig.dbDeletes += 1
       },
     }),
+    select: () => ({ from: () => ({ where: () => sql`select 1`, getSQL: () => sql`select 1` }) }),
   },
 }))
 vi.mock('../server/workspaces.ts', () => ({
   workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
   removeMember: (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false,
 }))
+vi.mock('../server/webhooks.ts', () => ({ forgetWebhooks: vi.fn() }))
 vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
 vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
 import { store } from '../server/store.ts'
@@ -68,7 +71,10 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   expect(store.getCanvas(theirs.id)?.memberIds ?? []).not.toContain('alice')
   expect(rig.workspaces.get('ws1')?.has('alice')).toBe(false)
   expect(rig.workspaces.get('ws1')?.has('bob')).toBe(true)
-  expect(rig.dbDeletes).toBe(12) // the five settings tables, agent keys, model accounts, dev task handoffs, Slack and Linear OAuth handoffs, live activity update tokens, push-to-start tokens
+  // the settings tables, agent keys, model accounts, dev task handoffs, Slack and Linear OAuth handoffs,
+  // live activity tokens, provider integrations, GitHub links, MCP tokens and consents, speech models,
+  // and the built hooks and sync keys (with links and edges) of canvases deleted earlier
+  expect(rig.dbDeletes).toBe(21)
 })
 
 it('disconnects the Slack and Linear agents, so no installation outlives its installer', async () => {

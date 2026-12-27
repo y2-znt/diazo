@@ -1,11 +1,16 @@
-import { eq } from 'drizzle-orm'
+import { and, eq, inArray, notInArray, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
+import { oauthAccessToken, oauthConsent } from './db/auth-schema.ts'
 import {
   acpAgentPreferences,
   agentDefaults,
   agentKeys,
   agentPreferences,
+  builtHooks,
+  canvases,
   frameDevTasks,
+  githubConnections,
+  integrations,
   linearOAuthStates,
   liveActivities,
   liveActivityStarters,
@@ -13,10 +18,15 @@ import {
   modelAccounts,
   notificationPrefs,
   slackOAuthStates,
+  speechCustomModels,
+  syncEdges,
+  syncKeys,
+  syncLinks,
 } from './db/schema.ts'
 import { cancelDeviceAuth } from './modelAccounts.ts'
 import { forgetSettingsInRust, rustAway, rustOwnsSettings } from './rustOwned.ts'
 import { store } from './store.ts'
+import { forgetWebhooks } from './webhooks.ts'
 import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
 
 /**
@@ -59,10 +69,33 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
   /* the keys it holds to model providers */
   await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
+  await forgetSecrets(userId)
   /* Last: a step that fails above leaves an account that keeps its settings
      and its keys. */
   await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
   return { deletedCanvases }
+}
+
+/** What gives access to a service or to Diazo in this person's name. On a canvas
+ *  that stays, their GitHub access goes, but not its deploy hook nor its sync
+ *  keys: the canvas works through them for everyone, and its members can revoke
+ *  them. Those of a canvas that is deleted go with it (`persist.deleteCanvas`). */
+async function forgetSecrets(userId: string): Promise<void> {
+  await forgetWebhooks(userId)
+  await db.delete(integrations).where(eq(integrations.userId, userId))
+  await db.delete(githubConnections).where(eq(githubConnections.createdBy, userId))
+  /* the client itself stays: other people can be connected through it */
+  await db.delete(oauthAccessToken).where(eq(oauthAccessToken.userId, userId))
+  await db.delete(oauthConsent).where(eq(oauthConsent.userId, userId))
+  await db.delete(speechCustomModels).where(sql`${speechCustomModels.model}->>'owner' = ${userId}`)
+  /* left by a canvas deleted before its secrets went with it */
+  const kept = db.select({ id: canvases.id }).from(canvases)
+  await db.delete(builtHooks).where(and(eq(builtHooks.createdBy, userId), notInArray(builtHooks.canvasId, kept)))
+  const orphans = and(eq(syncKeys.createdBy, userId), notInArray(syncKeys.canvasId, kept))
+  const keys = db.select({ id: syncKeys.id }).from(syncKeys).where(orphans)
+  await db.delete(syncLinks).where(inArray(syncLinks.keyId, keys))
+  await db.delete(syncEdges).where(inArray(syncEdges.keyId, keys))
+  await db.delete(syncKeys).where(orphans)
 }
 
 /** The tables `settings_forget.sql` empties when Rust owns them. */

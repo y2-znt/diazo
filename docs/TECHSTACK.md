@@ -1353,7 +1353,11 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   `POST /api/auth/delete-user`, with the password when the account has one (`list-accounts` shows a
   `credential` provider), else on a fresh session. The `beforeDelete` hook
   (`server/accountDeletion.ts`) deletes canvases only that user could reach and leaves the rest.
-  Tests: `accountDeletion.test.ts`, `deleteAccount.test.tsx`.
+  The secrets of the person go too: webhooks, integrations, GitHub connections, MCP tokens and
+  consents, custom speech models. A shared canvas that stays keeps its deploy hook and its sync
+  keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
+  and sync keys.
+  Tests: `accountDeletion.test.ts`, `rustParityAccountDeletion.test.ts`, `deleteAccount.test.tsx`.
 
 - Sign-in policy (`shared/instanceSettings.ts`, `server/instanceSettings.ts`): instance admins set,
   in Admin → Sign-in, whether visitors may sign up with email and password (off hides the form and

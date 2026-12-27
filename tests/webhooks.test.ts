@@ -188,6 +188,19 @@ describe('registry', () => {
     )
   })
 
+  it('forgets every hook of a deleted account, one being created included', async () => {
+    await register()
+    const { info: kept } = await register('bob')
+    const creating = register()
+    await webhooks.forgetWebhooks('alice')
+    await creating
+    expect(webhooks.listWebhooks('alice')).toEqual([])
+    expect(webhooks.listWebhooks('bob')).toEqual([kept])
+    webhooks.onCanvasEvent('c1', { type: 'comment.created', comment: COMMENT, frame: FRAME, actorKind: 'user' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('only the owner can change, rotate, test or delete a hook', async () => {
     const { info } = await register()
     expect(await webhooks.updateWebhook('bob', info.id, { enabled: false })).toBeUndefined()

@@ -332,6 +332,13 @@ export async function deleteWebhook(userId: string, id: string, canvasId?: strin
   return true
 }
 
+/** Every webhook of an account that is deleted, one being created included. */
+export function forgetWebhooks(userId: string): Promise<void> {
+  return serialized(userId, async () => {
+    for (const hook of [...hooks.values()]) if (hook.userId === userId) await deleteWebhook(userId, hook.id)
+  })
+}
+
 export async function rotateWebhookSecret(userId: string, id: string): Promise<string | undefined> {
   const hook = owned(userId, id)
   if (!hook) return undefined

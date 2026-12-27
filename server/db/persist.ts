@@ -1185,6 +1185,15 @@ export function deleteCanvas(canvasId: string) {
   save(canvasId, db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
   /* dev tasks and their stored handoff packs go with the canvas */
   save(canvasId, db.delete(t.frameDevTasks).where(eq(t.frameDevTasks.canvasId, canvasId)))
+  /* and so do the secrets that give access to it, or to a repository for it */
+  save(canvasId, db.delete(t.githubConnections).where(eq(t.githubConnections.canvasId, canvasId)))
+  save(canvasId, db.delete(t.builtHooks).where(eq(t.builtHooks.canvasId, canvasId)))
+  save(canvasId, async () => {
+    const keys = db.select({ id: t.syncKeys.id }).from(t.syncKeys).where(eq(t.syncKeys.canvasId, canvasId))
+    await db.delete(t.syncLinks).where(inArray(t.syncLinks.keyId, keys))
+    await db.delete(t.syncEdges).where(inArray(t.syncEdges.keyId, keys))
+    await db.delete(t.syncKeys).where(eq(t.syncKeys.canvasId, canvasId))
+  })
   save(canvasId, db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
 }
 

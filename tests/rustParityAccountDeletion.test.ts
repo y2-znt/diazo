@@ -29,6 +29,32 @@ const ROWS = {
     "insert into model_accounts (user_id, kind, connected_at, updated_at) values ($1, 'openai-key', 1, 1), ($1, 'custom:abcd1234', 1, 1)",
 }
 
+/** What a person connected in their own name: `$1` is the person. */
+const PERSONAL = {
+  integrations: `insert into integrations (id, user_id, provider, access_token, accounts, connected_at, updated_at)
+    values ('i' || $1, $1, 'meta', 'token', '[]', 1, 1)`,
+  oauth_access_token: `insert into oauth_access_token (id, access_token, refresh_token, client_id, user_id, scopes)
+    values ('t' || $1, 'a' || $1, 'r' || $1, 'client', $1, 'openid')`,
+  oauth_consent: `insert into oauth_consent (id, client_id, user_id, scopes, consent_given)
+    values ('c' || $1, 'client', $1, 'openid', true)`,
+  speech_custom_models: `insert into speech_custom_models (id, model, created_at)
+    values ('m' || $1, jsonb_build_object('owner', $1::text, 'target', 'desktop', 'token', 'hf'), 1)`,
+}
+
+/** What is connected to a canvas: `$1` is the canvas, `$2` who connected it. */
+const ON_CANVAS = {
+  github_connections: `insert into github_connections (id, canvas_id, repo, branch, token, created_by, created_at)
+    values ('g' || $1 || $2, $1, 'o/r', 'main', 'pat', $2, 1)`,
+  built_hooks: `insert into built_hooks (canvas_id, id, secret, created_by, created_at)
+    values ($1, 'b' || $1, 'secret', $2, 1)`,
+  sync_keys: `insert into sync_keys (id, secret, canvas_id, name, created_by, created_at)
+    values ('s' || $1, 'secret' || $1, $1, 'App', $2, 1)`,
+  sync_links: `insert into sync_links (key_id, page, to_page, x, y, width, height)
+    select 's' || $1, '/', '/a', 0, 0, 1, 1 where $2::text is not null`,
+  sync_edges: `insert into sync_edges (key_id, from_page, to_page, last_at)
+    select 's' || $1, '/', '/a', 1 where $2::text is not null`,
+}
+
 /** OpenAI's device sign-in: pending until `approved`, then a ChatGPT account. */
 async function startOpenAI() {
   const claims = { 'https://api.openai.com/auth': { chatgpt_account_id: 'acct', chatgpt_plan_type: 'plus' } }
@@ -123,6 +149,67 @@ describe.skipIf(!binary).each([
     expect(deleted.status).toBe(200)
     expect(await tablesNaming(leaving.id)).toEqual([])
     expect(await tablesNaming(staying.id)).toEqual(Object.keys(ROWS))
+  })
+
+  it('leaves no secret behind, and keeps what a shared canvas works with', async () => {
+    const leaving = await signUp('leaving-secrets')
+    const staying = await signUp('staying-secrets')
+    const canvas = async (name: string) =>
+      ((await (await leaving.client.post('/api/canvases', { name })).json()) as { id: string }).id
+    const own = await canvas('Own')
+    const shared = await canvas('Shared')
+    const invited = await leaving.client.post(`/api/canvases/${shared}/members`, { email: 'staying-secrets@test.dev' })
+    expect(invited.status).toBeLessThan(300)
+    for (const { id, client } of [leaving, staying]) {
+      for (const insert of Object.values(PERSONAL)) await database.pg.query(insert, [id])
+      const hook = await client.post('/api/webhooks', { url: 'https://1.1.1.1/', events: ['comment.created'] })
+      expect(hook.status).toBeLessThan(300)
+    }
+    /* `gone` was deleted before its secrets went with it */
+    for (const id of [own, shared, 'gone']) {
+      for (const insert of Object.values(ON_CANVAS)) await database.pg.query(insert, [id, leaving.id])
+    }
+    await database.pg.query(ON_CANVAS.github_connections, [shared, staying.id])
+    await database.pg.query(ON_CANVAS.github_connections, [own, 'a former member'])
+    const columns = async (query: string, parameters: string[]) =>
+      (await database.pg.query(query, parameters)).map((row) => Object.values(row as object).join())
+    const personal = (id: string) =>
+      columns(
+        `select 'integrations' from integrations where user_id = $1
+         union all select 'webhooks' from webhooks where user_id = $1
+         union all select 'tokens' from oauth_access_token where user_id = $1
+         union all select 'consents' from oauth_consent where user_id = $1
+         union all select 'models' from speech_custom_models where model->>'owner' = $1`,
+        [id],
+      )
+    const everything = ['integrations', 'webhooks', 'tokens', 'consents', 'models']
+    expect(await personal(leaving.id)).toEqual(everything)
+
+    const deleted = await leaving.client.post('/api/auth/delete-user', { password: 'password12345' })
+
+    expect(deleted.status).toBe(200)
+    expect(await personal(leaving.id)).toEqual([])
+    expect(await personal(staying.id)).toEqual(everything)
+    const onCanvas = () =>
+      columns(
+        `select 'github', canvas_id, created_by from github_connections
+         union all select 'hook', canvas_id, created_by from built_hooks
+         union all select 'key', canvas_id, created_by from sync_keys
+         union all select 'link', key_id, '' from sync_links
+         union all select 'edge', key_id, '' from sync_edges`,
+        [],
+      )
+    const left = [
+      `github,${shared},${staying.id}`,
+      `hook,${shared},${leaving.id}`,
+      `key,${shared},${leaving.id}`,
+      `link,s${shared},`,
+      `edge,s${shared},`,
+    ]
+    /* the rows of a deleted canvas go in writes the answer does not wait for */
+    await until(async () => (await onCanvas()).length <= left.length || undefined, 'the secrets of the canvas to go')
+    expect(await onCanvas()).toEqual(left)
+    expect((await staying.client.get(`/api/canvases/${shared}`)).status).toBe(200)
   })
 
   it('writes no account back when a ChatGPT sign-in is approved after the deletion', async () => {
