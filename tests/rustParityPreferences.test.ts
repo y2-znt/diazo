@@ -36,7 +36,7 @@ function ask(
   method: string,
   url: string,
   headers: OutgoingHttpHeaders = {},
-  body?: string,
+  body?: string | Buffer,
 ): Promise<Answer> {
   return new Promise((resolve, reject) => {
     const outgoing = request({ host: '127.0.0.1', port, method, path: url, headers }, (res) => {
@@ -255,6 +255,50 @@ describe.skipIf(!binary)('Node and Rust write the same model preferences', () =>
     expect(await untouched(userId)).toEqual(before)
   })
 
+  it('reads or refuses an odd body as Express does', async () => {
+    const favUrl = '/api/agent-preferences/favorites'
+    const type = 'application/json'
+    const favorites = (model: string) => JSON.stringify({ favorites: [{ provider: 'chatgpt', model }] })
+    const cases: [string, number, OutgoingHttpHeaders, string | Buffer][] = [
+      ['a quoted charset', 200, { 'content-type': `${type}; charset="UTF-8"` }, favorites('quoted')],
+      ['identity', 200, { 'content-type': type, 'content-encoding': 'Identity' }, favorites('identity')],
+      ['a byte order mark', 200, { 'content-type': type }, `\ufeff${favorites('bom')}`],
+      ['broken UTF-8', 200, { 'content-type': type }, Buffer.from(favorites('caf\xe9'), 'latin1')],
+      ['another charset', 415, { 'content-type': `${type}; charset=iso-8859-1` }, favorites('latin1')],
+      ['an unknown charset', 415, { 'content-type': `${type}; charset=utf-9` }, favorites('utf-9')],
+      ['an unknown encoding', 415, { 'content-type': type, 'content-encoding': 'zstd' }, favorites('zstd')],
+      ['two byte order marks', 400, { 'content-type': type }, `\ufeff\ufeff${favorites('two')}`],
+      ['only spaces', 400, { 'content-type': type }, '  '],
+      ['an empty charset', 200, { 'content-type': `${type}; charset=""` }, favorites('empty')],
+      ['the last charset', 200, { 'content-type': `${type}; charset=latin1; charset=utf-8` }, favorites('last')],
+      ['an escaped charset', 200, { 'content-type': `${type}; charset="utf\\-8"` }, favorites('escaped')],
+      ['a charset inside a value', 200, { 'content-type': `${type}; x="a;charset=latin1"` }, favorites('inside')],
+      ['a value past ASCII', 200, { 'content-type': `${type}; x="é"` }, favorites('past')],
+      ['an empty encoding', 200, { 'content-type': type, 'content-encoding': '' }, favorites('no-encoding')],
+      ['two encodings', 415, { 'content-type': type, 'Content-Encoding': ['identity', 'gzip'] }, favorites('both')],
+      ['a last semicolon', 400, { 'content-type': `${type};` }, favorites('semicolon')],
+      ['a charset without a value', 400, { 'content-type': `${type}; charset=` }, favorites('no-value')],
+      ['a tab after the type', 400, { 'content-type': `${type}\t; charset=utf-8` }, favorites('tab')],
+      ['no body in latin1', 415, { 'content-type': `${type}; charset=latin1`, 'content-length': '0' }, ''],
+      ['no body', 400, { 'content-type': type, 'content-length': '0' }, ''],
+    ]
+    for (const [name, status, headers, body] of cases) {
+      const seen = []
+      for (const [server, port] of [
+        ['node', node.port],
+        ['rust', rust.port],
+      ] as const) {
+        await put(node.port, favUrl, user.header(), { favorites: [] })
+        const answer = await ask(port, 'PUT', favUrl, { cookie: user.header(), ...headers }, body)
+        expect(answer.status, `${name}, ${server}`).toBe(status)
+        expect(writtenBy(answer), name).toBe(server)
+        seen.push((await rowOf(userId))?.favorites)
+      }
+      expect(seen[1], name).toEqual(seen[0])
+      expect(seen[0], name).toHaveLength(status === 200 ? 1 : 0)
+    }
+  })
+
   it('lets Node answer who has no session, or a session Node would extend', async () => {
     const favUrl = '/api/agent-preferences/favorites'
     for (const cookie of [undefined, 'better-auth.session_token=forged']) {
@@ -387,6 +431,29 @@ describe.skipIf(!binary)("with Rust in front, preferences are Rust's", () => {
     await server?.stopped
     await database?.remove()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('forgets the settings of a person only for who holds the secret', async () => {
+    const forget = (headers: OutgoingHttpHeaders) =>
+      ask(server.port, 'DELETE', `/internal/users/${userId}/settings`, headers)
+    const secret = readFileSync(path.join(dir, 'versions')).toString('latin1', 8, 72)
+    const saved = await put('/api/agent-preferences/favorites', { favorites: [] })
+    expect(saved.status).toBe(200)
+    expect((await rows(userId))[0]?.n).toBe(1)
+
+    for (const headers of [
+      {},
+      { cookie: user.header() },
+      { 'x-diazo-secret': '' },
+      { 'x-diazo-secret': '0'.repeat(secret.length) },
+      { 'x-diazo-secret': secret.slice(0, -1) },
+    ]) {
+      expect((await forget(headers)).status, JSON.stringify(Object.keys(headers))).toBe(404)
+      expect((await rows(userId))[0]?.n).toBe(1)
+    }
+
+    expect((await forget({ 'x-diazo-secret': secret })).status).toBe(200)
+    expect((await rows(userId))[0]?.n).toBe(0)
   })
 
   it('writes through Rust, answers 503 when Rust is away, and purges through Rust', async () => {

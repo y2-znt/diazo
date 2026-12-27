@@ -220,7 +220,7 @@ impl LocalAgents {
     async fn save(&self, agent: Agent, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
-            Err(()) => return fail(headers, StatusCode::BAD_REQUEST, "invalid JSON").await,
+            Err((status, message)) => return fail(headers, status, message).await,
         };
         let Some(preference) = preference_of(agent, &value) else {
             return fail(
