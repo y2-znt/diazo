@@ -147,6 +147,7 @@ import {
 } from './access.ts'
 import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, isBanned, loginProvidersConfig } from './auth.ts'
+import { clearDeletionCommitted, deletionCommitted, forgetLatecomers } from './accountDeletion.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
 import { buildInfo } from './buildInfo.ts'
@@ -978,6 +979,113 @@ app.put('/u/:token', async (req, res) => {
    plugin adds are refused by default rather than discovered later. */
 const MCP_OAUTH_PATHS = /^\/api\/auth\/(mcp\/|oauth2\/(authorize|consent|token))/
 const VIEW_AS_ALLOWED = /^\/api\/auth\/(sign-out|admin\/stop-impersonating)$/
+const SESSION_COOKIE = /^(__Secure-)?better-auth[.-](session_token|session_data|dont_remember|account_data)(\.\d+)?$/
+
+function expireSessionCookies(req: express.Request, res: express.Response) {
+  const names = (req.headers.cookie ?? '')
+    .split(';')
+    .map((part) => part.split('=')[0]?.trim())
+    .filter((name): name is string => Boolean(name && SESSION_COOKIE.test(name)))
+  if (names.length) {
+    res.setHeader(
+      'set-cookie',
+      names.map(
+        (name) =>
+          `${name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax${name.startsWith('__Secure-') ? '; Secure' : ''}`,
+      ),
+    )
+  }
+}
+
+/** The account deletion runs in better-auth's `beforeDelete` and commits its
+ *  transaction there; better-auth stops with an error instead of deleting the
+ *  auth rows a second time. This answers the success the committed deletion
+ *  is, clears the session cookies and runs the post-deletion cleaning. */
+async function handleCommittedDeletion(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+  userId: string,
+) {
+  let status = 200
+  const headers = new Map<string, string | string[]>()
+  const chunks: Buffer[] = []
+  const state = { statusCode: 200, writableEnded: false, headersSent: false, destroyed: false }
+  const shim = {
+    get statusCode() {
+      return state.statusCode
+    },
+    set statusCode(code: number) {
+      state.statusCode = code
+    },
+    get writableEnded() {
+      return state.writableEnded
+    },
+    get headersSent() {
+      return state.headersSent
+    },
+    set headersSent(sent: boolean) {
+      state.headersSent = sent
+    },
+    destroyed: false,
+    setHeader(name: string, value: string | string[]) {
+      headers.set(name.toLowerCase(), value)
+    },
+    getHeader(name: string) {
+      return headers.get(name.toLowerCase())
+    },
+    getHeaderNames() {
+      return [...headers.keys()]
+    },
+    removeHeader(name: string) {
+      headers.delete(name.toLowerCase())
+    },
+    writeHead(code: number) {
+      status = code
+      state.statusCode = code
+      state.headersSent = true
+      return shim
+    },
+    write(chunk: Buffer | string) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      return true
+    },
+    end(chunk?: Buffer | string) {
+      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      state.writableEnded = true
+      return shim
+    },
+    on() {
+      return shim
+    },
+    once() {
+      return shim
+    },
+    off() {
+      return shim
+    },
+  } as unknown as http.ServerResponse
+  try {
+    await toNodeHandler(auth)(req, shim)
+  } catch (error) {
+    clearDeletionCommitted(userId)
+    return next(error)
+  }
+  const committed = deletionCommitted(userId)
+  clearDeletionCommitted(userId)
+  if (committed && status >= 500) {
+    await forgetLatecomers(userId).catch((error: unknown) =>
+      console.error('[account] could not check what a deleted account left', error),
+    )
+    expireSessionCookies(req, res)
+    return res.status(200).json({ success: true, message: 'User deleted' })
+  }
+  for (const [name, value] of headers) res.setHeader(name, value)
+  res.statusCode = status
+  res.writeHead(status)
+  res.end(Buffer.concat(chunks))
+}
+
 app.all('/api/auth/*', async (req, res, next) => {
   /* Admin → Sign-in turned email/password sign-up off: the form is hidden,
      and the call it would make is refused too. Sign-in, password resets and
@@ -988,11 +1096,16 @@ app.all('/api/auth/*', async (req, res, next) => {
       .json({ code: 'SIGNUP_DISABLED', message: 'Sign-up with email and password is off on this instance.' })
   }
   const restricted = MCP_OAUTH_PATHS.test(req.path) || (req.method !== 'GET' && !VIEW_AS_ALLOWED.test(req.path))
+  let sessionUserId: string | undefined
   if (restricted) {
     const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) }).catch(() => null)
     if (session && (session.session as { impersonatedBy?: string | null }).impersonatedBy) {
       return res.status(403).json({ error: 'viewing as another user — read only' })
     }
+    sessionUserId = session?.user.id
+  }
+  if (req.method === 'POST' && req.path === '/api/auth/delete-user' && sessionUserId) {
+    return handleCommittedDeletion(req, res, next, sessionUserId)
   }
   toNodeHandler(auth)(req, res).catch(next)
 })

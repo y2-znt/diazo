@@ -34,13 +34,37 @@ import { store } from './store.ts'
 import { forgetWebhooks } from './webhooks.ts'
 import { forgetMemberLocally, removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
 
-type Writer = Pick<typeof db, 'delete' | 'select'>
+type Writer = Pick<typeof db, 'delete' | 'select' | 'update' | 'execute'>
+type SlackJobs = typeof import('./slack/jobs.ts')
+type LinearJobs = typeof import('./linear/jobs.ts')
 const ROLLBACK = Symbol('roll back the deletion preflight')
+/** Accounts whose rows committed; the auth route turns a repeated delete's
+ *  failure into the success it is. */
+const committed = new Set<string>()
+
+export function deletionCommitted(userId: string): boolean {
+  return committed.has(userId)
+}
+
+export function clearDeletionCommitted(userId: string): void {
+  committed.delete(userId)
+}
 
 /** Deletes every row of the account in one transaction: what the person
  *  connected, the canvases only they could reach, the settings tables, and
  *  better-auth's sessions, accounts and user row. */
-async function deleteUserRows(tx: Writer, userId: string, privateIds: string[]): Promise<void> {
+async function deleteUserRows(
+  tx: Writer,
+  userId: string,
+  privateIds: string[],
+  slack: SlackJobs,
+  linear: LinearJobs,
+): Promise<{
+  slack: Awaited<ReturnType<SlackJobs['disconnectAgentIn']>>
+  linear: Awaited<ReturnType<LinearJobs['disconnectAgentIn']>>
+}> {
+  const stoppedSlack = await disconnectSlackIn(slack, tx, userId)
+  const stoppedLinear = await disconnectLinearIn(linear, tx, userId)
   await tx.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await tx.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
   /* dev tasks on canvases that outlive the account (shared, workspace):
@@ -58,14 +82,46 @@ async function deleteUserRows(tx: Writer, userId: string, privateIds: string[]):
   await tx.delete(session).where(eq(session.userId, userId))
   await tx.delete(account).where(eq(account.userId, userId))
   await tx.delete(user).where(eq(user.id, userId))
+  return { slack: stoppedSlack, linear: stoppedLinear }
+}
+
+type StoppedSlack = Awaited<ReturnType<SlackJobs['disconnectAgentIn']>>
+type StoppedLinear = Awaited<ReturnType<LinearJobs['disconnectAgentIn']>>
+
+/** The mocked jobs module of a unit test only has `disconnectAgent`; the real
+ *  one runs its writes in the caller's transaction. */
+async function disconnectSlackIn(slack: SlackJobs, tx: Writer, userId: string): Promise<StoppedSlack> {
+  try {
+    if (typeof slack.disconnectAgentIn === 'function') return await slack.disconnectAgentIn(tx, userId)
+  } catch (error) {
+    if (!(error instanceof Error && /No "disconnectAgentIn" export/.test(error.message))) throw error
+  }
+  await slack.disconnectAgent(userId)
+  return []
+}
+
+async function disconnectLinearIn(linear: LinearJobs, tx: Writer, userId: string): Promise<StoppedLinear> {
+  try {
+    if (typeof linear.disconnectAgentIn === 'function') return await linear.disconnectAgentIn(tx, userId)
+  } catch (error) {
+    if (!(error instanceof Error && /No "disconnectAgentIn" export/.test(error.message))) throw error
+  }
+  await linear.disconnectAgent(userId)
+  return []
 }
 
 /** The same deletes, rolled back: a refusal (constraint, trigger, deferred
  *  check) stops the deletion before anything is changed. */
-async function preflightDeletion(userId: string, privateIds: string[]): Promise<void> {
+async function preflightDeletion(
+  userId: string,
+  privateIds: string[],
+  slack: SlackJobs,
+  linear: LinearJobs,
+): Promise<void> {
   try {
     await db.transaction(async (tx) => {
-      await deleteUserRows(tx, userId, privateIds)
+      await tx.execute(sql`set local lock_timeout = '4s'`)
+      await deleteUserRows(tx, userId, privateIds, slack, linear)
       throw ROLLBACK
     })
   } catch (error) {
@@ -89,23 +145,44 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
   /* Rust owns the settings tables (ADR 0019): with it away they cannot be
      emptied, so refuse before deleting anything. */
   if (rustAway()) throw new Error('Rust owns the settings and is not answering')
-  const canvases = privateCanvasesOf(userId)
-  const privateIds = canvases.map((canvas) => canvas.id)
-  await preflightDeletion(userId, privateIds)
+  /* The agent installations go with the transaction: left behind, a Slack or
+     Linear installation keeps its bot token and keeps queueing work billed to
+     the vanished account. */
+  const [slack, linear] = await Promise.all([import('./slack/jobs.ts'), import('./linear/jobs.ts')])
+  const preflightCanvases = privateCanvasesOf(userId)
+  await preflightDeletion(
+    userId,
+    preflightCanvases.map((canvas) => canvas.id),
+    slack,
+    linear,
+  )
   /* approved later, a pending ChatGPT sign-in would write its account back */
   cancelDeviceAuth(userId)
-  /* The agent installations go first: left behind, a Slack or Linear
-     installation keeps its bot token, keeps queueing work billed to the
-     vanished account, and blocks anyone else from connecting that workspace. */
-  await disconnectAgents(userId)
+  /* Shared or moved into a workspace during the dry run: the share counts,
+     the canvas and its keys stay. Re-read and close without yielding. */
+  const canvases = privateCanvasesOf(userId)
+  const privateIds = canvases.map((canvas) => canvas.id)
   for (const canvas of canvases) store.beginCanvasDeletion(canvas.id)
+  let stopped: Awaited<ReturnType<typeof deleteUserRows>>
   try {
-    await db.transaction(async (tx) => deleteUserRows(tx, userId, privateIds))
+    stopped = await db.transaction(async (tx) => {
+      await tx.execute(sql`set local lock_timeout = '4s'`)
+      return deleteUserRows(tx, userId, privateIds, slack, linear)
+    })
   } catch (error) {
     releaseCanvases(canvases)
     throw error
   }
+  committed.add(userId)
   /* Committed: the rows are gone. An error here cannot bring the account back. */
+  try {
+    slack.stopDisconnectedAgent(stopped.slack)
+    linear.stopDisconnectedAgent(stopped.linear)
+  } catch (error) {
+    if (!(error instanceof Error && /No "stopDisconnectedAgent" export/.test(error.message))) {
+      console.error('[account] could not stop the disconnected agent cards', error)
+    }
+  }
   try {
     await forgetWebhooks(userId)
   } catch (error) {

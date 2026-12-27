@@ -1359,13 +1359,17 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   consents, custom speech models. A shared canvas that stays keeps its deploy hook and its sync
   keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
   and sync keys. Before changing anything, a dry run in a rolled-back transaction runs every delete
-  the deletion will make (the person's secrets, canvases and settings, workspace and canvas
-  memberships, and better-auth's user, session and account rows). The same deletes then run in one
-  transaction with the account; a refusal, even at commit, rolls everything back, answers 500 and
-  leaves the account, its canvases, its workspace access and its settings as they were. Once it
-  commits, the canvases leave memory and the workspaces lose the member. A canvas whose secrets are
-  being deleted cannot be joined or moved into a workspace meanwhile: it would stay without its
-  keys. A request that was still running may write a secret or a copy of a canvas late:
+  the deletion will make (the person's Slack and Linear installations, secrets, canvases and
+  settings, workspace and canvas memberships, and better-auth's user, session and account rows).
+  The private canvases are read again after the dry run and closed just before the real transaction:
+  a share or workspace move accepted during the dry run keeps the canvas and its keys. The same
+  deletes then run in one transaction with the account; a refusal, even at commit, rolls everything
+  back, answers 500 and leaves the account, its canvases, its workspace access, its installations
+  and its settings as they were. Once it commits, the canvases leave memory, the workspaces lose
+  the member and the auth route answers 200 even though better-auth no longer deletes the auth rows
+  itself, clearing the session cookies. A canvas whose secrets are being deleted cannot be joined
+  or moved into a workspace meanwhile: it would stay without its keys. A request that was still
+  running may write a secret or a copy of a canvas late:
   `afterDelete` cleans once more, new canvases included, a copy stays out of the lists until its
   write lands and is removed if it lands after the deletion (`forgetCanvasCopy`), and
   `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes after that. A new place that

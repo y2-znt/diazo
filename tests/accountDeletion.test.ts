@@ -5,6 +5,7 @@ const rig = vi.hoisted(() => ({
   deleted: [] as string[],
   workspaces: new Map<string, Set<string>>(),
   dbDeletes: 0,
+  waitForTransaction: null as null | { promise: Promise<void>; release: () => void },
 }))
 vi.mock('../server/db/persist.ts', () => {
   const noop = () => undefined
@@ -37,6 +38,9 @@ vi.mock('../server/db/index.ts', () => {
       }),
       select,
       transaction: async (fn: (tx: object) => Promise<unknown>) => {
+        const wait = rig.waitForTransaction
+        rig.waitForTransaction = null
+        if (wait) await wait.promise
         const before = rig.dbDeletes
         try {
           return await fn({
@@ -46,6 +50,7 @@ vi.mock('../server/db/index.ts', () => {
               },
             }),
             select,
+            execute: async () => undefined,
           })
         } catch (error) {
           rig.dbDeletes = before
@@ -75,6 +80,7 @@ beforeEach(() => {
   for (const canvas of store.allCanvases()) store.deleteCanvas(canvas.id)
   rig.workspaces.clear()
   rig.dbDeletes = 0
+  rig.waitForTransaction = null
   vi.clearAllMocks()
 })
 
@@ -101,6 +107,23 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   // the built hooks and sync keys (with links and edges) of canvases deleted earlier, the workspace and
   // canvas memberships, webhooks, and better-auth's sessions, accounts and user row
   expect(rig.dbDeletes).toBe(27)
+})
+
+it('keeps a canvas shared while the preflight is running', async () => {
+  const mine = store.createCanvas('Private board', 'alice')
+  let release!: () => void
+  const promise = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  rig.waitForTransaction = { promise, release }
+  const deletion = purgeUserData('alice')
+  for (let i = 0; i < 20 && rig.waitForTransaction; i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+  store.addMember(mine.id, 'bob', 'alice')
+  release()
+  await deletion
+
+  expect(store.getCanvas(mine.id)).toBeDefined()
+  expect(store.getCanvas(mine.id)?.memberIds).toContain('bob')
 })
 
 it('disconnects the Slack and Linear agents, so no installation outlives its installer', async () => {

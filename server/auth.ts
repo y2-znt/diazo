@@ -496,6 +496,10 @@ function buildAuth() {
         enabled: true,
         beforeDelete: async (user) => {
           await prepareUserDeletion(user.id)
+          /* The account and its rows are gone: stop better-auth repeating the
+             deletes, which is not its job here. The auth route sees the
+             committed deletion and answers the success it is. */
+          throw new APIError('INTERNAL_SERVER_ERROR', { message: 'account deletion committed' })
         },
         /* the account is gone by now: an error here must not say otherwise */
         afterDelete: async (user) => {

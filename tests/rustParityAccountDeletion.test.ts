@@ -558,6 +558,69 @@ describe.skipIf(!binary).each([
     expect(await database.pg.query('select 1 from canvases where id = $1', [copy.id])).toEqual([])
   })
 
+  it('keeps the Slack and Linear installations when the deletion is refused at commit, then deletes all', async () => {
+    const owner = await signUp('agents-refused')
+    await database.pg.query(
+      "insert into slack_installations (team_id,user_id,bot_user_id,name,bot_token,connected_at) values ('T',$1,'B','test','fake',1)",
+      [owner.id],
+    )
+    await database.pg.query(
+      "insert into linear_installations (organization_id,user_id,app_user_id,name,access_token,refresh_token,expires_at,connected_at) values ('O',$1,'A','test','fake','fake',9999999999999,1)",
+      [owner.id],
+    )
+    const tables = ['agent_preferences', 'agent_keys', 'model_accounts', 'slack_installations', 'linear_installations']
+    const snapshot = async () =>
+      Promise.all(
+        tables.map(
+          async (table) => (await database.pg.query(`select 1 from ${table} where user_id = $1`, [owner.id])).length,
+        ),
+      )
+    const before = await snapshot()
+    await database.pg.query('create sequence refused_at_commit')
+    await database.pg.query(
+      "create function fail_at_commit() returns trigger language plpgsql as $$ begin perform nextval('refused_at_commit'); raise exception 'refused'; end $$",
+    )
+    await database.pg.query(
+      'create constraint trigger fail_at_commit after delete on "user" deferrable initially deferred for each row execute function fail_at_commit()',
+    )
+    const failed = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+    await database.pg.query('drop function fail_at_commit() cascade')
+    const after = await snapshot()
+    const me = await owner.client.get('/api/me')
+    const retried = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+    const last = await snapshot()
+
+    expect([failed.status, me.status, retried.status]).toEqual([500, 200, 200])
+    expect(after).toEqual(before)
+    expect(last.every((rows) => rows === 0)).toBe(true)
+  })
+
+  it('answers 200 and deletes no auth row twice after the transaction committed', async () => {
+    const owner = await signUp('once-deleted')
+    await database.pg.query('create sequence second_auth_delete')
+    await database.pg.query(
+      `create function refuse_after_commit() returns trigger language plpgsql as $$
+       begin
+         if pg_trigger_depth() = 1 and not exists (select 1 from "user" where email = 'once-deleted@test.dev') then
+           perform nextval('second_auth_delete');
+           raise exception 'post-commit delete';
+         end if;
+         return null;
+       end $$`,
+    )
+    await database.pg.query(
+      'create trigger refuse_after_commit before delete on "session" for each statement execute function refuse_after_commit()',
+    )
+    const deleted = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+    await database.pg.query('drop function refuse_after_commit() cascade')
+    const [attempts] = await database.pg.query<{ is_called: boolean }>('select is_called from second_auth_delete')
+    const users = await database.pg.query('select 1 from "user" where id = $1', [owner.id])
+
+    expect(deleted.status).toBe(200)
+    expect(users).toEqual([])
+    expect(attempts?.is_called).toBe(false)
+  })
+
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
     const { client, id } = await signUp('refused')
     const created = await client.post('/api/canvases', { name: 'Own' })
