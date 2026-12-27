@@ -67,6 +67,7 @@ const SET_SEATS: &str = include_str!("../queries/workspace_set_seats.sql");
 const OWNER: &str = include_str!("../queries/workspace_owner.sql");
 const TRANSFER_OWNER: &str = include_str!("../queries/workspace_transfer_owner.sql");
 const REPLACEMENT: &str = include_str!("../queries/workspace_member_replacement.sql");
+const WORKSPACES_FOR_MEMBER: &str = include_str!("../queries/workspaces_for_member.sql");
 
 /// The letters of `nanoid`. There are 64, so each random byte picks one evenly.
 const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -105,7 +106,7 @@ struct Events {
 }
 
 impl Events {
-    async fn say(self: &Arc<Self>, event: Value) {
+    async fn say(self: &Arc<Self>, event: Value) -> bool {
         let queued = {
             let mut pending = lock(&self.pending);
             if pending.is_empty() && !self.draining.load(Ordering::SeqCst) {
@@ -117,29 +118,39 @@ impl Events {
         };
         if queued {
             self.drain();
-            return;
+            return false;
         }
         if self.try_send(&event).await {
-            return;
+            return true;
         }
         lock(&self.pending).push_back(event);
         self.drain();
+        false
     }
 
     async fn try_send(&self, event: &Value) -> bool {
-        for attempt in 0..4 {
+        for attempt in 0..2 {
             match self.node.workspace_event(event).await {
                 Ok(()) => return true,
                 Err(error) => {
-                    if attempt == 3 {
-                        eprintln!("workspace change not told to node: {error}");
+                    if attempt == 0 {
+                        sleep(Duration::from_millis(25)).await;
                     } else {
-                        sleep(Duration::from_millis(25 << attempt)).await;
+                        eprintln!("workspace change not told to node: {error}");
                     }
                 }
             }
         }
-        false
+        if event.get("kind").and_then(Value::as_str) == Some("invite-mail") {
+            return false;
+        }
+        match self.node.workspace_resync().await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("workspace change not told to node: {error}");
+                false
+            }
+        }
     }
 
     fn drain(self: &Arc<Self>) {
@@ -397,19 +408,22 @@ struct SeatsBody {
     seats: i64,
 }
 
-/// What is asked for, when it is written as the app writes it.
+/// What is asked for, when it is written as the app writes it. Express matches
+/// `/api/workspaces` and its literal parts whatever their case.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
     let path = uri.path();
     let path = path.strip_suffix('/').unwrap_or(path);
-    let rest = path.strip_prefix("/api/workspaces")?;
-    if rest.is_empty() {
+    let lower = path.to_ascii_lowercase();
+    const PREFIX: &str = "/api/workspaces";
+    if lower == PREFIX {
         return match *method {
             Method::GET => Some(Asked::List),
             Method::POST => Some(Asked::Create),
             _ => None,
         };
     }
-    let rest = rest.strip_prefix('/')?;
+    lower.strip_prefix("/api/workspaces/")?;
+    let rest = &path[PREFIX.len() + 1..];
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.iter().any(|part| part.is_empty()) {
         return None;
@@ -428,11 +442,13 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
             Method::DELETE => Some(Asked::Delete(id)),
             _ => None,
         },
-        2 if parts[1] == "frame-statuses" && *method == Method::PUT => {
+        2 if parts[1].eq_ignore_ascii_case("frame-statuses") && *method == Method::PUT => {
             Some(Asked::FrameStatuses(id))
         }
-        2 if parts[1] == "members" && *method == Method::POST => Some(Asked::AddMember(id)),
-        3 if parts[1] == "members" => {
+        2 if parts[1].eq_ignore_ascii_case("members") && *method == Method::POST => {
+            Some(Asked::AddMember(id))
+        }
+        3 if parts[1].eq_ignore_ascii_case("members") => {
             let user = decode(parts[2])?;
             match *method {
                 Method::PATCH => Some(Asked::SetRole(id, user)),
@@ -440,7 +456,7 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
                 _ => None,
             }
         }
-        3 if parts[1] == "invites" && *method == Method::DELETE => {
+        3 if parts[1].eq_ignore_ascii_case("invites") && *method == Method::DELETE => {
             let invite = decode(parts[2])?;
             Some(Asked::DeleteInvite(id, invite))
         }
@@ -741,7 +757,9 @@ impl Workspaces {
             updated_at: now,
         };
         let event = json!({ "kind": "created", "workspace": payload(&row) });
-        self.tell(event).await;
+        if !self.tell(event).await {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
         let summary = self.summary(&row, "owner", 1, 0);
         say(headers, StatusCode::OK, &summary, false).await
     }
@@ -790,13 +808,17 @@ impl Workspaces {
         let mut row = entry.row;
         row.name = name.clone();
         row.updated_at = now;
-        self.tell(json!({
-            "kind": "renamed",
-            "id": id,
-            "name": name,
-            "updatedAt": now,
-        }))
-        .await;
+        if !self
+            .tell(json!({
+                "kind": "renamed",
+                "id": id,
+                "name": name,
+                "updatedAt": now,
+            }))
+            .await
+        {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
         let canvas_count = counts.get(id).copied().unwrap_or(0);
         let summary = self.summary(&row, &entry.viewer_role, entry.member_count, canvas_count);
         say(headers, StatusCode::OK, &summary, false).await
@@ -880,13 +902,17 @@ impl Workspaces {
             Some(list) => serde_json::to_value(list).unwrap_or(Value::Null),
             None => Value::Null,
         };
-        self.tell(json!({
-            "kind": "frame-statuses",
-            "id": id,
-            "frameStatuses": sent,
-            "updatedAt": now,
-        }))
-        .await;
+        if !self
+            .tell(json!({
+                "kind": "frame-statuses",
+                "id": id,
+                "frameStatuses": sent,
+                "updatedAt": now,
+            }))
+            .await
+        {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
         let canvas_count = counts.get(id).copied().unwrap_or(0);
         let summary = self.summary(&row, &entry.viewer_role, entry.member_count, canvas_count);
         say(headers, StatusCode::OK, &summary, false).await
@@ -929,7 +955,9 @@ impl Workspaces {
             )
             .await;
         }
-        self.tell(json!({ "kind": "deleted", "id": id })).await;
+        if !self.tell(json!({ "kind": "deleted", "id": id })).await {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
         say(headers, StatusCode::OK, &Done { ok: true }, false).await
     }
 
@@ -1014,14 +1042,18 @@ impl Workspaces {
                     .await;
                 }
             }
-            self.tell(json!({
-                "kind": "member-added",
-                "workspaceId": id,
-                "userId": target.id.clone(),
-                "role": role,
-                "addedAt": added_at,
-            }))
-            .await;
+            if !self
+                .tell(json!({
+                    "kind": "member-added",
+                    "workspaceId": id,
+                    "userId": target.id.clone(),
+                    "role": role,
+                    "addedAt": added_at,
+                }))
+                .await
+            {
+                return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+            }
             let member = Member {
                 user_id: target.id,
                 name: target.name,
@@ -1093,13 +1125,14 @@ impl Workspaces {
             }
         };
         if self.mailer_configured {
-            self.tell(json!({
-                "kind": "invite-mail",
-                "to": email,
-                "inviterName": inviter_name,
-                "workspaceName": entry.row.name,
-            }))
-            .await;
+            let _ = self
+                .tell(json!({
+                    "kind": "invite-mail",
+                    "to": email,
+                    "inviterName": inviter_name,
+                    "workspaceName": entry.row.name,
+                }))
+                .await;
         }
         let said = InviteSaid {
             invite: Invite {
@@ -1174,13 +1207,17 @@ impl Workspaces {
                 .await;
             }
         }
-        self.tell(json!({
-            "kind": "member-role",
-            "workspaceId": id,
-            "userId": target,
-            "role": role,
-        }))
-        .await;
+        if !self
+            .tell(json!({
+                "kind": "member-role",
+                "workspaceId": id,
+                "userId": target,
+                "role": role,
+            }))
+            .await
+        {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
         say(headers, StatusCode::OK, &Done { ok: true }, false).await
     }
 
@@ -1233,12 +1270,16 @@ impl Workspaces {
                 .await;
             }
         }
-        self.tell(json!({
-            "kind": "member-removed",
-            "workspaceId": id,
-            "userId": target,
-        }))
-        .await;
+        if !self
+            .tell(json!({
+                "kind": "member-removed",
+                "workspaceId": id,
+                "userId": target,
+            }))
+            .await
+        {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
         say(headers, StatusCode::OK, &Done { ok: true }, false).await
     }
 
@@ -1309,8 +1350,8 @@ impl Workspaces {
         self.node.workspace_counts().await
     }
 
-    async fn tell(&self, event: Value) {
-        self.events.say(event).await;
+    async fn tell(&self, event: Value) -> bool {
+        self.events.say(event).await
     }
 
     fn active(&self, row: &WorkspaceRow) -> bool {
@@ -1399,39 +1440,23 @@ impl Workspaces {
         internal_json(&json!({ "status": status, "body": body }))
     }
 
-    pub async fn internal_remove_member(
+    async fn remove_one_member(
         &self,
         workspace: &str,
         user: &str,
-        headers: &HeaderMap,
-    ) -> Response {
-        if !secret_matches(&self.versions, headers) {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        let _guard = self.writes.lock().await;
-        let owner = match self.database.owned_rows(OWNER, &[workspace]).await {
-            Ok(rows) => rows
-                .first()
-                .and_then(|row| row.try_get::<_, String>("owner_id").ok()),
-            Err(error) => {
-                eprintln!("workspace owner not read: {}", reasons(&*error));
-                return internal_error("could not remove the member");
-            }
-        };
+    ) -> Result<(bool, bool), Failure> {
+        let owner = self.database.owned_rows(OWNER, &[workspace]).await?;
+        let owner = owner
+            .first()
+            .and_then(|row| row.try_get::<_, String>("owner_id").ok());
         if owner.as_deref() == Some(user) {
-            let replacement = match self
+            let replacement = self
                 .database
                 .owned_rows(REPLACEMENT, &[workspace, user])
-                .await
-            {
-                Ok(rows) => rows
-                    .first()
-                    .and_then(|row| row.try_get::<_, String>("user_id").ok()),
-                Err(error) => {
-                    eprintln!("workspace successor not read: {}", reasons(&*error));
-                    return internal_error("could not remove the member");
-                }
-            };
+                .await?;
+            let replacement = replacement
+                .first()
+                .and_then(|row| row.try_get::<_, String>("user_id").ok());
             if let Some(next) = replacement {
                 let transfer = [Param::Text(workspace), Param::Text(&next)];
                 let role = [
@@ -1445,79 +1470,124 @@ impl Workspaces {
                     (MEMBER_ROLE, &role),
                     (MEMBER_REMOVE, &leaving),
                 ];
-                return match self
+                let results = self
                     .database
                     .write_steps(Some((LOCK, workspace)), &statements)
+                    .await?;
+                let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
+                let told = if removed {
+                    self.tell(json!({
+                        "kind": "owner-changed",
+                        "workspaceId": workspace,
+                        "previousOwnerId": user,
+                        "userId": next,
+                    }))
                     .await
-                {
-                    Ok(results) => {
-                        let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
-                        if removed {
-                            self.tell(json!({
-                                "kind": "owner-changed",
-                                "workspaceId": workspace,
-                                "previousOwnerId": user,
-                                "userId": next,
-                            }))
-                            .await;
-                        }
-                        internal_json(&json!({ "removed": removed }))
-                    }
-                    Err(error) => {
-                        eprintln!("workspace owner not transferred: {}", reasons(&*error));
-                        internal_error("could not remove the member")
-                    }
+                } else {
+                    true
                 };
+                return Ok((removed, told));
             }
-            if let Err(error) = self.node.before_delete_workspace(workspace).await {
-                eprintln!("workspace not deleted, node did not prepare: {error}");
-                return internal_error("could not delete the workspace");
-            }
+            self.node
+                .before_delete_workspace(workspace)
+                .await
+                .map_err(|error| format!("node did not prepare: {error}"))?;
             let params = [Param::Text(workspace)];
             let statements: [(&str, &[Param<'_>]); 3] = [
                 (DELETE_MEMBERS, &params),
                 (DELETE_INVITES, &params),
                 (DELETE, &params),
             ];
-            return match self
+            let results = self
                 .database
                 .write_steps(Some((LOCK, workspace)), &statements)
-                .await
-            {
-                Ok(results) => {
-                    let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
-                    if removed {
-                        self.tell(json!({ "kind": "deleted", "id": workspace }))
-                            .await;
-                    }
-                    internal_json(&json!({ "removed": removed }))
-                }
-                Err(error) => {
-                    eprintln!("workspace not deleted: {}", reasons(&*error));
-                    internal_error("could not delete the workspace")
-                }
+                .await?;
+            let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
+            let told = if removed {
+                self.tell(json!({ "kind": "deleted", "id": workspace }))
+                    .await
+            } else {
+                true
             };
+            return Ok((removed, told));
         }
         let values = [Param::Text(workspace), Param::Text(user)];
-        let rows = match self
+        let rows = self
             .database
             .write_locked((LOCK, workspace), MEMBER_REMOVE, &values)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                eprintln!("workspace member not removed: {}", reasons(&*error));
-                return internal_error("could not remove the member");
-            }
-        };
+            .await?;
         let removed = !rows.is_empty();
-        if removed {
+        let told = if removed {
             self.tell(json!({
                 "kind": "member-removed",
                 "workspaceId": workspace,
                 "userId": user,
             }))
-            .await;
+            .await
+        } else {
+            true
+        };
+        Ok((removed, told))
+    }
+
+    pub async fn internal_remove_member(
+        &self,
+        workspace: &str,
+        user: &str,
+        headers: &HeaderMap,
+    ) -> Response {
+        if !secret_matches(&self.versions, headers) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let _guard = self.writes.lock().await;
+        match self.remove_one_member(workspace, user).await {
+            Ok((removed, true)) => internal_json(&json!({ "removed": removed })),
+            Ok((_removed, false)) => internal_away(),
+            Err(error) => {
+                eprintln!("workspace member not removed: {}", reasons(&*error));
+                internal_error("could not remove the member")
+            }
+        }
+    }
+
+    pub async fn internal_leave_all(&self, user: &str, headers: &HeaderMap) -> Response {
+        if !secret_matches(&self.versions, headers) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let _guard = self.writes.lock().await;
+        let rows = match self
+            .database
+            .owned_rows(WORKSPACES_FOR_MEMBER, &[user])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("workspaces of member not read: {}", reasons(&*error));
+                return internal_error("could not leave the workspaces");
+            }
+        };
+        let workspace_ids: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.try_get::<_, String>("workspace_id").ok())
+            .collect();
+        let mut removed = 0_i64;
+        let mut delivered = true;
+        for workspace in &workspace_ids {
+            match self.remove_one_member(workspace, user).await {
+                Ok((was_removed, told)) => {
+                    if was_removed {
+                        removed += 1;
+                    }
+                    delivered &= told;
+                }
+                Err(error) => {
+                    eprintln!("workspace member not removed: {}", reasons(&*error));
+                    return internal_error("could not leave the workspaces");
+                }
+            }
+        }
+        if !delivered {
+            return internal_away();
         }
         internal_json(&json!({ "removed": removed }))
     }
@@ -1567,15 +1637,18 @@ impl Workspaces {
             }
         };
         let inserted = !rows.is_empty();
-        if inserted {
-            self.tell(json!({
-                "kind": "member-added",
-                "workspaceId": workspace,
-                "userId": parsed.user_id,
-                "role": parsed.role,
-                "addedAt": parsed.added_at,
-            }))
-            .await;
+        if inserted
+            && !self
+                .tell(json!({
+                    "kind": "member-added",
+                    "workspaceId": workspace,
+                    "userId": parsed.user_id,
+                    "role": parsed.role,
+                    "addedAt": parsed.added_at,
+                }))
+                .await
+        {
+            return internal_away();
         }
         internal_json(&json!({ "inserted": inserted }))
     }
@@ -1621,15 +1694,18 @@ impl Workspaces {
             }
         };
         let inserted = results.first().is_some_and(|rows| !rows.is_empty());
-        if inserted {
-            self.tell(json!({
-                "kind": "member-added",
-                "workspaceId": workspace,
-                "userId": parsed.user_id,
-                "role": parsed.role,
-                "addedAt": parsed.added_at,
-            }))
-            .await;
+        if inserted
+            && !self
+                .tell(json!({
+                    "kind": "member-added",
+                    "workspaceId": workspace,
+                    "userId": parsed.user_id,
+                    "role": parsed.role,
+                    "addedAt": parsed.added_at,
+                }))
+                .await
+        {
+            return internal_away();
         }
         internal_json(&json!({ "inserted": inserted }))
     }
@@ -1791,6 +1867,14 @@ fn internal_error(message: &str) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         axum::Json(json!({ "error": message })),
+    )
+        .into_response()
+}
+
+fn internal_away() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({ "error": AWAY })),
     )
         .into_response()
 }
@@ -2124,6 +2208,18 @@ mod tests {
         );
         assert_eq!(
             asked(Method::DELETE, "/api/workspaces/abc/invites/i-1"),
+            Some(Asked::DeleteInvite("abc".to_owned(), "i-1".to_owned()))
+        );
+        assert_eq!(
+            asked(Method::PATCH, "/api/Workspaces/abc"),
+            Some(Asked::Rename("abc".to_owned()))
+        );
+        assert_eq!(
+            asked(Method::GET, "/API/workspaces/abc/"),
+            Some(Asked::Detail("abc".to_owned()))
+        );
+        assert_eq!(
+            asked(Method::DELETE, "/api/Workspaces/abc/INVITES/i-1"),
             Some(Asked::DeleteInvite("abc".to_owned(), "i-1".to_owned()))
         );
         for (method, uri) in [

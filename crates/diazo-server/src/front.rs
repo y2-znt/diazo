@@ -195,6 +195,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
     }
     if front.parts.workspaces.is_some() {
+        router = router.route(
+            "/internal/users/{user}/workspaces",
+            delete(workspace_leave_all),
+        );
+    }
+    if front.parts.workspaces.is_some() {
         router = router
             .route("/internal/workspaces/act", post(workspace_act))
             .route(
@@ -227,6 +233,17 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             );
     }
     Ok(router.fallback(pass).with_state(front))
+}
+
+async fn workspace_leave_all(
+    State(front): State<Front>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(workspaces) = &front.parts.workspaces else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    workspaces.internal_leave_all(&user, &headers).await
 }
 
 async fn workspace_act(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {

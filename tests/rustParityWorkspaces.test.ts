@@ -780,6 +780,60 @@ describe.skipIf(!binary)('with Rust in front, session renewal and account deleti
     expect(((await (await member.get(base)).json()) as { role: string }).role).toBe('owner')
     expect((await member.delete(base)).status).toBe(200)
   })
+
+  it('keeps both workspaces when a later account deletion step fails', async () => {
+    const leaving = await new Client(server).signUp('failed-leaving@test.dev', 'Failed Leaving')
+    const userId = await idOf(leaving)
+    const solo = ((await (await leaving.post('/api/workspaces', { name: 'Solo' })).json()) as { id: string }).id
+    const shared = ((await (await leaving.post('/api/workspaces', { name: 'Shared' })).json()) as { id: string }).id
+    expect(
+      (
+        await leaving.post(`/api/workspaces/${shared}/members`, {
+          email: 'successor@test.dev',
+          role: 'admin',
+        })
+      ).status,
+    ).toBe(200)
+    await database.pg.query(
+      "create function stop_deletion_dia56() returns trigger language plpgsql as $$ begin raise exception 'test refusal'; end $$",
+    )
+    await database.pg.query(
+      'create trigger stop_deletion_dia56 before delete on live_activities for each statement execute function stop_deletion_dia56()',
+    )
+    try {
+      expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(500)
+      expect((await leaving.get('/api/me')).status).toBe(200)
+      const rows = await database.pg.query(
+        'select name, owner_id = $1 as still_mine from workspaces where id in ($2, $3) order by name',
+        [userId, solo, shared],
+      )
+      expect(rows).toEqual([
+        { name: 'Shared', still_mine: true },
+        { name: 'Solo', still_mine: true },
+      ])
+    } finally {
+      await database.pg.query('drop trigger stop_deletion_dia56 on live_activities')
+      await database.pg.query('drop function stop_deletion_dia56()')
+    }
+  })
+
+  it('treats every spelling of the route case-insensitively, like Express', async () => {
+    const author = await new Client(server).signUp('case-owner@test.dev', 'Case')
+    const created = await author.post('/api/workspaces', { name: 'Original' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    await database.pg.query("alter table workspaces add constraint refuse_name check(name <> 'Rejected')")
+    try {
+      const mixed = await author.patch(`/api/Workspaces/${workspaceId}`, { name: 'Rejected' })
+      expect(mixed.status).toBeGreaterThanOrEqual(400)
+      expect(mixed.headers.get('x-powered-by')).toBeNull()
+      const rows = await database.pg.query('select name from workspaces where id = $1', [workspaceId])
+      expect(rows).toEqual([{ name: 'Original' }])
+      const alias = await author.get(`/api/Workspaces/${workspaceId}`)
+      expect(((await alias.json()) as { name: string }).name).toBe('Original')
+    } finally {
+      await database.pg.query('alter table workspaces drop constraint refuse_name')
+    }
+  })
 })
 
 describe.skipIf(!binary)('a lost workspace notification is retried', () => {
@@ -790,10 +844,11 @@ describe.skipIf(!binary)('a lost workspace notification is retried', () => {
   let viewer: Client
   let viewerId: string
   let failNext = false
+  let failEvents = false
   let dropped = 0
   const nodePort = () => Number(new URL(readFileSync(path.join(dir, 'origin'), 'utf8').trim()).port)
   const middle = createServer((req, res) => {
-    if (failNext && req.url === '/internal/workspaces/events') {
+    if ((failNext || failEvents) && req.url === '/internal/workspaces/events') {
       failNext = false
       dropped += 1
       req.resume()
@@ -880,6 +935,55 @@ describe.skipIf(!binary)('a lost workspace notification is retried', () => {
       expect(await viewer.joinWs(canvasId)).toEqual({ kind: 'closed', code: 4403 })
     } finally {
       room.ws.close()
+      failEvents = false
+    }
+  })
+
+  it('falls back to a Postgres resync when notifications keep failing, and never confirms before access is gone', async () => {
+    const created = await owner.post('/api/workspaces', { name: 'Outage' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const base = `/api/workspaces/${workspaceId}`
+    expect((await owner.post(`${base}/members`, { email: 'retry-viewer@test.dev' })).status).toBe(200)
+    const canvas = await owner.post('/api/canvases', { name: 'Outage canvas', workspaceId })
+    const canvasId = ((await canvas.json()) as { id: string }).id
+    const room = await openRoom(server.port, viewer.header(), canvasId)
+    try {
+      failEvents = true
+      const removal = await owner.delete(`${base}/members/${viewerId}`)
+      expect(removal.status).toBe(200)
+      expect((await viewer.get(`/api/canvases/${canvasId}`)).status).toBe(403)
+      expect(await room.closed).toBe(4403)
+      expect(await viewer.joinWs(canvasId)).toEqual({ kind: 'closed', code: 4403 })
+    } finally {
+      failEvents = false
+      room.ws.close()
+    }
+  })
+
+  it('does not make a deleted user the successor when the add notification was lost', async () => {
+    const departing = await new Client(server).signUp('retry-departing@test.dev', 'Departing')
+    const temporary = await new Client(server).signUp('retry-temporary@test.dev', 'Temporary')
+    const temporaryId = await idOf(temporary)
+    const created = await departing.post('/api/workspaces', { name: 'Delayed' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const base = `/api/workspaces/${workspaceId}`
+    try {
+      failEvents = true
+      expect(
+        (await departing.post(`${base}/members`, { email: 'retry-temporary@test.dev', role: 'admin' })).status,
+      ).toBe(200)
+      expect((await temporary.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(200)
+      failEvents = false
+      expect(
+        await database.pg.query('select role from workspace_members where workspace_id = $1 and user_id = $2', [
+          workspaceId,
+          temporaryId,
+        ]),
+      ).toEqual([])
+      expect((await departing.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(200)
+      expect(await database.pg.query('select 1 from workspaces where id = $1', [workspaceId])).toEqual([])
+    } finally {
+      failEvents = false
     }
   })
 })

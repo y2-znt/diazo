@@ -54,11 +54,11 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
      the stored briefs must not — the rows on deleted canvases
      already went with them */
   await db.delete(frameDevTasks).where(eq(frameDevTasks.requestedByUserId, userId))
-  for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
   await db.delete(liveActivities).where(eq(liveActivities.userId, userId))
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
   /* the keys it holds to model providers */
   await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
+  for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
   /* Last: a step that fails above leaves an account that keeps its settings
      and its keys. */
   await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))

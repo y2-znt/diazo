@@ -31,9 +31,11 @@ export function workspacesAway(): boolean {
   return rustOwnsWorkspaces() && !rustIsInFront()
 }
 
-/** `purgeUserData` asks Rust to forget the person's settings; throws when Rust does not answer. */
-export function forgetSettingsInRust(userId: string): Promise<void> {
-  return askRust('DELETE', `/internal/users/${encodeURIComponent(userId)}/settings`)
+/** `purgeUserData` asks Rust to leave every workspace from the database, then forget the settings. */
+export async function forgetSettingsInRust(userId: string): Promise<void> {
+  const user = encodeURIComponent(userId)
+  await askRust('DELETE', `/internal/users/${user}/workspaces`)
+  await askRust('DELETE', `/internal/users/${user}/settings`)
 }
 
 /** `verifyAgentKey` asks Rust to note that a key was used; throws when Rust does not answer. */

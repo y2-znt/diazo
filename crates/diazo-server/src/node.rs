@@ -125,6 +125,16 @@ impl Node {
         Ok(())
     }
 
+    /// Node reads Postgres again and restores its memory and open rooms.
+    pub(crate) async fn workspace_resync(&self) -> Result<(), Failure> {
+        let response =
+            timeout(EVENT_TIMEOUT, self.send(Method::POST, "workspaces/resync")).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// How many canvases each workspace holds in Node's memory.
     pub(crate) async fn workspace_counts(&self) -> Result<HashMap<String, i64>, Failure> {
         #[derive(Deserialize)]

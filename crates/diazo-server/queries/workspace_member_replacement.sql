@@ -1,1 +1,1 @@
-select user_id from workspace_members where workspace_id = $1 and user_id <> $2 and role in ('owner', 'admin', 'member') order by case role when 'owner' then 0 when 'admin' then 1 else 2 end, added_at asc, user_id asc limit 1
+select m.user_id from workspace_members m join "user" u on u.id = m.user_id where m.workspace_id = $1 and m.user_id <> $2 and m.role in ('owner', 'admin', 'member') order by case m.role when 'owner' then 0 when 'admin' then 1 else 2 end, m.added_at asc, m.user_id asc limit 1

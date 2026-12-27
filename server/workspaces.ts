@@ -714,7 +714,10 @@ export const workspacesRouter = express.Router()
 
 function isWorkspaceMutation(method: string, url: string): boolean {
   const pathname = url.split('?')[0]!.replace(/\/$/, '')
-  const parts = pathname.split('/').filter(Boolean)
+  const parts = pathname
+    .split('/')
+    .filter(Boolean)
+    .map((part) => part.toLowerCase())
   if (parts[0] !== 'api' || parts[1] !== 'workspaces') return false
   const rest = parts.slice(2)
   if (rest.length === 0) return method === 'POST'
@@ -1026,6 +1029,16 @@ workspaceInternalRouter.get('/counts', (_req, res) => {
     if (canvas.workspaceId) counts[canvas.workspaceId] = (counts[canvas.workspaceId] ?? 0) + 1
   }
   res.json({ counts })
+})
+
+/** Rust could not deliver an event: Node reads Postgres and restores memory and rooms. */
+workspaceInternalRouter.post('/resync', async (_req, res, next) => {
+  try {
+    await resyncWorkspacesFromDb()
+    res.status(204).end()
+  } catch (err) {
+    next(err)
+  }
 })
 
 /** Before Rust deletes the row: the subscription belongs to Stripe, not Postgres. */
