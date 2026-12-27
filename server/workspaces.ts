@@ -94,85 +94,127 @@ function save(workspaceId: string, write: () => Promise<unknown>) {
 
 export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
-/** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
-export async function leaveAllWorkspacesAndForget(
-  userId: string,
-  forget: (tx: WorkspaceTx) => Promise<void>,
-): Promise<void> {
-  type Plan =
-    | { kind: 'transfer'; id: string; next: string; ws: WorkspaceRecord }
-    | { kind: 'delete'; id: string; former: string[] }
-    | { kind: 'remove'; id: string; ws: WorkspaceRecord }
-  const plans: Plan[] = []
-  for (const [workspaceId, map] of members) {
-    if (!map.has(userId)) continue
-    const ws = records.get(workspaceId)
-    if (!ws) continue
-    if (workspaceId && userId === ws.ownerId) {
-      const successor = [...map.entries()]
-        .filter(([id]) => id !== userId)
-        .sort((a, b) => RANK[b[1].role] - RANK[a[1].role] || a[1].addedAt - b[1].addedAt || a[0].localeCompare(b[0]))[0]
-      if (successor) plans.push({ kind: 'transfer', id: workspaceId, next: successor[0], ws })
-      else plans.push({ kind: 'delete', id: workspaceId, former: [...map.keys()] })
-    } else {
-      plans.push({ kind: 'remove', id: workspaceId, ws })
-    }
+interface PendingSubscriptionCancel {
+  id: string
+  name: string
+  stripeCustomerId: string | null
+  stripeSubscriptionId: string | null
+}
+
+const pendingSubscriptionCancels = new Map<string, PendingSubscriptionCancel>()
+
+async function flushPendingSubscriptionCancels(): Promise<void> {
+  if (!billing.billingEnabled()) {
+    pendingSubscriptionCancels.clear()
+    return
   }
-  await db.transaction(async (tx) => {
-    for (const plan of plans) {
-      if (plan.kind === 'transfer') {
-        await tx.update(t.workspaces).set({ ownerId: plan.next }).where(eq(t.workspaces.id, plan.id))
-        await tx
-          .update(t.workspaceMembers)
-          .set({ role: 'owner' })
-          .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, plan.next)))
-        await tx
-          .delete(t.workspaceMembers)
-          .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
-      } else if (plan.kind === 'delete') {
-        await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, plan.id))
-        await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, plan.id))
-        await tx.delete(t.workspaces).where(eq(t.workspaces.id, plan.id))
+  for (const [id, ws] of [...pendingSubscriptionCancels]) {
+    await billing.cancelSubscription(ws)
+    pendingSubscriptionCancels.delete(id)
+  }
+}
+
+let purgeSerial: Promise<void> = Promise.resolve()
+
+/** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
+export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: WorkspaceTx) => Promise<void>): Promise<void> {
+  const run = async () => {
+    await flushPendingSubscriptionCancels()
+    type Plan =
+      | { kind: 'transfer'; id: string; next: string; ws: WorkspaceRecord }
+      | { kind: 'delete'; id: string; former: string[]; ws: WorkspaceRecord }
+      | { kind: 'remove'; id: string; ws: WorkspaceRecord }
+    const plans: Plan[] = []
+    for (const [workspaceId, map] of members) {
+      if (!map.has(userId)) continue
+      const ws = records.get(workspaceId)
+      if (!ws) continue
+      if (userId === ws.ownerId) {
+        const successor = [...map.entries()]
+          .filter(([id]) => id !== userId)
+          .sort(
+            (a, b) => RANK[b[1].role] - RANK[a[1].role] || a[1].addedAt - b[1].addedAt || a[0].localeCompare(b[0]),
+          )[0]
+        if (successor) plans.push({ kind: 'transfer', id: workspaceId, next: successor[0], ws })
+        else plans.push({ kind: 'delete', id: workspaceId, former: [...map.keys()], ws })
       } else {
-        await tx
-          .delete(t.workspaceMembers)
-          .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
+        plans.push({ kind: 'remove', id: workspaceId, ws })
       }
     }
-    await forget(tx)
-  })
-  for (const plan of plans) {
-    if (plan.kind === 'transfer') {
-      const map = members.get(plan.id)
-      map?.delete(userId)
-      const promoted = map?.get(plan.next)
-      if (promoted) promoted.role = 'owner'
-      plan.ws.ownerId = plan.next
-      membersChanged(plan.id)
-      reconcileSeats(plan.ws)
-      notifyUsers([userId], { type: 'canvases' })
-    } else if (plan.kind === 'delete') {
-      const detached = canvasIdsOfWorkspace(plan.id)
-      const owned = store
-        .allCanvases()
-        .filter((canvas) => canvas.workspaceId === plan.id && canvas.ownerId === userId)
-        .map((canvas) => canvas.id)
-      store.detachWorkspace(plan.id)
-      for (const canvasId of owned) store.deleteCanvas(canvasId)
-      records.delete(plan.id)
-      members.delete(plan.id)
-      rememberFrameStatuses(plan.id, null)
-      accessChanged(detached)
-      notifyUsers(plan.former, { type: 'canvases' })
-      await dropWorkspaceFonts(plan.id)
-    } else {
-      const map = members.get(plan.id)
-      map?.delete(userId)
-      membersChanged(plan.id)
-      reconcileSeats(plan.ws)
-      notifyUsers([userId], { type: 'canvases' })
+    await db.transaction(async (tx) => {
+      for (const plan of plans) {
+        if (plan.kind === 'transfer') {
+          await tx.update(t.workspaces).set({ ownerId: plan.next }).where(eq(t.workspaces.id, plan.id))
+          await tx
+            .update(t.workspaceMembers)
+            .set({ role: 'owner' })
+            .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, plan.next)))
+          await tx
+            .delete(t.workspaceMembers)
+            .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
+        } else if (plan.kind === 'delete') {
+          await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, plan.id))
+          await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, plan.id))
+          await tx.delete(t.workspaces).where(eq(t.workspaces.id, plan.id))
+        } else {
+          await tx
+            .delete(t.workspaceMembers)
+            .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
+        }
+      }
+      await forget(tx)
+    })
+    for (const plan of plans) {
+      if (plan.kind === 'transfer') {
+        const map = members.get(plan.id)
+        map?.delete(userId)
+        const promoted = map?.get(plan.next)
+        if (promoted) promoted.role = 'owner'
+        plan.ws.ownerId = plan.next
+        membersChanged(plan.id)
+        reconcileSeats(plan.ws)
+        notifyUsers([userId], { type: 'canvases' })
+      } else if (plan.kind === 'delete') {
+        const detached = canvasIdsOfWorkspace(plan.id)
+        const owned = store
+          .allCanvases()
+          .filter((canvas) => canvas.workspaceId === plan.id && canvas.ownerId === userId)
+          .map((canvas) => canvas.id)
+        store.detachWorkspace(plan.id)
+        for (const canvasId of owned) store.deleteCanvas(canvasId)
+        records.delete(plan.id)
+        members.delete(plan.id)
+        rememberFrameStatuses(plan.id, null)
+        accessChanged(detached)
+        notifyUsers(plan.former, { type: 'canvases' })
+        await dropWorkspaceFonts(plan.id)
+      } else {
+        const map = members.get(plan.id)
+        map?.delete(userId)
+        membersChanged(plan.id)
+        reconcileSeats(plan.ws)
+        notifyUsers([userId], { type: 'canvases' })
+      }
     }
+    let cancels = false
+    for (const plan of plans) {
+      if (plan.kind !== 'delete') continue
+      pendingSubscriptionCancels.set(plan.id, {
+        id: plan.id,
+        name: plan.ws.name,
+        stripeCustomerId: plan.ws.stripeCustomerId,
+        stripeSubscriptionId: plan.ws.stripeSubscriptionId,
+      })
+      cancels = true
+    }
+    if (cancels) await flushPendingSubscriptionCancels()
   }
+  const next = purgeSerial.then(run, run)
+  purgeSerial = next.then(
+    () => {},
+    () => {},
+  )
+  return next
 }
 
 interface WorkspaceState {
@@ -1153,6 +1195,34 @@ workspaceInternalRouter.post('/resync', async (req, res, next) => {
     res.status(204).end()
   } catch (err) {
     next(err)
+  }
+})
+
+/** Rust removed workspaces with an account: cancel their Stripe subscriptions, retrying later if needed. */
+workspaceInternalRouter.post('/cancel-pending', async (_req, res) => {
+  try {
+    await flushPendingSubscriptionCancels()
+    res.status(204).end()
+  } catch (err) {
+    console.error('[billing] pending subscription cancellation failed', err)
+    res.status(500).json({ error: 'could not cancel the subscription' })
+  }
+})
+
+workspaceInternalRouter.post('/:id/cancel-subscription', async (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>
+  pendingSubscriptionCancels.set(req.params.id, {
+    id: req.params.id,
+    name: typeof body.name === 'string' ? body.name : '',
+    stripeCustomerId: typeof body.stripeCustomerId === 'string' ? body.stripeCustomerId : null,
+    stripeSubscriptionId: typeof body.stripeSubscriptionId === 'string' ? body.stripeSubscriptionId : null,
+  })
+  try {
+    await flushPendingSubscriptionCancels()
+    res.status(204).end()
+  } catch (err) {
+    console.error('[billing] subscription cancellation failed', err)
+    res.status(500).json({ error: 'could not cancel the subscription' })
   }
 })
 

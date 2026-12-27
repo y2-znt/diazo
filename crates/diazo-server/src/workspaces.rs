@@ -70,6 +70,7 @@ const TRANSFER_OWNER: &str = include_str!("../queries/workspace_transfer_owner.s
 const REPLACEMENT: &str = include_str!("../queries/workspace_member_replacement.sql");
 const WORKSPACES_FOR_MEMBER: &str = include_str!("../queries/workspaces_for_member.sql");
 const PURGE: &str = include_str!("../queries/account_purge.sql");
+const BILLING: &str = include_str!("../queries/workspace_billing.sql");
 
 /// The letters of `nanoid`. There are 64, so each random byte picks one evenly.
 const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -1662,6 +1663,10 @@ impl Workspaces {
             return StatusCode::NOT_FOUND.into_response();
         }
         let _guard = self.writes.lock().await;
+        if let Err(error) = self.node.cancel_pending_subscriptions().await {
+            eprintln!("pending subscription cancellations not done: {error}");
+            return internal_error("could not cancel the previous subscriptions");
+        }
         let rows = match self
             .database
             .owned_rows(WORKSPACES_FOR_MEMBER, &[user])
@@ -1678,6 +1683,7 @@ impl Workspaces {
             .filter_map(|row| row.try_get::<_, String>("workspace_id").ok())
             .collect();
         let mut events = Vec::with_capacity(workspace_ids.len());
+        let mut doomed = Vec::new();
         for workspace in &workspace_ids {
             let owner = match self.database.owned_rows(OWNER, &[workspace]).await {
                 Ok(rows) => rows
@@ -1715,6 +1721,26 @@ impl Workspaces {
                         "id": workspace,
                         "purgeOwnerId": user,
                     }));
+                    let billing = match self.database.owned_rows(BILLING, &[workspace]).await {
+                        Ok(rows) => rows.first().map(|row| {
+                            (
+                                row.try_get::<_, String>("name").unwrap_or_default(),
+                                row.try_get::<_, Option<String>>("stripe_customer_id")
+                                    .ok()
+                                    .flatten(),
+                                row.try_get::<_, Option<String>>("stripe_subscription_id")
+                                    .ok()
+                                    .flatten(),
+                            )
+                        }),
+                        Err(error) => {
+                            eprintln!("workspace billing not read: {}", reasons(&*error));
+                            return internal_error("could not leave the workspaces");
+                        }
+                    };
+                    if let Some((name, customer, subscription)) = billing {
+                        doomed.push((workspace.clone(), name, customer, subscription));
+                    }
                 }
             } else {
                 events.push(json!({
@@ -1735,6 +1761,25 @@ impl Workspaces {
         let mut delivered = true;
         for event in events {
             delivered &= self.tell(event).await;
+        }
+        let mut cancelled = true;
+        for (id, name, customer, subscription) in doomed {
+            if let Err(error) = self
+                .node
+                .cancel_workspace_subscription(
+                    &id,
+                    &name,
+                    customer.as_deref(),
+                    subscription.as_deref(),
+                )
+                .await
+            {
+                eprintln!("workspace subscription not cancelled: {error}");
+                cancelled = false;
+            }
+        }
+        if !cancelled {
+            return internal_error("could not cancel the subscription");
         }
         if !delivered {
             return internal_away();

@@ -142,6 +142,44 @@ impl Node {
         Ok(())
     }
 
+    /// Node cancels the Stripe subscription of a workspace that an account deletion removed.
+    pub(crate) async fn cancel_workspace_subscription(
+        &self,
+        id: &str,
+        name: &str,
+        customer: Option<&str>,
+        subscription: Option<&str>,
+    ) -> Result<(), Failure> {
+        let path = format!("workspaces/{}/cancel-subscription", encoded(id));
+        let body = serde_json::json!({
+            "name": name,
+            "stripeCustomerId": customer,
+            "stripeSubscriptionId": subscription,
+        });
+        let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, &path, &body)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Node retries the subscriptions whose cancellation failed after a purge.
+    pub(crate) async fn cancel_pending_subscriptions(&self) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(
+                Method::POST,
+                "workspaces/cancel-pending",
+                &serde_json::json!({}),
+            ),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// How many canvases each workspace holds in Node's memory.
     pub(crate) async fn workspace_counts(&self) -> Result<HashMap<String, i64>, Failure> {
         #[derive(Deserialize)]
