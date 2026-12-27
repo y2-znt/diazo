@@ -269,6 +269,12 @@ describe.skipIf(!binary)('Node and Rust write the same workspaces', () => {
     rust = await startRust(binary as string, {
       env: { ...env, BETTER_AUTH_URL: node.base, NODE_SERVER_URL: node.base },
     })
+    /* Rust resyncs Node's memory as it starts, and its own writes wait for that:
+       once this one is answered, no older snapshot can hide a workspace. */
+    const warmUp = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Warm-up' })
+    expect(warmUp.status).toBe(200)
+    const removed = await ask(rust.port, 'DELETE', `/api/workspaces/${json<{ id: string }>(warmUp).id}`, owner.header())
+    expect(removed.status).toBe(200)
   }, 240_000)
 
   afterAll(async () => {

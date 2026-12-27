@@ -1,6 +1,7 @@
 import https from 'node:https'
 import http from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
+import process from 'node:process'
 const real = https.request
 https.request = (o, ...r) => {
   const host = o?.host ?? o?.hostname ?? ''
