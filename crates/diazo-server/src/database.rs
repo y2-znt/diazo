@@ -85,12 +85,11 @@ impl Database {
             .collect();
         let deadline = Instant::now() + limit;
         let client = self.connection(deadline).await?;
-        let asked = Instant::now();
         let Ok(rows) = timeout_at(deadline, client.query_typed(query, &typed)).await else {
             // Its other end may be gone without a word: back in the pool, it
-            // would make the next requests wait too. Unless it came too late to
-            // tell, as one slow to open: the next request finds it ready.
-            if asked.elapsed() > TIMEOUT / 2 {
+            // would make the next requests wait too. One just opened may only
+            // have come late: the next request finds it ready.
+            if Object::metrics(&client).recycle_count > 0 {
                 drop(Object::take(client));
             }
             return Err("no answer in time".into());
@@ -256,16 +255,38 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_open_just_in_time_serves_the_next_request() -> Result<(), Failure> {
-        let database = slow_postgres(TIMEOUT * 4 / 5, TIMEOUT / 4).await?;
+        let database = slow_postgres(TIMEOUT * 2 / 5, TIMEOUT * 2 / 3).await?;
         assert!(database.rows("", &[]).await.is_err());
         assert!(database.rows("", &[]).await?.is_empty());
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_connection_that_had_time_to_answer_is_closed() -> Result<(), Failure> {
-        let database = slow_postgres(Duration::ZERO, TIMEOUT * 2).await?;
+    async fn a_new_connection_that_never_answers_is_kept_only_once() -> Result<(), Failure> {
+        let database = slow_postgres(Duration::ZERO, OWNED_TIMEOUT).await?;
         assert!(database.rows("", &[]).await.is_err());
+        assert_eq!(database.0.status().size, 1);
+        assert!(database.rows("", &[]).await.is_err());
+        assert_eq!(database.0.status().size, 0);
+        Ok(())
+    }
+
+    /// The second half waits for the first, and has too little time left to tell
+    /// a dead connection from a slow one: kept, dead ones would never leave.
+    #[tokio::test]
+    async fn a_used_connection_that_came_late_is_closed() -> Result<(), Failure> {
+        let database = Arc::new(slow_postgres(Duration::ZERO, TIMEOUT * 3 / 5).await?);
+        let reads: Vec<_> = (0..CONNECTIONS * 2)
+            .map(|_| {
+                let database = Arc::clone(&database);
+                tokio::spawn(async move { database.rows("", &[]).await.is_ok() })
+            })
+            .collect();
+        let mut answered = 0;
+        for read in reads {
+            answered += usize::from(read.await?);
+        }
+        assert_eq!(answered, CONNECTIONS);
         assert_eq!(database.0.status().size, 0);
         Ok(())
     }
