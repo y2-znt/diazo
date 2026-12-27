@@ -4,7 +4,7 @@
 use std::{error::Error, iter::successors, time::Duration};
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::{
     Config, Row,
     config::{SslMode, SslNegotiation},
@@ -20,6 +20,15 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 /// A write has no Node to hand the request to: it waits as long as a person
 /// would, and is not committed past that.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Once `COMMIT` is sent nothing takes the write back: an error would be wrong
+/// about it. `ANSWER_TIMEOUT_MS` of `server/rustOwned.ts` covers both waits.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Postgres gives a statement up sooner than its client does, or it would go on
+/// waiting for a lock for nobody. In one trip, and for this transaction only: a
+/// shared pooler may give the connection to someone else next.
+const BEGIN: &str = "begin; set local statement_timeout = '4s'";
 
 /// To open a connection, which may take several trips to a database far away.
 /// Until then a database that hangs keeps every place, even once it is back.
@@ -80,17 +89,17 @@ impl Database {
         Ok(rows?)
     }
 
-    /// Runs one statement in a transaction, and returns the rows it changed.
+    /// Runs one statement in a transaction, and returns its `returning` rows.
     /// Postgres finishes a statement it has begun even when its client is gone,
     /// and commits one that stands on its own. `COMMIT` is therefore only sent
     /// once the statement has answered: a write given up on, or cut by the end
-    /// of this process, is rolled back. A connection that does not answer in
-    /// time is closed, never returned to the pool.
+    /// of this process, is rolled back. A connection whose transaction did not
+    /// end is closed, which rolls it back, never returned to the pool.
     pub(crate) async fn write(
         &self,
         query: &str,
         parameters: &[Value<'_>],
-    ) -> Result<u64, Failure> {
+    ) -> Result<Vec<Row>, Failure> {
         self.transaction(None, query, parameters).await
     }
 
@@ -101,7 +110,7 @@ impl Database {
         lock: (&str, &str),
         query: &str,
         parameters: &[Value<'_>],
-    ) -> Result<u64, Failure> {
+    ) -> Result<Vec<Row>, Failure> {
         self.transaction(Some(lock), query, parameters).await
     }
 
@@ -110,31 +119,31 @@ impl Database {
         lock: Option<(&str, &str)>,
         query: &str,
         parameters: &[Value<'_>],
-    ) -> Result<u64, Failure> {
+    ) -> Result<Vec<Row>, Failure> {
         let typed = typed(parameters);
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let pool = self.0.clone();
         let opening = tokio::spawn(async move { pool.get().await });
-        let mut client = timeout_at(deadline, opening).await???;
-        let done = timeout_at(deadline, async {
-            let transaction = client.transaction().await?;
+        let client = timeout_at(deadline, opening).await???;
+        let ran = timeout_at(deadline, async {
+            client.batch_execute(BEGIN).await?;
             if let Some((lock, name)) = lock {
-                transaction
-                    .execute_typed(lock, &[(&name, Type::TEXT)])
-                    .await?;
+                client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
             }
-            let changed = transaction.execute_typed(query, &typed).await?;
-            transaction.commit().await?;
-            Ok(changed)
+            client.query_typed(query, &typed).await
         })
         .await;
-        match done {
-            Ok(result) => result,
-            Err(_) => {
-                drop(Object::take(client));
-                Err("no answer in time".into())
-            }
-        }
+        let failure: Failure = match ran {
+            Ok(Ok(rows)) => match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
+                Ok(Ok(())) => return Ok(rows),
+                Ok(Err(error)) => error.into(),
+                Err(_) => "no answer to the commit, the write may have been made".into(),
+            },
+            Ok(Err(error)) => error.into(),
+            Err(_) => "no answer in time".into(),
+        };
+        drop(Object::take(client));
+        Err(failure)
     }
 }
 
@@ -235,14 +244,10 @@ mod tests {
                 let mut body = vec![0; client.read_u32().await? as usize - 4];
                 client.read_exact(&mut body).await?;
                 let answer: &[u8] = match tag {
-                    b'Q' if body.starts_with(b"COMMIT") => {
+                    b'Q' if body.starts_with(b"commit") => {
                         kept = true;
                         open = false;
                         b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I"
-                    }
-                    b'Q' if body.starts_with(b"ROLLBACK") => {
-                        open = false;
-                        b"C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I"
                     }
                     b'Q' => {
                         open = true;

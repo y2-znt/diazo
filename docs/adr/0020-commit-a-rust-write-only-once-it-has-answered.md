@@ -13,6 +13,7 @@ ADR 0019 says a write Rust answers commits or rolls back before answering. A lon
 ## Decision
 
 - **Rust sends `COMMIT` only once the statement has answered.** A write it gives up on, or that its death cuts, is rolled back.
+- **Postgres gives a statement up after 4 s, sooner than Rust (5 s)**, so nothing keeps waiting for a lock for nobody. Rust then waits up to 10 s more for the answer to `COMMIT`, because nothing takes it back.
 - **When Rust says it opens no database, Node keeps the tables** Rust would own.
 - **An account deletion is refused while Rust is away, and empties the settings and the agent keys last.**
 
@@ -25,5 +26,5 @@ ADR 0019 says a write Rust answers commits or rolls back before answering. A lon
 
 - Good: a failed deletion keeps the settings and the agent keys.
 - Bad: a write of one statement costs two more round trips.
-- Bad: a connection lost during `COMMIT` leaves the outcome unknown.
+- Bad: a connection lost during `COMMIT`, or a `COMMIT` that takes more than 10 s, leaves the outcome unknown: the person gets an error although the write may have been made.
 - Bad: the settings are emptied after the canvases. If that last step fails (a locked row, a Rust that is frozen or dies), the answer is an error, the canvases are gone, and the account, its settings and its keys remain. The deletion can be run again.
