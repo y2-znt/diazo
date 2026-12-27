@@ -126,9 +126,16 @@ impl Node {
     }
 
     /// Node reads Postgres again and restores its memory and open rooms.
-    pub(crate) async fn workspace_resync(&self) -> Result<(), Failure> {
-        let response =
-            timeout(EVENT_TIMEOUT, self.send(Method::POST, "workspaces/resync")).await??;
+    pub(crate) async fn workspace_resync(&self, purge_owner: Option<&str>) -> Result<(), Failure> {
+        let body = match purge_owner {
+            Some(owner) => serde_json::json!({ "purgeOwnerId": owner }),
+            None => serde_json::json!({}),
+        };
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, "workspaces/resync", &body),
+        )
+        .await??;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(format!("node answered {}", response.status()).into());
         }

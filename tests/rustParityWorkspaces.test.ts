@@ -1096,6 +1096,26 @@ describe.skipIf(!binary)('a lost workspace notification is retried', () => {
     }
   })
 
+  it('deletes the canvas when the deleted notification falls back to resync', async () => {
+    const leaving = await new Client(server).signUp('resync-purge@test.dev', 'Resync Purge')
+    const created = await leaving.post('/api/workspaces', { name: 'Resync purge' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const canvas = await leaving.post('/api/canvases', { name: 'Resync canvas', workspaceId })
+    const canvasId = ((await canvas.json()) as { id: string }).id
+    try {
+      failEvents = true
+      expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(200)
+      failEvents = false
+      await until(
+        async () => (await database.pg.query('select 1 from canvases where id = $1', [canvasId])).length === 0,
+        'the canvas to be deleted by the resync fallback',
+      )
+      expect(await database.pg.query('select 1 from workspaces where id = $1', [workspaceId])).toEqual([])
+    } finally {
+      failEvents = false
+    }
+  })
+
   it('does not make a deleted user the successor when the add notification was lost', async () => {
     const departing = await new Client(server).signUp('retry-departing@test.dev', 'Departing')
     const temporary = await new Client(server).signUp('retry-temporary@test.dev', 'Temporary')

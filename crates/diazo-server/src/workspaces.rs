@@ -142,10 +142,16 @@ impl Events {
                 }
             }
         }
-        if event.get("kind").and_then(Value::as_str) == Some("invite-mail") {
+        let kind = event.get("kind").and_then(Value::as_str);
+        if kind == Some("invite-mail") {
             return false;
         }
-        match self.node.workspace_resync().await {
+        let purge_owner = if matches!(kind, Some("deleted" | "resync")) {
+            event.get("purgeOwnerId").and_then(Value::as_str)
+        } else {
+            None
+        };
+        match self.node.workspace_resync(purge_owner).await {
             Ok(()) => true,
             Err(error) => {
                 eprintln!("workspace change not told to node: {error}");
@@ -1369,10 +1375,18 @@ impl Workspaces {
     }
 
     async fn resync_if_uncertain(&self, error: &Failure) -> bool {
+        self.resync_if_uncertain_for(error, None).await
+    }
+
+    async fn resync_if_uncertain_for(&self, error: &Failure, purge_owner: Option<&str>) -> bool {
         if !commit_uncertain(error.as_ref()) {
             return false;
         }
-        self.tell(json!({ "kind": "resync" })).await;
+        let event = match purge_owner {
+            Some(owner) => json!({ "kind": "resync", "purgeOwnerId": owner }),
+            None => json!({ "kind": "resync" }),
+        };
+        self.tell(event).await;
         true
     }
 
@@ -1534,7 +1548,7 @@ impl Workspaces {
             {
                 Ok(results) => results,
                 Err(error) => {
-                    self.resync_if_uncertain(&error).await;
+                    self.resync_if_uncertain_for(&error, Some(user)).await;
                     return Err(error);
                 }
             };
@@ -1715,7 +1729,7 @@ impl Workspaces {
                 "account workspaces and settings not purged: {}",
                 reasons(&*error)
             );
-            self.resync_if_uncertain(&error).await;
+            self.resync_if_uncertain_for(&error, Some(user)).await;
             return internal_error("could not delete the account's workspaces");
         }
         let mut delivered = true;

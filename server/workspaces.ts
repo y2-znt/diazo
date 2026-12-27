@@ -505,14 +505,15 @@ async function applySubscriptionNow(
       .update(t.workspaces)
       .set({ ...patch, updatedAt })
       .where(eq(t.workspaces.id, id))
-  Object.assign(ws, patch, { updatedAt })
+  const current = records.get(id) ?? ws
+  Object.assign(current, patch, { updatedAt })
   if (superseded) {
     console.warn(
       `[billing] workspace ${id} moved to subscription ${patch.stripeSubscriptionId}; cancelling ${superseded}`,
     )
     billing.cancelSubscriptionById(superseded).catch((err) => console.error('[billing] cancel superseded failed', err))
   }
-  return { ws, applied: true }
+  return { ws: current, applied: true }
 }
 
 export function setCustomer(id: string, stripeCustomerId: string): void {
@@ -1141,10 +1142,14 @@ workspaceInternalRouter.get('/counts', (_req, res) => {
 })
 
 /** Rust could not deliver an event: Node reads Postgres and restores memory and rooms. */
-workspaceInternalRouter.post('/resync', async (_req, res, next) => {
+workspaceInternalRouter.post('/resync', async (req, res, next) => {
   try {
+    const purgeOwnerId =
+      typeof (req.body as { purgeOwnerId?: unknown } | undefined)?.purgeOwnerId === 'string'
+        ? (req.body as { purgeOwnerId: string }).purgeOwnerId
+        : undefined
     workspaceGeneration += 1
-    await inWorkspaceOrder(() => resyncWorkspacesFromDb())
+    await inWorkspaceOrder(() => resyncWorkspacesFromDb(purgeOwnerId))
     res.status(204).end()
   } catch (err) {
     next(err)
@@ -1194,7 +1199,7 @@ function inWorkspaceOrder<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** Rust starts again (or an event was missed): memory and rooms follow Postgres. */
-async function resyncWorkspacesFromDb(): Promise<void> {
+async function resyncWorkspacesFromDb(purgeOwnerId?: string): Promise<void> {
   let generation = workspaceGeneration
   let snapshot = await readWorkspaceState()
   for (let retry = 0; retry < 3 && generation !== workspaceGeneration; retry += 1) {
@@ -1209,6 +1214,12 @@ async function resyncWorkspacesFromDb(): Promise<void> {
     const detached = canvasIdsOfWorkspace(id)
     const former = [...(oldMembers.get(id)?.keys() ?? [])]
     store.detachWorkspace(id)
+    if (purgeOwnerId) {
+      for (const canvasId of detached) {
+        const canvas = store.getCanvas(canvasId)
+        if (canvas?.ownerId === purgeOwnerId) store.deleteCanvas(canvasId)
+      }
+    }
     rememberFrameStatuses(id, null)
     if (detached.length) accessChanged(detached)
     if (former.length) notifyUsers(former, { type: 'canvases' })
@@ -1252,6 +1263,12 @@ async function resyncWorkspacesFromDb(): Promise<void> {
   for (const id of stale) {
     const detached = canvasIdsOfWorkspace(id)
     store.detachWorkspace(id)
+    if (purgeOwnerId) {
+      for (const canvasId of detached) {
+        const canvas = store.getCanvas(canvasId)
+        if (canvas?.ownerId === purgeOwnerId) store.deleteCanvas(canvasId)
+      }
+    }
     if (detached.length) accessChanged(detached)
   }
 }
@@ -1376,7 +1393,7 @@ async function applyWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
       return
     }
     case 'resync': {
-      await resyncWorkspacesFromDb()
+      await resyncWorkspacesFromDb(event.purgeOwnerId)
       return
     }
     case 'invite-mail': {
