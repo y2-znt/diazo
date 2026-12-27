@@ -1,22 +1,17 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, request, type OutgoingHttpHeaders } from 'node:http'
-import { createServer as tcp } from 'node:net'
-import { connect, type AddressInfo } from 'node:net'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
-import WebSocket from 'ws'
-import { boot, Client, until, type Server } from './harness.ts'
-import { differences, rustBinary, startRust, writtenBy, type Answer, type RustServer } from './rustParityRig.ts'
+import { boot, Client, type Server } from './harness.ts'
+import { rustBinary } from './rustParityRig.ts'
 import { startDatabase } from './workerRig.ts'
 
 const binary = rustBinary()
 
-/* waiting for Rust to come back and for Node to take the port */
 vi.setConfig({ testTimeout: 60_000 })
 
-const json = <T = Record<string, unknown>>(answer: Answer) =>
-  JSON.parse(Buffer.from(answer.body, 'latin1').toString()) as T
 const idOf = async (client: Client) => ((await (await client.get('/api/me')).json()) as { id: string }).id
 
 describe.skipIf(!binary).each(['node', 'rust'])('purge %s', (mode) => {
@@ -62,14 +57,6 @@ describe.skipIf(!binary).each(['node', 'rust'])('purge %s', (mode) => {
     await database?.remove()
     rmSync(dir, { recursive: true, force: true })
   })
-  const halt = async () => {
-    await new Promise((r) => setTimeout(r, 400))
-    server.stop()
-    await server.stopped
-  }
-  const reboot = async () => {
-    server = await boot({ ...env, PORT: String(server.port) }, undefined, inject('templateDir'))
-  }
   it('G1 a canvas shared with a guest outlives its owner', async () => {
     const guest = await new Client(server).signUp('g-guest@test.dev', 'Guest')
     const solo = await new Client(server).signUp('g-solo@test.dev', 'Solo')

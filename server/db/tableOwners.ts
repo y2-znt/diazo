@@ -88,7 +88,6 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   verification: 'node',
   voices: 'node',
   webhooks: 'node',
-  workspace_purges: 'rust',
   workspace_invites: 'rust',
   workspace_members: 'rust',
   workspaces: 'rust',

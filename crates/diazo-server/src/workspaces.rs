@@ -70,11 +70,7 @@ const TRANSFER_OWNER: &str = include_str!("../queries/workspace_transfer_owner.s
 const REPLACEMENT: &str = include_str!("../queries/workspace_member_replacement.sql");
 const WORKSPACES_FOR_MEMBER: &str = include_str!("../queries/workspaces_for_member.sql");
 const PURGE: &str = include_str!("../queries/account_purge.sql");
-const PURGE_REFUSED: &str = include_str!("../queries/account_purge_refused.sql");
 const BILLING: &str = include_str!("../queries/workspace_billing.sql");
-const PURGE_DUE: &str = include_str!("../queries/workspace_purge_due.sql");
-const PURGE_CANCEL: &str = include_str!("../queries/workspace_purge_cancel.sql");
-const PURGE_DELETE: &str = include_str!("../queries/workspace_purges_delete.sql");
 
 /// The letters of `nanoid`. There are 64, so each random byte picks one evenly.
 const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -478,76 +474,6 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
     }
 }
 
-/// An account purge that Stripe refused to finish stays due in
-/// `workspace_purges`: the account is gone, its doomed workspaces still have a
-/// `purge_id`, and a workspace created after the refusal while the purge is
-/// due (by its owner, whose account is being deleted all the same) takes the
-/// same `purge_id` and is cancelled with it. One failed cancellation never
-/// holds back another account.
-async fn settle_purges(database: &Database, node: &Node) -> Result<(), String> {
-    let rows = match database.owned_rows(PURGE_DUE, &[]).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            eprintln!("pending purges not read: {}", reasons(&*error));
-            return Err(error.to_string());
-        }
-    };
-    let mut failed = Vec::new();
-    for row in rows {
-        let Some(id) = row.try_get::<_, String>("id").ok() else {
-            continue;
-        };
-        let Some(purge_id) = row.try_get::<_, Option<String>>("purge_id").ok().flatten() else {
-            continue;
-        };
-        let name = row.try_get::<_, String>("name").unwrap_or_default();
-        let customer = row
-            .try_get::<_, Option<String>>("stripe_customer_id")
-            .ok()
-            .flatten();
-        let subscription = row
-            .try_get::<_, Option<String>>("stripe_subscription_id")
-            .ok()
-            .flatten();
-        if let Err(error) = node
-            .cancel_workspace_subscription(&id, &name, customer.as_deref(), subscription.as_deref())
-            .await
-        {
-            eprintln!("pending subscription not cancelled: {error}");
-            failed.push(purge_id);
-            continue;
-        }
-        let params = [Param::Text(&purge_id)];
-        if let Err(error) = database.write(PURGE_CANCEL, &params).await {
-            eprintln!("pending purge not cleared: {}", reasons(&*error));
-            failed.push(purge_id);
-            continue;
-        }
-        // A purge is finished once no workspace carries its id any more; a
-        // failure here keeps the row, and it is read again next time.
-        let left = match database.owned_rows(PURGE_DUE, &[]).await {
-            Ok(rows) => rows.iter().any(|r| {
-                r.try_get::<_, Option<String>>("purge_id")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(purge_id.as_str())
-            }),
-            Err(_) => true,
-        };
-        if !left {
-            let _ = database
-                .write(PURGE_DELETE, &[Param::Text(&purge_id)])
-                .await;
-        }
-    }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err("pending subscription cancellations still failing".to_owned())
-    }
-}
-
 impl Workspaces {
     pub fn new(
         database: Arc<Database>,
@@ -579,22 +505,12 @@ impl Workspaces {
     /// Once Node is reachable again (a new Rust process, a missed event), its
     /// memory and open rooms are brought back to what Postgres says.
     pub fn start(&self) {
-        let database = Arc::clone(&self.database);
-        let node = Arc::clone(&self.node);
         let events = Arc::clone(&self.events);
         let writes = Arc::clone(&self.writes);
         tokio::spawn(async move {
             let _guard = writes.lock().await;
-            let _ = settle_purges(&database, &node).await;
             events.say(json!({ "kind": "resync" })).await;
         });
-    }
-
-    /// Retries the subscriptions a failed purge or a dead process left behind.
-    async fn settle(&self) {
-        if let Err(error) = settle_purges(&self.database, &self.node).await {
-            eprintln!("pending cancellations still failing: {error}");
-        }
     }
 
     /// The user of a request this server may answer, or `None` when the
@@ -1698,17 +1614,12 @@ impl Workspaces {
     }
 
     /// `purgeUserData`: leaving every workspace, transferring or deleting the
-    /// owned ones, emptying the settings. The subscriptions of the doomed
-    /// workspaces are cancelled before the account goes; when Stripe refuses
-    /// one, that purge stays due in `workspace_purges` and its workspaces go
-    /// on without the account, while a later attempt, a start or the next
-    /// purge picks the cancellation up again. Only those workspaces are kept.
+    /// owned ones, and emptying the settings, all in one transaction.
     pub async fn internal_purge(&self, user: &str, headers: &HeaderMap) -> Response {
         if !secret_matches(&self.versions, headers) {
             return StatusCode::NOT_FOUND.into_response();
         }
         let _guard = self.writes.lock().await;
-        self.settle().await;
         let rows = match self
             .database
             .owned_rows(WORKSPACES_FOR_MEMBER, &[user])
@@ -1792,7 +1703,7 @@ impl Workspaces {
                 }));
             }
         }
-        let mut refused = Vec::new();
+        let mut cancelled = true;
         for (id, name, customer, subscription) in &doomed {
             if let Err(error) = self
                 .node
@@ -1805,41 +1716,10 @@ impl Workspaces {
                 .await
             {
                 eprintln!("workspace subscription not cancelled: {error}");
-                refused.push(id.clone());
+                cancelled = false;
             }
         }
-        if !refused.is_empty() {
-            // One row for the purge, one attribution per refused workspace:
-            // both go in the statement that deletes the account, so an
-            // account is never gone without them. The purge stays due until
-            // every one of those workspaces is cancelled.
-            let subscriptions: Vec<_> = doomed
-                .iter()
-                .map(|(id, name, customer, subscription)| {
-                    json!({
-                        "id": id,
-                        "name": name,
-                        "stripeCustomerId": customer,
-                        "stripeSubscriptionId": subscription,
-                    })
-                })
-                .collect();
-            let text = serde_json::to_string(&subscriptions).unwrap_or_else(|_| "[]".to_string());
-            let refused_text = serde_json::to_string(&refused).unwrap_or_else(|_| "[]".to_string());
-            let params = [
-                Param::Text(user),
-                Param::Text(&text),
-                Param::Bigint(now_ms()),
-                Param::Text(&refused_text),
-            ];
-            if let Err(error) = self.database.write(PURGE_REFUSED, &params).await {
-                eprintln!(
-                    "account workspaces and settings not purged: {}",
-                    reasons(&*error)
-                );
-                self.resync_if_uncertain_for(&error, Some(user)).await;
-                return internal_error("could not delete the account's workspaces");
-            }
+        if !cancelled {
             return internal_error("could not cancel the subscription");
         }
         if let Err(error) = self.database.write(PURGE, &[Param::Text(user)]).await {

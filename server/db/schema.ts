@@ -157,21 +157,8 @@ export const workspaces = pgTable('workspaces', {
   billingEventAt: bigint('billing_event_at', { mode: 'number' }),
   /** its frame statuses (shared/frameStatuses.ts); null uses the defaults */
   frameStatuses: jsonb('frame_statuses').$type<FrameStatus[]>(),
-  /** an account purge this workspace refused to be cancelled for: the purge
-   *  stays due until the subscription is gone (see workspacePurges) */
-  purgeId: text('purge_id'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
-})
-
-/** A deleted account whose Stripe cancellations are still due: the row goes
- *  once every subscription it names is cancelled, and a purge that cannot
- *  cancel leaves its workspaces here, next to the user, with `purge_id`. */
-export const workspacePurges = pgTable('workspace_purges', {
-  userId: text('user_id').primaryKey(),
-  /** what to cancel: [{ id, name, stripeCustomerId, stripeSubscriptionId }] */
-  subscriptions: jsonb('subscriptions').notNull(),
-  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 })
 
 /** Who is in a workspace, and as what. The owner IS listed here (role

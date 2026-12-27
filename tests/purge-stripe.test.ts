@@ -1,22 +1,17 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, request, type OutgoingHttpHeaders } from 'node:http'
-import { createServer as tcp } from 'node:net'
-import { connect, type AddressInfo } from 'node:net'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
-import WebSocket from 'ws'
-import { boot, Client, until, type Server } from './harness.ts'
-import { differences, rustBinary, startRust, writtenBy, type Answer, type RustServer } from './rustParityRig.ts'
+import { boot, Client, type Server } from './harness.ts'
+import { rustBinary } from './rustParityRig.ts'
 import { startDatabase } from './workerRig.ts'
 
 const binary = rustBinary()
 
-/* waiting for Rust to come back and for Node to take the port */
 vi.setConfig({ testTimeout: 60_000 })
 
-const json = <T = Record<string, unknown>>(answer: Answer) =>
-  JSON.parse(Buffer.from(answer.body, 'latin1').toString()) as T
 const idOf = async (client: Client) => ((await (await client.get('/api/me')).json()) as { id: string }).id
 
 describe.skipIf(!binary).each(['node', 'rust'])('purge %s', (mode) => {
@@ -93,6 +88,12 @@ describe.skipIf(!binary).each(['node', 'rust'])('purge %s', (mode) => {
   const users = async (email: string) =>
     (await database.pg.query('select id from "user" where email=$1', [email])).length
   const seen = (sub: string) => calls.filter((x) => x === `DELETE /v1/subscriptions/${sub}`).length
+  const q = (sql: string, p: unknown[] = []) => database.pg.query(sql, p as string[])
+  const SUB =
+    "update workspaces set status='active', plan='team', interval='month', seats=1, stripe_customer_id='cus_x', stripe_subscription_id=$2 where id=$1"
+  const mkws = async (c: Client, name: string) =>
+    ((await (await c.post('/api/workspaces', { name })).json()) as { id: string }).id
+  const nap = (n: number) => new Promise((r) => setTimeout(r, n))
   it('F3 Stripe down, then retry', async () => {
     const { c } = await paid('f3', 'sub_f3')
     broken.add('sub_f3')
@@ -204,5 +205,154 @@ describe.skipIf(!binary).each(['node', 'rust'])('purge %s', (mode) => {
     const out = { a: seen('sub_f9a') > 0, b: seen('sub_f9b') > 0 }
     console.log(`F9 ${mode}`, JSON.stringify({ first, second, third, ...out }))
     expect(out).toEqual({ a: true, b: true })
+  })
+  it('H7 two refused, only one accepted at retry', async () => {
+    const { c, id } = await paid('h1', 'sub_h1a')
+    const b = await mkws(c, 'b')
+    await halt()
+    await q(SUB, [b, 'sub_h1b'])
+    await reboot()
+    // the one read first (order by id) is accepted at retry
+    const firstIsA = id < b
+    broken.add('sub_h1a')
+    broken.add('sub_h1b')
+    const first = await drop(c)
+    const due0 = await q('select stripe_subscription_id s from workspaces where id in ($1,$2) order by id', [id, b])
+    const [ok, ko] = firstIsA ? ['sub_h1a', 'sub_h1b'] : ['sub_h1b', 'sub_h1a']
+    broken.delete(ok)
+    calls.length = 0
+    const second = await drop(c)
+    const due1 = await q('select stripe_subscription_id s from workspaces where id in ($1,$2) order by id', [id, b])
+    const purges: unknown[] = []
+    broken.clear()
+    await halt()
+    calls.length = 0
+    await reboot()
+    const alive = await users('h1@test.dev')
+    const third = alive ? await drop(c) : 'account gone'
+    await nap(1500)
+    console.log(
+      'H7',
+      third,
+      alive,
+      JSON.stringify({
+        first,
+        due0: due0.length,
+        second,
+        ok,
+        ko,
+        due1,
+        purges: purges.length,
+        user: await users('h1@test.dev'),
+        lostCancelledLater: seen(ko),
+      }),
+    )
+    expect(seen(ko)).toBeGreaterThan(0)
+  })
+  it('H8 a refused purge keeps Node memory equal to Postgres, account still alive', async () => {
+    const { c, id } = await paid('h2', 'sub_h2')
+    const mate = await new Client(server).signUp('h2-mate@test.dev', 'M')
+    const mateId = await idOf(mate)
+    const shared = await mkws(c, 'shared')
+    const gone = await mkws(c, 'gone')
+    await halt()
+    await q(SUB, [shared, 'sub_ok1'])
+    await q(SUB, [gone, 'sub_ok2'])
+    await q("insert into workspace_members (workspace_id,user_id,role,added_by,added_at) values ($1,$2,'admin',$2,1)", [
+      shared,
+      mateId,
+    ])
+    await reboot()
+    const cv = async (w: string) => {
+      const r = await c.post('/api/canvases', { name: 'x', workspaceId: w })
+      expect(r.status).toBeLessThan(300)
+      return ((await r.json()) as { id: string }).id
+    }
+    const inShared = await cv(shared)
+    const inGone = await cv(gone)
+    const inPaid = await cv(id)
+    const code = async (w: Client, x: string) => (await w.get(`/api/canvases/${x}`)).status
+    const names = async (w: Client) =>
+      ((await (await w.get('/api/workspaces')).json()) as { workspaces: { name: string }[] }).workspaces
+        .map((x) => x.name)
+        .sort()
+    const view = async () => ({
+      owner: await names(c),
+      mate: await names(mate),
+      shared: await code(c, inShared),
+      gone: await code(c, inGone),
+      paid: await code(c, inPaid),
+    })
+    const start = await view()
+    broken.add('sub_h2')
+    const first = await drop(c)
+    await nap(1000)
+    const rows = await q('select name, owner_id=$4 as mate from workspaces where id in ($1,$2,$3) order by name', [
+      id,
+      shared,
+      gone,
+      mateId,
+    ])
+    const before = await view()
+    const cvs = await q('select id, workspace_id from canvases where id in ($1,$2,$3)', [inShared, inGone, inPaid])
+    await halt()
+    await reboot()
+    await nap(1000)
+    const after = await view()
+    console.log(
+      'H8',
+      JSON.stringify({
+        first,
+        start,
+        rows,
+        dead: cvs.some((r) => (r as { workspace_id: string }).workspace_id === gone),
+        before,
+        after,
+      }),
+    )
+    broken.clear()
+    expect(before).toEqual(after)
+    expect(after).toEqual(start)
+  })
+  it('H9 the account stays and pays for a new workspace: a restart must not cancel it', async () => {
+    const { c } = await paid('h4', 'sub_h4old')
+    broken.add('sub_h4old')
+    const first = await drop(c)
+    const n = await mkws(c, 'new')
+    await halt()
+    await q(SUB, [n, 'sub_h4new'])
+    broken.clear()
+    calls.length = 0
+    await reboot()
+    await nap(1500)
+    console.log(
+      'H9',
+      JSON.stringify({
+        first,
+        user: await users('h4@test.dev'),
+        newCancelled: seen('sub_h4new'),
+        oldCancelled: seen('sub_h4old'),
+      }),
+    )
+    expect(seen('sub_h4new')).toBe(0)
+  })
+  it('H10 nothing left once the purge is settled', async () => {
+    const { c, id } = await paid('h5', 'sub_h5')
+    const cv = ((await (await c.post('/api/canvases', { name: 'x', workspaceId: id })).json()) as { id: string }).id
+    broken.add('sub_h5')
+    const first = await drop(c)
+    broken.clear()
+    const second = await drop(c)
+    await nap(1000)
+    const out = {
+      first,
+      second,
+      user: await users('h5@test.dev'),
+      ws: (await q('select id from workspaces where id=$1', [id])).length,
+      cv: await q('select owner_id, workspace_id from canvases where id=$1', [cv]),
+      purges: 0,
+    }
+    console.log('H10', JSON.stringify(out))
+    expect(out.ws).toBe(0)
   })
 })
