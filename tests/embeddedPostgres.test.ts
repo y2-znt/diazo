@@ -28,7 +28,7 @@ import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import pg from 'pg'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { startEmbedded, stopEmbedded } from '../server/db/embeddedPostgres.ts'
+import { folderDenied, startEmbedded, stopEmbedded } from '../server/db/embeddedPostgres.ts'
 import { movePglite } from '../server/db/movePglite.ts'
 import { boot, Client, freePort, TSX, until } from './harness.ts'
 
@@ -37,6 +37,36 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 const bin = process.env.EMBEDDED_POSTGRES_BIN ?? ''
 // The CI job made for these must not pass by skipping.
 if (!bin && process.env.GITHUB_JOB === 'embedded-postgres') throw new Error('EMBEDDED_POSTGRES_BIN is not set')
+
+describe('a folder that belongs to another user', () => {
+  const data = mkdtempSync(path.join(tmpdir(), 'diazo-foreign-'))
+  const dir = path.join(data, 'postgres')
+  afterEach(() => vi.restoreAllMocks())
+  afterAll(() => rmSync(data, { recursive: true, force: true }))
+
+  it.skipIf(!process.geteuid).each([0o700, 0o750, 0o755])('says what to do when its mode is %o', async (mode) => {
+    mkdirSync(dir, { recursive: true })
+    chmodSync(dir, mode)
+    vi.spyOn(process, 'geteuid').mockReturnValue(statSync(dir).uid + 1)
+    const told = await startEmbedded('/no/such/bin', data, async () => {}).catch((error: Error) => error.message)
+    expect(told).toContain(`cannot use ${dir}`)
+    expect(told).toContain('do not delete it')
+    expect(told).toContain(`chown -R <user> "${dir}"`)
+    expect(statSync(dir).mode & 0o777).toBe(mode)
+  })
+
+  it.skipIf(!process.geteuid?.())('does not tell root to take the folder', async () => {
+    mkdirSync(dir, { recursive: true })
+    vi.spyOn(process, 'geteuid').mockReturnValue(0)
+    const told = await startEmbedded('/no/such/bin', data, async () => {}).catch((error: Error) => error.message)
+    expect(told).not.toContain('chown')
+  })
+
+  it('leaves any other error as it was', () => {
+    const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    for (const error of [missing, 'a string', undefined, null]) expect(folderDenied(error, dir)).toBe(error)
+  })
+})
 
 const alive = (pid: number) => {
   try {
