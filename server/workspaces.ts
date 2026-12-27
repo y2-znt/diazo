@@ -92,15 +92,18 @@ function save(workspaceId: string, write: () => Promise<unknown>) {
   swallow(inOrder(workspaceId, write), write)
 }
 
-export async function hydrateWorkspaces(): Promise<void> {
+interface WorkspaceState {
+  records: Map<string, WorkspaceRecord>
+  members: Map<string, Map<string, Membership>>
+}
+
+async function readWorkspaceState(): Promise<WorkspaceState> {
   const [rows, memberRows] = await Promise.all([db.select().from(t.workspaces), db.select().from(t.workspaceMembers)])
-  records.clear()
-  members.clear()
-  forgetFrameStatuses()
+  const nextRecords = new Map<string, WorkspaceRecord>()
+  const nextMembers = new Map<string, Map<string, Membership>>()
   for (const r of rows) {
     const frameStatuses = storedStatuses(r.frameStatuses)
-    if (frameStatuses) rememberFrameStatuses(r.id, frameStatuses)
-    records.set(r.id, {
+    nextRecords.set(r.id, {
       id: r.id,
       name: r.name,
       ownerId: r.ownerId,
@@ -119,9 +122,27 @@ export async function hydrateWorkspaces(): Promise<void> {
     })
   }
   for (const m of memberRows) {
-    if (!records.has(m.workspaceId) || !isWorkspaceRole(m.role)) continue
-    membersOf(m.workspaceId).set(m.userId, { role: m.role, addedAt: m.addedAt })
+    if (!nextRecords.has(m.workspaceId) || !isWorkspaceRole(m.role)) continue
+    let map = nextMembers.get(m.workspaceId)
+    if (!map) nextMembers.set(m.workspaceId, (map = new Map()))
+    map.set(m.userId, { role: m.role, addedAt: m.addedAt })
   }
+  return { records: nextRecords, members: nextMembers }
+}
+
+function installWorkspaceState(next: WorkspaceState): void {
+  records.clear()
+  members.clear()
+  forgetFrameStatuses()
+  for (const [id, record] of next.records) {
+    records.set(id, record)
+    if (record.frameStatuses) rememberFrameStatuses(id, record.frameStatuses)
+  }
+  for (const [id, map] of next.members) members.set(id, map)
+}
+
+export async function hydrateWorkspaces(): Promise<void> {
+  installWorkspaceState(await readWorkspaceState())
 }
 
 /** A stored list read back; one that no longer parses (hand-edited) is the defaults. */
@@ -516,7 +537,12 @@ export async function removeMember(workspaceId: string, userId: string): Promise
       .filter(([id]) => id !== userId)
       .sort((a, b) => RANK[b[1].role] - RANK[a[1].role] || a[1].addedAt - b[1].addedAt || a[0].localeCompare(b[0]))[0]
     if (!successor) {
+      const owned = store
+        .allCanvases()
+        .filter((canvas) => canvas.workspaceId === workspaceId && canvas.ownerId === userId)
+        .map((canvas) => canvas.id)
       await deleteWorkspace(workspaceId)
+      for (const canvasId of owned) store.deleteCanvas(canvasId)
       return true
     }
     const nextOwner = successor[0]
@@ -1034,7 +1060,8 @@ workspaceInternalRouter.get('/counts', (_req, res) => {
 /** Rust could not deliver an event: Node reads Postgres and restores memory and rooms. */
 workspaceInternalRouter.post('/resync', async (_req, res, next) => {
   try {
-    await resyncWorkspacesFromDb()
+    workspaceGeneration += 1
+    await inWorkspaceOrder(() => resyncWorkspacesFromDb())
     res.status(204).end()
   } catch (err) {
     next(err)
@@ -1065,16 +1092,35 @@ interface WorkspaceEvent {
   addedAt?: number
   frameStatuses?: FrameStatus[] | null
   previousOwnerId?: string
+  purgeOwnerId?: string
   to?: string
   inviterName?: string
   workspaceName?: string
 }
 
+let workspaceGeneration = 0
+let workspaceSerial: Promise<void> = Promise.resolve()
+
+function inWorkspaceOrder<T>(work: () => Promise<T>): Promise<T> {
+  const next = workspaceSerial.then(work, work)
+  workspaceSerial = next.then(
+    () => {},
+    () => {},
+  )
+  return next
+}
+
 /** Rust starts again (or an event was missed): memory and rooms follow Postgres. */
 async function resyncWorkspacesFromDb(): Promise<void> {
+  let generation = workspaceGeneration
+  let snapshot = await readWorkspaceState()
+  for (let retry = 0; retry < 3 && generation !== workspaceGeneration; retry += 1) {
+    generation = workspaceGeneration
+    snapshot = await readWorkspaceState()
+  }
   const oldRecords = new Map(records)
   const oldMembers = new Map([...members].map(([id, map]) => [id, new Map(map)]))
-  await hydrateWorkspaces()
+  installWorkspaceState(snapshot)
   for (const id of oldRecords.keys()) {
     if (records.has(id)) continue
     const detached = canvasIdsOfWorkspace(id)
@@ -1171,6 +1217,12 @@ async function applyWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
       const detached = canvasIdsOfWorkspace(id)
       const former = [...(members.get(id)?.keys() ?? [])]
       store.detachWorkspace(id)
+      if (event.purgeOwnerId) {
+        for (const canvasId of detached) {
+          const canvas = store.getCanvas(canvasId)
+          if (canvas?.ownerId === event.purgeOwnerId) store.deleteCanvas(canvasId)
+        }
+      }
       records.delete(id)
       members.delete(id)
       rememberFrameStatuses(id, null)
@@ -1262,7 +1314,9 @@ async function applyWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
 
 workspaceInternalRouter.post('/events', async (req, res, next) => {
   try {
-    await applyWorkspaceEvent(req.body as WorkspaceEvent)
+    const event = req.body as WorkspaceEvent
+    workspaceGeneration += 1
+    await inWorkspaceOrder(() => applyWorkspaceEvent(event))
     res.status(204).end()
   } catch (err) {
     next(err)

@@ -476,6 +476,47 @@ describe.skipIf(!binary)('Node and Rust write the same workspaces', () => {
     expect((await ask(rust.port, 'DELETE', base, owner.header())).status).toBe(200)
   })
 
+  it('accepts an invite atomically with its stored role, never after it was revoked', async () => {
+    const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Invite race' })
+    const workspaceId = json<{ id: string }>(created).id
+    const base = `/api/workspaces/${workspaceId}`
+    const inviteA = json<{ invite: { id: string } }>(
+      await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'race-a@test.dev' }),
+    ).invite.id
+    expect((await ask(rust.port, 'DELETE', `${base}/invites/${inviteA}`, owner.header())).status).toBe(200)
+    const secret = readFileSync(path.join(dir, 'versions')).toString('latin1', 8, 72)
+    const accept = (invite: string, userId: string) =>
+      fetch(`http://127.0.0.1:${rust.port}/internal/workspaces/${workspaceId}/invites/${invite}/accept`, {
+        method: 'POST',
+        headers: { 'x-diazo-secret': secret, 'content-type': 'application/json' },
+        body: JSON.stringify({ userId, addedAt: Date.now() }),
+      })
+    const revoked = await accept(inviteA, viewerId)
+    expect(revoked.status).toBe(200)
+    expect(await revoked.json()).toEqual({ inserted: false })
+    expect(
+      await database.pg.query('select role from workspace_members where workspace_id = $1 and user_id = $2', [
+        workspaceId,
+        viewerId,
+      ]),
+    ).toEqual([])
+
+    const inviteB = json<{ invite: { id: string } }>(
+      await ask(rust.port, 'POST', `${base}/members`, owner.header(), { email: 'race-b@test.dev', role: 'member' }),
+    ).invite.id
+    await database.pg.query("update workspace_invites set role = 'admin' where id = $1", [inviteB])
+    const accepted = await accept(inviteB, viewerId)
+    expect(accepted.status).toBe(200)
+    expect(await accepted.json()).toEqual({ inserted: true })
+    expect(
+      await database.pg.query('select role from workspace_members where workspace_id = $1 and user_id = $2', [
+        workspaceId,
+        viewerId,
+      ]),
+    ).toEqual([{ role: 'admin' }])
+    expect((await ask(rust.port, 'DELETE', base, owner.header())).status).toBe(200)
+  })
+
   it('a removed member loses their canvases at once, open rooms included', async () => {
     const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Rooms' })
     const workspaceId = json<{ id: string }>(created).id
@@ -779,6 +820,21 @@ describe.skipIf(!binary)('with Rust in front, session renewal and account deleti
     expect(state).toEqual([{ owner_id: memberId, role: 'owner' }])
     expect(((await (await member.get(base)).json()) as { role: string }).role).toBe('owner')
     expect((await member.delete(base)).status).toBe(200)
+  })
+
+  it('deletes the canvases of a workspace whose last owner account is deleted', async () => {
+    const leaving = await new Client(server).signUp('last-owner@test.dev', 'Last Owner')
+    const created = await leaving.post('/api/workspaces', { name: 'Solo can' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const canvas = await leaving.post('/api/canvases', { name: 'Solo canvas', workspaceId })
+    expect(canvas.status).toBe(200)
+    const canvasId = ((await canvas.json()) as { id: string }).id
+    expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(200)
+    await until(
+      async () => (await database.pg.query('select 1 from canvases where id = $1', [canvasId])).length === 0,
+      'the canvas of the deleted workspace to be gone',
+    )
+    expect(await database.pg.query('select 1 from workspaces where id = $1', [workspaceId])).toEqual([])
   })
 
   it('keeps both workspaces when a later account deletion step fails', async () => {

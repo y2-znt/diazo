@@ -153,9 +153,11 @@ impl Node {
     /// Node cancels any Stripe subscription before the workspace row goes.
     pub(crate) async fn before_delete_workspace(&self, id: &str) -> Result<(), Failure> {
         let path = format!("workspaces/{}/before-delete", encoded(id));
-        let response = self
-            .send_json(Method::POST, &path, &serde_json::json!({}))
-            .await?;
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, &path, &serde_json::json!({})),
+        )
+        .await??;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(format!("node answered {}", response.status()).into());
         }

@@ -27,12 +27,12 @@ use axum::{
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::{sync::oneshot, time::sleep};
 use tokio_postgres::Row;
 
 use crate::{
     canvases::lock,
-    database::{Database, Value as Param, reasons},
+    database::{Database, Value as Param, commit_uncertain, reasons},
     json::Json,
     node::{AWAY, Node},
     preferences::{fail, is_js_space, parsed_body, secret_matches},
@@ -57,6 +57,7 @@ const MEMBER_ADD: &str = include_str!("../queries/workspace_member_add.sql");
 const MEMBER_ROLE: &str = include_str!("../queries/workspace_member_role.sql");
 const MEMBER_REMOVE: &str = include_str!("../queries/workspace_member_remove.sql");
 const INVITE_UPSERT: &str = include_str!("../queries/workspace_invite_upsert.sql");
+const INVITE_ACCEPT: &str = include_str!("../queries/workspace_invite_accept.sql");
 const INVITE_DELETE: &str = include_str!("../queries/workspace_invite_delete.sql");
 const INVITE_DELETE_BY_ID: &str = include_str!("../queries/workspace_invite_delete_by_id.sql");
 const USER_BY_EMAIL: &str = include_str!("../queries/workspace_user_by_email.sql");
@@ -91,44 +92,43 @@ pub struct Workspaces {
     versions: PathBuf,
     /// One workspace change at a time: two requests cannot both check the
     /// owner and then change who is in it, and Node hears changes in order.
-    writes: tokio::sync::Mutex<()>,
+    writes: Arc<tokio::sync::Mutex<()>>,
     billing_enabled: bool,
     mailer_configured: bool,
     production: bool,
 }
 
-/// Tells Node of each change until it hears it, in order: one missed answer
-/// delays the ones behind it instead of losing a revocation.
+struct QueuedEvent {
+    event: Value,
+    done: Option<oneshot::Sender<bool>>,
+}
+
+/// Tells Node of each change until it hears it, in order and independently of
+/// the caller: a browser or Node that goes away cannot lose a revocation.
 struct Events {
     node: Arc<Node>,
-    pending: std::sync::Mutex<VecDeque<Value>>,
+    pending: std::sync::Mutex<VecDeque<QueuedEvent>>,
     draining: AtomicBool,
 }
 
+/// How long a route waits for Node to apply its change before answering 503.
+const DELIVERY_WAIT: Duration = Duration::from_millis(2_000);
+
 impl Events {
     async fn say(self: &Arc<Self>, event: Value) -> bool {
-        let queued = {
-            let mut pending = lock(&self.pending);
-            if pending.is_empty() && !self.draining.load(Ordering::SeqCst) {
-                false
-            } else {
-                pending.push_back(event.clone());
-                true
-            }
-        };
-        if queued {
-            self.drain();
-            return false;
-        }
-        if self.try_send(&event).await {
-            return true;
-        }
-        lock(&self.pending).push_back(event);
+        let (done, answer) = oneshot::channel();
+        lock(&self.pending).push_back(QueuedEvent {
+            event,
+            done: Some(done),
+        });
         self.drain();
-        false
+        match tokio::time::timeout(DELIVERY_WAIT, answer).await {
+            Ok(Ok(delivered)) => delivered,
+            _ => false,
+        }
     }
 
-    async fn try_send(&self, event: &Value) -> bool {
+    async fn deliver(&self, event: &Value) -> bool {
         for attempt in 0..2 {
             match self.node.workspace_event(event).await {
                 Ok(()) => return true,
@@ -160,7 +160,10 @@ impl Events {
         let events = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                let head = lock(&events.pending).pop_front();
+                let head = {
+                    let pending = lock(&events.pending);
+                    pending.front().map(|queued| queued.event.clone())
+                };
                 let Some(event) = head else {
                     events.draining.store(false, Ordering::SeqCst);
                     if lock(&events.pending).is_empty() {
@@ -171,14 +174,15 @@ impl Events {
                     }
                     continue;
                 };
-                loop {
-                    match events.node.workspace_event(&event).await {
-                        Ok(()) => break,
-                        Err(error) => {
-                            eprintln!("workspace change still not told to node: {error}");
-                            sleep(Duration::from_millis(500)).await;
-                        }
+                if events.deliver(&event).await {
+                    let finished = lock(&events.pending).pop_front();
+                    if let Some(queued) = finished
+                        && let Some(done) = queued.done
+                    {
+                        let _ = done.send(true);
                     }
+                } else {
+                    sleep(Duration::from_millis(500)).await;
                 }
             }
         });
@@ -377,8 +381,6 @@ struct MemberBody {
 #[serde(rename_all = "camelCase")]
 struct AcceptBody {
     user_id: String,
-    role: String,
-    invited_by: String,
     added_at: i64,
 }
 
@@ -485,7 +487,7 @@ impl Workspaces {
             node,
             events,
             versions,
-            writes: tokio::sync::Mutex::new(()),
+            writes: Arc::new(tokio::sync::Mutex::new(())),
             billing_enabled,
             mailer_configured,
             production,
@@ -496,7 +498,9 @@ impl Workspaces {
     /// memory and open rooms are brought back to what Postgres says.
     pub fn start(&self) {
         let events = Arc::clone(&self.events);
+        let writes = Arc::clone(&self.writes);
         tokio::spawn(async move {
+            let _guard = writes.lock().await;
             events.say(json!({ "kind": "resync" })).await;
         });
     }
@@ -732,6 +736,7 @@ impl Workspaces {
             .await
         {
             eprintln!("workspace not created: {}", reasons(&*error));
+            self.resync_if_uncertain(&error).await;
             return fail(
                 headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -797,6 +802,7 @@ impl Workspaces {
             Ok(_) => {}
             Err(error) => {
                 eprintln!("workspace not renamed: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -887,6 +893,7 @@ impl Workspaces {
             Ok(_) => {}
             Err(error) => {
                 eprintln!("workspace statuses not saved: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -948,6 +955,7 @@ impl Workspaces {
             .await
         {
             eprintln!("workspace not deleted: {}", reasons(&*error));
+            self.resync_if_uncertain(&error).await;
             return fail(
                 headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1034,6 +1042,7 @@ impl Workspaces {
                 Ok(_) => {}
                 Err(error) => {
                     eprintln!("workspace member not added: {}", reasons(&*error));
+                    self.resync_if_uncertain(&error).await;
                     return fail(
                         headers,
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1116,6 +1125,7 @@ impl Workspaces {
             },
             Err(error) => {
                 eprintln!("workspace invite not saved: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1199,6 +1209,7 @@ impl Workspaces {
             Ok(_) => {}
             Err(error) => {
                 eprintln!("workspace member role not changed: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1262,6 +1273,7 @@ impl Workspaces {
             Ok(_) => {}
             Err(error) => {
                 eprintln!("workspace member not removed: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return fail(
                     headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1301,6 +1313,7 @@ impl Workspaces {
         let values = [Param::Text(id), Param::Text(invite)];
         if let Err(error) = self.database.write(INVITE_DELETE, &values).await {
             eprintln!("workspace invite not deleted: {}", reasons(&*error));
+            self.resync_if_uncertain(&error).await;
             return fail(
                 headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1352,6 +1365,14 @@ impl Workspaces {
 
     async fn tell(&self, event: Value) -> bool {
         self.events.say(event).await
+    }
+
+    async fn resync_if_uncertain(&self, error: &Failure) -> bool {
+        if !commit_uncertain(error.as_ref()) {
+            return false;
+        }
+        self.tell(json!({ "kind": "resync" })).await;
+        true
     }
 
     fn active(&self, row: &WorkspaceRow) -> bool {
@@ -1470,10 +1491,17 @@ impl Workspaces {
                     (MEMBER_ROLE, &role),
                     (MEMBER_REMOVE, &leaving),
                 ];
-                let results = self
+                let results = match self
                     .database
                     .write_steps(Some((LOCK, workspace)), &statements)
-                    .await?;
+                    .await
+                {
+                    Ok(results) => results,
+                    Err(error) => {
+                        self.resync_if_uncertain(&error).await;
+                        return Err(error);
+                    }
+                };
                 let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
                 let told = if removed {
                     self.tell(json!({
@@ -1498,24 +1526,42 @@ impl Workspaces {
                 (DELETE_INVITES, &params),
                 (DELETE, &params),
             ];
-            let results = self
+            let results = match self
                 .database
                 .write_steps(Some((LOCK, workspace)), &statements)
-                .await?;
+                .await
+            {
+                Ok(results) => results,
+                Err(error) => {
+                    self.resync_if_uncertain(&error).await;
+                    return Err(error);
+                }
+            };
             let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
             let told = if removed {
-                self.tell(json!({ "kind": "deleted", "id": workspace }))
-                    .await
+                self.tell(json!({
+                    "kind": "deleted",
+                    "id": workspace,
+                    "purgeOwnerId": user,
+                }))
+                .await
             } else {
                 true
             };
             return Ok((removed, told));
         }
         let values = [Param::Text(workspace), Param::Text(user)];
-        let rows = self
+        let rows = match self
             .database
             .write_locked((LOCK, workspace), MEMBER_REMOVE, &values)
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.resync_if_uncertain(&error).await;
+                return Err(error);
+            }
+        };
         let removed = !rows.is_empty();
         let told = if removed {
             self.tell(json!({
@@ -1545,6 +1591,7 @@ impl Workspaces {
             Ok((_removed, false)) => internal_away(),
             Err(error) => {
                 eprintln!("workspace member not removed: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 internal_error("could not remove the member")
             }
         }
@@ -1582,6 +1629,7 @@ impl Workspaces {
                 }
                 Err(error) => {
                     eprintln!("workspace member not removed: {}", reasons(&*error));
+                    self.resync_if_uncertain(&error).await;
                     return internal_error("could not leave the workspaces");
                 }
             }
@@ -1633,6 +1681,7 @@ impl Workspaces {
             Ok(rows) => rows,
             Err(error) => {
                 eprintln!("workspace member not added: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return internal_error("could not add the member");
             }
         };
@@ -1672,40 +1721,42 @@ impl Workspaces {
             Err(_) => return internal_bad("invalid body"),
         };
         let _guard = self.writes.lock().await;
-        let member = [
+        let values = [
+            Param::Text(invite),
             Param::Text(workspace),
             Param::Text(&parsed.user_id),
-            Param::Text(&parsed.role),
-            Param::Text(&parsed.invited_by),
             Param::Bigint(parsed.added_at),
         ];
-        let deleted = [Param::Text(invite)];
-        let statements: [(&str, &[Param<'_>]); 2] =
-            [(MEMBER_ADD, &member), (INVITE_DELETE_BY_ID, &deleted)];
-        let results = match self
+        let rows = match self
             .database
-            .write_steps(Some((LOCK, workspace)), &statements)
+            .write_locked((LOCK, workspace), INVITE_ACCEPT, &values)
             .await
         {
-            Ok(results) => results,
+            Ok(rows) => rows,
             Err(error) => {
                 eprintln!("workspace invite not accepted: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 return internal_error("could not accept the invite");
             }
         };
-        let inserted = results.first().is_some_and(|rows| !rows.is_empty());
-        if inserted
-            && !self
+        let inserted = !rows.is_empty();
+        if inserted {
+            let role = rows
+                .first()
+                .and_then(|row| row.try_get::<_, String>("role").ok())
+                .unwrap_or_else(|| "member".to_owned());
+            if !self
                 .tell(json!({
                     "kind": "member-added",
                     "workspaceId": workspace,
                     "userId": parsed.user_id,
-                    "role": parsed.role,
+                    "role": role,
                     "addedAt": parsed.added_at,
                 }))
                 .await
-        {
-            return internal_away();
+            {
+                return internal_away();
+            }
         }
         internal_json(&json!({ "inserted": inserted }))
     }
@@ -1720,6 +1771,7 @@ impl Workspaces {
             Ok(rows) => internal_json(&json!({ "deleted": !rows.is_empty() })),
             Err(error) => {
                 eprintln!("workspace invite not deleted: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 internal_error("could not delete the invite")
             }
         }
@@ -1762,6 +1814,7 @@ impl Workspaces {
             Ok(rows) => internal_json(&json!({ "updated": !rows.is_empty() })),
             Err(error) => {
                 eprintln!("workspace billing not saved: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 internal_error("could not save the billing state")
             }
         }
@@ -1793,6 +1846,7 @@ impl Workspaces {
             Ok(rows) => internal_json(&json!({ "updated": !rows.is_empty() })),
             Err(error) => {
                 eprintln!("workspace customer not saved: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 internal_error("could not save the customer")
             }
         }
@@ -1821,6 +1875,7 @@ impl Workspaces {
             Ok(rows) => internal_json(&json!({ "updated": !rows.is_empty() })),
             Err(error) => {
                 eprintln!("workspace seats not saved: {}", reasons(&*error));
+                self.resync_if_uncertain(&error).await;
                 internal_error("could not save the seats")
             }
         }

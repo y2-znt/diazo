@@ -240,17 +240,25 @@ async fn workspace_leave_all(
     Path(user): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces.internal_leave_all(&user, &headers).await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_leave_all(&user, &headers).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_act(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces.internal_act(&headers, &body).await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_act(&headers, &body).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_remove_member(
@@ -258,12 +266,16 @@ async fn workspace_remove_member(
     Path((workspace, user)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces
-        .internal_remove_member(&workspace, &user, &headers)
-        .await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_remove_member(&workspace, &user, &headers)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_add_member(
@@ -272,12 +284,16 @@ async fn workspace_add_member(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces
-        .internal_add_member(&workspace, &headers, &body)
-        .await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_add_member(&workspace, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_accept_invite(
@@ -286,12 +302,16 @@ async fn workspace_accept_invite(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces
-        .internal_accept_invite(&workspace, &invite, &headers, &body)
-        .await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_accept_invite(&workspace, &invite, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_delete_invite(
@@ -299,10 +319,14 @@ async fn workspace_delete_invite(
     Path(invite): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces.internal_delete_invite(&invite, &headers).await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_delete_invite(&invite, &headers).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_billing(
@@ -311,12 +335,16 @@ async fn workspace_billing(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces
-        .internal_billing(&workspace, &headers, &body)
-        .await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_billing(&workspace, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_customer(
@@ -325,12 +353,16 @@ async fn workspace_customer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces
-        .internal_customer(&workspace, &headers, &body)
-        .await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_customer(&workspace, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_seats(
@@ -339,10 +371,14 @@ async fn workspace_seats(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(workspaces) = &front.parts.workspaces else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    workspaces.internal_seats(&workspace, &headers, &body).await
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_seats(&workspace, &headers, &body).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// `purgeUserData` on Node, before an account goes: the tables are Rust's.
