@@ -159,10 +159,11 @@ export function folderDenied(error: unknown, dir: string): unknown {
   )
 }
 
-/** Postgres refuses the folder of another user, but only says so in its own log. */
+/** Postgres refuses the folder of another user, but only says so in its own log.
+ *  It refuses root whatever the folder: giving it to root would not help. */
 function refuseForeign(dir: string): void {
   const user = process.geteuid?.()
-  if (user === undefined || statSync(dir).uid === user) return
+  if (!user || statSync(dir).uid === user) return
   throw Object.assign(new Error(`${dir} belongs to another user`), { code: 'EPERM' })
 }
 

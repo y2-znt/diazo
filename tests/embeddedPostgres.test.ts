@@ -55,6 +55,13 @@ describe('a folder that belongs to another user', () => {
     expect(statSync(dir).mode & 0o777).toBe(mode)
   })
 
+  it.skipIf(!process.geteuid?.())('does not tell root to take the folder', async () => {
+    mkdirSync(dir, { recursive: true })
+    vi.spyOn(process, 'geteuid').mockReturnValue(0)
+    const told = await startEmbedded('/no/such/bin', data, async () => {}).catch((error: Error) => error.message)
+    expect(told).not.toContain('chown')
+  })
+
   it('leaves any other error as it was', () => {
     const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
     for (const error of [missing, 'a string', undefined, null]) expect(folderDenied(error, dir)).toBe(error)
