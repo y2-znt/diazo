@@ -115,9 +115,14 @@ function abandon(): void {
 /** Under another name until it is complete, so a stop midway starts again. */
 async function create(bin: string, dir: string, fill: () => Promise<void>): Promise<void> {
   const draft = `${dir}.new`
-  await release(draft)
-  rmSync(draft, { recursive: true, force: true })
-  mkdirSync(path.dirname(dir), { recursive: true })
+  const data = path.dirname(dir)
+  try {
+    await release(draft)
+    rmSync(draft, { recursive: true, force: true })
+    mkdirSync(data, { recursive: true })
+  } catch (error) {
+    throw folderDenied(error, data)
+  }
   try {
     await promisify(execFile)(
       path.join(bin, 'initdb'),
@@ -142,21 +147,29 @@ async function create(bin: string, dir: string, fill: () => Promise<void>): Prom
   }
 }
 
-/** A folder this user cannot open or change: names the folder, the cause and
- *  what to do instead of a bare EPERM. */
+/** Names the folder, the cause and what to do instead of a bare EPERM. */
 export function folderDenied(error: unknown, dir: string): unknown {
-  const code = (error as NodeJS.ErrnoException).code
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
   if (code !== 'EACCES' && code !== 'EPERM') return error
   return new Error(
-    `Diazo cannot use the embedded Postgres folder ${dir}: it belongs to another user or is not writable by this one (${code}). ` +
-      'Give the folder to the user running Diazo (chown -R), or remove data/postgres to start a new database.',
+    `Diazo cannot use ${dir}: it belongs to another user, or this one may not write there (${code}). ` +
+      'It holds the data of this Diazo, so do not delete it. Stop any Diazo or Postgres that still uses it, ' +
+      `then give it to the user that runs Diazo: chown -R <user> "${dir}"`,
     { cause: error },
   )
+}
+
+/** Postgres refuses the folder of another user, but only says so in its own log. */
+function refuseForeign(dir: string): void {
+  const user = process.geteuid?.()
+  if (user === undefined || statSync(dir).uid === user) return
+  throw Object.assign(new Error(`${dir} belongs to another user`), { code: 'EPERM' })
 }
 
 /** Resolves when it answers. A repair after a power cut can take a while. */
 async function start(bin: string, dir: string): Promise<Running> {
   try {
+    refuseForeign(dir)
     await release(dir)
     /* Postgres refuses a folder others can open: a Kubernetes volume or a restored
        backup can leave it like that */

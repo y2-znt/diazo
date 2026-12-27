@@ -39,19 +39,25 @@ const bin = process.env.EMBEDDED_POSTGRES_BIN ?? ''
 if (!bin && process.env.GITHUB_JOB === 'embedded-postgres') throw new Error('EMBEDDED_POSTGRES_BIN is not set')
 
 describe('a folder that belongs to another user', () => {
-  it('says which folder, why, and what to do', () => {
-    const error = Object.assign(new Error('EPERM: operation not permitted, chmod'), { code: 'EPERM' })
-    const told = folderDenied(error, '/data/postgres') as Error
-    expect(told.message).toContain('/data/postgres')
-    expect(told.message).toContain('EPERM')
-    expect(told.message).toContain('chown -R')
-    expect(told.message).toContain('remove data/postgres')
-    expect(told.cause).toBe(error)
+  const data = mkdtempSync(path.join(tmpdir(), 'diazo-foreign-'))
+  const dir = path.join(data, 'postgres')
+  afterEach(() => vi.restoreAllMocks())
+  afterAll(() => rmSync(data, { recursive: true, force: true }))
+
+  it.skipIf(!process.geteuid).each([0o700, 0o750, 0o755])('says what to do when its mode is %o', async (mode) => {
+    mkdirSync(dir, { recursive: true })
+    chmodSync(dir, mode)
+    vi.spyOn(process, 'geteuid').mockReturnValue(statSync(dir).uid + 1)
+    const told = await startEmbedded('/no/such/bin', data, async () => {}).catch((error: Error) => error.message)
+    expect(told).toContain(`cannot use ${dir}`)
+    expect(told).toContain('do not delete it')
+    expect(told).toContain(`chown -R <user> "${dir}"`)
+    expect(statSync(dir).mode & 0o777).toBe(mode)
   })
 
   it('leaves any other error as it was', () => {
-    const error = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-    expect(folderDenied(error, '/data/postgres')).toBe(error)
+    const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    for (const error of [missing, 'a string', undefined, null]) expect(folderDenied(error, dir)).toBe(error)
   })
 })
 
