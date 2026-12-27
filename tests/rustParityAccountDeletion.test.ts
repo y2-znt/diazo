@@ -307,8 +307,11 @@ describe.skipIf(!binary).each([
     try {
       const deletion = leaving.client.post('/api/auth/delete-user', { password: 'password12345' })
       await until(async () => {
-        const [row] = await database.pg.query<{ is_called: boolean }>('select is_called from hold_keys_seq')
-        return row?.is_called || undefined
+        const [row] = await database.pg.query<{ is_called: boolean; last_value: string }>(
+          'select is_called, last_value from hold_keys_seq',
+        )
+        /* once in the preflight transaction, once when the deletion really runs */
+        return (row?.is_called && Number(row.last_value) >= 2) || undefined
       }, 'the key of the canvas is being deleted')
       const invited = await leaving.client.post(`/api/canvases/${canvas}/members`, {
         email: 'closing-friend@test.dev',
@@ -366,18 +369,27 @@ describe.skipIf(!binary).each([
   })
 
   it.each(['integrations', 'github_connections'])(
-    'keeps its canvases when deleting its %s is refused',
+    'keeps its canvases and workspace access when deleting its %s is refused',
     async (table) => {
       const owner = await signUp(`refused-${table}`)
       const guest = await signUp(`guest-refused-${table}`)
-      const make = async (name: string) =>
-        ((await (await owner.client.post('/api/canvases', { name })).json()) as { id: string }).id
-      const first = await make('Design')
-      const second = await make('Prototype')
-      const shared = await make('Shared')
+      const workspace = (await (await guest.client.post('/api/workspaces', { name: 'Team' })).json()) as { id: string }
       expect(
-        (await owner.client.post(`/api/canvases/${shared}/members`, { email: `guest-refused-${table}@test.dev` }))
+        (await guest.client.post(`/api/workspaces/${workspace.id}/members`, { email: `refused-${table}@test.dev` }))
           .status,
+      ).toBeLessThan(300)
+      const make = async (client: typeof owner.client, name: string, workspaceId?: string) =>
+        ((await (await client.post('/api/canvases', { name, workspaceId })).json()) as { id: string }).id
+      const first = await make(owner.client, 'Design')
+      const second = await make(owner.client, 'Prototype')
+      const shared = await make(owner.client, 'Shared')
+      const team = await make(guest.client, 'Team board', workspace.id)
+      expect(
+        (
+          await owner.client.post(`/api/canvases/${shared}/members`, {
+            email: `guest-refused-${table}@test.dev`,
+          })
+        ).status,
       ).toBe(200)
       if (table === 'integrations') await database.pg.query(PERSONAL.integrations, [owner.id])
       else await database.pg.query(ON_CANVAS.github_connections, [shared, owner.id])
@@ -394,15 +406,69 @@ describe.skipIf(!binary).each([
           owner.client.get('/api/me'),
           owner.client.get(`/api/canvases/${first}`),
           owner.client.get(`/api/canvases/${second}`),
+          owner.client.get(`/api/canvases/${team}`),
           guest.client.get(`/api/canvases/${shared}`),
+          guest.client.get(`/api/canvases/${team}`),
         ].map(async (request) => (await request).status),
       )
       const rows = await database.pg.query('select 1 from canvases where id in ($1, $2)', [first, second])
+      const seats = await database.pg.query('select 1 from workspace_members where user_id = $1', [owner.id])
       const retried = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
 
-      expect([failed.status, ...statuses]).toEqual([500, 200, 200, 200, 200])
+      expect([failed.status, ...statuses]).toEqual([500, 200, 200, 200, 200, 200, 200])
       expect(rows).toHaveLength(2)
+      expect(seats).toHaveLength(1)
       expect(retried.status).toBe(200)
+    },
+  )
+
+  it.each(['session', 'account', 'user'])(
+    'keeps the account and its access when Better Auth cannot delete its %s row',
+    async (table) => {
+      const owner = await signUp(`auth-refused-${table}`)
+      const guest = await signUp(`guest-auth-refused-${table}`)
+      const workspace = (await (await guest.client.post('/api/workspaces', { name: 'Team' })).json()) as { id: string }
+      expect(
+        (
+          await guest.client.post(`/api/workspaces/${workspace.id}/members`, {
+            email: `auth-refused-${table}@test.dev`,
+          })
+        ).status,
+      ).toBeLessThan(300)
+      const make = async (client: typeof owner.client, name: string, workspaceId?: string) =>
+        ((await (await client.post('/api/canvases', { name, workspaceId })).json()) as { id: string }).id
+      const first = await make(owner.client, 'Design')
+      const second = await make(owner.client, 'Prototype')
+      const team = await make(guest.client, 'Team board', workspace.id)
+      await database.pg.query(
+        "create function refuse_auth() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
+      )
+      await database.pg.query(
+        `create trigger refuse_auth before delete on "${table}" for each row execute function refuse_auth()`,
+      )
+      const failed = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
+      await database.pg.query('drop function refuse_auth() cascade')
+      const fresh = new Client(server)
+      const login = await fresh.post('/api/auth/sign-in/email', {
+        email: `auth-refused-${table}@test.dev`,
+        password: 'password12345',
+      })
+      const active = login.ok ? fresh : owner.client
+      const statuses = await Promise.all(
+        [
+          active.get('/api/me'),
+          active.get(`/api/canvases/${first}`),
+          active.get(`/api/canvases/${second}`),
+          active.get(`/api/canvases/${team}`),
+          guest.client.get(`/api/canvases/${team}`),
+        ].map(async (request) => (await request).status),
+      )
+      const rows = await database.pg.query('select 1 from canvases where id in ($1, $2)', [first, second])
+      const seats = await database.pg.query('select 1 from workspace_members where user_id = $1', [owner.id])
+
+      expect([failed.status, login.status, ...statuses]).toEqual([500, 200, 200, 200, 200, 200, 200])
+      expect(rows).toHaveLength(2)
+      expect(seats).toHaveLength(1)
     },
   )
 

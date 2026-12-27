@@ -12,7 +12,7 @@ import * as demo from './demo.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { acceptInvites, joinDefaultWorkspace } from './workspaces.ts'
 import { getInstanceSettings } from './instanceSettings.ts'
-import { forgetLatecomers, purgeUserData } from './accountDeletion.ts'
+import { finishUserDeletion, forgetLatecomers, prepareUserDeletion } from './accountDeletion.ts'
 import { MCP_REFRESH_TOKEN_TTL_S, mcpRefreshRotation } from './mcpTokens.ts'
 import { mcpConsentGuard, mcpSignInRedirect } from './mcpConsent.ts'
 import { createHash } from 'node:crypto'
@@ -495,10 +495,13 @@ function buildAuth() {
       deleteUser: {
         enabled: true,
         beforeDelete: async (user) => {
-          await purgeUserData(user.id)
+          await prepareUserDeletion(user.id)
         },
         /* the account is gone by now: an error here must not say otherwise */
         afterDelete: async (user) => {
+          await finishUserDeletion(user.id).catch((error: unknown) =>
+            console.error('[account] could not finish the deletion', loggable(error)),
+          )
           await forgetLatecomers(user.id).catch((error: unknown) =>
             console.error('[account] could not check what a deleted account left', loggable(error)),
           )

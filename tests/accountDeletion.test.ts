@@ -25,16 +25,21 @@ vi.mock('../server/db/persist.ts', () => {
     saveReference: noop,
   }
 })
-vi.mock('../server/db/index.ts', () => ({
-  db: {
-    delete: () => ({
-      where: async () => {
-        rig.dbDeletes += 1
-      },
-    }),
-    select: () => ({ from: () => ({ where: () => sql`select 1`, getSQL: () => sql`select 1` }) }),
-  },
-}))
+vi.mock('../server/db/index.ts', () => {
+  const select = () => ({ from: () => ({ where: () => sql`select 1`, getSQL: () => sql`select 1` }) })
+  return {
+    db: {
+      delete: () => ({
+        where: async () => {
+          rig.dbDeletes += 1
+        },
+      }),
+      select,
+      transaction: async (fn: (tx: object) => Promise<unknown>) =>
+        fn({ delete: () => ({ where: async () => undefined }), select }),
+    },
+  }
+})
 vi.mock('../server/workspaces.ts', () => ({
   workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
   removeMember: (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false,

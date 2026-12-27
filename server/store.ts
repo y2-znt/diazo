@@ -479,7 +479,8 @@ class Store {
       if (this.copies.get(canvas.id) === canvas) this.copies.delete(canvas.id)
       throw error
     }
-    if (this.copies.get(canvas.id) !== canvas) {
+    if (this.copies.get(canvas.id) !== canvas || this.closing.has(canvas.id)) {
+      this.copies.delete(canvas.id)
       await persist.forgetCanvasCopy(canvas.id)
       throw new Error('this account was deleted')
     }
