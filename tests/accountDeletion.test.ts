@@ -33,8 +33,16 @@ vi.mock('../server/db/index.ts', () => ({
   },
 }))
 vi.mock('../server/workspaces.ts', () => ({
-  workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
-  removeMember: (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false,
+  leaveAllWorkspacesAndForget: async (userId: string, forget: (tx: unknown) => Promise<void>) => {
+    for (const members of rig.workspaces.values()) members.delete(userId)
+    await forget({
+      delete: () => ({
+        where: async () => {
+          rig.dbDeletes += 1
+        },
+      }),
+    })
+  },
 }))
 vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
 vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn() }))

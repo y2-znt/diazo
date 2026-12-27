@@ -17,7 +17,7 @@ import {
 import { cancelDeviceAuth } from './modelAccounts.ts'
 import { forgetSettingsInRust, rustAway, rustOwnsSettings } from './rustOwned.ts'
 import { store } from './store.ts'
-import { removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
+import { leaveAllWorkspacesAndForget, type WorkspaceTx } from './workspaces.ts'
 
 /**
  * Everything a user owns or belongs to, before better-auth removes the user
@@ -58,19 +58,19 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
   /* the keys it holds to model providers */
   await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
-  for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)
-  /* Last: a step that fails above leaves an account that keeps its settings
-     and its keys. */
-  await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
+  /* Workspaces and settings go together, last: a failed step leaves the
+     account with its workspaces, its settings and its keys. */
+  if (rustOwnsSettings()) await forgetSettingsInRust(userId)
+  else await leaveAllWorkspacesAndForget(userId, (tx) => forgetSettings(userId, tx))
   return { deletedCanvases }
 }
 
-/** The tables `settings_forget.sql` empties when Rust owns them. */
-async function forgetSettings(userId: string): Promise<void> {
-  await db.delete(agentPreferences).where(eq(agentPreferences.userId, userId))
-  await db.delete(notificationPrefs).where(eq(notificationPrefs.userId, userId))
-  await db.delete(localAgentPreferences).where(eq(localAgentPreferences.userId, userId))
-  await db.delete(acpAgentPreferences).where(eq(acpAgentPreferences.userId, userId))
-  await db.delete(agentDefaults).where(eq(agentDefaults.userId, userId))
-  await db.delete(agentKeys).where(eq(agentKeys.userId, userId))
+/** The tables `account_purge.sql` and `settings_forget.sql` empty. */
+async function forgetSettings(userId: string, tx: WorkspaceTx): Promise<void> {
+  await tx.delete(agentPreferences).where(eq(agentPreferences.userId, userId))
+  await tx.delete(notificationPrefs).where(eq(notificationPrefs.userId, userId))
+  await tx.delete(localAgentPreferences).where(eq(localAgentPreferences.userId, userId))
+  await tx.delete(acpAgentPreferences).where(eq(acpAgentPreferences.userId, userId))
+  await tx.delete(agentDefaults).where(eq(agentDefaults.userId, userId))
+  await tx.delete(agentKeys).where(eq(agentKeys.userId, userId))
 }

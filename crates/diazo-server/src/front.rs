@@ -195,10 +195,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
     }
     if front.parts.workspaces.is_some() {
-        router = router.route(
-            "/internal/users/{user}/workspaces",
-            delete(workspace_leave_all),
-        );
+        router = router
+            .route(
+                "/internal/users/{user}/workspaces",
+                delete(workspace_leave_all),
+            )
+            .route("/internal/users/{user}/purge", delete(workspace_purge));
     }
     if front.parts.workspaces.is_some() {
         router = router
@@ -245,6 +247,21 @@ async fn workspace_leave_all(
             return StatusCode::NOT_FOUND.into_response();
         };
         workspaces.internal_leave_all(&user, &headers).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_purge(
+    State(front): State<Front>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_purge(&user, &headers).await
     })
     .await
     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

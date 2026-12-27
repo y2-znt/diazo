@@ -476,6 +476,43 @@ describe.skipIf(!binary)('Node and Rust write the same workspaces', () => {
     expect((await ask(rust.port, 'DELETE', base, owner.header())).status).toBe(200)
   })
 
+  it('keeps the workspaces when the settings purge fails, Node alone', async () => {
+    const leaving = await new Client(node).signUp('node-failed-leaving@test.dev', 'Node Leaving')
+    const userId = await idOf(leaving)
+    const solo = ((await (await leaving.post('/api/workspaces', { name: 'Node Solo' })).json()) as { id: string }).id
+    const shared = ((await (await leaving.post('/api/workspaces', { name: 'Node Shared' })).json()) as { id: string })
+      .id
+    expect(
+      (
+        await leaving.post(`/api/workspaces/${shared}/members`, {
+          email: 'ws-member@test.dev',
+          role: 'admin',
+        })
+      ).status,
+    ).toBe(200)
+    await database.pg.query(
+      "create function stop_settings_dia56() returns trigger language plpgsql as $$ begin raise exception 'test refusal'; end $$",
+    )
+    await database.pg.query(
+      'create trigger stop_settings_dia56 before delete on agent_preferences for each statement execute function stop_settings_dia56()',
+    )
+    try {
+      expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(500)
+      expect((await leaving.get('/api/me')).status).toBe(200)
+      const rows = await database.pg.query(
+        'select name, owner_id = $1 as still_mine from workspaces where id in ($2, $3) order by name',
+        [userId, solo, shared],
+      )
+      expect(rows).toEqual([
+        { name: 'Node Shared', still_mine: true },
+        { name: 'Node Solo', still_mine: true },
+      ])
+    } finally {
+      await database.pg.query('drop trigger stop_settings_dia56 on agent_preferences')
+      await database.pg.query('drop function stop_settings_dia56()')
+    }
+  })
+
   it('accepts an invite atomically with its stored role, never after it was revoked', async () => {
     const created = await ask(rust.port, 'POST', '/api/workspaces', owner.header(), { name: 'Invite race' })
     const workspaceId = json<{ id: string }>(created).id
@@ -870,6 +907,49 @@ describe.skipIf(!binary)('with Rust in front, session renewal and account deleti
     } finally {
       await database.pg.query('drop trigger stop_deletion_dia56 on live_activities')
       await database.pg.query('drop function stop_deletion_dia56()')
+    }
+  })
+
+  it('keeps both workspaces and their settings when the settings purge fails with Rust', async () => {
+    const leaving = await new Client(server).signUp('rust-failed-leaving@test.dev', 'Rust Leaving')
+    const userId = await idOf(leaving)
+    const solo = ((await (await leaving.post('/api/workspaces', { name: 'Rust Solo' })).json()) as { id: string }).id
+    const shared = ((await (await leaving.post('/api/workspaces', { name: 'Rust Shared' })).json()) as { id: string })
+      .id
+    expect(
+      (
+        await leaving.post(`/api/workspaces/${shared}/members`, {
+          email: 'successor@test.dev',
+          role: 'admin',
+        })
+      ).status,
+    ).toBe(200)
+    await database.pg.query(
+      "create function stop_settings_rust_dia56() returns trigger language plpgsql as $$ begin raise exception 'test refusal'; end $$",
+    )
+    await database.pg.query(
+      'create trigger stop_settings_rust_dia56 before delete on agent_preferences for each statement execute function stop_settings_rust_dia56()',
+    )
+    try {
+      expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(500)
+      expect((await leaving.get('/api/me')).status).toBe(200)
+      const rows = await database.pg.query(
+        'select name, owner_id = $1 as still_mine from workspaces where id in ($2, $3) order by name',
+        [userId, solo, shared],
+      )
+      expect(rows).toEqual([
+        { name: 'Rust Shared', still_mine: true },
+        { name: 'Rust Solo', still_mine: true },
+      ])
+      expect(
+        await database.pg.query('select role from workspace_members where workspace_id = $1 and user_id = $2', [
+          shared,
+          memberId,
+        ]),
+      ).toEqual([{ role: 'admin' }])
+    } finally {
+      await database.pg.query('drop trigger stop_settings_rust_dia56 on agent_preferences')
+      await database.pg.query('drop function stop_settings_rust_dia56()')
     }
   })
 

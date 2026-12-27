@@ -69,6 +69,7 @@ const OWNER: &str = include_str!("../queries/workspace_owner.sql");
 const TRANSFER_OWNER: &str = include_str!("../queries/workspace_transfer_owner.sql");
 const REPLACEMENT: &str = include_str!("../queries/workspace_member_replacement.sql");
 const WORKSPACES_FOR_MEMBER: &str = include_str!("../queries/workspaces_for_member.sql");
+const PURGE: &str = include_str!("../queries/account_purge.sql");
 
 /// The letters of `nanoid`. There are 64, so each random byte picks one evenly.
 const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -1638,6 +1639,93 @@ impl Workspaces {
             return internal_away();
         }
         internal_json(&json!({ "removed": removed }))
+    }
+
+    /// `purgeUserData`: leaving every workspace, transferring or deleting the
+    /// owned ones, and emptying the settings, all in one transaction.
+    pub async fn internal_purge(&self, user: &str, headers: &HeaderMap) -> Response {
+        if !secret_matches(&self.versions, headers) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let _guard = self.writes.lock().await;
+        let rows = match self
+            .database
+            .owned_rows(WORKSPACES_FOR_MEMBER, &[user])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("workspaces of member not read: {}", reasons(&*error));
+                return internal_error("could not leave the workspaces");
+            }
+        };
+        let workspace_ids: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.try_get::<_, String>("workspace_id").ok())
+            .collect();
+        let mut events = Vec::with_capacity(workspace_ids.len());
+        for workspace in &workspace_ids {
+            let owner = match self.database.owned_rows(OWNER, &[workspace]).await {
+                Ok(rows) => rows
+                    .first()
+                    .and_then(|row| row.try_get::<_, String>("owner_id").ok()),
+                Err(error) => {
+                    eprintln!("workspace owner not read: {}", reasons(&*error));
+                    return internal_error("could not leave the workspaces");
+                }
+            };
+            if owner.as_deref() == Some(user) {
+                let replacement = match self
+                    .database
+                    .owned_rows(REPLACEMENT, &[workspace, user])
+                    .await
+                {
+                    Ok(rows) => rows
+                        .first()
+                        .and_then(|row| row.try_get::<_, String>("user_id").ok()),
+                    Err(error) => {
+                        eprintln!("workspace successor not read: {}", reasons(&*error));
+                        return internal_error("could not leave the workspaces");
+                    }
+                };
+                if let Some(next) = replacement {
+                    events.push(json!({
+                        "kind": "owner-changed",
+                        "workspaceId": workspace,
+                        "previousOwnerId": user,
+                        "userId": next,
+                    }));
+                } else {
+                    events.push(json!({
+                        "kind": "deleted",
+                        "id": workspace,
+                        "purgeOwnerId": user,
+                    }));
+                }
+            } else {
+                events.push(json!({
+                    "kind": "member-removed",
+                    "workspaceId": workspace,
+                    "userId": user,
+                }));
+            }
+        }
+        if let Err(error) = self.database.write(PURGE, &[Param::Text(user)]).await {
+            eprintln!(
+                "account workspaces and settings not purged: {}",
+                reasons(&*error)
+            );
+            self.resync_if_uncertain(&error).await;
+            return internal_error("could not delete the account's workspaces");
+        }
+        let mut delivered = true;
+        for event in events {
+            delivered &= self.tell(event).await;
+        }
+        if !delivered {
+            return internal_away();
+        }
+        internal_json(&json!({ "ok": true }))
     }
 
     pub async fn internal_add_member(

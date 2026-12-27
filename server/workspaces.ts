@@ -92,6 +92,89 @@ function save(workspaceId: string, write: () => Promise<unknown>) {
   swallow(inOrder(workspaceId, write), write)
 }
 
+export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+/** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
+export async function leaveAllWorkspacesAndForget(
+  userId: string,
+  forget: (tx: WorkspaceTx) => Promise<void>,
+): Promise<void> {
+  type Plan =
+    | { kind: 'transfer'; id: string; next: string; ws: WorkspaceRecord }
+    | { kind: 'delete'; id: string; former: string[] }
+    | { kind: 'remove'; id: string; ws: WorkspaceRecord }
+  const plans: Plan[] = []
+  for (const [workspaceId, map] of members) {
+    if (!map.has(userId)) continue
+    const ws = records.get(workspaceId)
+    if (!ws) continue
+    if (workspaceId && userId === ws.ownerId) {
+      const successor = [...map.entries()]
+        .filter(([id]) => id !== userId)
+        .sort((a, b) => RANK[b[1].role] - RANK[a[1].role] || a[1].addedAt - b[1].addedAt || a[0].localeCompare(b[0]))[0]
+      if (successor) plans.push({ kind: 'transfer', id: workspaceId, next: successor[0], ws })
+      else plans.push({ kind: 'delete', id: workspaceId, former: [...map.keys()] })
+    } else {
+      plans.push({ kind: 'remove', id: workspaceId, ws })
+    }
+  }
+  await db.transaction(async (tx) => {
+    for (const plan of plans) {
+      if (plan.kind === 'transfer') {
+        await tx.update(t.workspaces).set({ ownerId: plan.next }).where(eq(t.workspaces.id, plan.id))
+        await tx
+          .update(t.workspaceMembers)
+          .set({ role: 'owner' })
+          .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, plan.next)))
+        await tx
+          .delete(t.workspaceMembers)
+          .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
+      } else if (plan.kind === 'delete') {
+        await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, plan.id))
+        await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, plan.id))
+        await tx.delete(t.workspaces).where(eq(t.workspaces.id, plan.id))
+      } else {
+        await tx
+          .delete(t.workspaceMembers)
+          .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
+      }
+    }
+    await forget(tx)
+  })
+  for (const plan of plans) {
+    if (plan.kind === 'transfer') {
+      const map = members.get(plan.id)
+      map?.delete(userId)
+      const promoted = map?.get(plan.next)
+      if (promoted) promoted.role = 'owner'
+      plan.ws.ownerId = plan.next
+      membersChanged(plan.id)
+      reconcileSeats(plan.ws)
+      notifyUsers([userId], { type: 'canvases' })
+    } else if (plan.kind === 'delete') {
+      const detached = canvasIdsOfWorkspace(plan.id)
+      const owned = store
+        .allCanvases()
+        .filter((canvas) => canvas.workspaceId === plan.id && canvas.ownerId === userId)
+        .map((canvas) => canvas.id)
+      store.detachWorkspace(plan.id)
+      for (const canvasId of owned) store.deleteCanvas(canvasId)
+      records.delete(plan.id)
+      members.delete(plan.id)
+      rememberFrameStatuses(plan.id, null)
+      accessChanged(detached)
+      notifyUsers(plan.former, { type: 'canvases' })
+      await dropWorkspaceFonts(plan.id)
+    } else {
+      const map = members.get(plan.id)
+      map?.delete(userId)
+      membersChanged(plan.id)
+      reconcileSeats(plan.ws)
+      notifyUsers([userId], { type: 'canvases' })
+    }
+  }
+}
+
 interface WorkspaceState {
   records: Map<string, WorkspaceRecord>
   members: Map<string, Map<string, Membership>>
