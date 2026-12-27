@@ -18,9 +18,10 @@ const gate = vi.hoisted(() => {
   const g = {
     id: '',
     loseCommitOn: 0,
+    failReread: false,
     transactions: 0,
     ...deferred(),
-    reset: () => Object.assign(g, { id: '', loseCommitOn: 0, transactions: 0, ...deferred() }),
+    reset: () => Object.assign(g, { id: '', loseCommitOn: 0, failReread: false, transactions: 0, ...deferred() }),
   }
   return g
 })
@@ -34,6 +35,10 @@ vi.mock('../server/db/index.ts', async () => {
       if (prop === 'transaction') {
         return async <T>(fn: (tx: unknown) => Promise<T>) => {
           gate.transactions += 1
+          if (gate.failReread && gate.transactions === 3) {
+            gate.failReread = false
+            throw new Error('database unreachable')
+          }
           const result = await transaction.call(real, fn)
           if (gate.transactions === gate.loseCommitOn) {
             gate.loseCommitOn = 0
@@ -107,6 +112,18 @@ it('treats a lost answer after COMMIT as a deleted account', async () => {
   expect(result.deletedCanvases).toBe(1)
   expect(store.getCanvas(mine.id)).toBeUndefined()
   expect(await db.select({ id: user.id }).from(user).where(eq(user.id, 'gone'))).toEqual([])
+}, 60_000)
+
+it('finishes in the background when the account is unreachable right after COMMIT', async () => {
+  await db.insert(user).values({ id: 'gone2', name: 'Gone2', email: 'gone2@test.dev' })
+  const mine = store.createCanvas('Mine2', 'gone2')
+  gate.loseCommitOn = 2
+  gate.failReread = true
+  await expect(purgeUserData('gone2')).rejects.toThrow('connection lost after COMMIT')
+  for (let i = 0; i < 100 && store.getCanvas(mine.id); i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
+
+  expect(store.getCanvas(mine.id)).toBeUndefined()
+  expect(await db.select({ id: user.id }).from(user).where(eq(user.id, 'gone2'))).toEqual([])
 }, 60_000)
 
 it('hides a copy being written and undoes it once the deletion starts', async () => {

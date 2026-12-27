@@ -150,9 +150,9 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
        unreadable keeps the canvases closed for another try. */
     let accountThere: boolean
     try {
-      const [row] = await db.select({ id: user.id }).from(user).where(eq(user.id, userId))
-      accountThere = Boolean(row)
+      accountThere = await accountStillThere(userId)
     } catch {
+      void settleLater(userId, canvases)
       throw error
     }
     if (accountThere) {
@@ -179,6 +179,34 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
      deletion runs after them and bumps the versions Rust caches. */
   const deletedCanvases = deleteEmptiedCanvases(userId, canvases, true)
   return { deletedCanvases }
+}
+
+/** Waits for a COMMIT still running on the row, then tells whether it is there. */
+async function accountStillThere(userId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`set local lock_timeout = '10s'`)
+    return (await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for('key share')).length > 0
+  })
+}
+
+/** The database could not say whether the deletion landed: asks until it does. */
+async function settleLater(userId: string, canvases: Canvas[]): Promise<void> {
+  for (let wait = 250; ; wait = Math.min(wait * 2, 30_000)) {
+    await new Promise((resolve) => setTimeout(resolve, wait).unref())
+    try {
+      if (await accountStillThere(userId)) return releaseCanvases(canvases)
+      try {
+        await forgetWebhooks(userId)
+      } catch (error) {
+        console.error('[account] could not clear the webhooks of a deleted account', error)
+      }
+      for (const workspaceId of workspaceIdsFor(userId)) forgetMemberLocally(workspaceId, userId)
+      deleteEmptiedCanvases(userId, canvases, true)
+      return
+    } catch {
+      /* still unreachable */
+    }
+  }
 }
 
 export async function purgeUserData(userId: string): Promise<{ deletedCanvases: number }> {
