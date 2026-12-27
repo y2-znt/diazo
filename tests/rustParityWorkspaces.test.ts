@@ -7,7 +7,8 @@
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { request, type OutgoingHttpHeaders } from 'node:http'
+import { createServer, request, type OutgoingHttpHeaders } from 'node:http'
+import { connect, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
@@ -437,6 +438,7 @@ describe.skipIf(!binary)('Node and Rust write the same workspaces', () => {
     })
     expect(invite.status).toBe(200)
     expect(json<{ emailed: boolean }>(invite).emailed).toBe(false)
+    const inviteId = json<{ invite: { id: string } }>(invite).invite.id
     expect(await snapshot(workspaceId)).toEqual({
       workspace: [
         {
@@ -460,6 +462,17 @@ describe.skipIf(!binary)('Node and Rust write the same workspaces', () => {
       ].sort((a, b) => a.user_id.localeCompare(b.user_id)),
       invites: [{ email: 'ws-future@test.dev', role: 'admin', invited_by: ownerId }],
     })
+    const again = await ask(rust.port, 'POST', `${base}/members`, owner.header(), {
+      email: 'ws-future@test.dev',
+      role: 'member',
+    })
+    expect(again.status).toBe(200)
+    expect(json<{ invite: { id: string; role: string } }>(again).invite).toMatchObject({
+      id: inviteId,
+      role: 'member',
+    })
+    expect((await ask(rust.port, 'DELETE', `${base}/invites/${inviteId}`, owner.header())).status).toBe(200)
+    expect((await snapshot(workspaceId)).invites).toEqual([])
     expect((await ask(rust.port, 'DELETE', base, owner.header())).status).toBe(200)
   })
 
@@ -690,6 +703,184 @@ describe.skipIf(!binary)("with Rust in front, the workspaces are Rust's", () => 
     expect(kept).toEqual([{ name: 'Kept' }])
     const untouched = await database.pg.query('select role from workspace_members where workspace_id = $1', [keptId])
     expect(untouched).toEqual([{ role: 'owner' }])
+  })
+})
+
+describe.skipIf(!binary)('with Rust in front, session renewal and account deletion stay consistent', () => {
+  let dir: string
+  let database: Database
+  let server: Server
+  let owner: Client
+  let member: Client
+  let memberId: string
+
+  beforeAll(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-workspaces-owner-'))
+    database = await startDatabase()
+    server = await boot(
+      {
+        RUST_SERVER_BIN: path.resolve(binary as string),
+        DATABASE_URL: database.pg.url,
+        BETTER_AUTH_SECRET: 'owner-secret-owner-secret-owner-secret',
+        CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+        SMTP_HOST: '',
+        ADMIN_EMAILS: 'second-owner@test.dev',
+      },
+      undefined,
+      inject('templateDir'),
+    )
+    owner = new Client(server)
+    member = new Client(server)
+    await owner.signUp('second-owner@test.dev', 'Second Owner')
+    await member.signUp('successor@test.dev', 'Successor')
+    memberId = await idOf(member)
+  }, 240_000)
+
+  afterAll(async () => {
+    server?.stop()
+    await server?.stopped
+    await database?.remove()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('runs a mutation through Rust when Node renews the session, and a refused write fails', async () => {
+    const renew = await new Client(server).signUp('renew-owner@test.dev', 'Renew')
+    const userId = await idOf(renew)
+    const created = await renew.post('/api/workspaces', { name: 'Original' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const base = `/api/workspaces/${workspaceId}`
+    await database.pg.query("alter table workspaces add constraint refuse_name check(name <> 'Rejected')")
+    try {
+      expect((await renew.patch(base, { name: 'Rejected' })).status).toBe(500)
+      await database.pg.query(`update "session" set expires_at = now() + interval '5 days' where user_id = $1`, [
+        userId,
+      ])
+      const renewal = await renew.patch(base, { name: 'Rejected' })
+      expect(renewal.status).toBeGreaterThanOrEqual(500)
+      const rows = await database.pg.query('select name from workspaces where id = $1', [workspaceId])
+      expect(rows).toEqual([{ name: 'Original' }])
+      expect(((await (await renew.get(base)).json()) as { name: string }).name).toBe('Original')
+    } finally {
+      await database.pg.query('alter table workspaces drop constraint refuse_name')
+    }
+  })
+
+  it('deleting an owner account transfers the workspace to a remaining member', async () => {
+    const leaving = await new Client(server).signUp('leaving-owner@test.dev', 'Leaving')
+    const created = await leaving.post('/api/workspaces', { name: 'Ownership' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const base = `/api/workspaces/${workspaceId}`
+    expect((await leaving.post(`${base}/members`, { email: 'successor@test.dev', role: 'admin' })).status).toBe(200)
+    expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(200)
+    const state = await database.pg.query<{ owner_id: string; role: string }>(
+      'select w.owner_id, m.role from workspaces w join workspace_members m on m.workspace_id = w.id where w.id = $1',
+      [workspaceId],
+    )
+    expect(state).toEqual([{ owner_id: memberId, role: 'owner' }])
+    expect(((await (await member.get(base)).json()) as { role: string }).role).toBe('owner')
+    expect((await member.delete(base)).status).toBe(200)
+  })
+})
+
+describe.skipIf(!binary)('a lost workspace notification is retried', () => {
+  let dir: string
+  let database: Database
+  let server: Server
+  let owner: Client
+  let viewer: Client
+  let viewerId: string
+  let failNext = false
+  let dropped = 0
+  const nodePort = () => Number(new URL(readFileSync(path.join(dir, 'origin'), 'utf8').trim()).port)
+  const middle = createServer((req, res) => {
+    if (failNext && req.url === '/internal/workspaces/events') {
+      failNext = false
+      dropped += 1
+      req.resume()
+      res.writeHead(503).end()
+      return
+    }
+    const passed = request(
+      { host: '127.0.0.1', port: nodePort(), method: req.method, path: req.url, headers: req.headers },
+      (answer) => {
+        res.writeHead(answer.statusCode!, answer.headers)
+        answer.pipe(res)
+      },
+    )
+    passed.on('error', () => res.destroy())
+    req.pipe(passed)
+  })
+  middle.on('upgrade', (req, socket, head) => {
+    const target = connect(nodePort(), '127.0.0.1')
+    target.on('error', () => socket.destroy())
+    socket.on('error', () => target.destroy())
+    const headers = req.rawHeaders.map((v, i) => (i % 2 === 0 ? `${v}: ` : `${v}\r\n`)).join('')
+    target.write(`${req.method} ${req.url} HTTP/1.1\r\n${headers}\r\n`)
+    target.write(head)
+    target.pipe(socket).pipe(target)
+  })
+
+  beforeAll(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-workspaces-events-'))
+    database = await startDatabase()
+    await new Promise<void>((resolve) => middle.listen(0, '127.0.0.1', resolve))
+    const port = (middle.address() as AddressInfo).port
+    const launcher = path.join(dir, 'rust')
+    writeFileSync(
+      launcher,
+      `#!/bin/sh\necho "$NODE_SERVER_URL" > '${dir}/origin'\nexport NODE_SERVER_URL=http://127.0.0.1:${port}\nexec '${path.resolve(binary as string)}'\n`,
+    )
+    chmodSync(launcher, 0o755)
+    server = await boot(
+      {
+        RUST_SERVER_BIN: launcher,
+        DATABASE_URL: database.pg.url,
+        BETTER_AUTH_SECRET: 'events-secret-events-secret-events',
+        CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+        SMTP_HOST: '',
+      },
+      undefined,
+      inject('templateDir'),
+    )
+    owner = new Client(server)
+    viewer = new Client(server)
+    await owner.signUp('retry-owner@test.dev', 'Owner')
+    await viewer.signUp('retry-viewer@test.dev', 'Viewer')
+    viewerId = await idOf(viewer)
+  }, 240_000)
+
+  afterAll(async () => {
+    server?.stop()
+    await server?.stopped
+    middle.close()
+    await database?.remove()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('revokes access and closes rooms despite one refused notification', async () => {
+    const created = await owner.post('/api/workspaces', { name: 'Case' })
+    const workspaceId = ((await created.json()) as { id: string }).id
+    const base = `/api/workspaces/${workspaceId}`
+    expect((await owner.post(`${base}/members`, { email: 'retry-viewer@test.dev' })).status).toBe(200)
+    const canvas = await owner.post('/api/canvases', { name: 'Canvas', workspaceId })
+    const canvasId = ((await canvas.json()) as { id: string }).id
+    const room = await openRoom(server.port, viewer.header(), canvasId)
+    try {
+      failNext = true
+      const removal = await owner.delete(`${base}/members/${viewerId}`)
+      expect(removal.status).toBe(200)
+      expect(dropped).toBe(1)
+      const rows = await database.pg.query(
+        'select role from workspace_members where workspace_id = $1 and user_id = $2',
+        [workspaceId, viewerId],
+      )
+      expect(rows).toEqual([])
+      expect((await viewer.get(`/api/canvases/${canvasId}`)).status).toBe(403)
+      expect(await room.closed).toBe(4403)
+      expect(await viewer.joinWs(canvasId)).toEqual({ kind: 'closed', code: 4403 })
+    } finally {
+      room.ws.close()
+    }
   })
 })
 

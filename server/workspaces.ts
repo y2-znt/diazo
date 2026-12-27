@@ -14,6 +14,7 @@ import { dropWorkspaceFonts } from './fonts.ts'
 import { notifyUsers } from './userEvents.ts'
 import {
   acceptWorkspaceInviteInRust,
+  actWorkspaceInRust,
   addWorkspaceMemberInRust,
   deleteWorkspaceInviteInRust,
   removeWorkspaceMemberInRust,
@@ -510,6 +511,36 @@ export async function removeMember(workspaceId: string, userId: string): Promise
   const map = members.get(workspaceId)
   if (!ws || !map?.has(userId)) return false
   if (rustOwnsWorkspaces()) return removeWorkspaceMemberInRust(workspaceId, userId)
+  if (userId === ws.ownerId) {
+    const successor = [...map.entries()]
+      .filter(([id]) => id !== userId)
+      .sort((a, b) => RANK[b[1].role] - RANK[a[1].role] || a[1].addedAt - b[1].addedAt || a[0].localeCompare(b[0]))[0]
+    if (!successor) {
+      await deleteWorkspace(workspaceId)
+      return true
+    }
+    const nextOwner = successor[0]
+    await waitedFor(workspaceId, () =>
+      db.transaction(async (tx) => {
+        await tx
+          .delete(t.workspaceMembers)
+          .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
+        await tx
+          .update(t.workspaceMembers)
+          .set({ role: 'owner' })
+          .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, nextOwner)))
+        await tx.update(t.workspaces).set({ ownerId: nextOwner }).where(eq(t.workspaces.id, workspaceId))
+      }),
+    )
+    map.delete(userId)
+    const promoted = map.get(nextOwner)
+    if (promoted) promoted.role = 'owner'
+    ws.ownerId = nextOwner
+    membersChanged(workspaceId)
+    reconcileSeats(ws)
+    notifyUsers([userId], { type: 'canvases' })
+    return true
+  }
   await waitedFor(workspaceId, () =>
     db
       .delete(t.workspaceMembers)
@@ -526,14 +557,15 @@ export async function removeMember(workspaceId: string, userId: string): Promise
 
 async function createInvite(workspaceId: string, email: string, role: WorkspaceRole, invitedBy: string) {
   const invite = { id: nanoid(12), workspaceId, email, role, invitedBy, createdAt: Date.now() }
-  await db
+  const [stored] = await db
     .insert(t.workspaceInvites)
     .values(invite)
     .onConflictDoUpdate({
       target: [t.workspaceInvites.workspaceId, t.workspaceInvites.email],
       set: { role, invitedBy, createdAt: invite.createdAt },
     })
-  return invite
+    .returning({ id: t.workspaceInvites.id })
+  return stored ? { ...invite, id: stored.id } : invite
 }
 
 async function listInvites(workspaceId: string): Promise<WorkspaceInvite[]> {
@@ -680,8 +712,37 @@ async function detailFor(ws: WorkspaceRecord, viewerId: string): Promise<Workspa
 
 export const workspacesRouter = express.Router()
 
-workspacesRouter.use((_req, res, next) => {
+function isWorkspaceMutation(method: string, url: string): boolean {
+  const pathname = url.split('?')[0]!.replace(/\/$/, '')
+  const parts = pathname.split('/').filter(Boolean)
+  if (parts[0] !== 'api' || parts[1] !== 'workspaces') return false
+  const rest = parts.slice(2)
+  if (rest.length === 0) return method === 'POST'
+  if (rest.length === 1) return method === 'PATCH' || method === 'DELETE'
+  if (rest.length === 2) {
+    return (rest[1] === 'frame-statuses' && method === 'PUT') || (rest[1] === 'members' && method === 'POST')
+  }
+  if (rest.length === 3) {
+    return (
+      (rest[1] === 'members' && (method === 'PATCH' || method === 'DELETE')) ||
+      (rest[1] === 'invites' && method === 'DELETE')
+    )
+  }
+  return false
+}
+
+workspacesRouter.use(async (req, res, next) => {
   if (workspacesAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+  if (rustOwnsWorkspaces() && isWorkspaceMutation(req.method, req.originalUrl)) {
+    try {
+      const said = await actWorkspaceInRust(req.method, req.originalUrl, req.user!.id, req.body)
+      res.status(said.status).set('Content-Type', 'application/json; charset=utf-8').send(said.body)
+    } catch (err) {
+      console.error('[workspaces] Rust did not answer', err)
+      res.status(503).json({ error: 'the server is not available, try again' })
+    }
+    return
+  }
   next()
 })
 
@@ -990,9 +1051,67 @@ interface WorkspaceEvent {
   role?: WorkspaceRole
   addedAt?: number
   frameStatuses?: FrameStatus[] | null
+  previousOwnerId?: string
   to?: string
   inviterName?: string
   workspaceName?: string
+}
+
+/** Rust starts again (or an event was missed): memory and rooms follow Postgres. */
+async function resyncWorkspacesFromDb(): Promise<void> {
+  const oldRecords = new Map(records)
+  const oldMembers = new Map([...members].map(([id, map]) => [id, new Map(map)]))
+  await hydrateWorkspaces()
+  for (const id of oldRecords.keys()) {
+    if (records.has(id)) continue
+    const detached = canvasIdsOfWorkspace(id)
+    const former = [...(oldMembers.get(id)?.keys() ?? [])]
+    store.detachWorkspace(id)
+    rememberFrameStatuses(id, null)
+    if (detached.length) accessChanged(detached)
+    if (former.length) notifyUsers(former, { type: 'canvases' })
+    await dropWorkspaceFonts(id)
+  }
+  for (const [id, ws] of records) {
+    const old = oldRecords.get(id)
+    const oldMap = oldMembers.get(id) ?? new Map<string, Membership>()
+    const newMap = members.get(id) ?? new Map<string, Membership>()
+    const added = [...newMap.keys()].filter((userId) => !oldMap.has(userId))
+    const removed = [...oldMap.keys()].filter((userId) => !newMap.has(userId))
+    if (!old) {
+      canvasesChanged(id)
+      const ids = canvasIdsOfWorkspace(id)
+      if (ids.length) accessChanged(ids)
+      if (newMap.size) notifyUsers(newMap.keys(), { type: 'canvases' })
+      reconcileSeats(ws)
+      continue
+    }
+    if (added.length || removed.length) {
+      canvasesChanged(id)
+      const ids = canvasIdsOfWorkspace(id)
+      if (ids.length) accessChanged(ids)
+      notifyUsers([...added, ...removed], { type: 'canvases' })
+      reconcileSeats(ws)
+    }
+    if (JSON.stringify(old.frameStatuses) !== JSON.stringify(ws.frameStatuses)) {
+      canvasesChanged(id)
+      statusesChanged(id)
+    }
+    if (old.ownerId !== ws.ownerId) notifyUsers(newMap.keys(), { type: 'canvases' })
+  }
+  const stale = [
+    ...new Set(
+      store
+        .allCanvases()
+        .map((canvas) => canvas.workspaceId)
+        .filter((id): id is string => !!id && !records.has(id)),
+    ),
+  ]
+  for (const id of stale) {
+    const detached = canvasIdsOfWorkspace(id)
+    store.detachWorkspace(id)
+    if (detached.length) accessChanged(detached)
+  }
 }
 
 async function applyWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
@@ -1089,6 +1208,27 @@ async function applyWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
       rememberFrameStatuses(id, statuses)
       canvasesChanged(id)
       statusesChanged(id)
+      return
+    }
+    case 'owner-changed': {
+      const { workspaceId, previousOwnerId, userId } = event
+      const ws = workspaceId ? records.get(workspaceId) : undefined
+      if (!workspaceId || !userId || !ws) return
+      const map = membersOf(workspaceId)
+      const had = previousOwnerId ? map.delete(previousOwnerId) : false
+      const next = map.get(userId)
+      if (next) next.role = 'owner'
+      else map.set(userId, { role: 'owner', addedAt: Date.now() })
+      ws.ownerId = userId
+      if (had) {
+        membersChanged(workspaceId)
+        reconcileSeats(ws)
+        if (previousOwnerId) notifyUsers([previousOwnerId], { type: 'canvases' })
+      }
+      return
+    }
+    case 'resync': {
+      await resyncWorkspacesFromDb()
       return
     }
     case 'invite-mail': {

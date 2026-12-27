@@ -132,6 +132,9 @@ async fn main() -> Result<(), Failure> {
                 }
                 None => Parts::default(),
             };
+            if let Some(workspaces) = &parts.workspaces {
+                workspaces.start();
+            }
             let app = diazo_server::front::router(&url, parts)
                 .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
             (bind_everywhere(port).await?, app)

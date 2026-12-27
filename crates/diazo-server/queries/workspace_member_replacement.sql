@@ -1,0 +1,1 @@
+select user_id from workspace_members where workspace_id = $1 and user_id <> $2 and role in ('owner', 'admin', 'member') order by case role when 'owner' then 0 when 'admin' then 1 else 2 end, added_at asc, user_id asc limit 1

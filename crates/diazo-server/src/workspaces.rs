@@ -6,22 +6,32 @@
 //! a removed member loses their canvases at once, open rooms included.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
-    http::{HeaderMap, Method, StatusCode, Uri},
+    body::to_bytes,
+    http::{
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+    },
     response::{IntoResponse, Response},
 };
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::sleep;
 use tokio_postgres::Row;
 
 use crate::{
+    canvases::lock,
     database::{Database, Value as Param, reasons},
     json::Json,
     node::{AWAY, Node},
@@ -54,6 +64,9 @@ const USER_NAME: &str = include_str!("../queries/workspace_user_name.sql");
 const SET_BILLING: &str = include_str!("../queries/workspace_set_billing.sql");
 const SET_CUSTOMER: &str = include_str!("../queries/workspace_set_customer.sql");
 const SET_SEATS: &str = include_str!("../queries/workspace_set_seats.sql");
+const OWNER: &str = include_str!("../queries/workspace_owner.sql");
+const TRANSFER_OWNER: &str = include_str!("../queries/workspace_transfer_owner.sql");
+const REPLACEMENT: &str = include_str!("../queries/workspace_member_replacement.sql");
 
 /// The letters of `nanoid`. There are 64, so each random byte picks one evenly.
 const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -73,6 +86,7 @@ pub struct Workspaces {
     database: Arc<Database>,
     sessions: Sessions,
     node: Arc<Node>,
+    events: Arc<Events>,
     versions: PathBuf,
     /// One workspace change at a time: two requests cannot both check the
     /// owner and then change who is in it, and Node hears changes in order.
@@ -80,6 +94,93 @@ pub struct Workspaces {
     billing_enabled: bool,
     mailer_configured: bool,
     production: bool,
+}
+
+/// Tells Node of each change until it hears it, in order: one missed answer
+/// delays the ones behind it instead of losing a revocation.
+struct Events {
+    node: Arc<Node>,
+    pending: std::sync::Mutex<VecDeque<Value>>,
+    draining: AtomicBool,
+}
+
+impl Events {
+    async fn say(self: &Arc<Self>, event: Value) {
+        let queued = {
+            let mut pending = lock(&self.pending);
+            if pending.is_empty() && !self.draining.load(Ordering::SeqCst) {
+                false
+            } else {
+                pending.push_back(event.clone());
+                true
+            }
+        };
+        if queued {
+            self.drain();
+            return;
+        }
+        if self.try_send(&event).await {
+            return;
+        }
+        lock(&self.pending).push_back(event);
+        self.drain();
+    }
+
+    async fn try_send(&self, event: &Value) -> bool {
+        for attempt in 0..4 {
+            match self.node.workspace_event(event).await {
+                Ok(()) => return true,
+                Err(error) => {
+                    if attempt == 3 {
+                        eprintln!("workspace change not told to node: {error}");
+                    } else {
+                        sleep(Duration::from_millis(25 << attempt)).await;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn drain(self: &Arc<Self>) {
+        if self.draining.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let events = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let head = lock(&events.pending).pop_front();
+                let Some(event) = head else {
+                    events.draining.store(false, Ordering::SeqCst);
+                    if lock(&events.pending).is_empty() {
+                        break;
+                    }
+                    if events.draining.swap(true, Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                };
+                loop {
+                    match events.node.workspace_event(&event).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            eprintln!("workspace change still not told to node: {error}");
+                            sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActBody {
+    method: String,
+    path: String,
+    user_id: String,
+    body: Option<Value>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -357,16 +458,31 @@ impl Workspaces {
         mailer_configured: bool,
         production: bool,
     ) -> Self {
+        let events = Arc::new(Events {
+            node: Arc::clone(&node),
+            pending: std::sync::Mutex::new(VecDeque::new()),
+            draining: AtomicBool::new(false),
+        });
         Self {
             database,
             sessions,
             node,
+            events,
             versions,
             writes: tokio::sync::Mutex::new(()),
             billing_enabled,
             mailer_configured,
             production,
         }
+    }
+
+    /// Once Node is reachable again (a new Rust process, a missed event), its
+    /// memory and open rooms are brought back to what Postgres says.
+    pub fn start(&self) {
+        let events = Arc::clone(&self.events);
+        tokio::spawn(async move {
+            events.say(json!({ "kind": "resync" })).await;
+        });
     }
 
     /// The user of a request this server may answer, or `None` when the
@@ -951,15 +1067,31 @@ impl Workspaces {
             Param::Text(user),
             Param::Bigint(created_at),
         ];
-        if let Err(error) = self.database.write(INVITE_UPSERT, &values).await {
-            eprintln!("workspace invite not saved: {}", reasons(&*error));
-            return fail(
-                headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not invite the person",
-            )
-            .await;
-        }
+        let stored_id = match self.database.write(INVITE_UPSERT, &values).await {
+            Ok(rows) => match rows
+                .first()
+                .and_then(|row| row.try_get::<_, String>("id").ok())
+            {
+                Some(stored) => stored,
+                None => {
+                    return fail(
+                        headers,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "could not invite the person",
+                    )
+                    .await;
+                }
+            },
+            Err(error) => {
+                eprintln!("workspace invite not saved: {}", reasons(&*error));
+                return fail(
+                    headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not invite the person",
+                )
+                .await;
+            }
+        };
         if self.mailer_configured {
             self.tell(json!({
                 "kind": "invite-mail",
@@ -971,7 +1103,7 @@ impl Workspaces {
         }
         let said = InviteSaid {
             invite: Invite {
-                id: invite_id,
+                id: stored_id,
                 email,
                 role: role.to_owned(),
                 invited_by_name: inviter_name,
@@ -1178,9 +1310,7 @@ impl Workspaces {
     }
 
     async fn tell(&self, event: Value) {
-        if let Err(error) = self.node.workspace_event(&event).await {
-            eprintln!("workspace change not told to node: {error}");
-        }
+        self.events.say(event).await;
     }
 
     fn active(&self, row: &WorkspaceRow) -> bool {
@@ -1223,6 +1353,52 @@ impl Workspaces {
 
     /* ---- calls Node makes for its own writes (account deletion, signup hooks) ---- */
 
+    /// A workspace change Node met while refreshing a session: it runs the
+    /// same route here, with the person Node just authenticated.
+    pub async fn internal_act(&self, headers: &HeaderMap, payload: &[u8]) -> Response {
+        if !secret_matches(&self.versions, headers) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let value = match parsed_body(headers, payload) {
+            Ok(value) => value,
+            Err((status, message)) => return internal_refused(status, message),
+        };
+        let parsed: ActBody = match serde_json::from_value(value) {
+            Ok(parsed) => parsed,
+            Err(_) => return internal_bad("invalid body"),
+        };
+        let method = match Method::from_bytes(parsed.method.as_bytes()) {
+            Ok(method) => method,
+            Err(_) => return internal_bad("invalid method"),
+        };
+        let uri: Uri = match parsed.path.parse() {
+            Ok(uri) => uri,
+            Err(_) => return internal_bad("invalid path"),
+        };
+        let Some(asked) = asked(&method, &uri) else {
+            return internal_bad("not a workspace route");
+        };
+        let bytes = match parsed.body {
+            Some(body) => match serde_json::to_vec(&body) {
+                Ok(bytes) => bytes,
+                Err(_) => return internal_bad("invalid body"),
+            },
+            None => Vec::new(),
+        };
+        let mut inner = HeaderMap::new();
+        inner.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Ok(length) = HeaderValue::from_str(&bytes.len().to_string()) {
+            inner.insert(CONTENT_LENGTH, length);
+        }
+        let response = self.answer(asked, &parsed.user_id, &inner, &bytes).await;
+        let status = response.status().as_u16();
+        let body = match to_bytes(response.into_body(), usize::MAX).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(_) => String::new(),
+        };
+        internal_json(&json!({ "status": status, "body": body }))
+    }
+
     pub async fn internal_remove_member(
         &self,
         workspace: &str,
@@ -1233,6 +1409,95 @@ impl Workspaces {
             return StatusCode::NOT_FOUND.into_response();
         }
         let _guard = self.writes.lock().await;
+        let owner = match self.database.owned_rows(OWNER, &[workspace]).await {
+            Ok(rows) => rows
+                .first()
+                .and_then(|row| row.try_get::<_, String>("owner_id").ok()),
+            Err(error) => {
+                eprintln!("workspace owner not read: {}", reasons(&*error));
+                return internal_error("could not remove the member");
+            }
+        };
+        if owner.as_deref() == Some(user) {
+            let replacement = match self
+                .database
+                .owned_rows(REPLACEMENT, &[workspace, user])
+                .await
+            {
+                Ok(rows) => rows
+                    .first()
+                    .and_then(|row| row.try_get::<_, String>("user_id").ok()),
+                Err(error) => {
+                    eprintln!("workspace successor not read: {}", reasons(&*error));
+                    return internal_error("could not remove the member");
+                }
+            };
+            if let Some(next) = replacement {
+                let transfer = [Param::Text(workspace), Param::Text(&next)];
+                let role = [
+                    Param::Text(workspace),
+                    Param::Text(&next),
+                    Param::Text("owner"),
+                ];
+                let leaving = [Param::Text(workspace), Param::Text(user)];
+                let statements: [(&str, &[Param<'_>]); 3] = [
+                    (TRANSFER_OWNER, &transfer),
+                    (MEMBER_ROLE, &role),
+                    (MEMBER_REMOVE, &leaving),
+                ];
+                return match self
+                    .database
+                    .write_steps(Some((LOCK, workspace)), &statements)
+                    .await
+                {
+                    Ok(results) => {
+                        let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
+                        if removed {
+                            self.tell(json!({
+                                "kind": "owner-changed",
+                                "workspaceId": workspace,
+                                "previousOwnerId": user,
+                                "userId": next,
+                            }))
+                            .await;
+                        }
+                        internal_json(&json!({ "removed": removed }))
+                    }
+                    Err(error) => {
+                        eprintln!("workspace owner not transferred: {}", reasons(&*error));
+                        internal_error("could not remove the member")
+                    }
+                };
+            }
+            if let Err(error) = self.node.before_delete_workspace(workspace).await {
+                eprintln!("workspace not deleted, node did not prepare: {error}");
+                return internal_error("could not delete the workspace");
+            }
+            let params = [Param::Text(workspace)];
+            let statements: [(&str, &[Param<'_>]); 3] = [
+                (DELETE_MEMBERS, &params),
+                (DELETE_INVITES, &params),
+                (DELETE, &params),
+            ];
+            return match self
+                .database
+                .write_steps(Some((LOCK, workspace)), &statements)
+                .await
+            {
+                Ok(results) => {
+                    let removed = results.get(2).is_some_and(|rows| !rows.is_empty());
+                    if removed {
+                        self.tell(json!({ "kind": "deleted", "id": workspace }))
+                            .await;
+                    }
+                    internal_json(&json!({ "removed": removed }))
+                }
+                Err(error) => {
+                    eprintln!("workspace not deleted: {}", reasons(&*error));
+                    internal_error("could not delete the workspace")
+                }
+            };
+        }
         let values = [Param::Text(workspace), Param::Text(user)];
         let rows = match self
             .database

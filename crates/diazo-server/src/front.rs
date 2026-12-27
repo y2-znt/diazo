@@ -196,6 +196,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.workspaces.is_some() {
         router = router
+            .route("/internal/workspaces/act", post(workspace_act))
             .route(
                 "/internal/workspaces/{workspace}/members/{user}",
                 delete(workspace_remove_member),
@@ -226,6 +227,13 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             );
     }
     Ok(router.fallback(pass).with_state(front))
+}
+
+async fn workspace_act(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(workspaces) = &front.parts.workspaces else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    workspaces.internal_act(&headers, &body).await
 }
 
 async fn workspace_remove_member(

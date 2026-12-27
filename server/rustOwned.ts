@@ -88,6 +88,16 @@ export async function deleteWorkspaceInviteInRust(inviteId: string): Promise<voi
   await askRustJson('DELETE', `/internal/workspace-invites/${encodeURIComponent(inviteId)}`)
 }
 
+/** A workspace mutation met by Node while it renews a session. */
+export async function actWorkspaceInRust(
+  method: string,
+  path: string,
+  userId: string,
+  body: unknown,
+): Promise<{ status: number; body: string }> {
+  return askRustJson('POST', '/internal/workspaces/act', { method, path, userId, body })
+}
+
 /** The billing mirror Stripe sends, written by Rust when it owns the workspace row. */
 export async function writeWorkspaceBillingInRust(
   workspaceId: string,
