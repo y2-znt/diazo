@@ -6,6 +6,7 @@ import { db } from './db/index.ts'
 import { inOrder, swallow, waitedFor } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
+import { deleteMember } from './db/persist.ts'
 import { store } from './store.ts'
 import { canvasChanged, readsVersions } from './canvasVersions.ts'
 import * as billing from './billing.ts'
@@ -166,12 +167,7 @@ export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: Workspa
         notifyUsers([userId], { type: 'canvases' })
       } else if (plan.kind === 'delete') {
         const detached = canvasIdsOfWorkspace(plan.id)
-        const owned = store
-          .allCanvases()
-          .filter((canvas) => canvas.workspaceId === plan.id && canvas.ownerId === userId)
-          .map((canvas) => canvas.id)
-        store.detachWorkspace(plan.id)
-        for (const canvasId of owned) store.deleteCanvas(canvasId)
+        detachWorkspaceCanvases(plan.id, userId)
         records.delete(plan.id)
         members.delete(plan.id)
         rememberFrameStatuses(plan.id, null)
@@ -193,6 +189,29 @@ export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: Workspa
     () => {},
   )
   return next
+}
+
+
+/**
+ * A workspace is gone: its canvases leave the workspace, and those only its
+ * departing owner could reach go with it. A canvas shared with someone else
+ * stays with them, with the owner removed from its members.
+ */
+function detachWorkspaceCanvases(workspaceId: string, ownerId: string): void {
+  for (const canvasId of canvasIdsOfWorkspace(workspaceId)) {
+    const canvas = store.getCanvas(canvasId)
+    if (!canvas) continue
+    store.detachWorkspace(canvasId)
+    const others = (canvas.memberIds ?? []).filter((id) => id !== ownerId)
+    if (canvas.ownerId === ownerId && others.length === 0) {
+      store.deleteCanvas(canvasId)
+      continue
+    }
+    if (canvas.memberIds?.includes(ownerId)) {
+      store.removeMember(canvasId, ownerId)
+      deleteMember(canvasId, ownerId)
+    }
+  }
 }
 
 interface WorkspaceState {
@@ -643,7 +662,9 @@ export async function removeMember(workspaceId: string, userId: string): Promise
     if (!successor) {
       const owned = store
         .allCanvases()
-        .filter((canvas) => canvas.workspaceId === workspaceId && canvas.ownerId === userId)
+        .filter(
+          (canvas) => canvas.workspaceId === workspaceId && canvas.ownerId === userId && !canvas.memberIds?.length,
+        )
         .map((canvas) => canvas.id)
       await deleteWorkspace(workspaceId)
       for (const canvasId of owned) store.deleteCanvas(canvasId)
@@ -1251,13 +1272,8 @@ async function resyncWorkspacesFromDb(purgeOwnerId?: string): Promise<void> {
     if (records.has(id)) continue
     const detached = canvasIdsOfWorkspace(id)
     const former = [...(oldMembers.get(id)?.keys() ?? [])]
-    store.detachWorkspace(id)
-    if (purgeOwnerId) {
-      for (const canvasId of detached) {
-        const canvas = store.getCanvas(canvasId)
-        if (canvas?.ownerId === purgeOwnerId) store.deleteCanvas(canvasId)
-      }
-    }
+    if (purgeOwnerId) detachWorkspaceCanvases(id, purgeOwnerId)
+    else store.detachWorkspace(id)
     rememberFrameStatuses(id, null)
     if (detached.length) accessChanged(detached)
     if (former.length) notifyUsers(former, { type: 'canvases' })
@@ -1300,13 +1316,8 @@ async function resyncWorkspacesFromDb(purgeOwnerId?: string): Promise<void> {
   ]
   for (const id of stale) {
     const detached = canvasIdsOfWorkspace(id)
-    store.detachWorkspace(id)
-    if (purgeOwnerId) {
-      for (const canvasId of detached) {
-        const canvas = store.getCanvas(canvasId)
-        if (canvas?.ownerId === purgeOwnerId) store.deleteCanvas(canvasId)
-      }
-    }
+    if (purgeOwnerId) detachWorkspaceCanvases(id, purgeOwnerId)
+    else store.detachWorkspace(id)
     if (detached.length) accessChanged(detached)
   }
 }
@@ -1354,13 +1365,8 @@ async function applyWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
       const id = event.id ?? ''
       const detached = canvasIdsOfWorkspace(id)
       const former = [...(members.get(id)?.keys() ?? [])]
-      store.detachWorkspace(id)
-      if (event.purgeOwnerId) {
-        for (const canvasId of detached) {
-          const canvas = store.getCanvas(canvasId)
-          if (canvas?.ownerId === event.purgeOwnerId) store.deleteCanvas(canvasId)
-        }
-      }
+      if (event.purgeOwnerId) detachWorkspaceCanvases(id, event.purgeOwnerId)
+      else store.detachWorkspace(id)
       records.delete(id)
       members.delete(id)
       rememberFrameStatuses(id, null)
