@@ -76,16 +76,23 @@ export async function forgetLatecomers(userId: string): Promise<void> {
 
 async function leaveCanvases(userId: string): Promise<number> {
   /* Waited for, while the canvases are still there to try again: what
-     `deleteCanvas` writes is not, and its failures are only logged. */
-  for (const canvas of store.allCanvases()) if (onlyFor(userId, canvas)) await forgetCanvasSecrets(canvas.id)
+     `deleteCanvas` writes is not, and its failures are only logged. A canvas
+     whose secrets are being deleted is closed meanwhile: joined or moved into
+     a workspace after that, it would stay without its keys. */
   let deleted = 0
   for (const canvas of store.allCanvases()) {
-    if (onlyFor(userId, canvas)) {
-      store.deleteCanvas(canvas.id)
-      deleted += 1
-    } else if (canvas.memberIds?.includes(userId)) {
-      store.removeMember(canvas.id, userId)
+    if (!onlyFor(userId, canvas)) continue
+    store.beginCanvasDeletion(canvas.id)
+    try {
+      await forgetCanvasSecrets(canvas.id)
+    } catch (error) {
+      store.cancelCanvasDeletion(canvas.id)
+      throw error
     }
+    if (store.deleteCanvas(canvas.id)) deleted += 1
+  }
+  for (const canvas of store.allCanvases()) {
+    if (canvas.memberIds?.includes(userId)) store.removeMember(canvas.id, userId)
   }
   return deleted
 }

@@ -2384,7 +2384,7 @@ app.put('/api/canvases/:id/workspace', (req, res) => {
       return res.status(403).json({ error: 'only the canvas owner can move it into a workspace' })
     if (!requireGrowableWorkspace(req, res, target)) return
   }
-  store.setWorkspace(c.id, target ?? undefined)
+  if (!store.setWorkspace(c.id, target ?? undefined)) return res.status(404).json({ error: 'not found' })
   res.json({ ok: true })
 })
 
@@ -2516,7 +2516,7 @@ app.post('/api/canvases/:id/members', async (req, res) => {
   if (!row) return res.status(404).json({ error: 'no Diazo account with that email — ask them to sign up first' })
   if (row.id === c.ownerId) return res.status(400).json({ error: 'the owner already has access' })
   const isNew = !c.memberIds?.includes(row.id)
-  store.addMember(c.id, row.id, req.user!.id)
+  if (!store.addMember(c.id, row.id, req.user!.id)) return res.status(404).json({ error: 'not found' })
   if (isNew) {
     void emailShare(req.user!, row.id, c)
     userEvents.notifyUsers([row.id], { type: 'canvases' })

@@ -284,6 +284,50 @@ describe.skipIf(!binary).each([
     )
   })
 
+  it('refuses to share a canvas while its secrets are being deleted for the account', async () => {
+    const leaving = await signUp('closing-owner')
+    const staying = await signUp('closing-friend')
+    const created = await leaving.client.post('/api/canvases', { name: 'Closing' })
+    const { id: canvas } = (await created.json()) as { id: string }
+    expect((await leaving.client.post(`/api/canvases/${canvas}/sync-keys`, { name: 'keep' })).status).toBe(200)
+    await database.pg.query('create sequence hold_keys_seq')
+    await database.pg.query(
+      `create function hold_keys() returns trigger language plpgsql as $$
+       begin
+         if old.canvas_id = '${canvas}' then
+           perform nextval('hold_keys_seq');
+           perform pg_sleep(0.3);
+         end if;
+         return old;
+       end $$`,
+    )
+    await database.pg.query(
+      'create trigger hold_keys before delete on sync_keys for each row execute function hold_keys()',
+    )
+    try {
+      const deletion = leaving.client.post('/api/auth/delete-user', { password: 'password12345' })
+      await until(async () => {
+        const [row] = await database.pg.query<{ is_called: boolean }>('select is_called from hold_keys_seq')
+        return row?.is_called || undefined
+      }, 'the key of the canvas is being deleted')
+      const invited = await leaving.client.post(`/api/canvases/${canvas}/members`, {
+        email: 'closing-friend@test.dev',
+      })
+      const deleted = await deletion
+      const read = await staying.client.get(`/api/canvases/${canvas}`)
+      expect([invited.status, deleted.status, read.status]).toEqual([404, 200, 404])
+      await until(
+        async () => !(await database.pg.query('select 1 from canvases where id = $1', [canvas])).length || undefined,
+        'the canvas row to go',
+      )
+      expect(await database.pg.query('select 1 from sync_keys where canvas_id = $1', [canvas])).toEqual([])
+    } finally {
+      await database.pg.query('drop trigger if exists hold_keys on sync_keys')
+      await database.pg.query('drop function if exists hold_keys()')
+      await database.pg.query('drop sequence if exists hold_keys_seq')
+    }
+  })
+
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {
     const { client, id } = await signUp('refused')
     const created = await client.post('/api/canvases', { name: 'Own' })

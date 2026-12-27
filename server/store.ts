@@ -91,6 +91,9 @@ class Store {
   private loading = new Map<string, Promise<void>>()
   /** canvases an agent run or job is working on, counted */
   private holds = new Map<string, number>()
+  /** canvases whose secrets an account deletion is emptying: no one can join
+   *  or file them elsewhere meanwhile, or they would stay without their keys */
+  private closing = new Set<string>()
   /** rooms, agents and streams the store cannot see (wired by index.ts) */
   private inUse: (canvasId: string) => boolean = () => false
   private canvasListeners: CanvasEventListener[] = []
@@ -458,10 +461,29 @@ class Store {
           }
         : {}),
     }
-    await persist.saveCanvasCopy(canvas)
+    const forgetLocal = () => {
+      for (const frame of frames) this.frameIndex.delete(frame.id)
+      if (this.canvases.get(canvas.id) === canvas) {
+        this.canvases.delete(canvas.id)
+        this.loaded.delete(canvas.id)
+      }
+    }
+    /* in memory before it is durable: an account deletion running meanwhile
+       finds it and takes it; a copy started for an account already gone is
+       refused by `saveCanvasCopy` */
     this.canvases.set(canvas.id, canvas)
     this.loaded.set(canvas.id, Date.now())
     for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
+    try {
+      await persist.saveCanvasCopy(canvas)
+    } catch (error) {
+      forgetLocal()
+      throw error
+    }
+    if (this.canvases.get(canvas.id) !== canvas) {
+      await persist.forgetCanvasCopy(canvas.id)
+      throw new Error('this account was deleted')
+    }
     this.emitCanvasEvent({ kind: 'copied', from: id, to: canvas.id })
     return canvas
   }
@@ -735,8 +757,19 @@ class Store {
     return this.canvases.get(id)
   }
 
+  /** An account deletion is emptying this canvas's secrets: once they are
+   *  gone the canvas must go too, not stay without them. */
+  beginCanvasDeletion(id: string) {
+    this.closing.add(id)
+  }
+
+  cancelCanvasDeletion(id: string) {
+    this.closing.delete(id)
+  }
+
   /** Remove a canvas and its frames from memory + database. */
   deleteCanvas(id: string): Canvas | undefined {
+    this.closing.delete(id)
     const c = this.canvases.get(id)
     if (!c) return undefined
     for (const f of c.frames) this.frameIndex.delete(f.id)
@@ -775,7 +808,7 @@ class Store {
    *  toggles this is not a design edit, so updatedAt stays put. */
   setWorkspace(id: string, workspaceId: string | undefined): Canvas | undefined {
     const c = this.canvases.get(id)
-    if (!c) return undefined
+    if (!c || this.closing.has(id)) return undefined
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
     persist.saveCanvas(c)
@@ -844,7 +877,8 @@ class Store {
   /** Invite a user to collaborate. Idempotent; the owner is never listed. */
   addMember(canvasId: string, userId: string, addedBy: string): Canvas | undefined {
     const c = this.canvases.get(canvasId)
-    if (!c || c.ownerId === userId) return c
+    if (!c || this.closing.has(canvasId)) return undefined
+    if (c.ownerId === userId) return c
     if (!(c.memberIds ??= []).includes(userId)) {
       c.memberIds.push(userId)
       persist.saveMember(canvasId, userId, addedBy, Date.now())

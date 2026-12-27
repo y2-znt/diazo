@@ -5,6 +5,7 @@ import { nanoid } from 'nanoid'
 import { and, desc, eq, inArray, isNotNull, sql, type QueryPromise } from 'drizzle-orm'
 import { refusal } from './failure.ts'
 import { db } from './index.ts'
+import { user } from './auth-schema.ts'
 import * as t from './schema.ts'
 import {
   allLanded as writesAllLanded,
@@ -106,6 +107,12 @@ export function saveCanvas(c: Canvas) {
  * duplication must not report success until every copied row is durable. */
 export async function saveCanvasCopy(c: Canvas): Promise<void> {
   await db.transaction(async (tx) => {
+    if (c.ownerId) {
+      /* held until the copy lands: the account cannot be deleted before the
+         deletion's second pass finds the copy, nor written for a gone one */
+      const [owner] = await tx.select({ id: user.id }).from(user).where(eq(user.id, c.ownerId)).for('key share')
+      if (!owner) throw new Error('this account was deleted')
+    }
     await tx.insert(t.canvases).values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
 
     if (c.frames.length) {
@@ -182,6 +189,22 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
       [...extractAssetIds(frame.html)].map((assetId) => ({ assetId, frameId: frame.id })),
     )
     if (refs.length) await tx.insert(t.assetRefs).values(refs)
+  })
+}
+
+/** Undo `saveCanvasCopy` when the account it was copied for was deleted meanwhile. */
+export async function forgetCanvasCopy(canvasId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const frames = tx.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId))
+    await tx.delete(t.assetRefs).where(inArray(t.assetRefs.frameId, frames))
+    await tx.delete(t.frames).where(eq(t.frames.canvasId, canvasId))
+    await tx.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId))
+    await tx.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId))
+    await tx.delete(t.compositions).where(eq(t.compositions.canvasId, canvasId))
+    await tx.delete(t.components).where(eq(t.components.canvasId, canvasId))
+    await tx.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId))
+    await tx.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId))
+    await tx.delete(t.canvases).where(eq(t.canvases.id, canvasId))
   })
 }
 
