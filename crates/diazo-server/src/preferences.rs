@@ -185,7 +185,7 @@ impl Preferences {
     }
 
     async fn read(&self, user: &str) -> Result<View, Failure> {
-        let rows = self.database.rows(READ, &[user]).await?;
+        let rows = self.database.owned_rows(READ, &[user]).await?;
         let Some(row) = rows.first() else {
             return Ok(View {
                 favorites: Vec::new(),

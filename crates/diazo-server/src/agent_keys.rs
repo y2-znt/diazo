@@ -152,7 +152,7 @@ impl AgentKeys {
 
     async fn read(&self, user: &str) -> Result<Json, Failure> {
         let mut keys = Vec::new();
-        for row in self.database.rows(LIST, &[user]).await? {
+        for row in self.database.owned_rows(LIST, &[user]).await? {
             keys.push(Key {
                 id: row.try_get("id")?,
                 name: row.try_get("name")?,
