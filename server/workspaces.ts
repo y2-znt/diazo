@@ -6,7 +6,6 @@ import { db } from './db/index.ts'
 import { inOrder, swallow, waitedFor } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
-import { deleteMember } from './db/persist.ts'
 import { store } from './store.ts'
 import { canvasChanged, readsVersions } from './canvasVersions.ts'
 import * as billing from './billing.ts'
@@ -95,6 +94,8 @@ function save(workspaceId: string, write: () => Promise<unknown>) {
 
 export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
+/** One account purged at a time: two on Node alone would race on the
+ *  shared records and members maps, and a failed purge must not block the next. */
 let purgeSerial: Promise<void> = Promise.resolve()
 
 /** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
@@ -191,26 +192,23 @@ export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: Workspa
   return next
 }
 
-
 /**
  * A workspace is gone: its canvases leave the workspace, and those only its
  * departing owner could reach go with it. A canvas shared with someone else
  * stays with them, with the owner removed from its members.
  */
 function detachWorkspaceCanvases(workspaceId: string, ownerId: string): void {
-  for (const canvasId of canvasIdsOfWorkspace(workspaceId)) {
+  const detached = canvasIdsOfWorkspace(workspaceId)
+  store.detachWorkspace(workspaceId)
+  for (const canvasId of detached) {
     const canvas = store.getCanvas(canvasId)
     if (!canvas) continue
-    store.detachWorkspace(canvasId)
     const others = (canvas.memberIds ?? []).filter((id) => id !== ownerId)
     if (canvas.ownerId === ownerId && others.length === 0) {
       store.deleteCanvas(canvasId)
       continue
     }
-    if (canvas.memberIds?.includes(ownerId)) {
-      store.removeMember(canvasId, ownerId)
-      deleteMember(canvasId, ownerId)
-    }
+    store.removeMember(canvasId, ownerId)
   }
 }
 
