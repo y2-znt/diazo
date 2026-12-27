@@ -1128,6 +1128,7 @@ export async function connectCustomProvider(
       updatedAt: now,
     })
   })
+  await undoIfAccountGone(userId, () => disconnect(userId, kind))
   return kind
 }
 

@@ -259,15 +259,16 @@ describe.skipIf(!binary).each([
     const connecting = leaving.client.post(`/api/canvases/${canvas}/github`, { repo: 'o/r', token: 'pat' })
     await until(async () => held.length > 0 || undefined, 'GitHub is asked')
     let over = false
-    const hooks = (async () => {
+    const creating = (async () => {
       while (!over) {
         await leaving.client.post('/api/webhooks', { url: 'https://1.1.1.1/', events: ['comment.created'] })
+        await leaving.client.post('/api/canvases', { name: 'Late' })
       }
     })()
 
     const deleted = await leaving.client.post('/api/auth/delete-user', { password: 'password12345' })
     over = true
-    await hooks
+    await creating
     delete github.state.held
     for (const answer of held) answer()
 
@@ -275,6 +276,12 @@ describe.skipIf(!binary).each([
     expect((await connecting).status).toBeGreaterThanOrEqual(400)
     expect(await database.pg.query('select 1 from github_connections where created_by = $1', [leaving.id])).toEqual([])
     expect(await database.pg.query('select 1 from webhooks where user_id = $1', [leaving.id])).toEqual([])
+    await until(
+      async () =>
+        !(await database.pg.query("select 1 from canvases where owner_id = $1 and name = 'Late'", [leaving.id]))
+          .length || undefined,
+      'the canvases made meanwhile are gone',
+    )
   })
 
   it('says so when a secret of a canvas cannot be deleted, and can be asked again', async () => {

@@ -1358,9 +1358,10 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
   and sync keys. Those go before the canvases, so that a failure leaves the account and its
   canvases, and the person can ask again. A request that was still running may write a secret late:
-  `afterDelete` cleans once more, and `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes
+  `afterDelete` cleans once more, new canvases included, and `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes
   after that. A new place that stores a secret for a person calls it.
-  Tests: `accountDeletion.test.ts`, `rustParityAccountDeletion.test.ts`, `deleteAccount.test.tsx`.
+  Tests: `accountDeletion.test.ts`, `rustParityAccountDeletion.test.ts`,
+  `customProviderAccountGone.test.ts`, `deleteAccount.test.tsx`.
 
 - Sign-in policy (`shared/instanceSettings.ts`, `server/instanceSettings.ts`): instance admins set,
   in Admin → Sign-in, whether visitors may sign up with email and password (off hides the form and

@@ -49,18 +49,7 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await disconnectAgents(userId)
   await db.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await db.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
-  /* Waited for, while the canvases are still there to try again: what
-     `deleteCanvas` writes is not, and its failures are only logged. */
-  for (const canvas of store.allCanvases()) if (onlyFor(userId, canvas)) await forgetCanvasSecrets(canvas.id)
-  let deletedCanvases = 0
-  for (const canvas of store.allCanvases()) {
-    if (onlyFor(userId, canvas)) {
-      store.deleteCanvas(canvas.id)
-      deletedCanvases += 1
-    } else if (canvas.memberIds?.includes(userId)) {
-      store.removeMember(canvas.id, userId)
-    }
-  }
+  const deletedCanvases = await leaveCanvases(userId)
   /* dev tasks on canvases that outlive the account (shared, workspace):
      the stored briefs must not — the rows on deleted canvases
      already went with them */
@@ -80,8 +69,25 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
  *  (`undoIfAccountGone`). */
 export async function forgetLatecomers(userId: string): Promise<void> {
   await disconnectAgents(userId)
+  await leaveCanvases(userId)
   await forgetSecrets(userId)
   await (rustOwnsSettings() ? forgetSettingsInRust(userId) : forgetSettings(userId))
+}
+
+async function leaveCanvases(userId: string): Promise<number> {
+  /* Waited for, while the canvases are still there to try again: what
+     `deleteCanvas` writes is not, and its failures are only logged. */
+  for (const canvas of store.allCanvases()) if (onlyFor(userId, canvas)) await forgetCanvasSecrets(canvas.id)
+  let deleted = 0
+  for (const canvas of store.allCanvases()) {
+    if (onlyFor(userId, canvas)) {
+      store.deleteCanvas(canvas.id)
+      deleted += 1
+    } else if (canvas.memberIds?.includes(userId)) {
+      store.removeMember(canvas.id, userId)
+    }
+  }
+  return deleted
 }
 
 function onlyFor(userId: string, canvas: Canvas): boolean {
