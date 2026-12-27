@@ -94,32 +94,11 @@ function save(workspaceId: string, write: () => Promise<unknown>) {
 
 export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
-interface PendingSubscriptionCancel {
-  id: string
-  name: string
-  stripeCustomerId: string | null
-  stripeSubscriptionId: string | null
-}
-
-const pendingSubscriptionCancels = new Map<string, PendingSubscriptionCancel>()
-
-async function flushPendingSubscriptionCancels(): Promise<void> {
-  if (!billing.billingEnabled()) {
-    pendingSubscriptionCancels.clear()
-    return
-  }
-  for (const [id, ws] of [...pendingSubscriptionCancels]) {
-    await billing.cancelSubscription(ws)
-    pendingSubscriptionCancels.delete(id)
-  }
-}
-
 let purgeSerial: Promise<void> = Promise.resolve()
 
 /** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
 export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: WorkspaceTx) => Promise<void>): Promise<void> {
   const run = async () => {
-    await flushPendingSubscriptionCancels()
     type Plan =
       | { kind: 'transfer'; id: string; next: string; ws: WorkspaceRecord }
       | { kind: 'delete'; id: string; former: string[]; ws: WorkspaceRecord }
@@ -139,6 +118,17 @@ export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: Workspa
         else plans.push({ kind: 'delete', id: workspaceId, former: [...map.keys()], ws })
       } else {
         plans.push({ kind: 'remove', id: workspaceId, ws })
+      }
+    }
+    if (billing.billingEnabled()) {
+      for (const plan of plans) {
+        if (plan.kind !== 'delete' || !plan.ws.stripeSubscriptionId) continue
+        await billing.cancelSubscription({
+          id: plan.id,
+          name: plan.ws.name,
+          stripeCustomerId: plan.ws.stripeCustomerId,
+          stripeSubscriptionId: plan.ws.stripeSubscriptionId,
+        })
       }
     }
     await db.transaction(async (tx) => {
@@ -196,18 +186,6 @@ export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: Workspa
         notifyUsers([userId], { type: 'canvases' })
       }
     }
-    let cancels = false
-    for (const plan of plans) {
-      if (plan.kind !== 'delete') continue
-      pendingSubscriptionCancels.set(plan.id, {
-        id: plan.id,
-        name: plan.ws.name,
-        stripeCustomerId: plan.ws.stripeCustomerId,
-        stripeSubscriptionId: plan.ws.stripeSubscriptionId,
-      })
-      cancels = true
-    }
-    if (cancels) await flushPendingSubscriptionCancels()
   }
   const next = purgeSerial.then(run, run)
   purgeSerial = next.then(
@@ -1198,27 +1176,17 @@ workspaceInternalRouter.post('/resync', async (req, res, next) => {
   }
 })
 
-/** Rust removed workspaces with an account: cancel their Stripe subscriptions, retrying later if needed. */
-workspaceInternalRouter.post('/cancel-pending', async (_req, res) => {
-  try {
-    await flushPendingSubscriptionCancels()
-    res.status(204).end()
-  } catch (err) {
-    console.error('[billing] pending subscription cancellation failed', err)
-    res.status(500).json({ error: 'could not cancel the subscription' })
-  }
-})
-
+/** Rust does an account purge: cancel the Stripe subscriptions of doomed workspaces first. */
 workspaceInternalRouter.post('/:id/cancel-subscription', async (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>
-  pendingSubscriptionCancels.set(req.params.id, {
+  const ws = {
     id: req.params.id,
     name: typeof body.name === 'string' ? body.name : '',
     stripeCustomerId: typeof body.stripeCustomerId === 'string' ? body.stripeCustomerId : null,
     stripeSubscriptionId: typeof body.stripeSubscriptionId === 'string' ? body.stripeSubscriptionId : null,
-  })
+  }
   try {
-    await flushPendingSubscriptionCancels()
+    if (billing.billingEnabled()) await billing.cancelSubscription(ws)
     res.status(204).end()
   } catch (err) {
     console.error('[billing] subscription cancellation failed', err)

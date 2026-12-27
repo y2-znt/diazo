@@ -1663,10 +1663,6 @@ impl Workspaces {
             return StatusCode::NOT_FOUND.into_response();
         }
         let _guard = self.writes.lock().await;
-        if let Err(error) = self.node.cancel_pending_subscriptions().await {
-            eprintln!("pending subscription cancellations not done: {error}");
-            return internal_error("could not cancel the previous subscriptions");
-        }
         let rows = match self
             .database
             .owned_rows(WORKSPACES_FOR_MEMBER, &[user])
@@ -1750,25 +1746,13 @@ impl Workspaces {
                 }));
             }
         }
-        if let Err(error) = self.database.write(PURGE, &[Param::Text(user)]).await {
-            eprintln!(
-                "account workspaces and settings not purged: {}",
-                reasons(&*error)
-            );
-            self.resync_if_uncertain_for(&error, Some(user)).await;
-            return internal_error("could not delete the account's workspaces");
-        }
-        let mut delivered = true;
-        for event in events {
-            delivered &= self.tell(event).await;
-        }
         let mut cancelled = true;
-        for (id, name, customer, subscription) in doomed {
+        for (id, name, customer, subscription) in &doomed {
             if let Err(error) = self
                 .node
                 .cancel_workspace_subscription(
-                    &id,
-                    &name,
+                    id,
+                    name,
                     customer.as_deref(),
                     subscription.as_deref(),
                 )
@@ -1780,6 +1764,18 @@ impl Workspaces {
         }
         if !cancelled {
             return internal_error("could not cancel the subscription");
+        }
+        if let Err(error) = self.database.write(PURGE, &[Param::Text(user)]).await {
+            eprintln!(
+                "account workspaces and settings not purged: {}",
+                reasons(&*error)
+            );
+            self.resync_if_uncertain_for(&error, Some(user)).await;
+            return internal_error("could not delete the account's workspaces");
+        }
+        let mut delivered = true;
+        for event in events {
+            delivered &= self.tell(event).await;
         }
         if !delivered {
             return internal_away();

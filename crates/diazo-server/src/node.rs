@@ -142,7 +142,7 @@ impl Node {
         Ok(())
     }
 
-    /// Node cancels the Stripe subscription of a workspace that an account deletion removed.
+    /// Node cancels the Stripe subscription of a workspace before an account purge deletes it.
     pub(crate) async fn cancel_workspace_subscription(
         &self,
         id: &str,
@@ -157,23 +157,6 @@ impl Node {
             "stripeSubscriptionId": subscription,
         });
         let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, &path, &body)).await??;
-        if response.status() != StatusCode::NO_CONTENT {
-            return Err(format!("node answered {}", response.status()).into());
-        }
-        Ok(())
-    }
-
-    /// Node retries the subscriptions whose cancellation failed after a purge.
-    pub(crate) async fn cancel_pending_subscriptions(&self) -> Result<(), Failure> {
-        let response = timeout(
-            EVENT_TIMEOUT,
-            self.send_json(
-                Method::POST,
-                "workspaces/cancel-pending",
-                &serde_json::json!({}),
-            ),
-        )
-        .await??;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(format!("node answered {}", response.status()).into());
         }
