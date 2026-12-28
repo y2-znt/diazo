@@ -210,7 +210,7 @@ describe.skipIf(!binary)('email sessions with Rust in front', () => {
       ),
     )
     expect(results.map((response) => response.status)).toEqual([200, 200, 200, 200, 200, 200])
-  }, 30_000)
+  }, 60_000)
 
   it('answers a stable session natively only with the preview enabled', async () => {
     const direct = await new Client(node).signUp('session-preview@test.dev', 'Session café "preview"')

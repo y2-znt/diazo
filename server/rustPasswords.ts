@@ -35,7 +35,7 @@ export function rustPasswords(binary: string) {
         const child = execFile(
           binary,
           ['--password-worker'],
-          { env: {}, timeout: 8000, maxBuffer: 1024, killSignal: 'SIGKILL' },
+          { env: {}, timeout: 30_000, maxBuffer: 1024, killSignal: 'SIGKILL' },
           (error, stdout) => {
             if (error) return reject(new Error('Rust password worker failed'))
             try {
