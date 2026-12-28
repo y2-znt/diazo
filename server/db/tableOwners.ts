@@ -88,9 +88,9 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   verification: 'node',
   voices: 'node',
   webhooks: 'node',
-  workspace_invites: 'node',
-  workspace_members: 'node',
-  workspaces: 'node',
+  workspace_invites: 'rust',
+  workspace_members: 'rust',
+  workspaces: 'rust',
 }
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */
@@ -107,4 +107,7 @@ export const NODE_WITHOUT_RUST: string[] = [
   'local_agent_preferences in server/localAgentPreferences.ts',
   'notification_prefs in server/accountDeletion.ts',
   'notification_prefs in server/notificationPrefs.ts',
+  'workspace_invites in server/workspaces.ts',
+  'workspace_members in server/workspaces.ts',
+  'workspaces in server/workspaces.ts',
 ]

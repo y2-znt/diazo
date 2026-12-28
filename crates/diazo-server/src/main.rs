@@ -25,6 +25,7 @@ use diazo_server::{
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
+    workspaces::Workspaces,
 };
 use socket2::SockRef;
 use tokio::{
@@ -58,6 +59,10 @@ async fn main() -> Result<(), Failure> {
     };
     // Said on the line that says it listens: Node then writes what Rust would.
     let mut left = "";
+    let mailer_configured = variable("SMTP_HOST")?.is_some();
+    let billing_enabled =
+        variable("BILLING_ENABLED")?.is_some() || variable("STRIPE_SECRET_KEY")?.is_some();
+    let production = variable("NODE_ENV")?.as_deref() == Some("production");
     // In front it takes the place of Node, which listens on every address.
     let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
@@ -88,7 +93,7 @@ async fn main() -> Result<(), Failure> {
                             Notifications::new(
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
-                                variable("SMTP_HOST").ok().flatten().is_some(),
+                                mailer_configured,
                             )
                         }),
                         local_agents: core.as_ref().map(|core| {
@@ -112,10 +117,24 @@ async fn main() -> Result<(), Failure> {
                                 versions.clone(),
                             )
                         }),
+                        workspaces: core.as_ref().map(|core| {
+                            Workspaces::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
+                                versions.clone(),
+                                billing_enabled,
+                                mailer_configured,
+                                production,
+                            )
+                        }),
                     }
                 }
                 None => Parts::default(),
             };
+            if let Some(workspaces) = &parts.workspaces {
+                workspaces.start();
+            }
             let app = diazo_server::front::router(&url, parts)
                 .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
             (bind_everywhere(port).await?, app)

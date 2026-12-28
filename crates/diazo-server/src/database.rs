@@ -1,7 +1,7 @@
 //! Reading the Postgres of the Node server, which owns the schema. Each query is
 //! a file of `queries/`, tested on it by `tests/rustParityQueries.test.ts`.
 
-use std::{error::Error, iter::successors, time::Duration};
+use std::{error::Error, fmt, iter::successors, time::Duration};
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime, Timeouts};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -13,6 +13,22 @@ use tokio_postgres::{
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 type Failure = Box<dyn Error + Send + Sync>;
+
+/// `COMMIT` was sent and its answer never came: the write may or may not be in Postgres.
+#[derive(Debug)]
+pub(crate) struct CommitUncertain;
+
+impl fmt::Display for CommitUncertain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no answer to the commit, the write may have been made")
+    }
+}
+
+impl Error for CommitUncertain {}
+
+pub(crate) fn commit_uncertain(error: &(dyn Error + 'static)) -> bool {
+    error.downcast_ref::<CommitUncertain>().is_some()
+}
 
 /// Past this Node answers, sooner than a person would notice.
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -149,7 +165,17 @@ impl Database {
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<Vec<Row>, Failure> {
-        let typed = typed(parameters);
+        let mut all = self.write_steps(lock, &[(query, parameters)]).await?;
+        Ok(all.pop().unwrap_or_default())
+    }
+
+    /// Several statements in one transaction, under the same rules as `write`.
+    /// Each keeps the rows of its `returning`, in the order given.
+    pub(crate) async fn write_steps(
+        &self,
+        lock: Option<(&str, &str)>,
+        statements: &[(&str, &[Value<'_>])],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
         let deadline = Instant::now() + OWNED_TIMEOUT;
         let mut open = Open(Some(self.connection(deadline).await?));
         let client = open.0.as_ref().ok_or("no connection")?;
@@ -158,7 +184,12 @@ impl Database {
             if let Some((lock, name)) = lock {
                 client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
             }
-            client.query_typed(query, &typed).await
+            let mut results = Vec::with_capacity(statements.len());
+            for (query, parameters) in statements {
+                let typed = typed(parameters);
+                results.push(client.query_typed(query, &typed).await?);
+            }
+            Ok::<_, tokio_postgres::Error>(results)
         })
         .await;
         let failure: Failure = match ran {
@@ -167,8 +198,9 @@ impl Database {
                     drop(open.0.take());
                     return Ok(rows);
                 }
-                Ok(Err(error)) => error.into(),
-                Err(_) => "no answer to the commit, the write may have been made".into(),
+                Ok(Err(error)) if error.as_db_error().is_some() => error.into(),
+                Ok(Err(_)) => CommitUncertain.into(),
+                Err(_) => CommitUncertain.into(),
             },
             Ok(Err(error)) => error.into(),
             Err(_) => "no answer in time".into(),

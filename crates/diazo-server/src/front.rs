@@ -40,6 +40,7 @@ use crate::{
     notifications::{self, Notifications},
     preferences::{self, BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
+    workspaces::{self, Workspaces},
 };
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -88,6 +89,7 @@ pub struct Parts {
     pub local_agents: Option<LocalAgents>,
     pub agent_default: Option<AgentDefault>,
     pub agent_keys: Option<AgentKeys>,
+    pub workspaces: Option<Workspaces>,
 }
 
 /// A request on rows this server owns, and the part that answers it.
@@ -97,6 +99,7 @@ enum Own<'a> {
     LocalAgents(&'a LocalAgents, local_agents::Asked),
     AgentDefault(&'a AgentDefault),
     AgentKeys(&'a AgentKeys, agent_keys::Asked),
+    Workspaces(&'a Workspaces, workspaces::Asked),
 }
 
 impl<'a> Own<'a> {
@@ -126,6 +129,11 @@ impl<'a> Own<'a> {
         {
             return Some(Self::AgentKeys(part, asked));
         }
+        if let Some(part) = &parts.workspaces
+            && let Some(asked) = workspaces::asked(method, uri)
+        {
+            return Some(Self::Workspaces(part, asked));
+        }
         None
     }
 
@@ -137,6 +145,7 @@ impl<'a> Own<'a> {
             Self::LocalAgents(part, _) => part.writer(headers).await,
             Self::AgentDefault(part) => part.writer(headers).await,
             Self::AgentKeys(part, _) => part.writer(headers).await,
+            Self::Workspaces(part, _) => part.writer(headers).await,
         }
     }
 
@@ -147,6 +156,7 @@ impl<'a> Own<'a> {
             Self::LocalAgents(part, asked) => part.answer(asked, user, headers, body).await,
             Self::AgentDefault(part) => part.save(user, headers, body).await,
             Self::AgentKeys(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::Workspaces(part, asked) => part.answer(asked, user, headers, body).await,
         }
     }
 }
@@ -184,7 +194,186 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     if front.parts.agent_keys.is_some() {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
     }
+    if front.parts.workspaces.is_some() {
+        router = router
+            .route("/internal/users/{user}/purge", delete(workspace_purge))
+            .route("/internal/workspaces/act", post(workspace_act))
+            .route(
+                "/internal/workspaces/{workspace}/members/{user}",
+                delete(workspace_remove_member),
+            )
+            .route(
+                "/internal/workspaces/{workspace}/members",
+                post(workspace_add_member),
+            )
+            .route(
+                "/internal/workspaces/{workspace}/invites/{invite}/accept",
+                post(workspace_accept_invite),
+            )
+            .route(
+                "/internal/workspaces/{workspace}/billing",
+                post(workspace_billing),
+            )
+            .route(
+                "/internal/workspaces/{workspace}/customer",
+                post(workspace_customer),
+            )
+            .route(
+                "/internal/workspaces/{workspace}/seats",
+                post(workspace_seats),
+            )
+            .route(
+                "/internal/workspace-invites/{invite}",
+                delete(workspace_delete_invite),
+            );
+    }
     Ok(router.fallback(pass).with_state(front))
+}
+
+async fn workspace_purge(
+    State(front): State<Front>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_purge(&user, &headers).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_act(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_act(&headers, &body).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_remove_member(
+    State(front): State<Front>,
+    Path((workspace, user)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_remove_member(&workspace, &user, &headers)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_add_member(
+    State(front): State<Front>,
+    Path(workspace): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_add_member(&workspace, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_accept_invite(
+    State(front): State<Front>,
+    Path((workspace, invite)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_accept_invite(&workspace, &invite, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_delete_invite(
+    State(front): State<Front>,
+    Path(invite): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_delete_invite(&invite, &headers).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_billing(
+    State(front): State<Front>,
+    Path(workspace): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_billing(&workspace, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_customer(
+    State(front): State<Front>,
+    Path(workspace): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces
+            .internal_customer(&workspace, &headers, &body)
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn workspace_seats(
+    State(front): State<Front>,
+    Path(workspace): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tokio::spawn(async move {
+        let Some(workspaces) = &front.parts.workspaces else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        workspaces.internal_seats(&workspace, &headers, &body).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// `purgeUserData` on Node, before an account goes: the tables are Rust's.
