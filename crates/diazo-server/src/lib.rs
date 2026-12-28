@@ -12,6 +12,8 @@ pub mod front;
 pub mod history;
 pub mod json;
 pub mod local_agents;
+pub mod mcp_connections;
+pub mod mcp_metadata;
 pub mod model_accounts;
 pub mod node;
 pub mod notifications;

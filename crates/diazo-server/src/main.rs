@@ -21,6 +21,8 @@ use diazo_server::{
     front::Parts,
     history::History,
     local_agents::LocalAgents,
+    mcp_connections::McpConnections,
+    mcp_metadata::McpMetadata,
     model_accounts::ModelAccounts,
     node::Node,
     notifications::Notifications,
@@ -104,7 +106,7 @@ async fn serve_http() -> Result<(), Failure> {
     let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
             let versions = variable("CANVAS_VERSIONS_FILE")?.map(PathBuf::from);
-            let parts = match versions {
+            let mut parts = match versions {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
                     let node = Arc::new(Node::new(&url, versions.clone()));
@@ -187,6 +189,20 @@ async fn serve_http() -> Result<(), Failure> {
                             )
                         }),
                         model_accounts,
+                        mcp_metadata: None,
+                        mcp_connections: if cfg!(debug_assertions)
+                            && !production
+                            && variable("DIAZO_TEST_MCP_CONNECTIONS")?.as_deref() == Some("1")
+                        {
+                            core.as_ref().map(|core| {
+                                McpConnections::new(
+                                    Arc::clone(&core.database),
+                                    core.sessions.clone(),
+                                )
+                            })
+                        } else {
+                            None
+                        },
                         workspaces: core.as_ref().map(|core| {
                             Workspaces::new(
                                 Arc::clone(&core.database),
@@ -202,6 +218,14 @@ async fn serve_http() -> Result<(), Failure> {
                 }
                 None => Parts::default(),
             };
+            if cfg!(debug_assertions)
+                && !production
+                && variable("DIAZO_TEST_MCP_METADATA")?.as_deref() == Some("1")
+            {
+                parts.mcp_metadata = variable("BETTER_AUTH_URL")?
+                    .as_deref()
+                    .and_then(McpMetadata::new);
+            }
             if let Some(workspaces) = &parts.workspaces {
                 workspaces.start();
             }

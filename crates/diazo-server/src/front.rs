@@ -37,6 +37,8 @@ use crate::{
     agent_keys::{self, AgentKeys},
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
+    mcp_connections::McpConnections,
+    mcp_metadata::McpMetadata,
     model_accounts::ModelAccounts,
     notifications::{self, Notifications},
     preferences::{self, BODY_LIMIT, Preferences, too_large},
@@ -85,6 +87,8 @@ struct Front {
 /// What this server does itself. Without them, it is all for Node.
 #[derive(Default)]
 pub struct Parts {
+    pub mcp_metadata: Option<McpMetadata>,
+    pub mcp_connections: Option<McpConnections>,
     pub canvases: Option<CanvasRoute>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
@@ -509,6 +513,24 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
             return own.answer(&user, &parts.headers, &body).await;
         }
         request = Request::from_parts(parts, Body::from(body));
+    }
+    if peer.ip().to_canonical().is_loopback()
+        && protocol.is_none()
+        && request.body().is_end_stream()
+        && let Some(metadata) = &front.parts.mcp_metadata
+        && let Some(answer) = metadata.answer(request.method(), request.uri(), request.headers())
+    {
+        return answer;
+    }
+    if peer.ip().to_canonical().is_loopback()
+        && protocol.is_none()
+        && request.body().is_end_stream()
+        && let Some(connections) = &front.parts.mcp_connections
+        && let Some(answer) = connections
+            .answer(request.method(), request.uri(), request.headers())
+            .await
+    {
+        return answer;
     }
     let rooms = front.parts.rooms.as_ref();
     let entrance = rooms.and_then(|rooms| rooms.entrance(&request));
