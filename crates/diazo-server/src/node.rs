@@ -163,6 +163,16 @@ impl Node {
         Ok(())
     }
 
+    /// Once subscriptions are cancelled, Node purges the data it owns.
+    pub(crate) async fn purge_personal_data(&self, user: &str) -> Result<(), Failure> {
+        let path = format!("users/{}/personal-data", encoded(user));
+        let response = timeout(EVENT_TIMEOUT, self.send(Method::DELETE, &path)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// How many canvases each workspace holds in Node's memory.
     pub(crate) async fn workspace_counts(&self) -> Result<HashMap<String, i64>, Failure> {
         #[derive(Deserialize)]

@@ -33,7 +33,12 @@ vi.mock('../server/db/index.ts', () => ({
   },
 }))
 vi.mock('../server/workspaces.ts', () => ({
-  leaveAllWorkspacesAndForget: async (userId: string, forget: (tx: unknown) => Promise<void>) => {
+  leaveAllWorkspacesAndForget: async (
+    userId: string,
+    purge: () => Promise<void>,
+    forget: (tx: unknown) => Promise<void>,
+  ) => {
+    await purge()
     for (const members of rig.workspaces.values()) members.delete(userId)
     await forget({
       delete: () => ({
@@ -67,9 +72,8 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   store.addMember(theirs.id, 'alice', 'bob')
   rig.workspaces.set('ws1', new Set(['alice', 'bob']))
 
-  const result = await purgeUserData('alice')
+  await purgeUserData('alice')
 
-  expect(result.deletedCanvases).toBe(1)
   expect(store.getCanvas(mine.id)).toBeUndefined()
   expect(store.getCanvas(shared.id)).toBeDefined()
   expect(store.getCanvas(inWorkspace.id)).toBeDefined()

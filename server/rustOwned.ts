@@ -5,6 +5,7 @@
  * Rust being away.
  */
 import { versionsSecret } from './canvasVersions.ts'
+import { AccountSubscriptionCancellationError } from './billing.ts'
 import { databaseUrl } from './db/index.ts'
 import { env } from './env.ts'
 import { rustIsInFront, rustLeavesDatabase } from './rustFront.ts'
@@ -33,7 +34,14 @@ export function workspacesAway(): boolean {
 
 /** `purgeUserData` leaves every workspace and empties the settings in one Rust transaction. */
 export async function forgetSettingsInRust(userId: string): Promise<void> {
-  await askRust('DELETE', `/internal/users/${encodeURIComponent(userId)}/purge`)
+  try {
+    await askRust('DELETE', `/internal/users/${encodeURIComponent(userId)}/purge-account`)
+  } catch (error) {
+    if (error instanceof RustResponseError && error.status === 502) {
+      throw new AccountSubscriptionCancellationError({ cause: error })
+    }
+    throw error
+  }
 }
 
 /** `verifyAgentKey` asks Rust to note that a key was used; throws when Rust does not answer. */
@@ -117,6 +125,12 @@ export async function setWorkspaceSeatsInRust(workspaceId: string, seats: number
 /** Longer than a write of Rust may take (5 s, then 10 s for its commit), to hear how it ended. */
 const ANSWER_TIMEOUT_MS = 16_000
 
+class RustResponseError extends Error {
+  constructor(readonly status: number) {
+    super(`Rust answered ${status}`)
+  }
+}
+
 async function askRust(method: string, path: string, body?: unknown): Promise<void> {
   await askRustResponse(method, path, body)
 }
@@ -137,7 +151,7 @@ async function askRustResponse(method: string, path: string, body?: unknown): Pr
   } catch (error) {
     throw new Error(`Rust did not answer: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
-  if (!answer.ok) throw new Error(`Rust answered ${answer.status}`)
+  if (!answer.ok) throw new RustResponseError(answer.status)
   return answer
 }
 

@@ -25,10 +25,20 @@ import { leaveAllWorkspacesAndForget, type WorkspaceTx } from './workspaces.ts'
  * the user could reach are deleted; canvases shared with other people or living
  * in a workspace stay with them, with the user removed from the member list.
  */
-export async function purgeUserData(userId: string): Promise<{ deletedCanvases: number }> {
+export async function purgeUserData(userId: string): Promise<void> {
   /* Rust owns the settings tables (ADR 0019): with it away they cannot be
      emptied, so refuse before deleting anything. */
   if (rustAway()) throw new Error('Rust owns the settings and is not answering')
+  if (rustOwnsSettings()) return forgetSettingsInRust(userId)
+  await leaveAllWorkspacesAndForget(
+    userId,
+    () => purgePersonalData(userId),
+    (tx) => forgetSettings(userId, tx),
+  )
+}
+
+/** Once all workspace subscriptions are cancelled, purge the data Node owns. */
+export async function purgePersonalData(userId: string): Promise<void> {
   /* approved later, a pending ChatGPT sign-in would write its account back */
   cancelDeviceAuth(userId)
   /* The agent installations go first: left behind, a Slack or Linear
@@ -40,12 +50,10 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await linear.disconnectAgent(userId)
   await db.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await db.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
-  let deletedCanvases = 0
   for (const canvas of store.allCanvases()) {
     const others = (canvas.memberIds ?? []).filter((id) => id !== userId)
     if (canvas.ownerId === userId && others.length === 0 && !canvas.workspaceId) {
       store.deleteCanvas(canvas.id)
-      deletedCanvases += 1
     } else if (canvas.memberIds?.includes(userId)) {
       store.removeMember(canvas.id, userId)
     }
@@ -58,11 +66,6 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await db.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
   /* the keys it holds to model providers */
   await db.delete(modelAccounts).where(eq(modelAccounts.userId, userId))
-  /* Workspaces and settings go together, last: a failed step leaves the
-     account with its workspaces, its settings and its keys. */
-  if (rustOwnsSettings()) await forgetSettingsInRust(userId)
-  else await leaveAllWorkspacesAndForget(userId, (tx) => forgetSettings(userId, tx))
-  return { deletedCanvases }
 }
 
 /** The tables `account_purge.sql` and `settings_forget.sql` empty. */

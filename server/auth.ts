@@ -12,6 +12,7 @@ import { mailerConfigured, sendMail } from './mailer.ts'
 import { acceptInvites, joinDefaultWorkspace } from './workspaces.ts'
 import { getInstanceSettings } from './instanceSettings.ts'
 import { purgeUserData } from './accountDeletion.ts'
+import { AccountSubscriptionCancellationError } from './billing.ts'
 import { MCP_REFRESH_TOKEN_TTL_S, mcpRefreshRotation } from './mcpTokens.ts'
 import { mcpConsentGuard, mcpSignInRedirect } from './mcpConsent.ts'
 import { createHash } from 'node:crypto'
@@ -494,7 +495,13 @@ function buildAuth() {
       deleteUser: {
         enabled: true,
         beforeDelete: async (user) => {
-          await purgeUserData(user.id)
+          try {
+            await purgeUserData(user.id)
+          } catch (error) {
+            if (!(error instanceof AccountSubscriptionCancellationError)) throw error
+            console.error('[billing] account deletion could not cancel a subscription', error)
+            throw APIError.fromStatus('INTERNAL_SERVER_ERROR', { message: error.message })
+          }
         },
       },
     },

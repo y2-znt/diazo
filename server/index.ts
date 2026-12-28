@@ -44,6 +44,7 @@ import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
 import { localAgentInternalRouter, localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
 import { canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
+import { purgePersonalData } from './accountDeletion.ts'
 import { FrameHtmlNotLoadedError } from './frameHtml.ts'
 import { deleteLink, linkFor, localRepo, localRepoRouter, putLink } from './localRepo.ts'
 import {
@@ -665,6 +666,15 @@ if (versionsFile) {
     res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
   }
   app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
+  app.delete('/internal/users/:id/personal-data', async (req, res, next) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    try {
+      await purgePersonalData(req.params.id)
+      res.status(204).end()
+    } catch (error) {
+      next(error)
+    }
+  })
   app.use('/internal/workspaces', workspaces.workspaceInternalRouter)
   app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
   app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))

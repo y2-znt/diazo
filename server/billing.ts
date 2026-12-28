@@ -181,6 +181,12 @@ export async function cancelSubscription(ws: BillableWorkspace): Promise<void> {
   await cancelSubscriptionById(ws.stripeSubscriptionId)
 }
 
+export class AccountSubscriptionCancellationError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Could not cancel a workspace subscription. Try deleting your account again.', options)
+  }
+}
+
 export async function cancelSubscriptionById(id: string): Promise<void> {
   try {
     await stripe().subscriptions.cancel(id)

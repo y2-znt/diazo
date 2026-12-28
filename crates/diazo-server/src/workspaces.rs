@@ -1720,7 +1720,11 @@ impl Workspaces {
             }
         }
         if !cancelled {
-            return internal_error("could not cancel the subscription");
+            return internal_refused(StatusCode::BAD_GATEWAY, "could not cancel the subscription");
+        }
+        if let Err(error) = self.node.purge_personal_data(user).await {
+            eprintln!("personal data not purged: {error}");
+            return internal_error("could not delete the account's personal data");
         }
         if let Err(error) = self.database.write(PURGE, &[Param::Text(user)]).await {
             eprintln!(

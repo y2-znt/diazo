@@ -98,8 +98,12 @@ export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
  *  shared records and members maps, and a failed purge must not block the next. */
 let purgeSerial: Promise<void> = Promise.resolve()
 
-/** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
-export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: WorkspaceTx) => Promise<void>): Promise<void> {
+/** Account deletion on Node alone: cancel billing, purge personal data, then commit workspaces and settings together. */
+export function leaveAllWorkspacesAndForget(
+  userId: string,
+  purgePersonalData: () => Promise<void>,
+  forget: (tx: WorkspaceTx) => Promise<void>,
+): Promise<void> {
   const run = async () => {
     type Plan =
       | { kind: 'transfer'; id: string; next: string; ws: WorkspaceRecord }
@@ -125,14 +129,14 @@ export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: Workspa
     if (billing.billingEnabled()) {
       for (const plan of plans) {
         if (plan.kind !== 'delete' || !plan.ws.stripeSubscriptionId) continue
-        await billing.cancelSubscription({
-          id: plan.id,
-          name: plan.ws.name,
-          stripeCustomerId: plan.ws.stripeCustomerId,
-          stripeSubscriptionId: plan.ws.stripeSubscriptionId,
-        })
+        try {
+          await billing.cancelSubscriptionById(plan.ws.stripeSubscriptionId)
+        } catch (error) {
+          throw new billing.AccountSubscriptionCancellationError({ cause: error })
+        }
       }
     }
+    await purgePersonalData()
     await db.transaction(async (tx) => {
       for (const plan of plans) {
         if (plan.kind === 'transfer') {
