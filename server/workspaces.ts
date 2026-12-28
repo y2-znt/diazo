@@ -451,7 +451,9 @@ export function createWorkspace(name: string, ownerId: string): Promise<Workspac
       createdAt: now,
       updatedAt: now,
     }
-    await waitedFor(ws.id, () =>
+    records.set(ws.id, ws)
+    membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
+    save(ws.id, () =>
       db.transaction(async (tx) => {
         await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
         await tx
@@ -460,8 +462,6 @@ export function createWorkspace(name: string, ownerId: string): Promise<Workspac
           .onConflictDoNothing()
       }),
     )
-    records.set(ws.id, ws)
-    membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
     return ws
   })
 }
