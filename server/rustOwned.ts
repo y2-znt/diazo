@@ -4,6 +4,7 @@
  * when Rust is off; it answers 503 while it holds the public port itself,
  * Rust being away.
  */
+import { APIError } from 'better-auth/api'
 import { versionsSecret } from './canvasVersions.ts'
 import { databaseUrl } from './db/index.ts'
 import { env } from './env.ts'
@@ -131,6 +132,22 @@ export async function setWorkspaceCustomerInRust(workspaceId: string, stripeCust
 
 export async function setWorkspaceSeatsInRust(workspaceId: string, seats: number): Promise<void> {
   await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/seats`, { seats })
+}
+
+export type SessionWrite =
+  | { op: 'create'; session: Record<string, string | null> }
+  | { op: 'renew'; token: string; expires_at: string | null; updated_at: string }
+  | { op: 'delete_tokens'; tokens: string[] }
+  | { op: 'delete_user'; user_id: string }
+  | { op: 'probe' }
+
+/** A write of `session` (local trial); answers 503 when Rust does not answer, and Node then writes nothing. */
+export async function writeSessionInRust<T = number>(write: SessionWrite): Promise<T> {
+  try {
+    return await askRustJson<T>('POST', '/internal/session/writes', write)
+  } catch {
+    throw new APIError('SERVICE_UNAVAILABLE', { message: 'the server is not available, try again' })
+  }
 }
 
 /** Longer than a write of Rust may take (5 s, then 10 s for its commit), to hear how it ended. */

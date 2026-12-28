@@ -1,3 +1,5 @@
+mod password;
+
 use std::{
     env,
     error::Error,
@@ -26,6 +28,7 @@ use diazo_server::{
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
+    session_writes::SessionWrites,
     workspaces::Workspaces,
 };
 use socket2::SockRef;
@@ -49,8 +52,42 @@ const BACKLOG: u32 = 1024;
 /// Bytes of canvases to keep.
 const CANVASES: usize = 128 * 1024 * 1024;
 
+fn main() -> Result<(), Failure> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--password-worker")) {
+        return password::run();
+    }
+    serve_http()
+}
+
+/// The local trial settings only work in a debug build outside production.
+fn check_trial_settings(
+    debug: bool,
+    production: bool,
+    writes: Option<&str>,
+    preview: Option<&str>,
+) -> Result<(), Failure> {
+    for (name, value) in [
+        ("DIAZO_TEST_SESSION_WRITES", writes),
+        ("DIAZO_TEST_SESSION_PREVIEW", preview),
+    ] {
+        if value == Some("1") && (!debug || production) {
+            return Err(
+                format!("{name} is only available in a debug build outside production").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Failure> {
+async fn serve_http() -> Result<(), Failure> {
+    let production = variable("NODE_ENV")?.as_deref() == Some("production");
+    check_trial_settings(
+        cfg!(debug_assertions),
+        production,
+        variable("DIAZO_TEST_SESSION_WRITES")?.as_deref(),
+        variable("DIAZO_TEST_SESSION_PREVIEW")?.as_deref(),
+    )?;
     let port = match env::var("PORT") {
         Ok(value) => value
             .parse()
@@ -63,7 +100,6 @@ async fn main() -> Result<(), Failure> {
     let mailer_configured = variable("SMTP_HOST")?.is_some();
     let billing_enabled =
         variable("BILLING_ENABLED")?.is_some() || variable("STRIPE_SECRET_KEY")?.is_some();
-    let production = variable("NODE_ENV")?.as_deref() == Some("production");
     // In front it takes the place of Node, which listens on every address.
     let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
@@ -90,8 +126,28 @@ async fn main() -> Result<(), Failure> {
                             .map_err(Failure::from)
                         })
                         .transpose()?;
+                    let session_preview = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_SESSION_PREVIEW")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| core.sessions.clone())
+                    } else {
+                        None
+                    };
+                    let session_writes = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_SESSION_WRITES")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| {
+                            SessionWrites::new(Arc::clone(&core.database), versions.clone())
+                        })
+                    } else {
+                        None
+                    };
                     Parts {
                         rooms: Some(rooms),
+                        session_preview,
+                        session_writes,
                         canvases: core
                             .as_ref()
                             .map(|core| canvas_route(Arc::clone(&node), core)),
@@ -298,5 +354,14 @@ mod tests {
             TcpStream::connect((Ipv6Addr::LOCALHOST, port)).await?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn trial_settings_need_a_debug_build_outside_production() {
+        assert!(check_trial_settings(true, false, Some("1"), Some("1")).is_ok());
+        assert!(check_trial_settings(true, false, Some(""), None).is_ok());
+        assert!(check_trial_settings(false, false, Some("1"), None).is_err());
+        assert!(check_trial_settings(true, true, Some("1"), None).is_err());
+        assert!(check_trial_settings(false, false, None, Some("1")).is_err());
     }
 }

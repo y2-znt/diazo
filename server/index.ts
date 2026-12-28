@@ -105,6 +105,7 @@ import path from 'node:path'
 import express from 'express'
 import compression from 'compression'
 import { eq, inArray } from 'drizzle-orm'
+import { APIError } from 'better-auth/api'
 import { toNodeHandler, fromNodeHeaders } from 'better-auth/node'
 import { oAuthDiscoveryMetadata } from 'better-auth/plugins'
 import { WebSocketServer, WebSocket } from 'ws'
@@ -1354,6 +1355,9 @@ app.use('/api', async (req, res, next) => {
     }
     next()
   } catch (err) {
+    if (err instanceof APIError && err.statusCode === 503) {
+      return res.status(503).json({ error: 'the server is not available, try again' })
+    }
     next(err)
   }
 })
@@ -5480,6 +5484,7 @@ const listen = (ready: () => void) => {
     NODE_ENV,
     BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
     CANVAS_VERSIONS_FILE: versionsFile,
+    DIAZO_TEST_SESSION_WRITES: env.DIAZO_TEST_SESSION_WRITES ? '1' : '',
     SECRETS_ENCRYPTION_KEYS: env.SECRETS_ENCRYPTION_KEYS.map(({ id, key }) => `${id}:${key.toString('base64')}`).join(
       ',',
     ),

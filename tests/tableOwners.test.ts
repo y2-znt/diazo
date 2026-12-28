@@ -10,7 +10,7 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import * as authSchema from '../server/db/auth-schema.ts'
 import * as schema from '../server/db/schema.ts'
-import { NODE_ACCOUNT_DELETION, NODE_WITHOUT_RUST, TABLE_OWNERS } from '../server/db/tableOwners.ts'
+import { NODE_ACCOUNT_DELETION, NODE_WITHOUT_RUST, RUST_TRIAL_TABLES, TABLE_OWNERS } from '../server/db/tableOwners.ts'
 
 const root = path.resolve(import.meta.dirname, '..')
 const SQL_WRITE =
@@ -115,9 +115,13 @@ describe('each table has one server that writes it', () => {
 
   it("lets Rust write only Rust's tables", () => {
     const writes = rustWrites()
-    expect(listed(writes.filter(({ table }) => TABLE_OWNERS[table] !== 'rust'))).toEqual([])
+    expect(
+      listed(writes.filter(({ table }) => TABLE_OWNERS[table] !== 'rust' && !RUST_TRIAL_TABLES.includes(table))),
+    ).toEqual([])
     const written = new Set(writes.map(({ table }) => table))
-    expect([...written].sort()).toEqual([...names].filter((table) => TABLE_OWNERS[table] === 'rust').sort())
+    expect([...written].sort()).toEqual(
+      [...names].filter((table) => TABLE_OWNERS[table] === 'rust' || RUST_TRIAL_TABLES.includes(table)).sort(),
+    )
   })
 
   it("lets Node write only Node's tables, save where it works without Rust and the account deletion", () => {

@@ -20,6 +20,7 @@ pub mod rooms;
 mod secret_box;
 pub mod serve;
 pub mod session;
+pub mod session_writes;
 mod websocket;
 pub mod workspaces;
 

@@ -1,6 +1,9 @@
 import { env } from './env.ts'
 import { betterAuth } from 'better-auth'
 import { APIError } from 'better-auth/api'
+import { rustPasswords } from './rustPasswords.ts'
+import { rustPasswordReset } from './rustPasswordReset.ts'
+import { rustSessionTrial, withSessionsInRust } from './rustSession.ts'
 import { eq, inArray, or, isNull, ne, and, sql } from 'drizzle-orm'
 import { admin, mcp, genericOAuth, oneTimeToken } from 'better-auth/plugins'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
@@ -385,7 +388,9 @@ function buildAuth() {
   /* BETTER_AUTH_SECRET and BETTER_AUTH_URL are required in production; a
      missing one fails at boot in server/env.ts */
   const prod = env.isProduction
+  const passwordBin = prod ? undefined : env.DIAZO_TEST_PASSWORD_BIN
   return betterAuth({
+    ...(passwordBin && { rateLimit: { enabled: true } }),
     // No passwordless email links. Keep both endpoints closed even if a plugin
     // registers them while we still use the 1.6 MCP provider (CVE-2026-114607).
     disabledPaths: ['/magic-link/verify', '/sign-in/magic-link'],
@@ -408,7 +413,7 @@ function buildAuth() {
           const origin = request?.headers.get('origin')
           return origin ? [origin] : []
         },
-    database: drizzleAdapter(db, { provider: 'pg', schema: authSchema }),
+    database: withSessionsInRust(drizzleAdapter(db, { provider: 'pg', schema: authSchema })),
     /* Social providers, each absent unless its <PREFIX>_* pair is set.
        Google always sends email_verified; Microsoft sends it (or
        verified_primary_email) only if the app registration's optional
@@ -460,6 +465,7 @@ function buildAuth() {
        REQUIRE_EMAIL_VERIFICATION hasn't been turned off (see above). */
     emailAndPassword: {
       enabled: true,
+      ...(passwordBin && { password: rustPasswords(passwordBin) }),
       requireEmailVerification: REQUIRE_VERIFICATION,
       sendResetPassword: async ({ user, url }) => {
         await sendMail({
@@ -569,6 +575,8 @@ function buildAuth() {
        so the gate's own default (matching, IdP-verified email) is what
        actually decides linking, as intended. */
     plugins: [
+      ...(passwordBin ? [rustPasswordReset()] : []),
+      ...(!prod && env.DIAZO_TEST_SESSION_WRITES ? [rustSessionTrial()] : []),
       /* ahead of mcp(): its authorize issues a code without the consent page
          unless the client asks for it (see server/mcpConsent.ts) */
       mcpConsentGuard(),

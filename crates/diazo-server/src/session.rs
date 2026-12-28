@@ -5,6 +5,7 @@
 //! otherwise is `None`, and Node is asked.
 
 mod cookies;
+mod preview;
 
 use std::{
     error::Error,
@@ -37,6 +38,7 @@ pub struct Sessions {
     secret: Secret,
     session_cookie: String,
     dont_remember_cookie: String,
+    session_data_cookie: String,
 }
 
 struct Session {
@@ -61,6 +63,7 @@ impl Sessions {
             secret: Secret::new(settings.secret),
             session_cookie: format!("{prefix}better-auth.session_token"),
             dont_remember_cookie: format!("{prefix}better-auth.dont_remember"),
+            session_data_cookie: format!("{prefix}better-auth.session_data"),
         }
     }
 

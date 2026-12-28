@@ -41,6 +41,8 @@ use crate::{
     notifications::{self, Notifications},
     preferences::{self, BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
+    session::Sessions,
+    session_writes::SessionWrites,
     workspaces::{self, Workspaces},
 };
 
@@ -92,6 +94,8 @@ pub struct Parts {
     pub agent_keys: Option<AgentKeys>,
     pub model_accounts: Option<Arc<ModelAccounts>>,
     pub workspaces: Option<Workspaces>,
+    pub session_preview: Option<Sessions>,
+    pub session_writes: Option<SessionWrites>,
 }
 
 /// A request on rows this server owns, and the part that answers it.
@@ -196,6 +200,9 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     if front.parts.agent_keys.is_some() {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
     }
+    if front.parts.session_writes.is_some() {
+        router = router.route("/internal/session/writes", post(session_write));
+    }
     if front.parts.model_accounts.is_some() {
         router = router.route(
             "/internal/model-accounts/{user}",
@@ -236,6 +243,23 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             );
     }
     Ok(router.fallback(pass).with_state(front))
+}
+
+async fn session_write(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(writes) = front.parts.session_writes.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !writes.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    tokio::spawn(async move { writes.write(&body).await })
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn model_account_change(
@@ -449,6 +473,16 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
     let protocol = asked_protocol(request.headers());
     if request.version() == Version::HTTP_10 && protocol.as_ref().is_some_and(is_websocket) {
         return needs_http_11();
+    }
+    if peer.ip().to_canonical().is_loopback()
+        && protocol.is_none()
+        && request.body().is_end_stream()
+        && let Some(sessions) = &front.parts.session_preview
+        && let Some(answer) = sessions
+            .preview(request.method(), request.uri(), request.headers())
+            .await
+    {
+        return answer;
     }
     if let Some(canvases) = &front.parts.canvases
         && protocol.is_none()
