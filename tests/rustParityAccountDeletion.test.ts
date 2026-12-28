@@ -10,12 +10,14 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import Stripe from 'stripe'
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import { boot, Client, until, type Server } from './harness.ts'
 import { rustBinary } from './rustParityRig.ts'
 import { startDatabase } from './workerRig.ts'
 
 const binary = rustBinary()
+const STRIPE_WEBHOOK_SECRET = 'whsec_fake'
 
 const ROWS = {
   agent_preferences: 'insert into agent_preferences (user_id, updated_at) values ($1, 1)',
@@ -92,9 +94,11 @@ async function startGitHub() {
 }
 
 describe.skipIf(!binary).each([
-  { name: 'Node alone', bin: undefined },
-  { name: 'Rust in front', bin: binary },
-])('$name', ({ bin }) => {
+  { name: 'Node alone', bin: undefined, billing: false },
+  { name: 'Rust in front', bin: binary, billing: false },
+  { name: 'Node alone with Stripe', bin: undefined, billing: true },
+  { name: 'Rust in front with Stripe', bin: binary, billing: true },
+])('$name', ({ bin, billing }) => {
   let dir: string
   let database: Awaited<ReturnType<typeof startDatabase>>
   let server: Server
@@ -102,6 +106,21 @@ describe.skipIf(!binary).each([
   let github: Awaited<ReturnType<typeof startGitHub>>
   let pids: string
   let broken: string
+
+  let stripeRefuses = true
+  const stripeCalls: string[] = []
+  const stripe = createServer((req, res) => {
+    stripeCalls.push(`${req.method} ${req.url}`)
+    req.resume()
+    res.writeHead(stripeRefuses ? 400 : 200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify(
+        stripeRefuses
+          ? { error: { type: 'invalid_request_error', message: 'Cancellation refused' } }
+          : { id: 'sub_deletion', object: 'subscription', status: 'canceled' },
+      ),
+    )
+  })
 
   async function signUp(name: string) {
     const client = await new Client(server).signUp(`${name}@test.dev`, name)
@@ -132,6 +151,7 @@ describe.skipIf(!binary).each([
     database = await startDatabase()
     openai = await startOpenAI()
     github = await startGitHub()
+    if (billing) await new Promise<void>((resolve) => stripe.listen(0, '127.0.0.1', resolve))
     server = await boot(
       {
         ...(bin ? { RUST_SERVER_BIN: launcher } : {}),
@@ -140,6 +160,14 @@ describe.skipIf(!binary).each([
         DATABASE_URL: database.pg.url,
         BETTER_AUTH_SECRET: 'deletion-secret-deletion-secret-deletion',
         CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+        ...(billing
+          ? {
+              STRIPE_SECRET_KEY: 'sk_test_fake',
+              STRIPE_WEBHOOK_SECRET,
+              FAKE_STRIPE_PORT: String((stripe.address() as AddressInfo).port),
+              NODE_OPTIONS: `--import ${import.meta.dirname}/fakeStripe.mjs`,
+            }
+          : { STRIPE_SECRET_KEY: '', STRIPE_WEBHOOK_SECRET: '' }),
       },
       undefined,
       inject('templateDir'),
@@ -151,9 +179,91 @@ describe.skipIf(!binary).each([
     await server?.stopped
     openai?.close()
     github?.close()
+    if (billing) stripe.close()
     await database?.remove()
     rmSync(dir, { recursive: true, force: true })
   })
+
+  if (billing) {
+    it('keeps account data when Stripe refuses, then deletes it on retry', async () => {
+      const { client, id } = await signUp('stripe-refused')
+      const personal = await client.post('/api/canvases', { name: 'Personal work' })
+      expect(personal.status).toBe(200)
+      const { id: canvasId } = (await personal.json()) as { id: string }
+      const workspace = await client.post('/api/workspaces', { name: 'Paid workspace' })
+      expect(workspace.status).toBe(200)
+      const { id: workspaceId } = (await workspace.json()) as { id: string }
+      const payload = JSON.stringify({
+        type: 'customer.subscription.updated',
+        created: Math.floor(Date.now() / 1000),
+        data: {
+          object: {
+            id: 'sub_deletion',
+            customer: 'cus_deletion',
+            cancel_at_period_end: false,
+            status: 'active',
+            metadata: { workspaceId },
+            items: { data: [] },
+          },
+        },
+      })
+      const signature = Stripe.webhooks.generateTestHeaderString({ payload, secret: STRIPE_WEBHOOK_SECRET })
+      const webhook = await fetch(`${server.base}/stripe/webhook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'stripe-signature': signature },
+        body: payload,
+      })
+      expect(webhook.status).toBe(200)
+      const pg = database.pg
+      const account = () => pg.query('select id from "user" where id = $1', [id])
+      const workspaces = () => pg.query('select stripe_subscription_id from workspaces where id = $1', [workspaceId])
+      const canvases = () => pg.query('select id from canvases where id = $1', [canvasId])
+      const oauth = () => pg.query('select hash from slack_oauth_states where user_id = $1', [id])
+      await pg.query('insert into slack_oauth_states (hash, user_id, expires_at) values ($1, $2, $3)', [
+        'stripe-test-state',
+        id,
+        String(Date.now() + 60_000),
+      ])
+      await until(async () => (await canvases()).length > 0 || undefined, 'personal canvas saved')
+      expect(await workspaces()).toEqual([{ stripe_subscription_id: 'sub_deletion' }])
+
+      expect((await client.post('/api/model-account/chatgpt/device')).status).toBe(200)
+      const refused = await client.post('/api/auth/delete-user', { password: 'password12345' })
+
+      expect(refused.status).toBe(500)
+      expect(stripeCalls).toEqual(['DELETE /v1/subscriptions/sub_deletion'])
+      expect(await account()).toEqual([{ id }])
+      expect(await workspaces()).toEqual([{ stripe_subscription_id: 'sub_deletion' }])
+      expect({
+        canvas: (await client.get(`/api/canvases/${canvasId}`)).status,
+        savedCanvas: await canvases(),
+        settings: await tablesNaming(id),
+        oauth: await oauth(),
+      }).toEqual({
+        canvas: 200,
+        savedCanvas: [{ id: canvasId }],
+        settings: Object.keys(ROWS),
+        oauth: [{ hash: 'stripe-test-state' }],
+      })
+      expect(await refused.json()).toMatchObject({
+        message: 'Could not cancel a workspace subscription. Try deleting your account again.',
+      })
+
+      expect(await (await client.get('/api/model-account/chatgpt/device')).json()).toMatchObject({ status: 'pending' })
+
+      stripeRefuses = false
+      const deleted = await client.post('/api/auth/delete-user', { password: 'password12345' })
+
+      expect(deleted.status).toBe(200)
+      expect(stripeCalls).toEqual(Array(2).fill('DELETE /v1/subscriptions/sub_deletion'))
+      await until(async () => (await canvases()).length === 0 || undefined, 'personal canvas deleted')
+      expect(await account()).toEqual([])
+      expect(await workspaces()).toEqual([])
+      expect(await tablesNaming(id)).toEqual([])
+      expect(await oauth()).toEqual([])
+    })
+    return
+  }
 
   it('leaves no setting and no key behind, and touches nobody else', async () => {
     const leaving = await signUp('leaving')

@@ -106,6 +106,12 @@ describe.skipIf(!bin)('account deletion recovery on Postgres', () => {
       const deletion = await owner.client.post('/api/auth/delete-user', { password: 'password12345' })
       expect(deletion.status).toBe(500)
       expect(fault).toBe('recovering')
+      // A device sign-in can write from another connection after the transaction cleared this table.
+      await database.query(
+        `insert into model_accounts (user_id, kind, access_token, refresh_token, connected_at, updated_at)
+        values ($1, 'chatgpt', 'late-access', 'late-refresh', 1, 1)`,
+        [owner.id],
+      )
       expect((await demote()).status).toBe(503)
       expect((await leave()).status).toBe(503)
       await invited.signUp(invitedEmail, 'Invited')
@@ -118,6 +124,8 @@ describe.skipIf(!bin)('account deletion recovery on Postgres', () => {
     }
 
     await until(async () => (await leave()).status === 400, 'Node to recognize the new owner')
+    const lateAccount = await database.query('select 1 from model_accounts where user_id = $1', [owner.id])
+    expect(lateAccount.rows).toEqual([])
     expect((await demote()).status).toBe(400)
     await until(async () => (await defaultMember.get(workspace)).status === 200, 'the delayed default membership')
     const inviteRoles = await database.query(

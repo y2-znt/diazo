@@ -43,7 +43,7 @@ import {
   workspaceIdsFor,
   type WorkspaceTx,
 } from './workspaces.ts'
-import { billingEnabled, cancelSubscription } from './billing.ts'
+import { AccountSubscriptionCancellationError, billingEnabled, cancelSubscription } from './billing.ts'
 
 type Writer = Pick<typeof db, 'delete' | 'select' | 'update' | 'execute'>
 type SlackJobs = typeof import('./slack/jobs.ts')
@@ -202,8 +202,6 @@ async function prepareUserDeletionInOrder(userId: string): Promise<{ deletedCanv
      the vanished account. */
   const [slack, linear] = await Promise.all([import('./slack/jobs.ts'), import('./linear/jobs.ts')])
   await preflightDeletion(userId, slack, linear)
-  /* approved later, a pending ChatGPT sign-in would write its account back */
-  cancelDeviceAuth(userId)
   /* Shared or moved into a workspace during the dry run: the share counts,
      the canvas and its keys stay. Re-read and close without yielding. */
   const token = Symbol('account deletion')
@@ -228,7 +226,13 @@ async function prepareUserDeletionInOrder(userId: string): Promise<{ deletedCanv
       )
       await tx.execute(sql`set constraints all immediate`)
       if (billingEnabled()) {
-        for (const workspace of subscriptions) await cancelSubscription(workspace)
+        for (const workspace of subscriptions) {
+          try {
+            await cancelSubscription(workspace)
+          } catch (error) {
+            throw new AccountSubscriptionCancellationError({ cause: error })
+          }
+        }
       }
       return stopped
     })
@@ -253,6 +257,7 @@ async function prepareUserDeletionInOrder(userId: string): Promise<{ deletedCanv
     stopped = { slack: [], linear: [] }
   }
   committed.add(userId)
+  cancelDeviceAuth(userId)
   /* Committed: the rows are gone. An error here cannot bring the account back. */
   try {
     slack.stopDisconnectedAgent(stopped.slack)
@@ -319,6 +324,8 @@ async function settleLater(
             } catch (error) {
               console.error('[account] could not clear the webhooks of a deleted account', error)
             }
+            cancelDeviceAuth(userId)
+            await forgetSecretsIn(db, userId)
             deleteEmptiedCanvases(userId, canvases, true)
             if (workspaceChanges.length) await applyAccountWorkspaceChanges(workspaceChanges, true)
           }
