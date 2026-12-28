@@ -37,6 +37,7 @@ use crate::{
     agent_keys::{self, AgentKeys},
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
+    model_accounts::ModelAccounts,
     notifications::{self, Notifications},
     preferences::{self, BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
@@ -89,6 +90,7 @@ pub struct Parts {
     pub local_agents: Option<LocalAgents>,
     pub agent_default: Option<AgentDefault>,
     pub agent_keys: Option<AgentKeys>,
+    pub model_accounts: Option<Arc<ModelAccounts>>,
     pub workspaces: Option<Workspaces>,
 }
 
@@ -194,6 +196,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     if front.parts.agent_keys.is_some() {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
     }
+    if front.parts.model_accounts.is_some() {
+        router = router.route(
+            "/internal/model-accounts/{user}",
+            post(model_account_change),
+        );
+    }
     if front.parts.workspaces.is_some() {
         router = router
             .route("/internal/users/{user}/purge", delete(workspace_purge))
@@ -228,6 +236,26 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             );
     }
     Ok(router.fallback(pass).with_state(front))
+}
+
+async fn model_account_change(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(user): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(accounts) = front.parts.model_accounts.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !accounts.permits(request.headers()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(body) = to_bytes(request.into_body(), BODY_LIMIT + 32 * 1024).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    tokio::spawn(async move { accounts.change(&user, &body).await })
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn workspace_purge(

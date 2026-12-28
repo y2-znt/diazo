@@ -218,6 +218,11 @@ describe.skipIf(!binary)('Node and Rust write the same agent keys', () => {
           last_used_at: null,
         },
       ])
+      const byNode = await ask(node.port, 'GET', URL, user.header())
+      const byRust = await ask(rust.port, 'GET', URL, user.header())
+      expect(writtenBy(byRust)).toBe('rust')
+      expect(json(byRust)).toEqual([key])
+      expect(differences(byNode, byRust)).toEqual(ONLY_EXPRESS)
       expect((await connect(node.base, secret)).status, server).toBe(200)
     }
   })

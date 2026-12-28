@@ -43,6 +43,8 @@ import {
   type Session,
 } from './resident.ts'
 import { agentRunner } from './residentRunner.ts'
+import { getAccount, withFreshToken } from './modelAccounts.ts'
+import { ModelAccountsUnavailable } from './rustOwned.ts'
 import * as runFrames from './runFrames.ts'
 import { serveRunTools, type RunToolAnswer, type RunToolCall } from './runMcp.ts'
 import { LEASE_MS, timeoutReason } from './runner.ts'
@@ -648,6 +650,23 @@ export function agentJobsRouter(): Router {
     '/:id/open',
     route(async (req, res) => {
       res.json(await open(await authorized(req)))
+    }),
+  )
+  router.post(
+    '/:id/refresh-chatgpt',
+    route(async (req, res) => {
+      const job = await jobFor(await authorized(req))
+      const payer = job.model.payerId
+      if (!payer) throw new Refused(410)
+      try {
+        const account = await getAccount(payer, 'chatgpt')
+        if (!account?.enabled) throw new Error('the connected account changed — reconnect it')
+        await withFreshToken(account)
+        res.json({ result: null })
+      } catch (error) {
+        if (error instanceof ModelAccountsUnavailable) throw error
+        res.json({ error: { message: 'The ChatGPT connection could not be refreshed. Reconnect it in Settings.' } })
+      }
     }),
   )
   router.all(

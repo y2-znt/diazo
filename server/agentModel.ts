@@ -428,7 +428,7 @@ function customModel(account: ModelAccount): AgentModel {
   }
 }
 
-function byoModel(account: ModelAccount): AgentModel {
+function byoModel(account: ModelAccount, refreshOnWeb?: () => Promise<void>): AgentModel {
   const kind = account.kind
   if (kind === 'elevenlabs-key') throw new ModelConfigurationError('Voice connections cannot run canvas tasks.')
   if (isCustomProviderKind(kind)) return customModel(account)
@@ -503,7 +503,7 @@ function byoModel(account: ModelAccount): AgentModel {
     async run(req) {
       /* refreshed per turn, not per run: a long design run outlives an
          hour-long access token */
-      const live = await withFreshToken(account)
+      const live = await withFreshToken(account, refreshOnWeb)
       return runOpenAiTurn(live, {
         system: joinSystem(req),
         tools: req.tools,
@@ -538,7 +538,11 @@ function pickedEffort(pick: RunnerPick | undefined): EffortLevel | undefined {
  * comment, an automation), or with one naming a connection that is gone or
  * switched off, runs on their default (agentDefaults.ts).
  */
-export async function pickModel(payerId?: string, pick?: RunnerPick): Promise<AgentModel | null> {
+export async function pickModel(
+  payerId?: string,
+  pick?: RunnerPick,
+  refreshOnWeb?: () => Promise<void>,
+): Promise<AgentModel | null> {
   if (!payerId) return serverTiers[serverProvider()]()
   const worker = geminiCloudWorkerFor(payerId)
   if (worker) {
@@ -610,7 +614,7 @@ export async function pickModel(payerId?: string, pick?: RunnerPick): Promise<Ag
     }
   }
   const account = usableAccount(connections, provider)
-  if (account) return byoModel(accountWithPick(account, own))
+  if (account) return byoModel(accountWithPick(account, own), refreshOnWeb)
   return serverTiers[serverProvider()]()
 }
 

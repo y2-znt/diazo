@@ -202,7 +202,7 @@ import { exportComposition } from './motionTools.ts'
 import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
-import { rustAway } from './rustOwned.ts'
+import { ModelAccountsUnavailable, rustAway } from './rustOwned.ts'
 import * as mcpConnections from './mcpConnections.ts'
 import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
@@ -2018,6 +2018,18 @@ app.use('/api/agent-runners/default', agentDefaultRouter)
 
 /* Every account route answers with the whole Settings view (every account,
    on or off, and the default): the client re-renders straight from it. */
+app.use(['/api/model-account', '/api/custom-providers'], (req, res, next) => {
+  // The Settings view only reads Postgres, including while Node holds the public port.
+  if (
+    req.baseUrl.toLowerCase() === '/api/model-account' &&
+    req.path === '/' &&
+    (req.method === 'GET' || req.method === 'HEAD')
+  )
+    return next()
+  if (rustAway()) return res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+})
+
 app.get('/api/model-account', (req, res) => {
   accountsView(req.user!.id)
     .then((view) => res.json(view))
@@ -2054,6 +2066,7 @@ app.patch('/api/model-account/:kind', async (req, res) => {
     /* switching one on can make queued work runnable */
     if (enabled === true) wakeUserWork(userId)
   } catch (e) {
+    if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
     res.status(400).json({ error: e instanceof Error ? e.message : 'could not change that account' })
   }
 })
@@ -2089,6 +2102,7 @@ app.post('/api/model-account/chatgpt', async (req, res) => {
     await modelAccounts.completeChatgptAuth(req.user!.id, String(req.body?.redirect ?? ''))
     res.json(await accountsView(req.user!.id))
   } catch (e) {
+    if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
     res.status(400).json({ error: e instanceof Error ? e.message : 'could not connect that ChatGPT account' })
   }
 })
@@ -2134,6 +2148,7 @@ for (const [kind, connect] of Object.entries(KEY_CONNECTS)) {
       res.json(await accountsView(req.user!.id))
       wakeUserWork(req.user!.id)
     } catch (e) {
+      if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
       res.status(400).json({ error: e instanceof Error ? e.message : 'could not save that API key' })
     }
   })
@@ -2185,6 +2200,7 @@ async function probeSecrets(userId: string, body: Record<string, unknown>) {
 }
 
 function customFailure(res: express.Response, error: unknown, fallback: string) {
+  if (error instanceof ModelAccountsUnavailable) return res.status(503).json({ error: error.message })
   if (error instanceof CustomProviderError || error instanceof CustomProviderUrlError) {
     return res.status(400).json({ error: error.message })
   }
@@ -2258,8 +2274,13 @@ app.post('/api/custom-providers/test', async (req, res) => {
 app.delete('/api/model-account/:kind', async (req, res) => {
   const kind = req.params.kind
   if (!modelAccounts.isAccountKind(kind)) return res.status(400).json({ error: 'unknown account kind' })
-  await modelAccounts.disconnect(req.user!.id, kind)
-  res.json(await accountsView(req.user!.id))
+  try {
+    await modelAccounts.disconnect(req.user!.id, kind)
+    res.json(await accountsView(req.user!.id))
+  } catch (e) {
+    if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
+    throw e
+  }
 })
 
 /* ---- which image model generate_image draws with (the shared registry;
@@ -5459,6 +5480,9 @@ const listen = (ready: () => void) => {
     NODE_ENV,
     BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
     CANVAS_VERSIONS_FILE: versionsFile,
+    SECRETS_ENCRYPTION_KEYS: env.SECRETS_ENCRYPTION_KEYS.map(({ id, key }) => `${id}:${key.toString('base64')}`).join(
+      ',',
+    ),
   }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)
 }
