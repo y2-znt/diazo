@@ -66,6 +66,15 @@ impl<'a> Cookies<'a> {
         self.0.iter().any(|(name, _)| RENDER_TOKENS.contains(name))
     }
 
+    pub fn names_cookie_or_chunks(&self, cookie: &str) -> bool {
+        self.0.iter().any(|(name, _)| {
+            *name == cookie
+                || name
+                    .strip_prefix(cookie)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+        })
+    }
+
     /// The value of a signed cookie, if this secret signed it.
     pub fn signed(&self, name: &str, secret: &Secret) -> Option<String> {
         let raw = self.0.iter().find(|(found, _)| *found == name)?.1;

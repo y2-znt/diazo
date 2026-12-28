@@ -126,6 +126,8 @@ const schema = {
   EMBEDDED_POSTGRES_BIN: str({ default: undefined }),
 
   /* ---------------------------------------------------------- auth */
+  DIAZO_TEST_PASSWORD_BIN: str({ default: undefined }),
+  DIAZO_TEST_SESSION_WRITES: bool({ default: false }),
   BETTER_AUTH_SECRET: str({
     devDefault: 'doop-dev-secret-not-for-production',
     desc: 'Signs sessions and OAuth tokens; must be set in production',
@@ -425,7 +427,11 @@ function parse() {
      something other than production; doop treats an unset NODE_ENV as
      development (bun run dev, the test harness), so say so */
   source.NODE_ENV ??= 'development'
-  return cleanEnv(source, schema, { reporter })
+  const parsed = cleanEnv(source, schema, { reporter })
+  if (parsed.isProduction && (parsed.DIAZO_TEST_SESSION_WRITES || parsed.DIAZO_TEST_PASSWORD_BIN)) {
+    throw new Error('DIAZO_TEST_SESSION_WRITES and DIAZO_TEST_PASSWORD_BIN are only available outside production')
+  }
+  return parsed
 }
 
 export type Env = ReturnType<typeof parse>
