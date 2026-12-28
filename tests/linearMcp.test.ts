@@ -4,6 +4,7 @@ import { stubEnv, unstubAllEnvs } from './envStub.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
+import { user } from '../server/db/auth-schema.ts'
 import { db } from '../server/db/index.ts'
 import { connect, disconnect } from '../server/linear/connection.ts'
 import { buildMcpServer } from '../server/mcp.ts'
@@ -23,6 +24,7 @@ let revoked = false
 beforeAll(async () => {
   const { migrate } = await import('drizzle-orm/pglite/migrator')
   await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
+  await db.insert(user).values(Object.keys(keys).map((id) => ({ id, name: id, email: `${id}@test.dev` })))
   upstream = createServer((req, res) => {
     let raw = ''
     req.on('data', (chunk) => {

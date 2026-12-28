@@ -5,6 +5,7 @@ import { eq } from 'drizzle-orm'
 import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import express from 'express'
 import type { Server } from 'node:http'
+import { user } from '../server/db/auth-schema.ts'
 import { db } from '../server/db/index.ts'
 import { slackInstallations, slackOAuthStates, slackSessions, tasks, canvases } from '../server/db/schema.ts'
 import { finishInstall, startInstall } from '../server/slack/oauth.ts'
@@ -89,6 +90,7 @@ beforeAll(async () => {
   // Real Postgres semantics, without starting a model or hitting Slack.
   const { migrate } = await import('drizzle-orm/pglite/migrator')
   await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
+  await db.insert(user).values({ id: userId, name: 'Owner', email: 'owner@test.dev' })
   const app = express()
   app.use('/webhooks/slack', slackWebhookRouter())
   webhookServer = app.listen(0)

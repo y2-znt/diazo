@@ -91,6 +91,12 @@ class Store {
   private loading = new Map<string, Promise<void>>()
   /** canvases an agent run or job is working on, counted */
   private holds = new Map<string, number>()
+  /** canvases whose secrets an account deletion is emptying: no one can join
+   *  or file them elsewhere meanwhile, or they would stay without their keys */
+  private closing = new Set<string>()
+  /** copies whose first write has not landed yet: not readable yet, but an
+   *  account deletion has to find them */
+  private copies = new Map<string, Canvas>()
   /** rooms, agents and streams the store cannot see (wired by index.ts) */
   private inUse: (canvasId: string) => boolean = () => false
   private canvasListeners: CanvasEventListener[] = []
@@ -347,6 +353,11 @@ class Store {
     return [...this.canvases.values()]
   }
 
+  /** Copies still being written, for account deletion only. */
+  pendingCanvases(): Canvas[] {
+    return [...this.copies.values()]
+  }
+
   listAllCanvases(limit = 200) {
     const all = [...this.canvases.values()].sort((a, b) => b.updatedAt - a.updatedAt)
     return {
@@ -458,7 +469,22 @@ class Store {
           }
         : {}),
     }
-    await persist.saveCanvasCopy(canvas)
+    /* kept apart until durable: an account deletion running meanwhile finds
+       it in `pendingCanvases` and takes it, but no one can list it, rename it
+       or add a key to it before its rows exist */
+    this.copies.set(canvas.id, canvas)
+    try {
+      await persist.saveCanvasCopy(canvas)
+    } catch (error) {
+      if (this.copies.get(canvas.id) === canvas) this.copies.delete(canvas.id)
+      throw error
+    }
+    if (this.copies.get(canvas.id) !== canvas || this.closing.has(canvas.id)) {
+      this.copies.delete(canvas.id)
+      await persist.forgetCanvasCopy(canvas.id)
+      throw new Error('this account was deleted')
+    }
+    this.copies.delete(canvas.id)
     this.canvases.set(canvas.id, canvas)
     this.loaded.set(canvas.id, Date.now())
     for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
@@ -735,14 +761,31 @@ class Store {
     return this.canvases.get(id)
   }
 
-  /** Remove a canvas and its frames from memory + database. */
-  deleteCanvas(id: string): Canvas | undefined {
+  /** An account deletion is emptying this canvas's secrets: once they are
+   *  gone the canvas must go too, not stay without them. */
+  beginCanvasDeletion(id: string) {
+    this.closing.add(id)
+  }
+
+  cancelCanvasDeletion(id: string) {
+    this.closing.delete(id)
+  }
+
+  /** Remove a canvas and its frames from memory, and from the database when
+   *  `write` is true (account deletion deleted the rows in its transaction). */
+  deleteCanvas(id: string, write = true): Canvas | undefined {
+    this.closing.delete(id)
+    const pending = this.copies.get(id)
+    if (pending) {
+      this.copies.delete(id)
+      return pending
+    }
     const c = this.canvases.get(id)
     if (!c) return undefined
     for (const f of c.frames) this.frameIndex.delete(f.id)
     this.canvases.delete(id)
     this.loaded.delete(id)
-    persist.deleteCanvas(id)
+    if (write) persist.deleteCanvas(id)
     this.emitCanvasEvent({ kind: 'deleted', canvasId: id })
     return c
   }
@@ -775,7 +818,7 @@ class Store {
    *  toggles this is not a design edit, so updatedAt stays put. */
   setWorkspace(id: string, workspaceId: string | undefined): Canvas | undefined {
     const c = this.canvases.get(id)
-    if (!c) return undefined
+    if (!c || this.closing.has(id)) return undefined
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
     persist.saveCanvas(c)
@@ -844,7 +887,8 @@ class Store {
   /** Invite a user to collaborate. Idempotent; the owner is never listed. */
   addMember(canvasId: string, userId: string, addedBy: string): Canvas | undefined {
     const c = this.canvases.get(canvasId)
-    if (!c || c.ownerId === userId) return c
+    if (!c || this.closing.has(canvasId)) return undefined
+    if (c.ownerId === userId) return c
     if (!(c.memberIds ??= []).includes(userId)) {
       c.memberIds.push(userId)
       persist.saveMember(canvasId, userId, addedBy, Date.now())
@@ -852,12 +896,12 @@ class Store {
     return c
   }
 
-  removeMember(canvasId: string, userId: string): boolean {
+  removeMember(canvasId: string, userId: string, write = true): boolean {
     const c = this.canvases.get(canvasId)
     const idx = c?.memberIds?.indexOf(userId) ?? -1
     if (!c || idx === -1) return false
     c.memberIds!.splice(idx, 1)
-    persist.deleteMember(canvasId, userId)
+    if (write) persist.deleteMember(canvasId, userId)
     return true
   }
 

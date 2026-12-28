@@ -5,6 +5,7 @@ import { nanoid } from 'nanoid'
 import { and, desc, eq, inArray, isNotNull, sql, type QueryPromise } from 'drizzle-orm'
 import { refusal } from './failure.ts'
 import { db } from './index.ts'
+import { user } from './auth-schema.ts'
 import * as t from './schema.ts'
 import {
   allLanded as writesAllLanded,
@@ -106,6 +107,12 @@ export function saveCanvas(c: Canvas) {
  * duplication must not report success until every copied row is durable. */
 export async function saveCanvasCopy(c: Canvas): Promise<void> {
   await db.transaction(async (tx) => {
+    if (c.ownerId) {
+      /* held until the copy lands: the account cannot be deleted before the
+         deletion's second pass finds the copy, nor written for a gone one */
+      const [owner] = await tx.select({ id: user.id }).from(user).where(eq(user.id, c.ownerId)).for('key share')
+      if (!owner) throw new Error('this account was deleted')
+    }
     await tx.insert(t.canvases).values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
 
     if (c.frames.length) {
@@ -182,6 +189,22 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
       [...extractAssetIds(frame.html)].map((assetId) => ({ assetId, frameId: frame.id })),
     )
     if (refs.length) await tx.insert(t.assetRefs).values(refs)
+  })
+}
+
+/** Undo `saveCanvasCopy` when the account it was copied for was deleted meanwhile. */
+export async function forgetCanvasCopy(canvasId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const frames = tx.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId))
+    await tx.delete(t.assetRefs).where(inArray(t.assetRefs.frameId, frames))
+    await tx.delete(t.frames).where(eq(t.frames.canvasId, canvasId))
+    await tx.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId))
+    await tx.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId))
+    await tx.delete(t.compositions).where(eq(t.compositions.canvasId, canvasId))
+    await tx.delete(t.components).where(eq(t.components.canvasId, canvasId))
+    await tx.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId))
+    await tx.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId))
+    await tx.delete(t.canvases).where(eq(t.canvases.id, canvasId))
   })
 }
 
@@ -1185,7 +1208,64 @@ export function deleteCanvas(canvasId: string) {
   save(canvasId, db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
   /* dev tasks and their stored handoff packs go with the canvas */
   save(canvasId, db.delete(t.frameDevTasks).where(eq(t.frameDevTasks.canvasId, canvasId)))
+  save(canvasId, () => forgetCanvasSecrets(canvasId))
   save(canvasId, db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
+}
+
+type Writer = Pick<typeof db, 'delete' | 'select'>
+
+/** Every row of a canvas, inside a transaction (account deletion). Same rows as
+ *  `deleteCanvas`, which writes them one by one behind the live path. */
+export async function deleteCanvasRows(tx: Writer, canvasId: string): Promise<void> {
+  const frames = tx.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId))
+  await tx.delete(t.assetRefs).where(inArray(t.assetRefs.frameId, frames))
+  await tx.delete(t.frames).where(eq(t.frames.canvasId, canvasId))
+  await tx.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))
+  await tx.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId))
+  await tx.delete(t.comments).where(eq(t.comments.canvasId, canvasId))
+  await tx.delete(t.reviews).where(eq(t.reviews.canvasId, canvasId))
+  await tx.delete(t.activity).where(eq(t.activity.canvasId, canvasId))
+  await tx.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId))
+  await tx.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId))
+  await tx.delete(t.components).where(eq(t.components.canvasId, canvasId))
+  await tx.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId))
+  await tx.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId))
+  await tx.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId))
+  await tx.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId))
+  await tx.delete(t.compositions).where(eq(t.compositions.canvasId, canvasId))
+  await tx.delete(t.compositionVersions).where(eq(t.compositionVersions.canvasId, canvasId))
+  await tx.delete(t.renderJobs).where(eq(t.renderJobs.canvasId, canvasId))
+  await tx.delete(t.sceneMedia).where(eq(t.sceneMedia.canvasId, canvasId))
+  await tx.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId))
+  await tx.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId))
+  await tx.delete(t.agentRuns).where(eq(t.agentRuns.canvasId, canvasId))
+  const runs = tx.select({ id: t.runs.id }).from(t.runs).where(eq(t.runs.canvasId, canvasId))
+  await tx.delete(t.runEvents).where(inArray(t.runEvents.runId, runs))
+  await tx.delete(t.runs).where(eq(t.runs.canvasId, canvasId))
+  await tx.delete(t.runFrames).where(eq(t.runFrames.canvasId, canvasId))
+  await tx.delete(t.modelDuels).where(eq(t.modelDuels.canvasId, canvasId))
+  await tx.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId))
+  await tx.delete(t.frameDevTasks).where(eq(t.frameDevTasks.canvasId, canvasId))
+  await tx.delete(t.githubConnections).where(eq(t.githubConnections.canvasId, canvasId))
+  await tx.delete(t.builtHooks).where(eq(t.builtHooks.canvasId, canvasId))
+  const keys = tx.select({ id: t.syncKeys.id }).from(t.syncKeys).where(eq(t.syncKeys.canvasId, canvasId))
+  await tx.delete(t.syncLinks).where(inArray(t.syncLinks.keyId, keys))
+  await tx.delete(t.syncEdges).where(inArray(t.syncEdges.keyId, keys))
+  await tx.delete(t.syncKeys).where(eq(t.syncKeys.canvasId, canvasId))
+  await tx.delete(t.libraryItems).where(eq(t.libraryItems.canvasId, canvasId))
+  await tx.delete(t.libraryItemMeta).where(eq(t.libraryItemMeta.canvasId, canvasId))
+  await tx.delete(t.libraries).where(eq(t.libraries.canvasId, canvasId))
+  await tx.delete(t.canvases).where(eq(t.canvases.id, canvasId))
+}
+
+/** What gives access to a canvas, or to a repository for it. */
+export async function forgetCanvasSecrets(canvasId: string): Promise<void> {
+  await db.delete(t.githubConnections).where(eq(t.githubConnections.canvasId, canvasId))
+  await db.delete(t.builtHooks).where(eq(t.builtHooks.canvasId, canvasId))
+  const keys = db.select({ id: t.syncKeys.id }).from(t.syncKeys).where(eq(t.syncKeys.canvasId, canvasId))
+  await db.delete(t.syncLinks).where(inArray(t.syncLinks.keyId, keys))
+  await db.delete(t.syncEdges).where(inArray(t.syncEdges.keyId, keys))
+  await db.delete(t.syncKeys).where(eq(t.syncKeys.canvasId, canvasId))
 }
 
 export function deleteFrame(

@@ -21,6 +21,8 @@ const HOUR = 60 * 60_000
 beforeAll(async () => {
   const { migrate } = await import('drizzle-orm/pglite/migrator')
   await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
+  const { user } = await import('../server/db/auth-schema.ts')
+  await db.insert(user).values({ id: 'owner', name: 'Owner', email: 'owner@test.dev' })
 })
 
 beforeEach(() => store.setInUse(() => false))

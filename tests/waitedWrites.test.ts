@@ -8,6 +8,7 @@ import type { PgliteDatabase } from 'drizzle-orm/pglite'
 import { beforeAll, expect, it, vi } from 'vitest'
 import type { Transcript } from '../shared/motionMedia.ts'
 import type { SpeechJob } from '../shared/speech.ts'
+import { user } from '../server/db/auth-schema.ts'
 
 vi.mock('../server/db/index.ts', async () => {
   const { PGlite } = await import('@electric-sql/pglite')
@@ -77,7 +78,11 @@ it('an older write made again undoes nothing that was answered for', async () =>
   await db.insert(t.speechJobs).values(job)
   await completeSpeechJob(job, spoken)
 
-  const { id: workspaceId } = createWorkspace('Team', 'owner')
+  await db.insert(user).values([
+    { id: 'owner', name: 'Owner', email: 'owner@test.dev' },
+    { id: 'bob', name: 'Bob', email: 'bob@test.dev' },
+  ])
+  const { id: workspaceId } = await createWorkspace('Team', 'owner')
   const invite = (id: string) =>
     db
       .insert(t.workspaceInvites)

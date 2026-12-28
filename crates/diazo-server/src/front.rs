@@ -196,10 +196,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.workspaces.is_some() {
         router = router
-            .route(
-                "/internal/users/{user}/purge-account",
-                delete(workspace_purge),
-            )
+            .route("/internal/users/{user}/purge", delete(workspace_purge))
             .route("/internal/workspaces/act", post(workspace_act))
             .route(
                 "/internal/workspaces/{workspace}/members/{user}",
