@@ -459,17 +459,24 @@ function stopPublishedCards(rows: Session[], reason: string) {
 
 /** Remove the installation for a Doop user, cancelling its queued work. */
 export async function disconnectAgent(userId: string) {
+  const rows = await db.transaction((tx) => disconnectAgentIn(tx, userId))
+  stopDisconnectedAgent(rows)
+}
+
+/** The same writes inside a caller's transaction (account deletion). */
+export async function disconnectAgentIn(tx: Pick<Db, 'select' | 'update' | 'delete'>, userId: string) {
   const reason = 'The Slack agent was disconnected.'
   // Taking the same installation lock as dispatch prevents post-disconnect queueing.
-  const rows = await db.transaction(async (tx) => {
-    const [row] = await tx.select().from(slackInstallations).where(eq(slackInstallations.userId, userId)).for('update')
-    if (!row) return []
-    const stopped = await cancelStoredSessions(tx, row.teamId, reason)
-    await tx.update(slackSessions).set({ reported: true }).where(eq(slackSessions.teamId, row.teamId))
-    await tx.delete(slackInstallations).where(eq(slackInstallations.teamId, row.teamId))
-    return stopped
-  })
-  stopPublishedCards(rows, reason)
+  const [row] = await tx.select().from(slackInstallations).where(eq(slackInstallations.userId, userId)).for('update')
+  if (!row) return []
+  const stopped = await cancelStoredSessions(tx, row.teamId, reason)
+  await tx.update(slackSessions).set({ reported: true }).where(eq(slackSessions.teamId, row.teamId))
+  await tx.delete(slackInstallations).where(eq(slackInstallations.teamId, row.teamId))
+  return stopped
+}
+
+export function stopDisconnectedAgent(rows: Session[]) {
+  stopPublishedCards(rows, 'The Slack agent was disconnected.')
 }
 
 /** Slack told us the app was uninstalled or its tokens revoked. */

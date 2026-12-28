@@ -1355,7 +1355,29 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   `POST /api/auth/delete-user`, with the password when the account has one (`list-accounts` shows a
   `credential` provider), else on a fresh session. The `beforeDelete` hook
   (`server/accountDeletion.ts`) deletes canvases only that user could reach and leaves the rest.
-  Tests: `accountDeletion.test.ts`, `deleteAccount.test.tsx`.
+  The secrets of the person go too: webhooks, integrations, GitHub connections, MCP tokens and
+  consents, custom speech models. A shared canvas that stays keeps its deploy hook and its sync
+  keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
+  and sync keys. Before changing anything, a dry run in a rolled-back transaction runs every delete
+  the deletion will make (the person's Slack and Linear installations, secrets, canvases and
+  settings, workspace and canvas memberships, and better-auth's user, session and account rows).
+  The private canvases are read again and closed inside the real transaction, after the workspace
+  rows are locked. A share or workspace move accepted during the dry run is taken into account.
+  That transaction transfers workspaces with a successor and removes workspaces without one,
+  keeping their shared canvases. Stripe must accept cancellation for the workspaces being removed
+  before the transaction commits. A refusal rolls back the database changes and answers 500.
+  Stripe cancellations already accepted are external to that rollback. Once it commits, the
+  canvases leave memory, the workspaces lose
+  the member and the auth route answers 200 even though better-auth no longer deletes the auth rows
+  itself, clearing the session cookies. A canvas whose secrets are being deleted cannot be joined
+  or moved into a workspace meanwhile: it would stay without its keys. A request that was still
+  running may write a secret or a copy of a canvas late:
+  `afterDelete` cleans once more, new canvases included, a copy stays out of the lists until its
+  write lands and is removed if it lands after the deletion (`forgetCanvasCopy`), and
+  `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes after that. A new place that
+  stores a secret for a person calls it.
+  Tests: `accountDeletion.test.ts`, `accountDeletionCopy.test.ts`, `rustParityAccountDeletion.test.ts`,
+  `customProviderAccountGone.test.ts`, `deleteAccount.test.tsx`.
 
 - Sign-in policy (`shared/instanceSettings.ts`, `server/instanceSettings.ts`): instance admins set,
   in Admin → Sign-in, whether visitors may sign up with email and password (off hides the form and

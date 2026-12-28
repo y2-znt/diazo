@@ -2,6 +2,7 @@ import { env } from '../env.ts'
 import { createHash, randomBytes } from 'node:crypto'
 import { and, eq, gt, lt } from 'drizzle-orm'
 import { z } from 'zod'
+import { undoIfAccountGone } from '../accountGone.ts'
 import { db } from '../db/index.ts'
 import { slackInstallations, slackOAuthStates } from '../db/schema.ts'
 import { SlackError } from './client.ts'
@@ -106,6 +107,7 @@ export async function finishInstall(userId: string, state: string, code: string)
     .returning()
   if (!rows.length)
     throw new SlackError('This Slack workspace already has a Diazo installer. Ask them to disconnect it first.', 409)
+  await undoIfAccountGone(userId, () => db.delete(slackInstallations).where(eq(slackInstallations.userId, userId)))
 }
 
 export async function getInstallation(userId: string) {

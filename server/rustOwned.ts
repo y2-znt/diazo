@@ -26,14 +26,9 @@ export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
 }
 
-/** The same, for the workspace routes. */
+/** Node holds the public port while Rust owns the workspace routes. */
 export function workspacesAway(): boolean {
   return rustOwnsWorkspaces() && !rustIsInFront()
-}
-
-/** `purgeUserData` leaves every workspace and empties the settings in one Rust transaction. */
-export async function forgetSettingsInRust(userId: string): Promise<void> {
-  await askRust('DELETE', `/internal/users/${encodeURIComponent(userId)}/purge`)
 }
 
 /** `verifyAgentKey` asks Rust to note that a key was used; throws when Rust does not answer. */

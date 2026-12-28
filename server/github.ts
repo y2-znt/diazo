@@ -1,5 +1,6 @@
 import { nanoid } from 'nanoid'
 import { and, desc, eq } from 'drizzle-orm'
+import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
 import { githubConnections } from './db/schema.ts'
 import { sanitizeSnapshotHtml } from './ingest.ts'
@@ -133,6 +134,7 @@ export async function createConnection(input: {
     lastSyncedAt: null,
   }
   await db.insert(githubConnections).values(row)
+  await undoIfAccountGone(input.createdBy, () => deleteConnection(input.canvasId, row.id))
   return row
 }
 

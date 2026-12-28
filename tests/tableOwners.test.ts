@@ -10,7 +10,7 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import * as authSchema from '../server/db/auth-schema.ts'
 import * as schema from '../server/db/schema.ts'
-import { NODE_WITHOUT_RUST, TABLE_OWNERS } from '../server/db/tableOwners.ts'
+import { NODE_ACCOUNT_DELETION, NODE_WITHOUT_RUST, TABLE_OWNERS } from '../server/db/tableOwners.ts'
 
 const root = path.resolve(import.meta.dirname, '..')
 const SQL_WRITE =
@@ -120,9 +120,11 @@ describe('each table has one server that writes it', () => {
     expect([...written].sort()).toEqual([...names].filter((table) => TABLE_OWNERS[table] === 'rust').sort())
   })
 
-  it("lets Node write only Node's tables, save where it works without Rust", () => {
+  it("lets Node write only Node's tables, save where it works without Rust and the account deletion", () => {
     const { writes, unnamed } = nodeWrites()
     expect([...new Set(unnamed)]).toEqual(ANY_TABLE)
-    expect(listed(writes.filter(({ table }) => TABLE_OWNERS[table] !== 'node'))).toEqual([...NODE_WITHOUT_RUST].sort())
+    expect(listed(writes.filter(({ table }) => TABLE_OWNERS[table] !== 'node'))).toEqual(
+      [...NODE_WITHOUT_RUST, ...NODE_ACCOUNT_DELETION].sort(),
+    )
   }, 120_000)
 })

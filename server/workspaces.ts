@@ -3,7 +3,7 @@ import express from 'express'
 import { and, eq, inArray } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
-import { inOrder, swallow, waitedFor } from './db/writeLog.ts'
+import { inOrder, swallow, waitedFor, WRITE_TURN_MS } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
@@ -87,110 +87,136 @@ const members = new Map<string, Map<string, Membership>>()
 
 const ORIGIN = env.BETTER_AUTH_URL
 
-/** `write` leaves the same rows however often it runs. */
-function save(workspaceId: string, write: () => Promise<unknown>) {
-  swallow(inOrder(workspaceId, write), write)
-}
+const workspaceWrites = new Map<string, Promise<void>>()
 
-export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
-
-/** One account purged at a time: two on Node alone would race on the
- *  shared records and members maps, and a failed purge must not block the next. */
-let purgeSerial: Promise<void> = Promise.resolve()
-
-/** Account deletion on Node alone: workspace changes and settings deletes in one transaction. */
-export function leaveAllWorkspacesAndForget(userId: string, forget: (tx: WorkspaceTx) => Promise<void>): Promise<void> {
-  const run = async () => {
-    type Plan =
-      | { kind: 'transfer'; id: string; next: string; ws: WorkspaceRecord }
-      | { kind: 'delete'; id: string; former: string[]; ws: WorkspaceRecord }
-      | { kind: 'remove'; id: string; ws: WorkspaceRecord }
-    const plans: Plan[] = []
-    for (const [workspaceId, map] of members) {
-      if (!map.has(userId)) continue
-      const ws = records.get(workspaceId)
-      if (!ws) continue
-      if (userId === ws.ownerId) {
-        const successor = [...map.entries()]
-          .filter(([id]) => id !== userId)
-          .sort(
-            (a, b) => RANK[b[1].role] - RANK[a[1].role] || a[1].addedAt - b[1].addedAt || a[0].localeCompare(b[0]),
-          )[0]
-        if (successor) plans.push({ kind: 'transfer', id: workspaceId, next: successor[0], ws })
-        else plans.push({ kind: 'delete', id: workspaceId, former: [...map.keys()], ws })
-      } else {
-        plans.push({ kind: 'remove', id: workspaceId, ws })
-      }
-    }
-    if (billing.billingEnabled()) {
-      for (const plan of plans) {
-        if (plan.kind !== 'delete' || !plan.ws.stripeSubscriptionId) continue
-        await billing.cancelSubscription({
-          id: plan.id,
-          name: plan.ws.name,
-          stripeCustomerId: plan.ws.stripeCustomerId,
-          stripeSubscriptionId: plan.ws.stripeSubscriptionId,
-        })
-      }
-    }
-    await db.transaction(async (tx) => {
-      for (const plan of plans) {
-        if (plan.kind === 'transfer') {
-          await tx.update(t.workspaces).set({ ownerId: plan.next }).where(eq(t.workspaces.id, plan.id))
-          await tx
-            .update(t.workspaceMembers)
-            .set({ role: 'owner' })
-            .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, plan.next)))
-          await tx
-            .delete(t.workspaceMembers)
-            .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
-        } else if (plan.kind === 'delete') {
-          await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, plan.id))
-          await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, plan.id))
-          await tx.delete(t.workspaces).where(eq(t.workspaces.id, plan.id))
-        } else {
-          await tx
-            .delete(t.workspaceMembers)
-            .where(and(eq(t.workspaceMembers.workspaceId, plan.id), eq(t.workspaceMembers.userId, userId)))
-        }
-      }
-      await forget(tx)
-    })
-    for (const plan of plans) {
-      if (plan.kind === 'transfer') {
-        const map = members.get(plan.id)
-        map?.delete(userId)
-        const promoted = map?.get(plan.next)
-        if (promoted) promoted.role = 'owner'
-        plan.ws.ownerId = plan.next
-        membersChanged(plan.id)
-        reconcileSeats(plan.ws)
-        notifyUsers([userId], { type: 'canvases' })
-      } else if (plan.kind === 'delete') {
-        const detached = canvasIdsOfWorkspace(plan.id)
-        detachWorkspaceCanvases(plan.id, userId)
-        records.delete(plan.id)
-        members.delete(plan.id)
-        rememberFrameStatuses(plan.id, null)
-        accessChanged(detached)
-        notifyUsers(plan.former, { type: 'canvases' })
-        await dropWorkspaceFonts(plan.id)
-      } else {
-        const map = members.get(plan.id)
-        map?.delete(userId)
-        membersChanged(plan.id)
-        reconcileSeats(plan.ws)
-        notifyUsers([userId], { type: 'canvases' })
-      }
-    }
-  }
-  const next = purgeSerial.then(run, run)
-  purgeSerial = next.then(
+function inWorkspaceWriteOrder<T>(keys: string[], write: () => Promise<T>, waitMs?: number): Promise<T> {
+  const prior = Promise.all(keys.map((key) => workspaceWrites.get(key)))
+  let expired = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const result = prior.then(() => {
+    clearTimeout(timer)
+    if (expired) throw new Error('workspace write is still pending')
+    return write()
+  })
+  const tail = result.then(
     () => {},
     () => {},
   )
-  return next
+  for (const key of keys) workspaceWrites.set(key, tail)
+  void tail.then(() => {
+    for (const key of keys) if (workspaceWrites.get(key) === tail) workspaceWrites.delete(key)
+  })
+  if (waitMs === undefined) return result
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true
+      reject(new Error('workspace write is still pending'))
+    }, waitMs)
+  })
+  return Promise.race([result, timeout])
 }
+
+const workspaceKey = (id: string) => `workspace:${id}`
+const accountKey = (id: string) => `account:${id}`
+
+const joiningWorkspaces = new Map<string, Set<Promise<void>>>()
+const deletingWorkspaceAccounts = new Set<string>()
+const recoveringWorkspaceAccounts = new Set<string>()
+const pendingAccountWorkspaces = new Map<string, Set<symbol>>()
+const joinsAfterRecovery = new Map<string, Map<string, () => Promise<unknown>>>()
+const workspaceDeletionPending = 'workspace account deletion is still pending, try again'
+
+class WorkspaceDeletionPending extends Error {
+  constructor() {
+    super(workspaceDeletionPending)
+  }
+}
+
+function ensureWorkspaceWritable(id: string): void {
+  if (pendingAccountWorkspaces.has(id)) throw new WorkspaceDeletionPending()
+}
+
+function writeMembership<T>(
+  userId: string,
+  workspaceId: string,
+  write: () => Promise<T>,
+  accountDeleting: T,
+  deferred?: { key: string; join: () => Promise<unknown> },
+): Promise<T> {
+  if (recoveringWorkspaceAccounts.has(userId)) return Promise.reject(new WorkspaceDeletionPending())
+  if (deletingWorkspaceAccounts.has(userId)) return Promise.resolve(accountDeleting)
+  const result = inWorkspaceWriteOrder([workspaceKey(workspaceId)], async () => {
+    if (deferred && pendingAccountWorkspaces.has(workspaceId)) {
+      const joins = joinsAfterRecovery.get(workspaceId) ?? new Map<string, () => Promise<unknown>>()
+      joins.set(deferred.key, deferred.join)
+      joinsAfterRecovery.set(workspaceId, joins)
+      return accountDeleting
+    }
+    ensureWorkspaceWritable(workspaceId)
+    return write()
+  })
+  const done = result.then(
+    () => {},
+    () => {},
+  )
+  const pending = joiningWorkspaces.get(userId) ?? new Set<Promise<void>>()
+  pending.add(done)
+  joiningWorkspaces.set(userId, pending)
+  void done.then(() => {
+    pending.delete(done)
+    if (!pending.size) joiningWorkspaces.delete(userId)
+  })
+  return result
+}
+
+/** Drain only the departing account and the workspaces it can write. */
+export function inAccountWorkspaceWriteOrder<T>(
+  userId: string,
+  write: () => Promise<T>,
+  recoveringWorkspaceIds?: string[],
+): Promise<T> {
+  return inWorkspaceWriteOrder(
+    [accountKey(userId)],
+    async () => {
+      deletingWorkspaceAccounts.add(userId)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.all(joiningWorkspaces.get(userId) ?? []),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('workspace membership write is still pending')), WRITE_TURN_MS)
+          }),
+        ])
+        clearTimeout(timer)
+        const ids = recoveringWorkspaceIds ?? workspaceIdsFor(userId)
+        return await inWorkspaceWriteOrder(
+          ids.map(workspaceKey),
+          () => {
+            if (!recoveringWorkspaceIds) {
+              for (const id of ids) ensureWorkspaceWritable(id)
+            }
+            return write()
+          },
+          WRITE_TURN_MS,
+        )
+      } finally {
+        clearTimeout(timer)
+        deletingWorkspaceAccounts.delete(userId)
+      }
+    },
+    WRITE_TURN_MS,
+  )
+}
+
+/** `write` leaves the same rows however often it runs. */
+function save(workspaceId: string, write: () => Promise<unknown>) {
+  swallow(
+    inWorkspaceWriteOrder([workspaceKey(workspaceId)], () => inOrder(workspaceId, write)),
+    write,
+  )
+}
+
+export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
 /**
  * A workspace is gone: its canvases leave the workspace, and those only its
@@ -403,37 +429,41 @@ export function listFor(userId: string): WorkspaceSummary[] {
 
 /* ---- writes ---- */
 
-export function createWorkspace(name: string, ownerId: string): WorkspaceRecord {
-  const now = Date.now()
-  const ws: WorkspaceRecord = {
-    id: nanoid(10),
-    name,
-    ownerId,
-    status: 'inactive',
-    plan: null,
-    interval: null,
-    seats: 0,
-    stripeCustomerId: null,
-    stripeSubscriptionId: null,
-    currentPeriodEnd: null,
-    cancelAtPeriodEnd: false,
-    billingEventAt: null,
-    frameStatuses: null,
-    createdAt: now,
-    updatedAt: now,
-  }
-  records.set(ws.id, ws)
-  membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
-  save(ws.id, () =>
-    db.transaction(async (tx) => {
-      await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
-      await tx
-        .insert(t.workspaceMembers)
-        .values({ workspaceId: ws.id, userId: ownerId, role: 'owner', addedBy: ownerId, addedAt: now })
-        .onConflictDoNothing()
-    }),
-  )
-  return ws
+export function createWorkspace(name: string, ownerId: string): Promise<WorkspaceRecord> {
+  return inWorkspaceWriteOrder([accountKey(ownerId)], async () => {
+    if (recoveringWorkspaceAccounts.has(ownerId)) throw new WorkspaceDeletionPending()
+    if (!(await accountExists(ownerId))) throw new Error('workspace owner no longer exists')
+    const now = Date.now()
+    const ws: WorkspaceRecord = {
+      id: nanoid(10),
+      name,
+      ownerId,
+      status: 'inactive',
+      plan: null,
+      interval: null,
+      seats: 0,
+      stripeCustomerId: null,
+      stripeSubscriptionId: null,
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+      billingEventAt: null,
+      frameStatuses: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    records.set(ws.id, ws)
+    membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
+    save(ws.id, () =>
+      db.transaction(async (tx) => {
+        await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
+        await tx
+          .insert(t.workspaceMembers)
+          .values({ workspaceId: ws.id, userId: ownerId, role: 'owner', addedBy: ownerId, addedAt: now })
+          .onConflictDoNothing()
+      }),
+    )
+    return ws
+  })
 }
 
 /* Who hears that a workspace's frame statuses changed: its open canvases,
@@ -472,10 +502,17 @@ export function renameWorkspace(id: string, name: string): WorkspaceRecord | und
 
 /** Tear a workspace down: its canvases return to their owners' personal
  *  spaces (nothing is deleted), its subscription is canceled on Stripe. */
-export async function deleteWorkspace(id: string): Promise<void> {
+async function deleteWorkspace(id: string): Promise<void> {
   const ws = records.get(id)
   if (!ws) return
   if (billing.billingEnabled()) await billing.cancelSubscription(ws)
+  await waitedFor(id, () =>
+    db.transaction(async (tx) => {
+      await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
+      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
+      await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
+    }),
+  )
   const detached = canvasIdsOfWorkspace(id)
   store.detachWorkspace(id)
   records.delete(id)
@@ -484,13 +521,6 @@ export async function deleteWorkspace(id: string): Promise<void> {
   rememberFrameStatuses(id, null)
   accessChanged(detached)
   notifyUsers(former, { type: 'canvases' })
-  await waitedFor(id, () =>
-    db.transaction(async (tx) => {
-      await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
-      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
-      await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
-    }),
-  )
   await dropWorkspaceFonts(id)
 }
 
@@ -595,22 +625,37 @@ export async function addMember(
   workspaceId: string,
   userId: string,
   role: WorkspaceRole,
-  addedBy: string,
+  addedBy?: string,
+  deferred?: { key: string; join: () => Promise<unknown> },
 ): Promise<boolean> {
-  const ws = records.get(workspaceId)
-  if (!ws) return false
-  const map = membersOf(workspaceId)
-  if (map.has(userId)) return false
   const addedAt = Date.now()
-  if (rustOwnsWorkspaces()) return addWorkspaceMemberInRust(workspaceId, userId, role, addedBy, addedAt)
-  map.set(userId, { role, addedAt })
-  membersChanged(workspaceId)
-  save(workspaceId, () =>
-    db.insert(t.workspaceMembers).values({ workspaceId, userId, role, addedBy, addedAt }).onConflictDoNothing(),
+  if (rustOwnsWorkspaces()) {
+    const actor = addedBy ?? records.get(workspaceId)?.ownerId
+    return actor ? addWorkspaceMemberInRust(workspaceId, userId, role, actor, addedAt) : false
+  }
+  return writeMembership(
+    userId,
+    workspaceId,
+    async () => {
+      const ws = records.get(workspaceId)
+      if (!ws || !hasRole(workspaceId, addedBy ?? ws.ownerId, 'admin') || !(await accountExists(userId))) return false
+      const map = membersOf(workspaceId)
+      if (map.has(userId)) return false
+      await waitedFor(workspaceId, () =>
+        db
+          .insert(t.workspaceMembers)
+          .values({ workspaceId, userId, role, addedBy: addedBy ?? ws.ownerId, addedAt })
+          .onConflictDoNothing(),
+      )
+      map.set(userId, { role, addedAt })
+      membersChanged(workspaceId)
+      reconcileSeats(ws)
+      notifyUsers([userId], { type: 'canvases' })
+      return true
+    },
+    false,
+    deferred,
   )
-  reconcileSeats(ws)
-  notifyUsers([userId], { type: 'canvases' })
-  return true
 }
 
 /** A new account joins the instance's default workspace (Admin → Sign-in)
@@ -625,23 +670,26 @@ export async function joinDefaultWorkspace(userId: string, workspaceId: string |
     return false
   }
   try {
-    return await addMember(workspaceId, userId, 'member', ws.ownerId)
+    return await addMember(workspaceId, userId, 'member', undefined, {
+      key: `default:${userId}`,
+      join: () => joinDefaultWorkspace(userId, workspaceId),
+    })
   } catch (err) {
     console.error(`[workspaces] default workspace ${ws.name} not joined by ${userId}`, err)
     return false
   }
 }
 
-export function setRole(workspaceId: string, userId: string, role: WorkspaceRole): boolean {
+async function setRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<boolean> {
   const entry = members.get(workspaceId)?.get(userId)
   if (!entry) return false
-  entry.role = role
-  save(workspaceId, () =>
+  await waitedFor(workspaceId, () =>
     db
       .update(t.workspaceMembers)
       .set({ role })
       .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
   )
+  entry.role = role
   return true
 }
 
@@ -649,10 +697,17 @@ export function setRole(workspaceId: string, userId: string, role: WorkspaceRole
  *  answers: one that only reached memory would quietly come back at the
  *  next restart, with the member's access to every workspace canvas. */
 export async function removeMember(workspaceId: string, userId: string): Promise<boolean> {
+  if (rustOwnsWorkspaces()) return removeWorkspaceMemberInRust(workspaceId, userId)
+  return inWorkspaceWriteOrder([workspaceKey(workspaceId)], () => {
+    ensureWorkspaceWritable(workspaceId)
+    return removeMemberNow(workspaceId, userId)
+  })
+}
+
+async function removeMemberNow(workspaceId: string, userId: string): Promise<boolean> {
   const ws = records.get(workspaceId)
   const map = members.get(workspaceId)
   if (!ws || !map?.has(userId)) return false
-  if (rustOwnsWorkspaces()) return removeWorkspaceMemberInRust(workspaceId, userId)
   if (userId === ws.ownerId) {
     const successor = [...map.entries()]
       .filter(([id]) => id !== userId)
@@ -695,6 +750,14 @@ export async function removeMember(workspaceId: string, userId: string): Promise
       .delete(t.workspaceMembers)
       .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
   )
+  return forgetMemberLocally(workspaceId, userId)
+}
+
+/** Drop a membership from memory once its row went (account deletion). */
+export function forgetMemberLocally(workspaceId: string, userId: string): boolean {
+  const ws = records.get(workspaceId)
+  const map = members.get(workspaceId)
+  if (!ws || !map?.has(userId)) return false
   map.delete(userId)
   membersChanged(workspaceId)
   reconcileSeats(ws)
@@ -705,16 +768,20 @@ export async function removeMember(workspaceId: string, userId: string): Promise
 /* ---- invites for people without an account ---- */
 
 async function createInvite(workspaceId: string, email: string, role: WorkspaceRole, invitedBy: string) {
-  const invite = { id: nanoid(12), workspaceId, email, role, invitedBy, createdAt: Date.now() }
-  const [stored] = await db
-    .insert(t.workspaceInvites)
-    .values(invite)
-    .onConflictDoUpdate({
-      target: [t.workspaceInvites.workspaceId, t.workspaceInvites.email],
-      set: { role, invitedBy, createdAt: invite.createdAt },
-    })
-    .returning({ id: t.workspaceInvites.id })
-  return stored ? { ...invite, id: stored.id } : invite
+  return inWorkspaceWriteOrder([workspaceKey(workspaceId)], async () => {
+    ensureWorkspaceWritable(workspaceId)
+    if (!hasRole(workspaceId, invitedBy, 'admin')) return
+    const invite = { id: nanoid(12), workspaceId, email, role, invitedBy, createdAt: Date.now() }
+    const [stored] = await db
+      .insert(t.workspaceInvites)
+      .values(invite)
+      .onConflictDoUpdate({
+        target: [t.workspaceInvites.workspaceId, t.workspaceInvites.email],
+        set: { role, invitedBy, createdAt: invite.createdAt },
+      })
+      .returning({ id: t.workspaceInvites.id })
+    return stored ? { ...invite, id: stored.id } : invite
+  })
 }
 
 async function listInvites(workspaceId: string): Promise<WorkspaceInvite[]> {
@@ -755,22 +822,37 @@ async function acceptInvite(
     await acceptWorkspaceInviteInRust(ws.id, invite.id, userId, role, invite.invitedBy, addedAt)
     return
   }
-  await waitedFor(ws.id, () =>
-    db.transaction(async (tx) => {
-      await tx
-        .insert(t.workspaceMembers)
-        .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
-        .onConflictDoNothing()
-      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
-    }),
+  await writeMembership(
+    userId,
+    ws.id,
+    async () => {
+      if (!records.has(ws.id) || !(await accountExists(userId))) return
+      await waitedFor(ws.id, () =>
+        db.transaction(async (tx) => {
+          await tx
+            .insert(t.workspaceMembers)
+            .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
+            .onConflictDoNothing()
+          await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
+        }),
+      )
+      const map = membersOf(ws.id)
+      if (!map.has(userId)) {
+        map.set(userId, { role, addedAt })
+        membersChanged(ws.id)
+        reconcileSeats(ws)
+        notifyUsers([userId], { type: 'canvases' })
+      }
+    },
+    undefined,
+    {
+      key: 'invites',
+      join: async () => {
+        const current = records.get(ws.id)
+        if (current && isActive(current)) await acceptPendingInvitesFor(current)
+      },
+    },
   )
-  const map = membersOf(ws.id)
-  if (!map.has(userId)) {
-    map.set(userId, { role, addedAt })
-    membersChanged(ws.id)
-    reconcileSeats(ws)
-    notifyUsers([userId], { type: 'canvases' })
-  }
 }
 
 /** A new account with an invited email joins its workspaces on arrival.
@@ -812,6 +894,14 @@ async function acceptPendingInvitesFor(ws: WorkspaceRecord): Promise<void> {
     const invite = rows.find((r) => r.email === u.email)
     if (invite) await acceptInvite(ws, u.id, invite)
   }
+}
+
+async function accountExists(userId: string): Promise<boolean> {
+  const [account] = await db
+    .select({ id: authSchema.user.id })
+    .from(authSchema.user)
+    .where(eq(authSchema.user.id, userId))
+  return Boolean(account)
 }
 
 async function userRows(ids: string[]) {
@@ -915,6 +1005,10 @@ function requireWorkspace(req: express.Request, res: express.Response, id: strin
     res.status(404).json({ error: 'workspace not found' })
     return null
   }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && pendingAccountWorkspaces.has(id)) {
+    res.status(503).json({ error: workspaceDeletionPending })
+    return null
+  }
   if (!hasRole(id, req.user!.id, atLeast)) {
     res.status(403).json({ error: `only workspace ${atLeast === 'owner' ? 'owners' : 'admins'} can do that` })
     return null
@@ -926,11 +1020,15 @@ workspacesRouter.get('/', (req, res) => {
   res.json({ workspaces: listFor(req.user!.id), billing: { enabled: billing.billingEnabled() } })
 })
 
-workspacesRouter.post('/', (req, res) => {
+workspacesRouter.post('/', async (req, res, next) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : ''
   if (!name) return res.status(400).json({ error: 'name required' })
-  const ws = createWorkspace(name, req.user!.id)
-  res.json(summaryFor(ws, req.user!.id))
+  try {
+    const ws = await createWorkspace(name, req.user!.id)
+    res.json(summaryFor(ws, req.user!.id))
+  } catch (error) {
+    next(error)
+  }
 })
 
 workspacesRouter.get('/:id', async (req, res) => {
@@ -961,11 +1059,13 @@ workspacesRouter.put('/:id/frame-statuses', (req, res) => {
 })
 
 workspacesRouter.delete('/:id', async (req, res) => {
-  const ws = requireWorkspace(req, res, req.params.id, 'owner')
-  if (!ws) return
   try {
-    await deleteWorkspace(ws.id)
-    res.json({ ok: true })
+    await inWorkspaceWriteOrder([workspaceKey(req.params.id)], async () => {
+      const ws = requireWorkspace(req, res, req.params.id, 'owner')
+      if (!ws) return
+      await deleteWorkspace(ws.id)
+      res.json({ ok: true })
+    })
   } catch (err) {
     console.error('[workspaces] delete failed', err)
     res.status(500).json({ error: 'could not delete the workspace — try again' })
@@ -974,7 +1074,7 @@ workspacesRouter.delete('/:id', async (req, res) => {
 
 /* ---- members ---- */
 
-workspacesRouter.post('/:id/members', async (req, res) => {
+workspacesRouter.post('/:id/members', async (req, res, next) => {
   const ws = requireWorkspace(req, res, req.params.id, 'admin')
   if (!ws) return
   if (!isActive(ws)) return planRequired(res, ws)
@@ -991,8 +1091,12 @@ workspacesRouter.post('/:id/members', async (req, res) => {
     .from(authSchema.user)
     .where(eq(authSchema.user.email, email))
   if (row) {
-    if (!(await addMember(ws.id, row.id, role, req.user!.id)))
-      return res.status(400).json({ error: 'already a member' })
+    try {
+      if (!(await addMember(ws.id, row.id, role, req.user!.id)))
+        return res.status(400).json({ error: 'already a member' })
+    } catch (error) {
+      return next(error)
+    }
     const member: WorkspaceMember = {
       userId: row.id,
       name: row.name,
@@ -1005,7 +1109,13 @@ workspacesRouter.post('/:id/members', async (req, res) => {
   }
   if (!unknownEmailInvitesAllowed())
     return res.status(404).json({ error: 'no Diazo account with that email — ask them to sign up first' })
-  const invite = await createInvite(ws.id, email, role, req.user!.id)
+  let invite: Awaited<ReturnType<typeof createInvite>>
+  try {
+    invite = await createInvite(ws.id, email, role, req.user!.id)
+  } catch (error) {
+    return next(error)
+  }
+  if (!invite) return res.status(404).json({ error: 'workspace not found' })
   if (mailerConfigured) {
     sendMail({
       to: email,
@@ -1023,43 +1133,59 @@ workspacesRouter.post('/:id/members', async (req, res) => {
   res.json({ invite: pending, emailed: mailerConfigured })
 })
 
-workspacesRouter.patch('/:id/members/:userId', (req, res) => {
-  const ws = requireWorkspace(req, res, req.params.id, 'admin')
-  if (!ws) return
+workspacesRouter.patch('/:id/members/:userId', async (req, res, next) => {
   const role = req.body?.role
-  if (role !== 'admin' && role !== 'member') return res.status(400).json({ error: 'role must be admin or member' })
-  if (req.params.userId === ws.ownerId) return res.status(400).json({ error: 'the owner keeps the owner role' })
-  if (!setRole(ws.id, req.params.userId, role)) return res.status(404).json({ error: 'not a member' })
-  res.json({ ok: true })
-})
-
-workspacesRouter.delete('/:id/members/:userId', async (req, res) => {
-  const ws = requireWorkspace(req, res, req.params.id)
-  if (!ws) return
-  const target = req.params.userId
-  const self = target === req.user!.id
-  if (!self && !hasRole(ws.id, req.user!.id, 'admin'))
-    return res.status(403).json({ error: 'only workspace admins can remove people' })
-  if (target === ws.ownerId)
-    return res
-      .status(400)
-      .json({ error: self ? 'delete the workspace instead of leaving it' : 'the owner cannot be removed' })
   try {
-    if (!(await removeMember(ws.id, target))) return res.status(404).json({ error: 'not a member' })
-  } catch (err) {
-    console.error('[workspaces] remove member failed', err)
-    return res.status(500).json({ error: 'could not remove the member' })
+    await inWorkspaceWriteOrder([workspaceKey(req.params.id)], async () => {
+      const ws = requireWorkspace(req, res, req.params.id, 'admin')
+      if (!ws) return
+      if (role !== 'admin' && role !== 'member') return res.status(400).json({ error: 'role must be admin or member' })
+      if (req.params.userId === ws.ownerId) return res.status(400).json({ error: 'the owner keeps the owner role' })
+      if (!(await setRole(ws.id, req.params.userId, role))) return res.status(404).json({ error: 'not a member' })
+      res.json({ ok: true })
+    })
+  } catch (error) {
+    next(error)
   }
-  res.json({ ok: true })
 })
 
-workspacesRouter.delete('/:id/invites/:inviteId', async (req, res) => {
-  const ws = requireWorkspace(req, res, req.params.id, 'admin')
-  if (!ws) return
-  await db
-    .delete(t.workspaceInvites)
-    .where(and(eq(t.workspaceInvites.workspaceId, ws.id), eq(t.workspaceInvites.id, req.params.inviteId)))
-  res.json({ ok: true })
+workspacesRouter.delete('/:id/members/:userId', async (req, res, next) => {
+  try {
+    await inWorkspaceWriteOrder([workspaceKey(req.params.id)], async () => {
+      const ws = requireWorkspace(req, res, req.params.id)
+      if (!ws) return
+      const target = req.params.userId
+      const self = target === req.user!.id
+      if (!self && !hasRole(ws.id, req.user!.id, 'admin'))
+        return res.status(403).json({ error: 'only workspace admins can remove people' })
+      if (target === ws.ownerId)
+        return res
+          .status(400)
+          .json({ error: self ? 'delete the workspace instead of leaving it' : 'the owner cannot be removed' })
+      const removed = rustOwnsWorkspaces()
+        ? await removeWorkspaceMemberInRust(ws.id, target)
+        : await removeMemberNow(ws.id, target)
+      if (!removed) return res.status(404).json({ error: 'not a member' })
+      res.json({ ok: true })
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+workspacesRouter.delete('/:id/invites/:inviteId', async (req, res, next) => {
+  try {
+    await inWorkspaceWriteOrder([workspaceKey(req.params.id)], async () => {
+      const ws = requireWorkspace(req, res, req.params.id, 'admin')
+      if (!ws) return
+      await db
+        .delete(t.workspaceInvites)
+        .where(and(eq(t.workspaceInvites.workspaceId, ws.id), eq(t.workspaceInvites.id, req.params.inviteId)))
+      res.json({ ok: true })
+    })
+  } catch (error) {
+    next(error)
+  }
 })
 
 /* ---- billing: hosted Stripe pages, and the mirror ---- */
@@ -1121,6 +1247,15 @@ workspacesRouter.post('/:id/billing/sync', async (req, res) => {
     res.status(502).json({ error: 'could not read the subscription from Stripe' })
   }
 })
+
+const handleWorkspaceError: express.ErrorRequestHandler = (error, _req, res, next) => {
+  if (error instanceof WorkspaceDeletionPending) {
+    res.status(503).json({ error: error.message })
+    return
+  }
+  next(error)
+}
+workspacesRouter.use(handleWorkspaceError)
 
 /** Stripe → workspace row. Mounted outside the session gate in index.ts with
  *  the raw body (signatures are over the exact bytes). */
@@ -1253,6 +1388,62 @@ function inWorkspaceOrder<T>(work: () => Promise<T>): Promise<T> {
     () => {},
   )
   return next
+}
+
+/** Account deletion wrote workspace rows in the same transaction as the user row. */
+export type AccountWorkspaceChange =
+  | { kind: 'deleted'; id: string }
+  | { kind: 'owner-changed'; workspaceId: string; previousOwnerId: string; userId: string }
+  | { kind: 'member-removed'; workspaceId: string; userId: string }
+
+/** Keep writes away from ownership and memberships that may already have changed in Postgres. */
+export function holdAccountWorkspaces(userId: string, workspaceIds: string[], token: symbol): () => void {
+  recoveringWorkspaceAccounts.add(userId)
+  for (const id of workspaceIds) {
+    const pending = pendingAccountWorkspaces.get(id) ?? new Set<symbol>()
+    pending.add(token)
+    pendingAccountWorkspaces.set(id, pending)
+  }
+  return () => {
+    recoveringWorkspaceAccounts.delete(userId)
+    for (const id of workspaceIds) {
+      const pending = pendingAccountWorkspaces.get(id)
+      pending?.delete(token)
+      if (pending?.size) continue
+      pendingAccountWorkspaces.delete(id)
+      const joins = joinsAfterRecovery.get(id)
+      joinsAfterRecovery.delete(id)
+      if (joins) void replayWorkspaceJoins(joins)
+    }
+  }
+}
+
+async function replayWorkspaceJoins(joins: Map<string, () => Promise<unknown>>): Promise<void> {
+  for (const join of joins.values()) {
+    try {
+      await join()
+    } catch (error) {
+      console.error('[workspaces] could not finish a delayed join', error)
+    }
+  }
+}
+
+export function applyAccountWorkspaceChanges(changes: AccountWorkspaceChange[], refresh = false): Promise<void> {
+  workspaceGeneration += 1
+  return inWorkspaceOrder(async () => {
+    for (const change of changes) {
+      if (!refresh || change.kind !== 'owner-changed') {
+        await applyWorkspaceEvent(change)
+        continue
+      }
+      const [current] = await db
+        .select({ ownerId: t.workspaces.ownerId })
+        .from(t.workspaces)
+        .where(eq(t.workspaces.id, change.workspaceId))
+      if (current) await applyWorkspaceEvent({ ...change, userId: current.ownerId })
+      else await applyWorkspaceEvent({ kind: 'deleted', id: change.workspaceId })
+    }
+  })
 }
 
 /** Rust starts again (or an event was missed): memory and rooms follow Postgres. */

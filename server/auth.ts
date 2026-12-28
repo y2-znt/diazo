@@ -6,12 +6,13 @@ import { admin, mcp, genericOAuth, oneTimeToken } from 'better-auth/plugins'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { db } from './db/index.ts'
 import * as authSchema from './db/auth-schema.ts'
+import { loggable } from './db/failure.ts'
 import { store } from './store.ts'
 import * as demo from './demo.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { acceptInvites, joinDefaultWorkspace } from './workspaces.ts'
 import { getInstanceSettings } from './instanceSettings.ts'
-import { purgeUserData } from './accountDeletion.ts'
+import { forgetLatecomers, prepareUserDeletion } from './accountDeletion.ts'
 import { MCP_REFRESH_TOKEN_TTL_S, mcpRefreshRotation } from './mcpTokens.ts'
 import { mcpConsentGuard, mcpSignInRedirect } from './mcpConsent.ts'
 import { createHash } from 'node:crypto'
@@ -494,7 +495,17 @@ function buildAuth() {
       deleteUser: {
         enabled: true,
         beforeDelete: async (user) => {
-          await purgeUserData(user.id)
+          await prepareUserDeletion(user.id)
+          /* The account and its rows are gone: stop better-auth repeating the
+             deletes, which is not its job here. The auth route sees the
+             committed deletion and answers the success it is. */
+          throw new APIError('INTERNAL_SERVER_ERROR', { message: 'account deletion committed' })
+        },
+        /* the account is gone by now: an error here must not say otherwise */
+        afterDelete: async (user) => {
+          await forgetLatecomers(user.id).catch((error: unknown) =>
+            console.error('[account] could not check what a deleted account left', loggable(error)),
+          )
         },
       },
     },

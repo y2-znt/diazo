@@ -165,6 +165,47 @@ describe.skipIf(!binary || !bin)('Rust on a slow Postgres', () => {
     }
   })
 
+  it('removes a private canvas edited while its owner deletes the account', async () => {
+    const { client, id } = await signUp('edited-during-deletion')
+    const created = (await (await client.post('/api/canvases', { name: 'mine' })).json()) as { id: string }
+    expect((await client.post(`/api/canvases/${created.id}/frames`, { name: 'f0', html: '<p>x</p>' })).status).toBe(200)
+    await database.query('create sequence hold_owner_seq')
+    await database.query(
+      `create function hold_owner() returns trigger language plpgsql as $$
+       begin
+         if old.id = '${id}' then
+           perform nextval('hold_owner_seq');
+           perform pg_sleep(0.6);
+         end if;
+         return old;
+       end $$`,
+    )
+    await database.query('create trigger hold_owner before delete on "user" for each row execute function hold_owner()')
+    try {
+      const deletion = client.post('/api/auth/delete-user', { password: 'password12345' })
+      await until(async () => {
+        const [row] = (await database.query('select is_called, last_value::int as n from hold_owner_seq')).rows as {
+          is_called: boolean
+          n: number
+        }[]
+        return (row?.is_called && row.n >= 2) || undefined
+      }, 'the real deletion holds the user row')
+      await Promise.all([
+        client.patch(`/api/canvases/${created.id}`, { name: 'renamed late' }),
+        client.post(`/api/canvases/${created.id}/frames`, { name: 'late frame', html: '<p>LATE</p>' }),
+      ])
+      const deleted = await deletion
+      expect(deleted.status).toBe(200)
+      await until(async () => {
+        const canvases = await database.query('select 1 from canvases where id = $1', [created.id])
+        const frames = await database.query('select 1 from frames where canvas_id = $1', [created.id])
+        return (canvases.rowCount === 0 && frames.rowCount === 0) || undefined
+      }, 'the late edits and the canvas to be gone')
+    } finally {
+      await database.query('drop function hold_owner() cascade')
+    }
+  })
+
   it('stops at 25 keys when they are created at once', async () => {
     const { client, id } = await signUp('limit')
     await database.query(
@@ -180,6 +221,126 @@ describe.skipIf(!binary || !bin)('Rust on a slow Postgres', () => {
       expect(await rowsOf('agent_keys', id)).toHaveLength(25)
     } finally {
       await database.query('drop function linger() cascade')
+    }
+  })
+})
+
+describe.skipIf(!bin)('Node workspace writes on Postgres', () => {
+  let data: string
+  let url: string
+  let server: Server
+  let database: pg.Client
+
+  beforeAll(async () => {
+    data = mkdtempSync(path.join(tmpdir(), 'diazo-workspace-delete-'))
+    url = await startEmbedded(bin, data, async () => {})
+    server = await boot(
+      { RUST_SERVER_BIN: '', EMBEDDED_POSTGRES_BIN: '', DATABASE_URL: url },
+      undefined,
+      inject('templateDir'),
+    )
+    database = new pg.Client(url)
+    await database.connect()
+  })
+
+  afterAll(async () => {
+    server?.stop()
+    await server?.stopped
+    await database?.end()
+    await stopEmbedded()
+    if (data) rmSync(data, { recursive: true, force: true })
+  })
+
+  it('transfers a workspace when its owner leaves during a membership insert', async () => {
+    const owner = await new Client(server).signUp('departing-owner@test.dev', 'Owner')
+    const member = await new Client(server).signUp('incoming-member@test.dev', 'Member')
+    const created = await owner.post('/api/workspaces', { name: 'Team' })
+    expect(created.status).toBe(200)
+    const { id: workspaceId } = (await created.json()) as { id: string }
+    const { id: memberId } = (await (await member.get('/api/me')).json()) as { id: string }
+
+    const holder = new pg.Client(url)
+    await holder.connect()
+    try {
+      await holder.query('begin; select pg_advisory_xact_lock(42)')
+      await database.query(
+        `create function pause_membership() returns trigger language plpgsql as
+         $$ begin perform pg_advisory_xact_lock(42); return new; end $$;
+         create trigger pause_membership before insert on workspace_members
+         for each row execute function pause_membership()`,
+      )
+      const joining = owner.post(`/api/workspaces/${workspaceId}/members`, { email: 'incoming-member@test.dev' })
+      await until(async () => {
+        const { rowCount } = await database.query("select 1 from pg_locks where locktype = 'advisory' and not granted")
+        return rowCount || undefined
+      }, 'the membership insert is blocked')
+      const deleting = owner.post('/api/auth/delete-user', { password: 'password12345' })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      await holder.query('commit')
+      expect((await joining).status).toBe(200)
+      expect((await deleting).status).toBe(200)
+      expect((await member.get(`/api/workspaces/${workspaceId}`)).status).toBe(200)
+      const workspace = await database.query('select owner_id from workspaces where id = $1', [workspaceId])
+      const members = await database.query('select user_id, role from workspace_members where workspace_id = $1', [
+        workspaceId,
+      ])
+      expect(workspace.rows).toEqual([{ owner_id: memberId }])
+      expect(members.rows).toEqual([{ user_id: memberId, role: 'owner' }])
+    } finally {
+      await holder.end()
+      await database.query('drop function if exists pause_membership() cascade')
+    }
+  })
+
+  it('refuses a departure and a demotion queued for the new owner', async () => {
+    const owner = await new Client(server).signUp('old-owner@test.dev', 'Owner')
+    const successor = await new Client(server).signUp('new-owner@test.dev', 'Successor')
+    const admin = await new Client(server).signUp('remaining-admin@test.dev', 'Admin')
+    const team = await owner.post('/api/workspaces', { name: 'Succession' })
+    expect(team.status).toBe(200)
+    const { id } = (await team.json()) as { id: string }
+    const route = `/api/workspaces/${id}/members`
+    expect((await owner.post(route, { email: 'new-owner@test.dev', role: 'admin' })).status).toBe(200)
+    expect((await owner.post(route, { email: 'remaining-admin@test.dev', role: 'admin' })).status).toBe(200)
+    const { id: successorId } = (await (await successor.get('/api/me')).json()) as { id: string }
+
+    await database.query('update workspace_members set added_at = 0 where workspace_id = $1 and user_id = $2', [
+      id,
+      successorId,
+    ])
+
+    await database.query(
+      `create function pause_account_delete() returns trigger language plpgsql as
+       $$ begin perform pg_sleep(0.8); return old; end $$;
+       create trigger pause_account_delete before delete on "user"
+       for each row execute function pause_account_delete()`,
+    )
+    try {
+      const deleting = owner.post('/api/auth/delete-user', { password: 'password12345' })
+      await until(async () => {
+        const { rowCount } = await database.query("select 1 from pg_stat_activity where wait_event = 'PgSleep'")
+        return rowCount || undefined
+      }, 'the account deletion is under way')
+      const [leaving, demoting] = await Promise.all([
+        successor.delete(`${route}/${successorId}`),
+        admin.patch(`${route}/${successorId}`, { role: 'member' }),
+      ])
+      expect((await deleting).status).toBe(200)
+      expect(leaving.status).toBe(400)
+      expect(demoting.status).toBe(400)
+      expect((await database.query('select owner_id from workspaces where id = $1', [id])).rows).toEqual([
+        { owner_id: successorId },
+      ])
+      expect(
+        (
+          await database.query('select role from workspace_members where workspace_id = $1 and user_id = $2', [
+            id,
+            successorId,
+          ])
+        ).rows,
+      ).toEqual([{ role: 'owner' }])
+    } finally {
+      await database.query('drop function pause_account_delete() cascade')
     }
   })
 })
