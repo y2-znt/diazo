@@ -77,6 +77,7 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   expect(store.getCanvas(mine.id)).toBeUndefined()
   expect(store.getCanvas(shared.id)).toBeDefined()
   expect(store.getCanvas(inWorkspace.id)).toBeDefined()
+  expect(store.getCanvas(theirs.id)).toBeDefined()
   expect(store.getCanvas(theirs.id)?.memberIds ?? []).not.toContain('alice')
   expect(rig.workspaces.get('ws1')?.has('alice')).toBe(false)
   expect(rig.workspaces.get('ws1')?.has('bob')).toBe(true)
