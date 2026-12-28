@@ -41,4 +41,4 @@ ADRs 0001 to 0012 record decisions Bryan made before this index existed; their d
 | [0018](0018-ship-postgres-when-no-database-is-configured.md)          | Ship Postgres with Diazo when no database is configured                            | Accepted, 2026-12-24                        |
 | [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md)         | Let Rust write to Postgres, with one owner per open canvas                         | Accepted, 2026-12-25; amended by 0020, 0021 |
 | [0020](0020-commit-a-rust-write-only-once-it-has-answered.md)         | Commit a Rust write only once it has answered                                      | Accepted, 2026-12-26; amended by 0021       |
-| [0021](0021-delete-account-settings-in-the-deletion-transaction.md)   | Delete the account's settings in the account deletion transaction                  | Proposed, 2026-12-27                        |
+| [0021](0021-delete-account-settings-in-the-deletion-transaction.md)   | Delete the account's settings in the account deletion transaction                  | Accepted, 2026-12-28                        |

@@ -29,7 +29,16 @@ vi.mock('../server/db/persist.ts', () => {
   }
 })
 vi.mock('../server/db/index.ts', () => {
-  const select = () => ({ from: () => ({ where: () => sql`select 1`, getSQL: () => sql`select 1` }) })
+  const select = () => ({
+    from: () => ({
+      where: () =>
+        Object.assign(sql`select 1`, {
+          orderBy: async () => [...rig.workspaces.keys()].map((id) => ({ id })),
+          for: async () => [{ ownerId: 'bob' }],
+        }),
+      getSQL: () => sql`select 1`,
+    }),
+  })
   return {
     db: {
       delete: () => ({
@@ -66,7 +75,10 @@ vi.mock('../server/workspaces.ts', () => {
   return {
     workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
     removeMember: drop,
-    forgetMemberLocally: drop,
+    inAccountWorkspaceWriteOrder: async (_userId: string, run: () => Promise<unknown>) => run(),
+    applyAccountWorkspaceChanges: async (changes: { workspaceId: string; userId: string }[]) => {
+      for (const { workspaceId, userId } of changes) drop(workspaceId, userId)
+    },
   }
 })
 vi.mock('../server/webhooks.ts', () => ({ forgetWebhooks: vi.fn() }))

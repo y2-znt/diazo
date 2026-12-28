@@ -470,6 +470,7 @@ describe.skipIf(!binary).each([
       expect([failed.status, login.status, ...statuses]).toEqual([500, 200, 200, 200, 200, 200, 200])
       expect(rows).toHaveLength(2)
       expect(seats).toHaveLength(1)
+      expect(await tablesNaming(owner.id)).toEqual(Object.keys(ROWS))
     },
   )
 

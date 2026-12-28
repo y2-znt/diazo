@@ -1,0 +1,1 @@
+insert into workspace_invites (id, workspace_id, email, role, invited_by, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (workspace_id, email) do update set role = excluded.role, invited_by = excluded.invited_by, created_at = excluded.created_at returning id

@@ -64,7 +64,11 @@ vi.mock('../server/db/persist.ts', async (importOriginal) => {
     },
   }
 })
-vi.mock('../server/workspaces.ts', () => ({ workspaceIdsFor: () => [] }))
+vi.mock('../server/workspaces.ts', () => ({
+  workspaceIdsFor: () => [],
+  holdAccountWorkspaces: () => () => {},
+  inAccountWorkspaceWriteOrder: async (_userId: string, run: () => Promise<unknown>) => run(),
+}))
 vi.mock('../server/slack/jobs.ts', () => ({
   disconnectAgent: vi.fn(),
   disconnectAgentIn: vi.fn(async () => []),

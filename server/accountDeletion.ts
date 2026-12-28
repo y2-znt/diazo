@@ -1,4 +1,4 @@
-import { and, eq, inArray, notInArray, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, ne, notInArray, or, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import { account, oauthAccessToken, oauthConsent, session, user } from './db/auth-schema.ts'
 import {
@@ -24,7 +24,9 @@ import {
   syncKeys,
   syncLinks,
   webhooks,
+  workspaceInvites,
   workspaceMembers,
+  workspaces,
 } from './db/schema.ts'
 import type { Canvas } from '../shared/types.ts'
 import { deleteCanvasRows, forgetCanvasSecrets } from './db/persist.ts'
@@ -32,7 +34,16 @@ import { cancelDeviceAuth } from './modelAccounts.ts'
 import { rustAway } from './rustOwned.ts'
 import { store } from './store.ts'
 import { forgetWebhooks } from './webhooks.ts'
-import { forgetMemberLocally, removeMember as leaveWorkspace, workspaceIdsFor } from './workspaces.ts'
+import {
+  removeMember as leaveWorkspace,
+  applyAccountWorkspaceChanges,
+  holdAccountWorkspaces,
+  inAccountWorkspaceWriteOrder,
+  type AccountWorkspaceChange,
+  workspaceIdsFor,
+  type WorkspaceTx,
+} from './workspaces.ts'
+import { billingEnabled, cancelSubscription } from './billing.ts'
 
 type Writer = Pick<typeof db, 'delete' | 'select' | 'update' | 'execute'>
 type SlackJobs = typeof import('./slack/jobs.ts')
@@ -74,7 +85,6 @@ async function deleteUserRows(
      the stored briefs must not — the rows on deleted canvases
      already went with them */
   await tx.delete(frameDevTasks).where(eq(frameDevTasks.requestedByUserId, userId))
-  await tx.delete(workspaceMembers).where(eq(workspaceMembers.userId, userId))
   await tx.delete(liveActivities).where(eq(liveActivities.userId, userId))
   await tx.delete(liveActivityStarters).where(eq(liveActivityStarters.userId, userId))
   await tx.delete(canvasMembers).where(eq(canvasMembers.userId, userId))
@@ -90,16 +100,19 @@ async function deleteUserRows(
 
 /** The same deletes, rolled back: a refusal (constraint, trigger, deferred
  *  check) stops the deletion before anything is changed. */
-async function preflightDeletion(
-  userId: string,
-  privateIds: string[],
-  slack: SlackJobs,
-  linear: LinearJobs,
-): Promise<void> {
+async function preflightDeletion(userId: string, slack: SlackJobs, linear: LinearJobs): Promise<void> {
   try {
     await db.transaction(async (tx) => {
       await tx.execute(sql`set local lock_timeout = '4s'`)
-      await deleteUserRows(tx, userId, privateIds, slack, linear)
+      const { doomed } = await leaveWorkspacesIn(tx, userId)
+      await deleteUserRows(
+        tx,
+        userId,
+        privateCanvasesOf(userId, doomed).map((canvas) => canvas.id),
+        slack,
+        linear,
+      )
+      await tx.execute(sql`set constraints all immediate`)
       throw ROLLBACK
     })
   } catch (error) {
@@ -108,8 +121,64 @@ async function preflightDeletion(
 }
 
 /** The canvases only this person can reach right now, pending copies included. */
-function privateCanvasesOf(userId: string): Canvas[] {
-  return [...store.allCanvases(), ...store.pendingCanvases()].filter((canvas) => onlyFor(userId, canvas))
+function privateCanvasesOf(userId: string, doomed = new Set<string>()): Canvas[] {
+  return [...store.allCanvases(), ...store.pendingCanvases()].filter((canvas) => onlyFor(userId, canvas, doomed))
+}
+
+async function leaveWorkspacesIn(tx: WorkspaceTx, userId: string) {
+  const memberships = tx
+    .select({ id: workspaceMembers.workspaceId })
+    .from(workspaceMembers)
+    .where(eq(workspaceMembers.userId, userId))
+  const involved = or(eq(workspaces.ownerId, userId), inArray(workspaces.id, memberships))
+  const ids = await tx.select({ id: workspaces.id }).from(workspaces).where(involved).orderBy(workspaces.id)
+  const doomed = new Set<string>()
+  const subscriptions: Array<typeof workspaces.$inferSelect> = []
+  const changes: AccountWorkspaceChange[] = []
+  for (const { id } of ids) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('workspaces:' || ${id}))`)
+    const [workspace] = await tx.select().from(workspaces).where(eq(workspaces.id, id)).for('update')
+    if (!workspace) continue
+    if (workspace.ownerId === userId) {
+      const [next] = await tx
+        .select({ id: workspaceMembers.userId })
+        .from(workspaceMembers)
+        .innerJoin(user, eq(user.id, workspaceMembers.userId))
+        .where(
+          and(
+            eq(workspaceMembers.workspaceId, id),
+            ne(workspaceMembers.userId, userId),
+            inArray(workspaceMembers.role, ['owner', 'admin', 'member']),
+          ),
+        )
+        .orderBy(
+          desc(sql`case ${workspaceMembers.role} when 'owner' then 2 when 'admin' then 1 else 0 end`),
+          workspaceMembers.addedAt,
+          workspaceMembers.userId,
+        )
+        .limit(1)
+      if (next) {
+        changes.push({ kind: 'owner-changed', workspaceId: id, previousOwnerId: userId, userId: next.id })
+        await tx.update(workspaces).set({ ownerId: next.id }).where(eq(workspaces.id, id))
+        await tx
+          .update(workspaceMembers)
+          .set({ role: 'owner' })
+          .where(and(eq(workspaceMembers.workspaceId, id), eq(workspaceMembers.userId, next.id)))
+      } else {
+        await tx.delete(workspaceInvites).where(eq(workspaceInvites.workspaceId, id))
+        await tx.delete(workspaceMembers).where(eq(workspaceMembers.workspaceId, id))
+        await tx.update(canvases).set({ workspaceId: null }).where(eq(canvases.workspaceId, id))
+        await tx.delete(workspaces).where(eq(workspaces.id, id))
+        doomed.add(id)
+        changes.push({ kind: 'deleted', id })
+        if (workspace.stripeSubscriptionId) subscriptions.push(workspace)
+      }
+    } else {
+      changes.push({ kind: 'member-removed', workspaceId: id, userId })
+    }
+  }
+  await tx.delete(workspaceMembers).where(eq(workspaceMembers.userId, userId))
+  return { doomed, subscriptions, changes }
 }
 
 /**
@@ -120,34 +189,48 @@ function privateCanvasesOf(userId: string): Canvas[] {
  * is deleted and the closing marks are released.
  */
 export async function prepareUserDeletion(userId: string): Promise<{ deletedCanvases: number }> {
+  return inAccountWorkspaceWriteOrder(userId, () => prepareUserDeletionInOrder(userId))
+}
+
+async function prepareUserDeletionInOrder(userId: string): Promise<{ deletedCanvases: number }> {
   /* Rust owns the settings tables (ADR 0019): with it away they cannot be
      emptied, so refuse before deleting anything. */
+  if (deletionTokens.has(userId)) throw new Error('an account deletion is still pending')
   if (rustAway()) throw new Error('Rust owns the settings and is not answering')
   /* The agent installations go with the transaction: left behind, a Slack or
      Linear installation keeps its bot token and keeps queueing work billed to
      the vanished account. */
   const [slack, linear] = await Promise.all([import('./slack/jobs.ts'), import('./linear/jobs.ts')])
-  const preflightCanvases = privateCanvasesOf(userId)
-  await preflightDeletion(
-    userId,
-    preflightCanvases.map((canvas) => canvas.id),
-    slack,
-    linear,
-  )
+  await preflightDeletion(userId, slack, linear)
   /* approved later, a pending ChatGPT sign-in would write its account back */
   cancelDeviceAuth(userId)
   /* Shared or moved into a workspace during the dry run: the share counts,
      the canvas and its keys stay. Re-read and close without yielding. */
   const token = Symbol('account deletion')
   deletionTokens.set(userId, token)
-  const canvases = privateCanvasesOf(userId)
-  const privateIds = canvases.map((canvas) => canvas.id)
-  for (const canvas of canvases) store.beginCanvasDeletion(canvas.id)
+  let canvases: Canvas[] = []
+  let workspaceChanges: AccountWorkspaceChange[] = []
   let stopped: Awaited<ReturnType<typeof deleteUserRows>>
   try {
     stopped = await db.transaction(async (tx) => {
       await tx.execute(sql`set local lock_timeout = '4s'`)
-      return deleteUserRows(tx, userId, privateIds, slack, linear)
+      const { doomed, subscriptions, changes } = await leaveWorkspacesIn(tx, userId)
+      workspaceChanges = changes
+      /* Re-read after the preflight and workspace reads. Close without yielding. */
+      canvases = privateCanvasesOf(userId, doomed)
+      for (const canvas of canvases) store.beginCanvasDeletion(canvas.id)
+      const stopped = await deleteUserRows(
+        tx,
+        userId,
+        canvases.map((canvas) => canvas.id),
+        slack,
+        linear,
+      )
+      await tx.execute(sql`set constraints all immediate`)
+      if (billingEnabled()) {
+        for (const workspace of subscriptions) await cancelSubscription(workspace)
+      }
+      return stopped
     })
   } catch (error) {
     /* The COMMIT may have landed and only its answer got lost: look at the
@@ -157,12 +240,14 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
     try {
       accountThere = await accountStillThere(userId)
     } catch {
-      void settleLater(userId, canvases, token)
+      recoverDeletion(userId, canvases, token, workspaceChanges)
       throw error
     }
     if (accountThere) {
-      releaseCanvases(canvases)
-      if (deletionTokens.get(userId) === token) deletionTokens.delete(userId)
+      if (deletionTokens.get(userId) === token) {
+        releaseCanvases(canvases)
+        deletionTokens.delete(userId)
+      }
       throw error
     }
     stopped = { slack: [], linear: [] }
@@ -180,10 +265,16 @@ export async function prepareUserDeletion(userId: string): Promise<{ deletedCanv
   } catch (error) {
     console.error('[account] could not clear the webhooks of a deleted account', error)
   }
-  for (const workspaceId of workspaceIdsFor(userId)) forgetMemberLocally(workspaceId, userId)
   /* Written through the per-canvas queue: pending edits land first, then the
      deletion runs after them and bumps the versions Rust caches. */
   const deletedCanvases = deleteEmptiedCanvases(userId, canvases, true)
+  try {
+    if (workspaceChanges.length) await applyAccountWorkspaceChanges(workspaceChanges)
+  } catch (error) {
+    console.error('[account] could not refresh the workspaces of a deleted account', error)
+    recoverDeletion(userId, canvases, token, workspaceChanges)
+    return { deletedCanvases }
+  }
   if (deletionTokens.get(userId) === token) deletionTokens.delete(userId)
   return { deletedCanvases }
 }
@@ -196,28 +287,46 @@ async function accountStillThere(userId: string): Promise<boolean> {
   })
 }
 
-/** The database could not say whether the deletion landed: asks until it does.
- *  A newer attempt owns the marks by then, so this one leaves them alone. */
-async function settleLater(userId: string, canvases: Canvas[], token: symbol): Promise<void> {
+function recoverDeletion(
+  userId: string,
+  canvases: Canvas[],
+  token: symbol,
+  workspaceChanges: AccountWorkspaceChange[],
+): void {
+  const workspaceIds = workspaceChanges.map((change) => (change.kind === 'deleted' ? change.id : change.workspaceId))
+  const release = holdAccountWorkspaces(userId, workspaceIds, token)
+  void settleLater(userId, canvases, workspaceChanges, workspaceIds, release)
+}
+
+async function settleLater(
+  userId: string,
+  canvases: Canvas[],
+  workspaceChanges: AccountWorkspaceChange[],
+  workspaceIds: string[],
+  release: () => void,
+): Promise<void> {
   for (let wait = 250; ; wait = Math.min(wait * 2, 30_000)) {
     await new Promise((resolve) => setTimeout(resolve, wait).unref())
-    if (deletionTokens.get(userId) !== token) return
     try {
-      const accountThere = await accountStillThere(userId)
-      if (deletionTokens.get(userId) !== token) return
-      if (accountThere) {
-        releaseCanvases(canvases)
-        deletionTokens.delete(userId)
-        return
-      }
-      try {
-        await forgetWebhooks(userId)
-      } catch (error) {
-        console.error('[account] could not clear the webhooks of a deleted account', error)
-      }
-      for (const workspaceId of workspaceIdsFor(userId)) forgetMemberLocally(workspaceId, userId)
-      deleteEmptiedCanvases(userId, canvases, true)
-      deletionTokens.delete(userId)
+      await inAccountWorkspaceWriteOrder(
+        userId,
+        async () => {
+          if (await accountStillThere(userId)) {
+            releaseCanvases(canvases)
+          } else {
+            try {
+              await forgetWebhooks(userId)
+            } catch (error) {
+              console.error('[account] could not clear the webhooks of a deleted account', error)
+            }
+            deleteEmptiedCanvases(userId, canvases, true)
+            if (workspaceChanges.length) await applyAccountWorkspaceChanges(workspaceChanges, true)
+          }
+          deletionTokens.delete(userId)
+          release()
+        },
+        workspaceIds,
+      )
       return
     } catch {
       /* still unreachable */
@@ -280,8 +389,12 @@ function deleteEmptiedCanvases(userId: string, emptied: Canvas[], write: boolean
   return deleted
 }
 
-function onlyFor(userId: string, canvas: Canvas): boolean {
-  return canvas.ownerId === userId && !canvas.workspaceId && !canvas.memberIds?.some((id) => id !== userId)
+function onlyFor(userId: string, canvas: Canvas, doomed: Set<string>): boolean {
+  return (
+    canvas.ownerId === userId &&
+    (!canvas.workspaceId || doomed.has(canvas.workspaceId)) &&
+    !canvas.memberIds?.some((id) => id !== userId)
+  )
 }
 
 /** Both job modules import auth.ts, which imports this module — hence lazy. */

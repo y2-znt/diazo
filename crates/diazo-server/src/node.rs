@@ -3,6 +3,7 @@
 //! there at every change (`server/canvasVersions.ts`).
 
 use std::{
+    collections::HashMap,
     error::Error,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -13,7 +14,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes, to_bytes},
-    http::{HeaderName, HeaderValue, Method, Request, StatusCode},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE},
     response::Response,
 };
 use hyper::body::Incoming;
@@ -23,6 +24,8 @@ use hyper_util::{
 };
 use percent_encoding::{NON_ALPHANUMERIC, PercentEncode, utf8_percent_encode};
 use serde::Deserialize;
+use serde_json::Value;
+use tokio::time::timeout;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -43,6 +46,9 @@ const SHORT_ANSWER: usize = 1024;
 
 /// Bytes of a Settings view: a person may list many models of their own.
 const LARGEST_VIEW: usize = 10 * 1024 * 1024;
+
+/// Node updates its workspace memory and open rooms; a stuck one must not hold the write.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a person is told when Node does not answer.
 pub(crate) const AWAY: &str = "the server is not available, try again";
@@ -88,6 +94,102 @@ impl Node {
             .header(SECRET, secret_in(&self.versions)?)
             .body(Body::empty())?;
         Ok(self.client.request(request).await?)
+    }
+
+    async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Response<Incoming>, Failure> {
+        let bytes = serde_json::to_vec(body)?;
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}/internal/{path}", self.origin))
+            .header(SECRET, secret_in(&self.versions)?)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(bytes))?;
+        Ok(self.client.request(request).await?)
+    }
+
+    /// Node learns of a workspace change from Rust before the write answers.
+    pub(crate) async fn workspace_event(&self, event: &Value) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, "workspaces/events", event),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Node reads Postgres again and restores its memory and open rooms.
+    pub(crate) async fn workspace_resync(&self, purge_owner: Option<&str>) -> Result<(), Failure> {
+        let body = match purge_owner {
+            Some(owner) => serde_json::json!({ "purgeOwnerId": owner }),
+            None => serde_json::json!({}),
+        };
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, "workspaces/resync", &body),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Node cancels the Stripe subscription of a workspace before an account purge deletes it.
+    pub(crate) async fn cancel_workspace_subscription(
+        &self,
+        id: &str,
+        name: &str,
+        customer: Option<&str>,
+        subscription: Option<&str>,
+    ) -> Result<(), Failure> {
+        let path = format!("workspaces/{}/cancel-subscription", encoded(id));
+        let body = serde_json::json!({
+            "name": name,
+            "stripeCustomerId": customer,
+            "stripeSubscriptionId": subscription,
+        });
+        let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, &path, &body)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// How many canvases each workspace holds in Node's memory.
+    pub(crate) async fn workspace_counts(&self) -> Result<HashMap<String, i64>, Failure> {
+        #[derive(Deserialize)]
+        struct Counts {
+            counts: HashMap<String, i64>,
+        }
+        let response =
+            timeout(EVENT_TIMEOUT, self.send(Method::GET, "workspaces/counts")).await??;
+        if response.status() != StatusCode::OK {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        let said = to_bytes(Body::new(response.into_body()), LARGEST_VIEW).await?;
+        Ok(serde_json::from_slice::<Counts>(&said)?.counts)
+    }
+
+    /// Node cancels any Stripe subscription before the workspace row goes.
+    pub(crate) async fn before_delete_workspace(&self, id: &str) -> Result<(), Failure> {
+        let path = format!("workspaces/{}/before-delete", encoded(id));
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, &path, &serde_json::json!({})),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
     }
 
     /// Whether a desktop of this person takes work for `agent` now.

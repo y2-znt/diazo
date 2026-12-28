@@ -1361,11 +1361,13 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   and sync keys. Before changing anything, a dry run in a rolled-back transaction runs every delete
   the deletion will make (the person's Slack and Linear installations, secrets, canvases and
   settings, workspace and canvas memberships, and better-auth's user, session and account rows).
-  The private canvases are read again after the dry run and closed just before the real transaction:
-  a share or workspace move accepted during the dry run keeps the canvas and its keys. The same
-  deletes then run in one transaction with the account; a refusal, even at commit, rolls everything
-  back, answers 500 and leaves the account, its canvases, its workspace access, its installations
-  and its settings as they were. Once it commits, the canvases leave memory, the workspaces lose
+  The private canvases are read again and closed inside the real transaction, after the workspace
+  rows are locked. A share or workspace move accepted during the dry run is taken into account.
+  That transaction transfers workspaces with a successor and removes workspaces without one,
+  keeping their shared canvases. Stripe must accept cancellation for the workspaces being removed
+  before the transaction commits. A refusal rolls back the database changes and answers 500.
+  Stripe cancellations already accepted are external to that rollback. Once it commits, the
+  canvases leave memory, the workspaces lose
   the member and the auth route answers 200 even though better-auth no longer deletes the auth rows
   itself, clearing the session cookies. A canvas whose secrets are being deleted cannot be joined
   or moved into a workspace meanwhile: it would stay without its keys. A request that was still

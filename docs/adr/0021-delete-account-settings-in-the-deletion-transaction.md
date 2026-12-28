@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Proposed, 2026-12-27. Amends [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md) on who writes the six settings tables during an account deletion, and [0020](0020-commit-a-rust-write-only-once-it-has-answered.md) on the order of an account deletion.
+Accepted, 2026-12-28. Amends [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md) on who writes the six settings tables during an account deletion, and [0020](0020-commit-a-rust-write-only-once-it-has-answered.md) on the order of an account deletion.
 
 ## Context
 
@@ -15,8 +15,9 @@ An account deletion also removes the account's other rows: secrets, canvases, me
 ## Decision
 
 - **The six settings tables are deleted by Node inside the account deletion's single Postgres transaction**, like the account's other rows, whether Rust is in front or not. Rust keeps no in-memory copy of these tables and reads them from Postgres on each request, so no cached value goes stale. Other writes to these tables stay with Rust; Node's deletion is a pure delete on the purge path only.
+- **Workspace cleanup joins that same transaction.** Node takes the workspace locks Rust uses, transfers a workspace to an eligible member when there is one, and deletes the workspace otherwise. Only account deletion can write the Rust-owned workspace tables through this exception. A refused Stripe cancellation rolls back the database changes. Stripe remains external to Postgres, so a cancellation it already accepted cannot be rolled back.
 - **The availability check stays**: with Rust holding the settings and away, the deletion is refused before touching anything.
-- **The owner list keeps a separate exception** for these six deletes, so the rule of ADR 0019 still fails on any other Node write.
+- **The owner list records the account-deletion exception** for the settings and workspace tables.
 
 ## Alternatives rejected
 
@@ -27,4 +28,4 @@ An account deletion also removes the account's other rows: secrets, canvases, me
 ## Consequences
 
 - Good: a failed deletion keeps the account, its settings and its keys exactly as they were; the account deletion is one transaction.
-- Bad: Node writes six tables the ownership list gives to Rust, as an exception that reviewers and `server/db/tableOwners.ts` must know.
+- Bad: Node writes the settings and workspace tables that the ownership list gives to Rust. The exception is recorded in `server/db/tableOwners.ts`.
