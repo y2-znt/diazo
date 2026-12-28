@@ -1336,9 +1336,16 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   call sites see plaintext. Keys come from `SECRETS_ENCRYPTION_KEYS` (`id:base64`, first one
   active; dev and tests use a built-in key, unset in production stores plaintext and warns). After
   boot `resealSecrets` (`server/secretBackfill.ts`) seals legacy plaintext and re-seals rows under
-  a rotated-out key. Never filter on a sealed column; each write uses a fresh IV. better-auth seals
+  a rotated-out key. Each write uses a fresh IV. better-auth seals
   social sign-in tokens itself (`account.encryptOAuthTokens`). Sync-key secrets, APNs tokens and
   MCP OAuth tokens stay plaintext (looked up by value). Tests: `secretBox.test.ts`.
+
+- With Rust in front and Postgres available, Rust writes and reseals `model_accounts`.
+  Express still handles provider validation and network calls. It hands validated changes to
+  Rust over an authenticated loopback route. Workers renew ChatGPT access through their job lease.
+  Both servers use the same stored secret format and keys. To return to Node, restart without
+  `RUST_SERVER_BIN`; the same Postgres rows work as-is. Account deletion still clears the rows
+  in its own transaction. Tests: `rustParityModelAccounts.test.ts`.
 
 - Reading a failed auth call (`src/lib/authError.ts`): only our own API sends a string
   `error.code`, so `authErrorCode` is what `AuthPage.tsx` matches on and `authErrorMessage`

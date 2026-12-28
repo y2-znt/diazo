@@ -123,6 +123,21 @@ describe.skipIf(!binary || !bin)('Rust on a slow Postgres', () => {
     expect((await client.get('/api/me')).status).toBe(200)
   })
 
+  it('discards a model-account write blocked in Postgres', async () => {
+    const { client, id } = await signUp('locked-model')
+    const route = '/api/model-account/openrouter-key'
+    const body = { apiKey: 'sk-or-local-test-never-sent' }
+    const waiting = await whileLocked('model_accounts', async () => {
+      expect((await client.post(route, body)).status).toBe(503)
+    })
+    expect(waiting).toBe(0)
+    expect(await rowsOf('model_accounts', id)).toEqual([])
+    expect((await client.post(route, body)).status).toBe(200)
+    expect(await rowsOf('model_accounts', id)).toEqual([
+      expect.objectContaining({ kind: 'openrouter-key', api_key: expect.stringMatching(/^enc:v1:/) }),
+    ])
+  })
+
   it('gives the secret of a key whose commit is slow', async () => {
     const { client, id } = await signUp('slow-key')
     const created = await whileCommitsAreSlow('agent_keys', () => client.post('/api/agent-keys', { name: 'CI' }))

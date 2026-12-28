@@ -270,6 +270,7 @@ dependencies = [
  "hyper-util",
  "markup5ever_rcdom",
  "percent-encoding",
+ "ring",
  "serde",
  "serde_json",
  "sha1",

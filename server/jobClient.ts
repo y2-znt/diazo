@@ -123,6 +123,11 @@ export class JobClient implements LoopHost {
     return openAnswerSchema.parse(await this.post('open', {}))
   }
 
+  async refreshChatgpt(): Promise<void> {
+    const result = rpcAnswerSchema.parse(await this.post('refresh-chatgpt', {}))
+    if (result.error) throw new Error(result.error.message)
+  }
+
   /** Give the access up when the web process never opened the run with it, and
    *  so does not know it. */
   async discard(): Promise<void> {

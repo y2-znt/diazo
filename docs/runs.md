@@ -623,9 +623,16 @@ the token. Send it as `Authorization: Bearer <token>` with every request below.
 - `job` holds `kind` (`design` or `chat`), `canvasId`, `system` (text blocks; `cache` marks a prefix worth
   caching), `tools` (name, description, `input_schema`), `prompt` (the first user message: text, or text
   and image blocks as the Messages API has them), `maxTurns` and `maxTokens` (the output of one turn).
+
+- For an expired ChatGPT token, POST `{}` to `refresh-chatgpt` with the same job authorization.
+  The web server refreshes the job payer's connection. On `{ result: null }`, read the fresh
+  credentials from Postgres. A failure returns `{ error: { message } }`.
 - `model` is `{ payerId?, pick? }`: whose connection to use, and the provider, model and effort they
   picked. It is never a credential. The worker finds that in `model_accounts`, or in its own environment
-  for the server's key. Refresh a ChatGPT token only with that account's row locked (`for update`).
+  for the server's key. In Node-only mode with separate workers, a row lock serializes refreshes.
+  With Rust in front, the single web process shares one in-flight refresh per user and Rust saves
+  the result if the stored refresh token still matches. If saving fails after the provider has
+  rotated the token, the user may need to reconnect.
 - `wait` (with `retryMs`): not now. `kept`: the web process works this run itself and has taken its
   lease. `gone`: nothing is left to do, and the web process has written the run's row again if it still
   said `queued`. After any of the three, go to step 5.

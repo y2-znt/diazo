@@ -19,6 +19,7 @@ use diazo_server::{
     front::Parts,
     history::History,
     local_agents::LocalAgents,
+    model_accounts::ModelAccounts,
     node::Node,
     notifications::Notifications,
     preferences::Preferences,
@@ -77,6 +78,18 @@ async fn main() -> Result<(), Failure> {
                             left = ", database left to node";
                         })
                         .ok();
+                    let model_accounts = core
+                        .as_ref()
+                        .map(|core| {
+                            ModelAccounts::new(
+                                Arc::clone(&core.database),
+                                &variable("SECRETS_ENCRYPTION_KEYS")?.unwrap_or_default(),
+                                versions.clone(),
+                            )
+                            .map(Arc::new)
+                            .map_err(Failure::from)
+                        })
+                        .transpose()?;
                     Parts {
                         rooms: Some(rooms),
                         canvases: core
@@ -117,6 +130,7 @@ async fn main() -> Result<(), Failure> {
                                 versions.clone(),
                             )
                         }),
+                        model_accounts,
                         workspaces: core.as_ref().map(|core| {
                             Workspaces::new(
                                 Arc::clone(&core.database),
@@ -134,6 +148,13 @@ async fn main() -> Result<(), Failure> {
             };
             if let Some(workspaces) = &parts.workspaces {
                 workspaces.start();
+            }
+            if let Some(accounts) = parts.model_accounts.clone() {
+                tokio::spawn(async move {
+                    if accounts.reseal().await.is_err() {
+                        eprintln!("model accounts could not be resealed");
+                    }
+                });
             }
             let app = diazo_server::front::router(&url, parts)
                 .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;

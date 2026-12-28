@@ -10,7 +10,7 @@ import { env } from './env.ts'
 import { rustIsInFront, rustLeavesDatabase } from './rustFront.ts'
 
 /** Settings Rust writes itself, in front and with Postgres: `agent_preferences`, `notification_prefs`,
- *  `local_agent_preferences`, `acp_agent_preferences`, `agent_defaults`, `agent_keys`. Node keeps
+ *  `local_agent_preferences`, `acp_agent_preferences`, `agent_defaults`, `agent_keys`, `model_accounts`. Node keeps
  *  them when Rust says it opens no database, an `sslmode` it does not know for instance. */
 export function rustOwnsSettings(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
@@ -24,6 +24,30 @@ export function rustOwnsWorkspaces(): boolean {
 /** Node holds the public port while Rust owns this route: it must not answer it. */
 export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
+}
+
+type ModelAccountChange =
+  | { op: 'save' | 'pick' | 'createCustom' | 'editCustom'; data: Record<string, unknown> }
+  | { op: 'disconnect'; kind: string }
+  | { op: 'refresh'; data: Record<string, unknown>; previous: string }
+
+export class ModelAccountsUnavailable extends Error {
+  constructor() {
+    super('the server is not available, try again')
+  }
+}
+
+export async function writeModelAccountInRust(userId: string, change: ModelAccountChange): Promise<boolean> {
+  try {
+    const { written } = await askRustJson<{ written: boolean }>(
+      'POST',
+      `/internal/model-accounts/${encodeURIComponent(userId)}`,
+      change,
+    )
+    return written
+  } catch {
+    throw new ModelAccountsUnavailable()
+  }
 }
 
 /** Node holds the public port while Rust owns the workspace routes. */

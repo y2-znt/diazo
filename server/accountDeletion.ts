@@ -77,6 +77,7 @@ async function deleteUserRows(
   slack: Awaited<ReturnType<SlackJobs['disconnectAgentIn']>>
   linear: Awaited<ReturnType<LinearJobs['disconnectAgentIn']>>
 }> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`model-accounts:${userId}`}))`)
   const stoppedSlack = await slack.disconnectAgentIn(tx, userId)
   const stoppedLinear = await linear.disconnectAgentIn(tx, userId)
   await tx.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
