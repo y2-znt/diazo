@@ -16,6 +16,7 @@ const CREATE: &str = include_str!("../queries/session_create.sql");
 const RENEW: &str = include_str!("../queries/session_renew.sql");
 const DELETE_TOKENS: &str = include_str!("../queries/session_delete_tokens.sql");
 const DELETE_USER: &str = include_str!("../queries/session_delete_user.sql");
+const PROBE: &str = include_str!("../queries/session_probe.sql");
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -106,11 +107,7 @@ impl SessionWrites {
                     .write(DELETE_USER, &[Value::Text(&user_id)])
                     .await
             }
-            Write::Probe => {
-                self.database
-                    .owned_rows("select 1::text as body", &[])
-                    .await
-            }
+            Write::Probe => self.database.owned_rows(PROBE, &[]).await,
         };
         match rows {
             Ok(rows) => {
