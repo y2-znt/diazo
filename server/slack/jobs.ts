@@ -2,6 +2,8 @@ import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-o
 import { nanoid } from 'nanoid'
 import { z } from 'zod'
 import { db, type Db } from '../db/index.ts'
+import { writesSealed } from '../db/writeLog.ts'
+import { beginCanvasWork } from '../canvasDrain.ts'
 import { canvases, tasks, slackInstallations, slackSessions } from '../db/schema.ts'
 import { isBanned } from '../auth.ts'
 import { store } from '../store.ts'
@@ -487,24 +489,31 @@ export async function disconnectTeam(teamId: string) {
 
 /** Durable inbox/outbox: retries notifications, never automatically re-runs a failed design. */
 export async function tickSlack() {
-  await db
-    .update(slackSessions)
-    .set({
-      status: 'failed',
-      error: 'Diazo restarted before the design was queued. Mention @Diazo again.',
-      updatedAt: Date.now(),
-    })
-    .where(and(eq(slackSessions.status, 'preparing'), lt(slackSessions.updatedAt, Date.now() - 120_000)))
-  const rows = await selectDue()
-  for (const row of rows) {
-    await processSession(row).catch(async () => {
-      // Back off on provider failures without ever replaying the design job.
-      await db
-        .update(slackSessions)
-        .set({ nextAttemptAt: Date.now() + 60_000 })
-        .where(eq(slackSessions.id, row.id))
-      console.warn('[slack] session update deferred', row.id)
-    })
+  if (writesSealed()) return
+  const release = beginCanvasWork()
+  if (!release) return
+  try {
+    await db
+      .update(slackSessions)
+      .set({
+        status: 'failed',
+        error: 'Diazo restarted before the design was queued. Mention @Diazo again.',
+        updatedAt: Date.now(),
+      })
+      .where(and(eq(slackSessions.status, 'preparing'), lt(slackSessions.updatedAt, Date.now() - 120_000)))
+    const rows = await selectDue()
+    for (const row of rows) {
+      await processSession(row).catch(async () => {
+        // Back off on provider failures without ever replaying the design job.
+        await db
+          .update(slackSessions)
+          .set({ nextAttemptAt: Date.now() + 60_000 })
+          .where(eq(slackSessions.id, row.id))
+        console.warn('[slack] session update deferred', row.id)
+      })
+    }
+  } finally {
+    release()
   }
 }
 

@@ -2,6 +2,7 @@ import { hostname } from 'node:os'
 import { nanoid } from 'nanoid'
 import type { RunKind } from '../shared/runs.ts'
 import { loggable } from './db/failure.ts'
+import { writesSealed } from './db/writeLog.ts'
 import * as runs from './runs.ts'
 import { queueDeps, type LeaseRow } from './runQueue.ts'
 import { attemptHistory } from './runResume.ts'
@@ -126,6 +127,9 @@ export class Runner {
   /** each run's lease writes, chained so a release never lands after the next take */
   private readonly leaseWrites = new Map<string, Promise<void>>()
   private draining = false
+  /** A canvas drain (server/canvasDrain.ts) asked it to start nothing new
+   *  for a while; a failed drain resumes it. */
+  private paused = false
   /** a claiming runner takes nothing before then */
   private restUntil = 0
   private startedAt = 0
@@ -183,6 +187,31 @@ export class Runner {
     return [...this.held.keys()]
   }
 
+  /** Stop taking new work while a canvas drain runs; `resume` puts it back. */
+  pause(): void {
+    this.paused = true
+  }
+
+  resume(): void {
+    if (!this.paused) return
+    this.paused = false
+    this.pump()
+    if (this.startedAt) {
+      void this.heartbeat()
+      void this.tick(false)
+    }
+  }
+
+  /** Settles once every lease write asked for so far is over (a drain waits
+   *  for them so none lands after its answer). */
+  async flushLeases(): Promise<void> {
+    for (let round = 0; round < 3; round++) {
+      const pending = [...this.leaseWrites.values()]
+      if (!pending.length) return
+      await Promise.allSettled(pending)
+    }
+  }
+
   /** A canvas has work waiting: sweep it when a slot is free. Asked again
    *  while its sweep runs, it is swept once more after. */
   request(canvasId: string) {
@@ -192,7 +221,7 @@ export class Runner {
       return
     }
     if (!this.pending.some((job) => !job.run && job.canvasId === canvasId)) this.pending.push({ canvasId })
-    this.pump()
+    if (!this.paused) this.pump()
   }
 
   /** Execute one run whose lease is already this runner's, when a slot is free. */
@@ -200,7 +229,7 @@ export class Runner {
     if (this.draining) return
     this.track(run.id, run.canvasId)
     this.pending.push({ canvasId: run.canvasId, run })
-    this.pump()
+    if (!this.paused) this.pump()
   }
 
   /**
@@ -209,6 +238,7 @@ export class Runner {
    */
   async adopt(canvasId: string, runIds: readonly string[]): Promise<string[]> {
     const adopted: string[] = []
+    if (this.draining || this.paused) return adopted
     for (const id of runIds) {
       if (this.held.has(id)) {
         adopted.push(id)
@@ -300,10 +330,10 @@ export class Runner {
   /* ---- inside ---- */
 
   private pump() {
-    while (!this.draining && this.active.size < this.cap && this.pending.length > 0) {
+    while (!this.draining && !this.paused && this.active.size < this.cap && this.pending.length > 0) {
       this.launch(this.pending.shift()!)
     }
-    if (this.options.claim && this.startedAt) void this.claimQueued()
+    if (this.options.claim && this.startedAt && !this.paused) void this.claimQueued()
   }
 
   private launch(job: RunJob) {
@@ -372,6 +402,7 @@ export class Runner {
   }
 
   private async heartbeat() {
+    if (this.paused || writesSealed()) return
     const ids = [...this.held.keys()]
     if (ids.length === 0) return
     try {
@@ -391,6 +422,7 @@ export class Runner {
   }
 
   private tick(boot: boolean): Promise<void> {
+    if (this.paused) return Promise.resolve()
     this.ticking ??= (async () => {
       try {
         if (!this.options.leaveExpired) await this.resumeExpired(boot)
@@ -438,7 +470,7 @@ export class Runner {
     if (this.claiming) return
     this.claiming = true
     try {
-      while (!this.draining && this.active.size < this.cap && this.now() >= this.restUntil) {
+      while (!this.draining && !this.paused && this.active.size < this.cap && this.now() >= this.restUntil) {
         const now = this.now()
         const row = await queueDeps.claimNext(this.owner, now + this.leaseMs, now, this.options.executor.kinds, {
           onePerCanvas: this.options.onePerCanvas,

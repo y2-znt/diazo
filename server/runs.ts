@@ -1,7 +1,8 @@
 import { nanoid } from 'nanoid'
 import { and, asc, desc, eq, gt, inArray, lt, max, ne, or } from 'drizzle-orm'
-import { loggable, refusal, WriteLost } from './db/failure.ts'
+import { loggable, refusal, writeTable, WriteLost } from './db/failure.ts'
 import { db } from './db/index.ts'
+import { blockWrite, writeSlot, writesSealed } from './db/writeLog.ts'
 import { runEvents, runs as runsTable } from './db/schema.ts'
 import { storable } from './storable.ts'
 import type { ServerMessage } from '../shared/types.ts'
@@ -79,9 +80,13 @@ interface Entry {
   saved?: Run
   /** the events the database refused, for `landed` to write again */
   refused?: RunEvent[]
+  /** queued writes not settled yet */
+  pending: number
 }
 
 const entries = new Map<string, Entry>()
+/** entries evicted from memory that still have writes or rows to land */
+const forgotten = new Set<Entry>()
 const byTask = new Map<string, string>()
 const byChat = new Map<string, string>()
 /** ids of the runs whose work is over, oldest first, for eviction */
@@ -277,16 +282,39 @@ export const runDeps = {
   },
 }
 
+function retire(entry: Entry) {
+  if (forgotten.has(entry) && entry.pending === 0 && entry.saved === entry.run && !(entry.refused?.length ?? 0)) {
+    forgotten.delete(entry)
+  }
+}
+
 function enqueue(entry: Entry, write: () => Promise<void>) {
+  entry.pending++
   entry.writes = entry.writes
     .then(write)
     .catch((err: unknown) => console.error('[runs] could not write', loggable(err)))
+    .finally(() => {
+      entry.pending--
+      retire(entry)
+    })
 }
 
 function publishRun(entry: Entry) {
   const current = entry.run
   const run = { ...current, frameIds: [...current.frameIds] }
   broadcast(run.canvasId, { type: 'run', run })
+  if (writesSealed()) {
+    blockWrite(
+      'runs',
+      async () => {
+        await runDeps.saveRun(run)
+        entry.saved = current
+        retire(entry)
+      },
+      writeSlot('runs', entry.run.canvasId, entry.run.id),
+    )
+    return
+  }
   enqueue(entry, async () => {
     await runDeps.saveRun(run)
     entry.saved = current
@@ -302,6 +330,7 @@ function forget(id: string) {
   const entry = entries.get(id)
   if (!entry) return
   entries.delete(id)
+  if (entry.pending > 0 || entry.saved !== entry.run || entry.refused?.length) forgotten.add(entry)
   if (entry.run.taskId && byTask.get(entry.run.taskId) === id) byTask.delete(entry.run.taskId)
   if (entry.run.chatMessageId && byChat.get(entry.run.chatMessageId) === id) byChat.delete(entry.run.chatMessageId)
   for (const listener of forgetListeners) listener(id)
@@ -333,6 +362,14 @@ function push(entry: Entry, body: RunEventBody): RunEvent {
   entry.events.push(event)
   if (entry.events.length > EVENTS_KEPT) entry.events.splice(0, entry.events.length - EVENTS_KEPT)
   broadcast(entry.run.canvasId, { type: 'run:event', event })
+  if (writesSealed()) {
+    blockWrite(
+      'run_events',
+      () => runDeps.saveEvent(event),
+      writeSlot('run_events', entry.run.canvasId, event.runId, event.seq),
+    )
+    return event
+  }
   enqueue(entry, async () => {
     try {
       await runDeps.saveEvent(event)
@@ -391,7 +428,7 @@ export function openRun(input: OpenRunInput): Run {
     ...(input.chatMessageId ? { chatMessageId: input.chatMessageId } : {}),
     ...(input.threadId ? { threadId: input.threadId } : {}),
   }
-  const entry: Entry = { run, events: [], seq: 0, writes: Promise.resolve() }
+  const entry: Entry = { run, events: [], seq: 0, writes: Promise.resolve(), pending: 0 }
   entries.set(run.id, entry)
   indexRun(run)
   publishRun(entry)
@@ -693,7 +730,58 @@ export async function readRun(id: string, after = 0, limit = RUN_PAGE_MAX): Prom
 
 /** Wait until every write queued so far has landed (tests, shutdown). */
 export async function flushRuns(): Promise<void> {
-  await Promise.all([...entries.values()].map((entry) => entry.writes))
+  await Promise.all([...entries.values(), ...forgotten].map((entry) => entry.writes))
+}
+
+export interface UnlandedRunWrite {
+  table?: string
+  error: unknown
+}
+
+/** A verified drain of every run this process holds: what the database
+ *  refused is written again, kept for another try when it still refuses. */
+export async function drainRuns(): Promise<UnlandedRunWrite[]> {
+  const failures: UnlandedRunWrite[] = []
+  const held = [...new Set([...entries.values(), ...forgotten])]
+  await Promise.all(held.map((entry) => entry.writes))
+  for (const entry of held) {
+    while (entry.refused?.[0]) {
+      const event = entry.refused[0]
+      try {
+        await runDeps.saveEvent(event)
+      } catch (err) {
+        failures.push({ table: writeTable(err), error: err })
+        break
+      }
+      entry.refused.shift()
+    }
+    const { run } = entry
+    if (entry.saved !== run) {
+      try {
+        await runDeps.saveRun(run)
+        entry.saved = run
+      } catch (err) {
+        failures.push({ table: writeTable(err), error: err })
+      }
+    }
+    retire(entry)
+  }
+  return failures
+}
+
+/** Runs still at work that a handover must leave alone: a normal stop saves
+ *  them and the next start resumes them, but a canvas drain refuses them. */
+export function activeRunFailures(): { table: string; error: Error }[] {
+  const failures: { table: string; error: Error }[] = []
+  for (const entry of entries.values()) {
+    if (!isWorkOver(entry.run.state)) {
+      failures.push({
+        table: 'runs',
+        error: new Error(`run ${entry.run.id} is still ${entry.run.state}`),
+      })
+    }
+  }
+  return failures
 }
 
 /* ---- boot ---- */
@@ -710,7 +798,7 @@ export async function hydrateRuns(): Promise<void> {
   const loaded = await runDeps.loadActionable(runDeps.now() - HYDRATE_WINDOW_MS)
   for (const { run, seq } of loaded.reverse()) {
     if (entries.has(run.id)) continue
-    entries.set(run.id, { run, events: [], seq, writes: Promise.resolve(), saved: run })
+    entries.set(run.id, { run, events: [], seq, writes: Promise.resolve(), saved: run, pending: 0 })
     indexRun(run)
     if (isWorkOver(run.state)) noteOver(run.id)
   }
@@ -791,7 +879,7 @@ export async function holdRun(id: string): Promise<Run | undefined> {
   if (held) return held.run
   const [run, seq] = await Promise.all([runDeps.loadRun(id), runDeps.loadLastSeq(id)])
   if (!run || entries.has(id)) return entries.get(id)?.run ?? run
-  entries.set(id, { run, events: [], seq, writes: Promise.resolve(), saved: run })
+  entries.set(id, { run, events: [], seq, writes: Promise.resolve(), saved: run, pending: 0 })
   indexRun(run)
   if (isWorkOver(run.state)) noteOver(id)
   return run
@@ -805,6 +893,7 @@ export function heldRunIds(): string[] {
 /** Every run this process holds (tests). */
 export function _resetRuns() {
   entries.clear()
+  forgotten.clear()
   byTask.clear()
   byChat.clear()
   settledOrder.length = 0

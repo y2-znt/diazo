@@ -2,6 +2,8 @@ import express from 'express'
 import { and, desc, eq, inArray, isNotNull, lte, ne } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
+import { writesSealed } from './db/writeLog.ts'
+import { beginCanvasWork, holdCanvasWork } from './canvasDrain.ts'
 import { approvalCategory } from '../shared/frameStatuses.ts'
 import { automationApprovals, automationRuns, automations, tasks } from './db/schema.ts'
 import { store } from './store.ts'
@@ -663,18 +665,25 @@ function enqueueWorkflow(id: string): Promise<void> {
 }
 
 export async function tickWorkflows(): Promise<void> {
-  const [active, enabled] = await Promise.all([
-    db.select({ id: automationRuns.automationId }).from(automationRuns).where(eq(automationRuns.status, 'running')),
-    db
-      .select({ id: automations.id, trigger: automations.trigger })
-      .from(automations)
-      .where(eq(automations.enabled, true)),
-  ])
-  const ids = new Set([
-    ...active.map((run) => run.id),
-    ...enabled.filter((row) => row.trigger.type === 'approval').map((row) => row.id),
-  ])
-  await Promise.all([...ids].map(enqueueWorkflow))
+  if (writesSealed()) return
+  const release = beginCanvasWork()
+  if (!release) return
+  try {
+    const [active, enabled] = await Promise.all([
+      db.select({ id: automationRuns.automationId }).from(automationRuns).where(eq(automationRuns.status, 'running')),
+      db
+        .select({ id: automations.id, trigger: automations.trigger })
+        .from(automations)
+        .where(eq(automations.enabled, true)),
+    ])
+    const ids = new Set([
+      ...active.map((run) => run.id),
+      ...enabled.filter((row) => row.trigger.type === 'approval').map((row) => row.id),
+    ])
+    await Promise.all([...ids].map(enqueueWorkflow))
+  } finally {
+    release()
+  }
 }
 
 async function pruneRuns(automationId: string): Promise<void> {
@@ -702,23 +711,32 @@ async function pruneRuns(automationId: string): Promise<void> {
  *  them runs each occurrence, and a crash mid-run costs that occurrence
  *  rather than leaving a stuck row. */
 export async function tick(now = Date.now()): Promise<number> {
-  const due = await db
-    .select()
-    .from(automations)
-    .where(and(eq(automations.enabled, true), isNotNull(automations.nextRunAt), lte(automations.nextRunAt, now)))
-  let fired = 0
-  for (const row of due) {
-    if (row.nextRunAt === null) continue
-    const claimed = await db
-      .update(automations)
-      .set({ nextRunAt: scheduleNext(row, now) })
-      .where(and(eq(automations.id, row.id), eq(automations.nextRunAt, row.nextRunAt)))
-      .returning({ id: automations.id })
-    if (claimed.length === 0) continue
-    fired++
-    runAutomation(row.id, { scheduled: true }).catch((err) => console.error('[automations] run failed', row.id, err))
+  if (writesSealed()) return 0
+  const release = beginCanvasWork()
+  if (!release) return 0
+  try {
+    const due = await db
+      .select()
+      .from(automations)
+      .where(and(eq(automations.enabled, true), isNotNull(automations.nextRunAt), lte(automations.nextRunAt, now)))
+    let fired = 0
+    for (const row of due) {
+      if (row.nextRunAt === null) continue
+      const claimed = await db
+        .update(automations)
+        .set({ nextRunAt: scheduleNext(row, now) })
+        .where(and(eq(automations.id, row.id), eq(automations.nextRunAt, row.nextRunAt)))
+        .returning({ id: automations.id })
+      if (claimed.length === 0) continue
+      fired++
+      const releaseRun = holdCanvasWork()
+      const run = runAutomation(row.id, { scheduled: true })
+      void run.catch((err) => console.error('[automations] run failed', row.id, err)).finally(releaseRun)
+    }
+    return fired
+  } finally {
+    release()
   }
-  return fired
 }
 
 let timer: NodeJS.Timeout | undefined

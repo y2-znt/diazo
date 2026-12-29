@@ -14,7 +14,7 @@ import { loggable, WriteLost } from './db/failure.ts'
 import { db } from './db/index.ts'
 import * as persist from './db/persist.ts'
 import { agentJobs, runs as runsTable } from './db/schema.ts'
-import { asJob, follow, unfollow } from './db/writeLog.ts'
+import { asJob, follow, unfollow, writesSealed } from './db/writeLog.ts'
 import { env } from './env.ts'
 import * as externalRuns from './externalRuns.ts'
 import {
@@ -632,7 +632,7 @@ type Handler = (req: Request, res: Response) => Promise<void>
 /** Answer a worker, unless this process is on its way out. */
 function route(handler: Handler) {
   return (req: Request, res: Response) => {
-    if (draining) {
+    if (draining || writesSealed()) {
       res.status(503).json({ error: 'restarting, try again' })
       return
     }

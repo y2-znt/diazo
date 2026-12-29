@@ -6,7 +6,7 @@ import { eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
-import { inOrder, swallow } from './db/writeLog.ts'
+import { inOrder, swallow, writeSlot } from './db/writeLog.ts'
 import { webhooks as table } from './db/schema.ts'
 import { store } from './store.ts'
 import { hasDurableCanvasAccess } from './access.ts'
@@ -72,7 +72,7 @@ export class WebhookInputError extends Error {}
 
 /** `write` leaves the same row however often it runs. */
 function save(hookId: string, write: () => Promise<unknown>) {
-  swallow(inOrder(hookId, write), write)
+  swallow(inOrder(hookId, write), write, writeSlot('webhooks', hookId), hookId)
 }
 
 function info(hook: WebhookRecord): WebhookInfo {
