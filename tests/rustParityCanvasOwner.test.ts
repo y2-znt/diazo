@@ -9,7 +9,7 @@ import path from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import { boot, Client, until, type Server } from './harness.ts'
-import { rustBinary, startRust, type RustServer } from './rustParityRig.ts'
+import { differences, rustBinary, send, startRust, writtenBy, type RustServer } from './rustParityRig.ts'
 import { startDatabase } from './workerRig.ts'
 
 const binary = rustBinary()
@@ -28,16 +28,16 @@ describe.skipIf(!binary)('Rust owns canvas edits one at a time and survives a ha
 
   const secret = () => readFileSync(versionsFile).subarray(8, 72).toString('latin1')
 
-  const startEditServer = () =>
-    startRust(binary!, {
-      env: {
-        DATABASE_URL: database.pg.url,
-        BETTER_AUTH_SECRET: 'owner-secret-owner-secret-owner-secret',
-        BETTER_AUTH_URL: 'http://127.0.0.1:4400',
-        CANVAS_VERSIONS_FILE: versionsFile,
-        NODE_SERVER_URL: stubUrl,
-      },
-    })
+  const rustEnv = () => ({
+    DATABASE_URL: database.pg.url,
+    BETTER_AUTH_SECRET: 'owner-secret-owner-secret-owner-secret',
+    BETTER_AUTH_URL: 'http://127.0.0.1:4400',
+    CANVAS_VERSIONS_FILE: versionsFile,
+    NODE_SERVER_URL: stubUrl,
+    DIAZO_TEST_CANVAS_EDITS: '1',
+  })
+
+  const startEditServer = () => startRust(binary!, { env: rustEnv() })
 
   const edit = (body: unknown) =>
     fetch(`http://127.0.0.1:${rust.port}/internal/canvas-edits`, {
@@ -129,49 +129,120 @@ describe.skipIf(!binary)('Rust owns canvas edits one at a time and survives a ha
   })
 
   it('keeps every confirmed edit when the Rust process is killed mid-burst', async () => {
-    const confirmed: number[] = []
-    const exited = new Promise<void>((resolve) => rust.child.once('exit', () => resolve()))
-    const requests = Array.from({ length: 120 }, async (_, i) => {
-      try {
-        const response = await edit({
-          op: 'set_tokens',
-          canvasId: CANVAS,
-          inputs: [{ name: `--kill-${i}`, type: 'color', value: `v${i}` }],
-          by: 'owner',
-          now: BASE + 100 + i,
-        })
-        if (response.ok) {
-          confirmed.push(i)
-          if (confirmed.length === 3 && rust.child.exitCode === null) rust.child.kill('SIGKILL')
-        }
-        return response.status
-      } catch {
-        return 0
-      }
-    })
-    await Promise.all(requests)
-    await exited
-    expect(confirmed.length).toBeGreaterThanOrEqual(3)
-    expect(confirmed.length).toBeLessThan(120)
-    const rows = await database.pg.query<{ name: string; value: string }>(
-      `select name, value from design_tokens where canvas_id = $1 and name like '--kill-%'`,
-      [CANVAS],
-    )
-    for (const i of confirmed) {
-      expect(rows.find((row) => row.name === `--kill-${i}`)?.value).toBe(`v${i}`)
+    const seed = Number(process.env.DIAZO_CANVAS_KILL_SEED ?? 5959)
+    const rounds = Number(process.env.DIAZO_CANVAS_KILL_ROUNDS ?? 12)
+    console.log(`canvas kill seed: ${seed}, rounds: ${rounds}`)
+    let state = seed
+    const random = () => {
+      state = (state * 1103515245 + 12345) % 2147483648
+      return state / 2147483648
     }
-    rust = await startEditServer()
-    const after = await edit({
-      op: 'set_tokens',
-      canvasId: CANVAS,
-      inputs: [{ name: '--after-kill', type: 'color', value: '#fff' }],
-      by: 'owner',
-      now: BASE + 500,
+    const lost: number[][] = []
+    const half: unknown[] = []
+    const confirmedPerRound: number[] = []
+    const cutInFlight: number[] = []
+    const storedButUnconfirmed: number[] = []
+    for (let round = 0; round < rounds; round++) {
+      const confirmed: number[] = []
+      const exited = new Promise<void>((resolve) => rust.child.once('exit', () => resolve()))
+      const wait = 60 + random() * 1200
+      let next = 0
+      let stopped = false
+      const inFlight = new Set<number>()
+      const worker = async () => {
+        while (!stopped && next < 480) {
+          const i = next++
+          const mark = `r${round}-e${i}`
+          const body =
+            i % 2 === 0
+              ? {
+                  op: 'update_frame',
+                  frameId: `big-f-${i + 2}`,
+                  patch: { name: mark, html: `/a/${mark}a.png /a/${mark}b.png` },
+                  by: mark,
+                  now: BASE + 10_000 + round * 1000 + i,
+                }
+              : {
+                  op: 'set_tokens',
+                  canvasId: CANVAS,
+                  by: mark,
+                  now: BASE + 10_000 + round * 1000 + i,
+                  inputs: [0, 1, 2].map((n) => ({ name: `--${mark}-${n}`, type: 'color', value: mark })),
+                }
+          inFlight.add(i)
+          try {
+            const answer = await edit(body)
+            if (answer.ok) confirmed.push(i)
+            inFlight.delete(i)
+          } catch {
+            stopped = true
+          }
+        }
+      }
+      setTimeout(() => {
+        if (rust.child.exitCode === null) rust.child.kill('SIGKILL')
+      }, wait)
+      await Promise.all(Array.from({ length: 8 }, () => worker()))
+      cutInFlight.push(inFlight.size)
+      await exited
+      const frames = await database.pg.query<{ id: string; name: string; html: string; by: string; refs: string[] }>(
+        `select f.id, f.name, f.html, f.updated_by as by,
+                coalesce((select json_agg(r.asset_id order by r.asset_id) from asset_refs r where r.frame_id = f.id), '[]') as refs
+         from frames f where f.canvas_id = $1 and f.updated_by like $2`,
+        [CANVAS, `r${round}-%`],
+      )
+      const tokens = await database.pg.query<{ by: string; n: number }>(
+        `select updated_by as by, count(*)::int as n from design_tokens where canvas_id = $1 and updated_by like $2 group by 1`,
+        [CANVAS, `r${round}-%`],
+      )
+      const stored = new Set([...frames.map((frame) => frame.by), ...tokens.map((token) => token.by)])
+      for (const i of confirmed) if (!stored.has(`r${round}-e${i}`)) lost.push([round, i])
+      for (const frame of frames)
+        if (
+          frame.name !== frame.by ||
+          frame.html !== `/a/${frame.by}a.png /a/${frame.by}b.png` ||
+          frame.refs.join() !== `${frame.by}a,${frame.by}b`
+        )
+          half.push(frame)
+      for (const token of tokens) if (token.n !== 3) half.push(token)
+      confirmedPerRound.push(confirmed.length)
+      storedButUnconfirmed.push(stored.size - confirmed.length)
+      rust = await startEditServer()
+    }
+    console.log(
+      `canvas kills: ${JSON.stringify({ seed, rounds, confirmedPerRound, cutInFlight, storedButUnconfirmed, lost, half })}`,
+    )
+    expect(lost).toEqual([])
+    expect(half).toEqual([])
+    expect(Math.min(...confirmedPerRound)).toBeGreaterThan(0)
+    expect(Math.min(...cutInFlight)).toBeGreaterThan(0)
+
+    node = await boot(nodeEnv(), undefined, inject('templateDir'))
+    const owner = await new Client(node).signUp('owner-after-kill@test.dev', 'Owner After Kill')
+    const loader = await startRust(binary!, {
+      env: {
+        ...rustEnv(),
+        BETTER_AUTH_URL: node.base,
+        NODE_SERVER_URL: node.base,
+        DIAZO_TEST_CANVAS_LOAD: '1',
+      },
     })
-    expect(after.status).toBe(200)
-    const rows2 = await database.pg.query(`select name from design_tokens where name = '--after-kill'`)
-    expect(rows2).toHaveLength(1)
-  }, 60_000)
+    try {
+      const cookie = owner.header()
+      const url = `/api/canvases/${CANVAS}`
+      const [fromNode, fromRust] = [
+        await send(node.port, 'GET', url, { cookie }),
+        await send(loader.port, 'GET', url, { cookie }),
+      ]
+      expect(writtenBy(fromRust)).toBe('rust')
+      expect(differences(fromNode, fromRust)).toEqual(['header:x-powered-by'])
+    } finally {
+      loader.child.kill()
+      node.stop()
+      await node.stopped
+      node = undefined
+    }
+  }, 180_000)
 
   it('goes Node, drain, Rust, Node again on a 500-frame canvas', async () => {
     rust.child.kill()

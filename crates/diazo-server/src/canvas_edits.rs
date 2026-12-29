@@ -422,7 +422,7 @@ impl CanvasEdits {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if turns
             .get(canvas)
-            .is_some_and(|kept| Arc::ptr_eq(kept, turn) && Arc::strong_count(kept) == 1)
+            .is_some_and(|kept| Arc::ptr_eq(kept, turn) && Arc::strong_count(kept) == 2)
         {
             turns.remove(canvas);
         }
@@ -1468,5 +1468,50 @@ async fn said(status: StatusCode, message: &'static str) -> Response {
     match Json::of(&Said { error: message }).await {
         Ok(json) => json.answer_status(&HeaderMap::new(), status).await,
         Err(_) => status.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edits() -> CanvasEdits {
+        let database = Database::new("postgres://u@127.0.0.1:1/db", None)
+            .map(Arc::new)
+            .expect("database");
+        CanvasEdits::new(database, PathBuf::from("versions"))
+    }
+
+    fn kept(edits: &CanvasEdits) -> usize {
+        edits
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[test]
+    fn idle_canvas_turns_are_released() {
+        let edits = edits();
+        for n in 0..1000usize {
+            let canvas = format!("canvas-{n}");
+            let turn = edits.turn(&canvas);
+            assert_eq!(kept(&edits), 1);
+            edits.release(&canvas, &turn);
+            assert_eq!(kept(&edits), 0);
+        }
+    }
+
+    #[test]
+    fn a_canvas_turn_stays_while_another_edit_holds_it() {
+        let edits = edits();
+        let first = edits.turn("canvas");
+        let second = edits.turn("canvas");
+        assert!(Arc::ptr_eq(&first, &second));
+        edits.release("canvas", &first);
+        assert_eq!(kept(&edits), 1);
+        drop(first);
+        edits.release("canvas", &second);
+        assert_eq!(kept(&edits), 0);
     }
 }
