@@ -54,7 +54,7 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const AWAY: &str = "the server is not available, try again";
 
 /// Node's answer to one canvas lifecycle event: applied, refused for good
-/// (a 4xx other than 408/429), or worth trying again.
+/// (a 4xx other than 404/408/429), or worth trying again.
 pub(crate) enum CanvasEventOutcome {
     Delivered,
     Refused(StatusCode),
@@ -214,6 +214,7 @@ impl Node {
             return CanvasEventOutcome::Delivered;
         }
         if status.is_client_error()
+            && status != StatusCode::NOT_FOUND // internal 404: secret or route, not a business refusal
             && status != StatusCode::REQUEST_TIMEOUT
             && status != StatusCode::TOO_MANY_REQUESTS
         {

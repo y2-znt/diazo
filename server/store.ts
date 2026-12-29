@@ -919,8 +919,13 @@ class Store {
    *  answer carries the whole canvas, so memory holds it without a read.
    *  The rows are Rust's; nothing is mirrored back. */
   adoptCanvas(raw: Canvas): Canvas {
-    if (this.canvases.has(raw.id)) this.deleteCanvas(raw.id, false)
-    const c: Canvas = { ...raw, frames: [...(raw.frames ?? [])].sort(byStack) }
+    const known = this.canvases.get(raw.id)
+    for (const f of known?.frames ?? []) this.frameIndex.delete(f.id)
+    const c: Canvas = {
+      ...(known?.library ? { library: known.library } : {}),
+      ...raw,
+      frames: [...(raw.frames ?? [])].sort(byStack),
+    }
     c.pages = canvasPages(c)
     this.canvases.set(c.id, c)
     for (const f of c.frames) this.frameIndex.set(f.id, c.id)

@@ -5,7 +5,7 @@
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs'
 import { request, type OutgoingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -287,6 +287,69 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       return value
     }
 
+    /* Direct checks that updated_at follows Node's contract: only a rename
+       moves it, every lifecycle toggle leaves it alone. */
+    const stampOf = async (canvasId: string) => {
+      const rows = await query<{ updated_at: string }>(
+        'select updated_at::text as updated_at from canvases where id = $1',
+        [canvasId],
+      )
+      return rows[0]?.updated_at
+    }
+    const settledStamp = async (canvasId: string) => {
+      let stamp: string | undefined
+      await waitFor(`the updated_at of ${canvasId} to settle`, async () => {
+        const current = await stampOf(canvasId)
+        if (current === undefined) return false
+        const answer = await ask(port, 'GET', `/api/canvases/${canvasId}`, clients.owner.header())
+        if (answer.status !== 200) return false
+        const memory = json<{ updatedAt?: number }>(answer).updatedAt
+        stamp = current
+        return memory !== undefined && String(memory) === current
+      })
+      return stamp as string
+    }
+    const columnIs = (canvasId: string, column: string, expected: string | null) => async () => {
+      const rows = await query<{ value: string | null }>(
+        `select ${column}::text as value from canvases where id = $1`,
+        [canvasId],
+      )
+      return (rows[0]?.value ?? null) === expected
+    }
+    const publishedIs = (canvasId: string, on: boolean) => async () => {
+      const rows = await query<{ value: boolean }>(
+        'select (published_at is not null) as value from canvases where id = $1',
+        [canvasId],
+      )
+      return rows[0]?.value === on
+    }
+    const memberIs = (canvasId: string, userId: string, present: boolean) => async () => {
+      const rows = await query('select 1 from canvas_members where canvas_id = $1 and user_id = $2', [canvasId, userId])
+      return (rows.length === 1) === present
+    }
+    const sameStamp = async (
+      label: string,
+      canvasId: string,
+      landed: () => Promise<boolean>,
+      action: () => Promise<Answer>,
+    ) => {
+      const before = await settledStamp(canvasId)
+      const answer = await action()
+      await waitFor(`${label}: its field lands`, landed)
+      expect(await stampOf(canvasId), `${label}: updated_at stays put`).toBe(before)
+      return answer
+    }
+    const movedStamp = async (label: string, canvasId: string, action: () => Promise<Answer>) => {
+      const before = await settledStamp(canvasId)
+      const answer = await action()
+      await waitFor(`${label}: updated_at moves`, async () => {
+        const current = await stampOf(canvasId)
+        return current !== undefined && current !== before
+      })
+      expect(await stampOf(canvasId), `${label}: updated_at changed`).not.toBe(before)
+      return answer
+    }
+
     const pause = () => new Promise((resolve) => setTimeout(resolve, 4))
     const empty = await call('create default canvas', 'owner', 'POST', '/api/canvases', {}, 200)
     expect(Object.keys(json(empty))).toEqual(['id', 'name', 'ownerId', 'createdAt', 'updatedAt', 'frames', 'pages'])
@@ -380,15 +443,17 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     /* members and people */
     await call('members of private canvas', 'stranger', 'GET', `/api/canvases/${c0}/members`, undefined, 403)
     await call('people of private canvas', 'stranger', 'GET', `/api/canvases/${c0}/people`, undefined, 403)
-    const added = await call(
-      'owner invites member',
-      'owner',
-      'POST',
-      `/api/canvases/${c0}/members`,
-      {
-        email: emails.member,
-      },
-      200,
+    const added = await sameStamp('owner invites member', c0, memberIs(c0, idsOf.member!, true), () =>
+      call(
+        'owner invites member',
+        'owner',
+        'POST',
+        `/api/canvases/${c0}/members`,
+        {
+          email: emails.member,
+        },
+        200,
+      ),
     )
     expect(Object.keys(json(added))).toEqual(['userId', 'name', 'email', 'owner'])
     await call(
@@ -440,27 +505,32 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     await call('link access is the owner’s', 'member', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'view' }, 403)
     await call('link access must be a level', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'admin' }, 400)
     await call('link access null is a level error', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: null }, 400)
-    await call(
-      'owner shares the link for viewing',
-      'owner',
-      'PATCH',
-      `/api/canvases/${c0}`,
-      { linkAccess: 'view' },
-      200,
+    await sameStamp('owner shares the link for viewing', c0, columnIs(c0, 'link_access', 'view'), () =>
+      call('owner shares the link for viewing', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'view' }, 200),
     )
     await call('viewer sees members', 'stranger', 'GET', `/api/canvases/${c0}/members`, undefined, 200)
     await call('viewer cannot list people', 'stranger', 'GET', `/api/canvases/${c0}/people`, undefined, 403)
-    await call('owner opens commenting', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'comment' }, 200)
+    await sameStamp('owner opens commenting', c0, columnIs(c0, 'link_access', 'comment'), () =>
+      call('owner opens commenting', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'comment' }, 200),
+    )
     await call('commenter lists people', 'stranger', 'GET', `/api/canvases/${c0}/people`, undefined, 200)
-    await call('owner opens editing', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'edit' }, 200)
-    await call('editor by link renames', 'stranger', 'PATCH', `/api/canvases/${c0}`, { name: 'By link' }, 200)
-    await call('owner closes the link', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'none' }, 200)
+    await sameStamp('owner opens editing', c0, columnIs(c0, 'link_access', 'edit'), () =>
+      call('owner opens editing', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'edit' }, 200),
+    )
+    await movedStamp('editor by link renames', c0, () =>
+      call('editor by link renames', 'stranger', 'PATCH', `/api/canvases/${c0}`, { name: 'By link' }, 200),
+    )
+    await sameStamp('owner closes the link', c0, columnIs(c0, 'link_access', null), () =>
+      call('owner closes the link', 'owner', 'PATCH', `/api/canvases/${c0}`, { linkAccess: 'none' }, 200),
+    )
     await call('stranger lost access', 'stranger', 'GET', `/api/canvases/${c0}/members`, undefined, 403)
     await call('stranger cannot see the list entry', 'stranger', 'GET', '/api/canvases', undefined, 200)
     await call('member lists the shared canvas', 'member', 'GET', '/api/canvases', undefined, 200)
 
     /* rename cases */
-    await call('rename trims', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: '  Renamed  ' }, 200)
+    await movedStamp('rename trims', c1, () =>
+      call('rename trims', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: '  Renamed  ' }, 200),
+    )
     await waitFor('the rename timestamp to move', async () => {
       const rows = await query<{ created_at: number; updated_at: number }>(
         'select created_at, updated_at from canvases where id = $1',
@@ -471,16 +541,18 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     })
     await call('blank rename changes nothing', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: '   ' }, 200)
     await call('number rename is ignored', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: 12 }, 200)
-    await call(
-      'link and rename together',
-      'owner',
-      'PATCH',
-      `/api/canvases/${c1}`,
-      {
-        linkAccess: 'view',
-        name: 'Both',
-      },
-      200,
+    await movedStamp('link and rename together', c1, () =>
+      call(
+        'link and rename together',
+        'owner',
+        'PATCH',
+        `/api/canvases/${c1}`,
+        {
+          linkAccess: 'view',
+          name: 'Both',
+        },
+        200,
+      ),
     )
     await call('rename a missing canvas', 'owner', 'PATCH', '/api/canvases/missing', { name: 'x' }, 404)
     await call('rename without a session', 'none', 'PATCH', `/api/canvases/${c1}`, { name: 'x' }, 401)
@@ -517,15 +589,17 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       },
       404,
     )
-    await call(
-      'owner moves the canvas into the workspace',
-      'owner',
-      'PUT',
-      `/api/canvases/${c0}/workspace`,
-      {
-        workspaceId: ws,
-      },
-      200,
+    await sameStamp('owner moves the canvas into the workspace', c0, columnIs(c0, 'workspace_id', ws), () =>
+      call(
+        'owner moves the canvas into the workspace',
+        'owner',
+        'PUT',
+        `/api/canvases/${c0}/workspace`,
+        {
+          workspaceId: ws,
+        },
+        200,
+      ),
     )
     await call(
       'teammate sees the workspace canvas’s members',
@@ -547,15 +621,17 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       },
       200,
     )
-    await call(
-      'workspace admin moves c3 out',
-      'admin',
-      'PUT',
-      `/api/canvases/${c3}/workspace`,
-      {
-        workspaceId: null,
-      },
-      200,
+    await sameStamp('workspace admin moves c3 out', c3, columnIs(c3, 'workspace_id', null), () =>
+      call(
+        'workspace admin moves c3 out',
+        'admin',
+        'PUT',
+        `/api/canvases/${c3}/workspace`,
+        {
+          workspaceId: null,
+        },
+        200,
+      ),
     )
     await call(
       'admin lost c3 with the move',
@@ -567,15 +643,17 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       },
       403,
     )
-    await call(
-      'owner moves c3 back in',
-      'owner',
-      'PUT',
-      `/api/canvases/${c3}/workspace`,
-      {
-        workspaceId: ws,
-      },
-      200,
+    await sameStamp('owner moves c3 back in', c3, columnIs(c3, 'workspace_id', ws), () =>
+      call(
+        'owner moves c3 back in',
+        'owner',
+        'PUT',
+        `/api/canvases/${c3}/workspace`,
+        {
+          workspaceId: ws,
+        },
+        200,
+      ),
     )
     await call(
       'admin cannot move c3 into another workspace',
@@ -639,26 +717,30 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       },
       403,
     )
-    const thumb = await call(
-      'owner sets the thumbnail',
-      'owner',
-      'PUT',
-      `/api/canvases/${c0}/thumbnail`,
-      {
-        frameId: f0,
-      },
-      200,
+    const thumb = await sameStamp('owner sets the thumbnail', c0, columnIs(c0, 'thumbnail_frame_id', f0), () =>
+      call(
+        'owner sets the thumbnail',
+        'owner',
+        'PUT',
+        `/api/canvases/${c0}/thumbnail`,
+        {
+          frameId: f0,
+        },
+        200,
+      ),
     )
     expect(json(thumb)).toEqual({ thumbnailFrameId: f0 })
-    await call(
-      'owner resets the thumbnail',
-      'owner',
-      'PUT',
-      `/api/canvases/${c0}/thumbnail`,
-      {
-        frameId: null,
-      },
-      200,
+    await sameStamp('owner resets the thumbnail', c0, columnIs(c0, 'thumbnail_frame_id', null), () =>
+      call(
+        'owner resets the thumbnail',
+        'owner',
+        'PUT',
+        `/api/canvases/${c0}/thumbnail`,
+        {
+          frameId: null,
+        },
+        200,
+      ),
     )
 
     /* publish */
@@ -722,50 +804,71 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       },
       400,
     )
-    const published = await call(
+    const published = await sameStamp(
       'owner publishes',
-      'owner',
-      'PUT',
-      `/api/canvases/${c4}/publish`,
-      {
-        category: 'website',
-        description: '  Hello  ',
-      },
-      200,
+      c4,
+      async () => (await publishedIs(c4, true)()) && (await columnIs(c4, 'category', 'website')()),
+      () =>
+        call(
+          'owner publishes',
+          'owner',
+          'PUT',
+          `/api/canvases/${c4}/publish`,
+          {
+            category: 'website',
+            description: '  Hello  ',
+          },
+          200,
+        ),
     )
     expect(Object.keys(json(published))).toEqual(['publishedAt', 'description', 'category'])
     expect(json(published)).toMatchObject({ description: 'Hello', category: 'website' })
     const publishedAt = json<{ publishedAt: number }>(published).publishedAt
     expect(publishedAt).toBeGreaterThan(Date.now() - TIME_TOLERANCE_MS)
-    const republished = await call(
+    const republished = await sameStamp(
       'publishing again keeps the date, drops the blurb',
-      'owner',
-      'PUT',
-      `/api/canvases/${c4}/publish`,
-      {
-        category: 'app',
-        description: '',
-      },
-      200,
+      c4,
+      async () => (await columnIs(c4, 'category', 'app')()) && (await columnIs(c4, 'description', null)()),
+      () =>
+        call(
+          'publishing again keeps the date, drops the blurb',
+          'owner',
+          'PUT',
+          `/api/canvases/${c4}/publish`,
+          {
+            category: 'app',
+            description: '',
+          },
+          200,
+        ),
     )
     expect(json<{ publishedAt: number }>(republished).publishedAt).toBe(publishedAt)
-    await call(
-      'republish only changes the shelf',
-      'owner',
-      'PUT',
-      `/api/canvases/${c4}/publish`,
-      {
-        category: 'dashboard',
-      },
-      200,
+    await sameStamp('republish only changes the shelf', c4, columnIs(c4, 'category', 'dashboard'), () =>
+      call(
+        'republish only changes the shelf',
+        'owner',
+        'PUT',
+        `/api/canvases/${c4}/publish`,
+        {
+          category: 'dashboard',
+        },
+        200,
+      ),
     )
     await call('editor by link cannot unpublish', 'stranger', 'DELETE', `/api/canvases/${c4}/publish`, undefined, 403)
-    await call('owner unpublishes', 'owner', 'DELETE', `/api/canvases/${c4}/publish`, undefined, 200)
+    await sameStamp(
+      'owner unpublishes',
+      c4,
+      async () => !(await publishedIs(c4, true)()) && (await columnIs(c4, 'category', null)()),
+      () => call('owner unpublishes', 'owner', 'DELETE', `/api/canvases/${c4}/publish`, undefined, 200),
+    )
     await call('unpublishing again is fine', 'owner', 'DELETE', `/api/canvases/${c4}/publish`, undefined, 200)
     await call('publish without a session', 'none', 'PUT', `/api/canvases/${c4}/publish`, { category: 'app' }, 401)
 
     /* one member leaves on their own, the owner removes the other */
-    await call('member leaves', 'member', 'DELETE', `/api/canvases/${c0}/members/${idsOf.member}`, undefined, 200)
+    await sameStamp('member leaves', c0, memberIs(c0, idsOf.member!, false), () =>
+      call('member leaves', 'member', 'DELETE', `/api/canvases/${c0}/members/${idsOf.member}`, undefined, 200),
+    )
     await call(
       'after leaving the canvas is private again',
       'member',
@@ -782,7 +885,9 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       undefined,
       403,
     )
-    await call('owner re-invites', 'owner', 'POST', `/api/canvases/${c0}/members`, { email: emails.member }, 200)
+    await sameStamp('owner re-invites', c0, memberIs(c0, idsOf.member!, true), () =>
+      call('owner re-invites', 'owner', 'POST', `/api/canvases/${c0}/members`, { email: emails.member }, 200),
+    )
     await call(
       'a member cannot remove a third person',
       'member',
@@ -1636,6 +1741,232 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(await count(rustMessage)).toBe(1)
     expect(await count(firstMessage)).toBe(1)
+  })
+
+  it('duplicates a library canvas, keeps its library through resync, on Node and Rust', async () => {
+    const secret = readFileSync(versionsFile).subarray(8, 72).toString('latin1')
+    const post = (event: Record<string, unknown>) =>
+      ask(node.port, 'POST', '/internal/canvas-owner/events', '', event, { 'x-diazo-secret': secret })
+    const flow = async (port: number, tag: string) => {
+      const owner = new Client({ ...node, port, base: `http://127.0.0.1:${port}` })
+      await owner.signUp(`library-dup-${tag}@test.dev`, `Library ${tag}`)
+      const created = await ask(port, 'POST', '/api/canvases', owner.header(), { name: 'Library source' })
+      expect(created.status).toBe(200)
+      const source = json<{ id: string }>(created).id
+      const made = await ask(node.port, 'POST', '/api/libraries', owner.header(), {
+        canvasId: source,
+        preset: 'sheets',
+      })
+      expect(made.status).toBe(201)
+      await waitFor('the source library row', async () => {
+        const rows = await query('select 1 from libraries where canvas_id = $1', [source])
+        return rows.length === 1
+      })
+      const patched = await ask(node.port, 'PATCH', `/api/libraries/${source}`, owner.header(), {
+        description: 'Shared sheets',
+        describeItems: true,
+      })
+      expect(patched.status).toBe(200)
+      await waitFor('the source library details', async () => {
+        const rows = await query<{ description: string; describe_items: boolean }>(
+          'select description, describe_items from libraries where canvas_id = $1',
+          [source],
+        )
+        return rows[0]?.description === 'Shared sheets' && rows[0]?.describe_items === true
+      })
+      expect((await ask(node.port, 'GET', `/api/libraries/${source}`, owner.header())).status).toBe(200)
+      /* a resync of an existing library keeps Node's library record */
+      expect((await post({ id: `resync-lib-${tag}`, kind: 'resync', canvasId: source })).status).toBe(204)
+      expect((await ask(node.port, 'GET', `/api/libraries/${source}`, owner.header())).status).toBe(200)
+      const sourceCanvas = json<{ library?: Record<string, unknown> }>(
+        await ask(node.port, 'GET', `/api/canvases/${source}`, owner.header()),
+      )
+      expect(sourceCanvas.library).toMatchObject({ visibility: 'private', rulesVersion: 1 })
+
+      const copied = await ask(port, 'POST', `/api/canvases/${source}/duplicate`, owner.header())
+      expect(copied.status).toBe(200)
+      const copy = json<{ id: string; library?: Record<string, unknown> }>(copied)
+      expect(copy.library).toEqual({
+        description: 'Shared sheets',
+        visibility: 'private',
+        items: 0,
+        variants: 0,
+        index: null,
+        rulesVersion: 1,
+        describeItems: true,
+      })
+      await waitFor('the copied library row', async () => {
+        const rows = await query('select 1 from libraries where canvas_id = $1', [copy.id])
+        return rows.length === 1
+      })
+      const libraryRow = async (canvasId: string) => {
+        const rows = await query<{
+          description: string
+          rules: string
+          taxonomy: string
+          visibility: string
+          rules_version: number
+          describe_items: boolean
+          disabled_at: string | null
+        }>(
+          `select description, rules::text as rules, taxonomy::text as taxonomy, visibility,
+                  rules_version, describe_items, disabled_at::text as disabled_at
+           from libraries where canvas_id = $1`,
+          [canvasId],
+        )
+        return rows[0]
+      }
+      const [sourceRow, copyRow] = await Promise.all([libraryRow(source), libraryRow(copy.id)])
+      expect(copyRow).toEqual(sourceRow)
+      const detail = await ask(node.port, 'GET', `/api/libraries/${copy.id}`, owner.header())
+      expect(detail.status).toBe(200)
+      const detailBody = json<{ id: string; rules: unknown; rulesText: string }>(detail)
+      expect(detailBody).toMatchObject({ id: copy.id, rules: JSON.parse(copyRow!.rules) })
+      /* a resync of the copy keeps its library memory too */
+      expect((await post({ id: `resync-lib-copy-${tag}`, kind: 'resync', canvasId: copy.id })).status).toBe(204)
+      expect((await ask(node.port, 'GET', `/api/libraries/${copy.id}`, owner.header())).status).toBe(200)
+      const copyCanvas = json<{ library?: Record<string, unknown> }>(
+        await ask(node.port, 'GET', `/api/canvases/${copy.id}`, owner.header()),
+      )
+      expect(copyCanvas.library).toMatchObject({
+        description: 'Shared sheets',
+        visibility: 'private',
+        rulesVersion: 1,
+        describeItems: true,
+      })
+      return {
+        by: writtenBy(copied),
+        library: copy.library,
+        sourceRow,
+        copyRow,
+        detail: { rules: detailBody.rules, rulesText: detailBody.rulesText },
+        keptAfterResync: copyCanvas.library !== undefined,
+      }
+    }
+    const byNode = await flow(node.port, 'node')
+    const byRust = await flow(rust.port, 'rust')
+    expect(byNode.by).toBe('node')
+    expect(byRust.by).toBe('rust')
+    const { by: _nodeBy, ...nodeResult } = byNode
+    const { by: _rustBy, ...rustResult } = byRust
+    expectParity(rustResult, nodeResult)
+  })
+
+  it('retries a canvas event after a temporary internal 404, and keeps the access change', async () => {
+    const secret = readFileSync(versionsFile).subarray(8, 72)
+    const putSecret = (bytes: Buffer) => {
+      const fd = openSync(versionsFile, 'r+')
+      try {
+        writeSync(fd, bytes, 0, bytes.length, 8)
+      } finally {
+        closeSync(fd)
+      }
+    }
+    const owner = new Client(rustBase)
+    const friend = new Client(rustBase)
+    await owner.signUp('event-404-owner@test.dev', 'Event 404 Owner')
+    await friend.signUp('event-404-friend@test.dev', 'Event 404 Friend')
+    const created = await owner.post('/api/canvases', { name: 'Retried access' })
+    expect(created.status).toBe(200)
+    const canvas = (await created.json()) as { id: string }
+    const added = await owner.post(`/api/canvases/${canvas.id}/members`, { email: 'event-404-friend@test.dev' })
+    expect(added.status).toBe(200)
+    const userId = ((await added.json()) as { userId: string }).userId
+    expect((await ask(node.port, 'GET', `/api/canvases/${canvas.id}`, friend.header())).status).toBe(200)
+    const logStart = rust.log().length
+    try {
+      putSecret(Buffer.alloc(64, 'f'))
+      const pending = ask(rust.port, 'DELETE', `/api/canvases/${canvas.id}/members/${userId}`, owner.header())
+      await waitFor('Rust to meet the internal 404 and retry', async () =>
+        rust.log().slice(logStart).includes('node answered 404'),
+      )
+      putSecret(secret)
+      const removed = await pending
+      expect(removed.status).toBe(200)
+      expect(writtenBy(removed)).toBe('rust')
+    } finally {
+      putSecret(secret)
+    }
+    await waitFor('Node to forget the removed member after the retry', async () => {
+      const answer = await ask(node.port, 'GET', `/api/canvases/${canvas.id}`, friend.header())
+      return answer.status === 403
+    })
+    expect((await ask(rust.port, 'GET', `/api/canvases/${canvas.id}`, friend.header())).status).toBe(403)
+  })
+
+  it('tells an invited member once even when a resync already loaded the membership', async () => {
+    const secret = readFileSync(versionsFile).subarray(8, 72).toString('latin1')
+    const headers = { 'x-diazo-secret': secret }
+    const post = (event: Record<string, unknown>) =>
+      ask(node.port, 'POST', '/internal/canvas-owner/events', '', event, headers)
+    const listen = async (client: Client) => {
+      const controller = new AbortController()
+      const response = await fetch(`${node.base}/api/me/events`, {
+        headers: { Cookie: client.header() },
+        signal: controller.signal,
+      })
+      expect(response.status).toBe(200)
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let text = ''
+      void (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) return
+            text += decoder.decode(value, { stream: true })
+          }
+        } catch {
+          /* aborted */
+        }
+      })()
+      const pings = () => text.split('\n').filter((line) => line === 'data: {"type":"canvases"}').length
+      return { pings, close: () => controller.abort() }
+    }
+    for (const first of ['plain', 'resync'] as const) {
+      const owner = new Client(rustBase)
+      const friend = new Client(rustBase)
+      const ownerEmail = `notice-${first}-owner@test.dev`
+      const friendEmail = `notice-${first}-friend@test.dev`
+      await owner.signUp(ownerEmail, `Owner ${first}`)
+      await friend.signUp(friendEmail, `Friend ${first}`)
+      const ownerId = ((await (await owner.get('/api/me')).json()) as { id: string }).id
+      const friendId = ((await (await friend.get('/api/me')).json()) as { id: string }).id
+      const created = await owner.post('/api/canvases', { name: `Notice ${first}` })
+      expect(created.status).toBe(200)
+      const canvas = (await created.json()) as { id: string }
+      const stream = await listen(friend)
+      try {
+        await query('insert into canvas_members (canvas_id, user_id, added_by, added_at) values ($1, $2, $3, $4)', [
+          canvas.id,
+          friendId,
+          ownerId,
+          Date.now(),
+        ])
+        if (first === 'resync') {
+          expect((await post({ id: `notice-${first}-resync`, kind: 'resync', canvasId: canvas.id })).status).toBe(204)
+        }
+        const event = {
+          id: `notice-${first}-added`,
+          kind: 'member-added',
+          canvasId: canvas.id,
+          userId: friendId,
+          addedBy: ownerId,
+          addedAt: Date.now(),
+          inviter: { name: `Owner ${first}`, email: ownerEmail },
+        }
+        expect((await post(event)).status).toBe(204)
+        await waitFor(`${first}: the invitee gets one canvases ping`, async () => stream.pings() >= 1)
+        expect(stream.pings()).toBe(1)
+        expect((await post(event)).status).toBe(204)
+        expect((await post({ ...event, id: `notice-${first}-added-again` })).status).toBe(204)
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        expect(stream.pings(), `${first}: not told twice`).toBe(1)
+        expect((await ask(rust.port, 'GET', `/api/canvases/${canvas.id}`, friend.header())).status).toBe(200)
+      } finally {
+        stream.close()
+      }
+    }
   })
 
   it('deletes a canvas in Rust after Node empties its own tables, and retries cleanly', async () => {

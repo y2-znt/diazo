@@ -90,6 +90,7 @@ const PURGE_PRIVATE: &str = include_str!("../queries/canvas_lifecycle_purge_priv
 const COPY_SOURCE: &str = include_str!("../queries/canvas_lifecycle_copy_source.sql");
 const COPY_FRAMES: &str = include_str!("../queries/canvas_lifecycle_copy_frames.sql");
 const COPY_CANVAS: &str = include_str!("../queries/canvas_lifecycle_copy_canvas.sql");
+const COPY_LIBRARY: &str = include_str!("../queries/canvas_lifecycle_copy_library.sql");
 const COPY_FRAMES_INSERT: &str = include_str!("../queries/canvas_lifecycle_copy_frames_insert.sql");
 const COPY_GUIDELINE: &str = include_str!("../queries/canvas_lifecycle_copy_guideline.sql");
 const COPY_SKILL: &str = include_str!("../queries/canvas_lifecycle_copy_skill.sql");
@@ -336,6 +337,7 @@ impl Events {
                                     "id": next_event_id(),
                                     "kind": "resync",
                                     "canvasId": canvas,
+                                    "copiedFrom": queued.event.get("copiedFrom"),
                                 });
                                 lock(&events.pending).push_front(QueuedEvent {
                                     event,
@@ -751,11 +753,11 @@ impl CanvasLifecycle {
             eprintln!("canvas not created: {}", reasons(&*error));
             return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
         }
-        self.tell_upsert(&canvas).await;
+        self.tell_upsert(&canvas, None).await;
         say_json(headers, StatusCode::OK, &canvas, false).await
     }
 
-    async fn tell_upsert(&self, canvas: &JsValue) {
+    async fn tell_upsert(&self, canvas: &JsValue, copied_from: Option<&str>) {
         let text = canvas.to_json();
         let mut value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         // Node loads frame HTML from Postgres when a room opens the canvas.
@@ -766,7 +768,7 @@ impl CanvasLifecycle {
                 }
             }
         }
-        self.tell(json!({ "kind": "upsert", "canvas": value }))
+        self.tell(json!({ "kind": "upsert", "canvas": value, "copiedFrom": copied_from }))
             .await;
     }
 
@@ -1784,7 +1786,7 @@ impl CanvasLifecycle {
                 return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
             }
         };
-        let statements: [(&str, &[&str]); 8] = [
+        let statements: [(&str, &[&str]); 9] = [
             (COPY_SOURCE, &[source_id]),
             (COPY_FRAMES, &[source_id]),
             (REFERENCES, &[source_id]),
@@ -1793,6 +1795,7 @@ impl CanvasLifecycle {
             (SKILLS, &[source_id]),
             (COMPOSITIONS, &[source_id]),
             (TOKENS, &[source_id]),
+            (COPY_LIBRARY, &[source_id]),
         ];
         let rows = match self.database.owned_snapshot(&statements).await {
             Ok(rows) => rows,
@@ -1841,7 +1844,7 @@ impl CanvasLifecycle {
             )
             .await;
         }
-        self.tell_upsert(&copy.canvas).await;
+        self.tell_upsert(&copy.canvas, Some(source_id)).await;
         say_json(headers, StatusCode::OK, &copy.canvas, false).await
     }
 
@@ -2074,10 +2077,17 @@ struct CopySource {
     skills: Vec<CopySkill>,
     compositions: Vec<CopyComposition>,
     tokens: Vec<CopyToken>,
+    library: Option<CopyLibrary>,
+}
+
+struct CopyLibrary {
+    description: String,
+    rules_version: i32,
+    describe_items: bool,
 }
 
 fn parse_copy_source(rows: &[Vec<Row>]) -> Result<Option<CopySource>, Failure> {
-    if rows.len() < 8 {
+    if rows.len() < 9 {
         return Err("canvas copy rows missing".into());
     }
     let Some(canvas) = rows[0].first() else {
@@ -2179,6 +2189,16 @@ fn parse_copy_source(rows: &[Vec<Row>]) -> Result<Option<CopySource>, Failure> {
             order: column::<f64>(row, "order")?,
         });
     }
+    let library = rows[8]
+        .first()
+        .map(|row| {
+            Ok::<CopyLibrary, Failure>(CopyLibrary {
+                description: text(row, "description")?,
+                rules_version: column::<i32>(row, "rules_version")?,
+                describe_items: column::<bool>(row, "describe_items")?,
+            })
+        })
+        .transpose()?;
     Ok(Some(CopySource {
         id: text(canvas, "id")?,
         name: text(canvas, "name")?,
@@ -2193,6 +2213,7 @@ fn parse_copy_source(rows: &[Vec<Row>]) -> Result<Option<CopySource>, Failure> {
         skills,
         compositions,
         tokens,
+        library,
     }))
 }
 
@@ -2771,6 +2792,20 @@ fn build_copy(
     }
     if !composition_json.is_empty() {
         fields.push(("compositions", JsValue::Array(composition_json)));
+    }
+    if let Some(library) = &source.library {
+        fields.push((
+            "library",
+            JsValue::object(vec![
+                ("description", JsValue::from(library.description.clone())),
+                ("visibility", JsValue::from("private")),
+                ("items", JsValue::from(0)),
+                ("variants", JsValue::from(0)),
+                ("index", JsValue::Null),
+                ("rulesVersion", JsValue::from(library.rules_version)),
+                ("describeItems", JsValue::Bool(library.describe_items)),
+            ]),
+        ));
     }
     Ok(Duplicate {
         steps,

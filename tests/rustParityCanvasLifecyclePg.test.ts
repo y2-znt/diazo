@@ -411,6 +411,12 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
       const big = json<{ id: string }>(
         await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Big references' }),
       ).id
+      const made = await ask(node.port, 'POST', '/api/libraries', owner.header(), { canvasId: big, preset: 'sheets' })
+      expect(made.status).toBe(201)
+      await waitFor('the source library row', async () => {
+        const rows = await query('select 1 from libraries where canvas_id = $1', [big])
+        return rows.length === 1
+      })
       await query(
         `insert into memory_references (id, canvas_id, frame_id, title, html, width, height, pinned_by, pinned_at)
        select 'bigref'||g, $1, 'f', 't', repeat('x', 5000000), 1, 1, 'x', 1 from generate_series(1, 7) g`,
@@ -421,11 +427,20 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
       expect(writtenBy(duplicated)).toBe('rust')
       const copyId = /^\{"id":"([^"]+)"/.exec(duplicated.body)?.[1]
       expect(copyId).toBeTruthy()
-      /* the oversized upsert was refused with 413; resync loaded the copy from Postgres */
+      expect(
+        json<{ library?: { visibility: string; items: number; variants: number } }>(duplicated).library,
+      ).toMatchObject({ visibility: 'private', items: 0, variants: 0 })
+      /* the oversized upsert was refused with 413; resync loaded the copy and
+         its library from Postgres */
       await waitFor('Node to adopt the big copy from Postgres', async () => {
         const list = await ask(node.port, 'GET', '/api/canvases', owner.header())
         return list.status === 200 && list.body.includes(copyId as string)
       })
+      await waitFor('the copied library row after the refused upsert', async () => {
+        const rows = await query('select 1 from libraries where canvas_id = $1', [copyId])
+        return rows.length === 1
+      })
+      expect((await ask(node.port, 'GET', `/api/libraries/${copyId}`, owner.header())).status).toBe(200)
       const other = json<{ id: string }>(
         await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Other' }),
       ).id

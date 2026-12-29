@@ -8,6 +8,7 @@ import { store } from './store.ts'
 import { forgetRustDeletedCanvas, resolveActor, rustRenamedCanvas, rustSetCanvasThumbnail } from './actions.ts'
 import { emailShare } from './canvasShares.ts'
 import { notifyUsers } from './userEvents.ts'
+import { copyLibrary } from './libraries.ts'
 import type { Canvas, CommunityCategory } from '../shared/types.ts'
 
 /**
@@ -23,6 +24,7 @@ interface CanvasOwnerEvent {
   kind: string
   canvasId?: string
   canvas?: Canvas
+  copiedFrom?: string | null
   name?: string
   updatedAt?: number
   actor?: { name?: string; clientId?: string }
@@ -47,12 +49,35 @@ function userActor(raw: CanvasOwnerEvent['actor']) {
   return resolveActor({ name: raw?.name, kind: 'user', clientId: raw?.clientId })
 }
 
+/* A resync loads members from Postgres before the member-added event behind
+ * it runs. Remember those it brought in so that event still tells the person
+ * once, without adding the member twice or notifying on replays. */
+const pendingMemberNotices = new Map<string, Set<string>>()
+
+function takePendingMemberNotice(canvasId: string, userId: string): boolean {
+  const pending = pendingMemberNotices.get(canvasId)
+  if (!pending?.delete(userId)) return false
+  if (!pending.size) pendingMemberNotices.delete(canvasId)
+  return true
+}
+
+function forgetPendingMemberNotice(canvasId: string, userId?: string): void {
+  if (userId === undefined) {
+    pendingMemberNotices.delete(canvasId)
+    return
+  }
+  const pending = pendingMemberNotices.get(canvasId)
+  if (!pending?.delete(userId)) return
+  if (!pending.size) pendingMemberNotices.delete(canvasId)
+}
+
 async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Promise<void> {
   switch (event.kind) {
     case 'upsert': {
       if (!event.canvas) return
       store.adoptCanvas(event.canvas)
       canvasChanged(event.canvas.id)
+      if (event.copiedFrom) await copyLibrary(event.copiedFrom, event.canvas.id)
       return
     }
     case 'renamed': {
@@ -92,7 +117,9 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       const userId = event.userId ?? ''
       const canvas = store.getCanvas(id)
       if (!canvas || !userId) return
-      if (canvas.ownerId === userId || canvas.memberIds?.includes(userId)) return
+      if (canvas.ownerId === userId) return
+      const pending = takePendingMemberNotice(id, userId)
+      if (canvas.memberIds?.includes(userId) && !pending) return
       store.addMemberInMemory(id, userId)
       canvasChanged(id)
       hooks.refreshRoomRoles(id)
@@ -104,6 +131,7 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
     case 'member-removed': {
       const id = event.canvasId ?? ''
       const userId = event.userId ?? ''
+      forgetPendingMemberNotice(id, userId)
       const canvas = store.getCanvas(id)
       if (!canvas?.memberIds?.includes(userId)) return
       store.removeMemberInMemory(id, userId)
@@ -145,6 +173,7 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
     }
     case 'deleted': {
       const id = event.canvasId ?? ''
+      forgetPendingMemberNotice(id)
       canvasChanged(id)
       forgetRustDeletedCanvas(id)
       return
@@ -152,11 +181,19 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
     case 'resync': {
       const id = event.canvasId ?? ''
       if (!id) return
+      const known = new Set(store.getCanvas(id)?.memberIds ?? [])
       const canvas = await loadCanvasForResync(id)
       if (canvas) {
         store.adoptCanvas(canvas)
         canvasChanged(id)
+        if (event.copiedFrom) await copyLibrary(event.copiedFrom, id)
+        const loaded = new Set(canvas.memberIds ?? [])
+        const pending = new Set([...(pendingMemberNotices.get(id) ?? [])].filter((userId) => loaded.has(userId)))
+        for (const userId of loaded) if (!known.has(userId)) pending.add(userId)
+        if (pending.size) pendingMemberNotices.set(id, pending)
+        else pendingMemberNotices.delete(id)
       } else {
+        forgetPendingMemberNotice(id)
         forgetRustDeletedCanvas(id)
       }
       hooks.refreshRoomRoles(id)
