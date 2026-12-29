@@ -71,13 +71,19 @@ function forgetPendingMemberNotice(canvasId: string, userId?: string): void {
   if (!pending.size) pendingMemberNotices.delete(canvasId)
 }
 
+/** As on Node's own copy (libraries.ts, wireLibraries): a failure is logged,
+ *  never answered, or Rust would send the event again forever. */
+function startLibraryCopy(from: string, to: string): void {
+  copyLibrary(from, to).catch((error: unknown) => console.error('[libraries] copying a library failed', to, error))
+}
+
 async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Promise<void> {
   switch (event.kind) {
     case 'upsert': {
       if (!event.canvas) return
       store.adoptCanvas(event.canvas)
       canvasChanged(event.canvas.id)
-      if (event.copiedFrom) await copyLibrary(event.copiedFrom, event.canvas.id)
+      if (event.copiedFrom) startLibraryCopy(event.copiedFrom, event.canvas.id)
       return
     }
     case 'renamed': {
@@ -186,7 +192,7 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       if (canvas) {
         store.adoptCanvas(canvas)
         canvasChanged(id)
-        if (event.copiedFrom) await copyLibrary(event.copiedFrom, id)
+        if (event.copiedFrom) startLibraryCopy(event.copiedFrom, id)
         const loaded = new Set(canvas.memberIds ?? [])
         const pending = new Set([...(pendingMemberNotices.get(id) ?? [])].filter((userId) => loaded.has(userId)))
         for (const userId of loaded) if (!known.has(userId)) pending.add(userId)

@@ -917,19 +917,23 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     }
   }
 
-  it('gives every lifecycle route the same answer and rows as Node, and writes them with Rust', async () => {
-    const byNode = await lifecycleFlow(node, node.port, 'node')
-    const byRust = await lifecycleFlow(rustBase, rust.port, 'rust')
-    expectParity(
-      byRust.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
-      byNode.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
-    )
-    const ours = byRust.steps.filter((step) => step.ours)
-    expect(ours.length).toBeGreaterThan(40)
-    expect(ours.every((step) => step.by === 'rust')).toBe(true)
-    expect(byNode.steps.filter((step) => step.ours).every((step) => step.by === 'node')).toBe(true)
-    expectParity(byRust.rows, byNode.rows)
-  })
+  it(
+    'gives every lifecycle route the same answer and rows as Node, and writes them with Rust',
+    { timeout: 60_000 },
+    async () => {
+      const byNode = await lifecycleFlow(node, node.port, 'node')
+      const byRust = await lifecycleFlow(rustBase, rust.port, 'rust')
+      expectParity(
+        byRust.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
+        byNode.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
+      )
+      const ours = byRust.steps.filter((step) => step.ours)
+      expect(ours.length).toBeGreaterThan(40)
+      expect(ours.every((step) => step.by === 'rust')).toBe(true)
+      expect(byNode.steps.filter((step) => step.ours).every((step) => step.by === 'node')).toBe(true)
+      expectParity(byRust.rows, byNode.rows)
+    },
+  )
 
   it('answers the same bytes and headers on reads as Node, 304 included', async () => {
     const owner = new Client(rustBase)

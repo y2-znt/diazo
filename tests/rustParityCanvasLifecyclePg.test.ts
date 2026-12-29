@@ -494,6 +494,66 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
     expect(elapsed, `500 frames duplicated in ${elapsed}ms`).toBeLessThan(5000)
   })
 
+  it('keeps the event queue moving when copying a huge library fails', { timeout: 60_000 }, async () => {
+    const owner = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+    const friend = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+    await owner.signUp('pg-biglib-owner@test.dev', 'PG Biglib Owner')
+    await friend.signUp('pg-biglib-friend@test.dev', 'PG Biglib Friend')
+    const sourceAnswer = await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Big library' })
+    expect(sourceAnswer.status).toBe(200)
+    const sourceId = json<{ id: string }>(sourceAnswer).id
+    const made = await ask(node.port, 'POST', '/api/libraries', owner.header(), {
+      canvasId: sourceId,
+      preset: 'sheets',
+    })
+    expect(made.status).toBe(201)
+    await waitFor('the source library row', async () => {
+      const rows = await query('select 1 from libraries where canvas_id = $1', [sourceId])
+      return rows.length === 1
+    })
+    await query(
+      `insert into library_item_meta (canvas_id, item_id, label, category, use_count, updated_at)
+       select $1, 'bigitem' || g, 'Label ' || g, 'cat', g, 1 from generate_series(1, 6000) g`,
+      [sourceId],
+    )
+    const otherId = json<{ id: string }>(
+      await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Other' }),
+    ).id
+    const added = await ask(rust.port, 'POST', `/api/canvases/${otherId}/members`, owner.header(), {
+      email: 'pg-biglib-friend@test.dev',
+    })
+    expect(added.status).toBe(200)
+    const friendId = json<{ userId: string }>(added).userId
+    expect((await ask(node.port, 'GET', `/api/canvases/${otherId}`, friend.header())).status).toBe(200)
+
+    const duplicated = await ask(rust.port, 'POST', `/api/canvases/${sourceId}/duplicate`, owner.header())
+    expect(duplicated.status).toBe(200)
+    expect(writtenBy(duplicated)).toBe('rust')
+    const copyId = json<{ id: string }>(duplicated).id
+    /* Node's copyItemMeta fails on a single insert of 6000 rows; the failed
+       copy must not keep the event queue on this canvas. */
+    const frame = await ask(node.port, 'POST', `/api/canvases/${copyId}/frames`, owner.header(), {
+      name: 'After failed copy',
+      html: '<p>x</p>',
+    })
+    expect(frame.status).toBe(200)
+    const frameId = json<{ id: string }>(frame).id
+    await waitFor('the frame row to land', async () => {
+      const rows = await query('select 1 from frames where id = $1', [frameId])
+      return rows.length === 1
+    })
+    const removed = await ask(rust.port, 'DELETE', `/api/canvases/${otherId}/members/${friendId}`, owner.header())
+    expect(removed.status).toBe(200)
+    await waitFor('Node to follow the removal behind the failed copy', async () => {
+      const answer = await ask(node.port, 'GET', `/api/canvases/${otherId}`, friend.header())
+      return answer.status === 403
+    })
+    const seen = await ask(node.port, 'GET', `/api/canvases/${copyId}`, owner.header())
+    expect(seen.status).toBe(200)
+    expect(json<{ frames: { id: string }[] }>(seen).frames.map((item) => item.id)).toContain(frameId)
+    expect((await ask(node.port, 'GET', `/api/libraries/${copyId}`, owner.header())).status).toBe(200)
+  })
+
   it.skipIf(!realPostgres)(
     'keeps a canvas that became shared while the account purge was waiting',
     { timeout: 60_000 },
