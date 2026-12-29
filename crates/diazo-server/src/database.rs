@@ -67,8 +67,11 @@ pub(crate) enum Value<'a> {
 pub(crate) enum Param {
     Text(String),
     Bigint(i64),
+    Integer(i32),
     Double(f64),
+    Bool(bool),
     NullableText(Option<String>),
+    NullableBigint(Option<i64>),
     NullableDouble(Option<f64>),
     NullableBool(Option<bool>),
 }
@@ -315,8 +318,11 @@ fn owned_typed(parameters: &[Param]) -> Vec<(&(dyn ToSql + Sync), Type)> {
         .map(|value| match value {
             Param::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
             Param::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
+            Param::Integer(number) => (number as &(dyn ToSql + Sync), Type::INT4),
             Param::Double(number) => (number as &(dyn ToSql + Sync), Type::FLOAT8),
+            Param::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
             Param::NullableText(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+            Param::NullableBigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
             Param::NullableDouble(number) => (number as &(dyn ToSql + Sync), Type::FLOAT8),
             Param::NullableBool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
         })

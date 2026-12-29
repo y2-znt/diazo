@@ -97,6 +97,8 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
 export const RUST_TRIAL_TABLES: string[] = [
   'asset_refs',
   'canvases',
+  'comments',
+  'components',
   'design_tokens',
   'frame_versions',
   'frames',

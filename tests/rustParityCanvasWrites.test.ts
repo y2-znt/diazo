@@ -35,6 +35,10 @@ type Edit =
   | { op: 'delete_token'; canvasId: string; name: string; now: number }
   | { op: 'set_token_themes'; canvasId: string; themes: string[]; by: string; now: number }
   | { op: 'rename_token_theme'; canvasId: string; from: string; to: string; by: string; now: number }
+  | { op: 'save_component'; canvasId: string; component: Record<string, unknown> }
+  | { op: 'delete_component'; canvasId: string; id: string }
+  | { op: 'save_comment'; comment: Record<string, unknown> }
+  | { op: 'delete_comment'; id: string }
   | {
       op: 'save_frame_version'
       version: {
@@ -201,6 +205,18 @@ const seedSql = (pg: Awaited<ReturnType<typeof startDatabase>>['pg']) => {
         )
       }
     }
+    await query(
+      `insert into components (canvas_id, id, name, description, template, css, raw_css, head, props, slots,
+                               rev, main_frame_id, code, source, history, created_at, updated_at, updated_by)
+       values ($1, 'comp-1', 'Card', 'old', '<div></div>', '.x{}', '.x {}', '[]'::jsonb, '[]'::jsonb,
+               '[]'::jsonb, 1, null, null, null, '[]'::jsonb, 1, 1, 'owner-1')`,
+      [CANVAS],
+    )
+    await query(
+      `insert into comments (id, canvas_id, frame_id, element_id, selector, snippet, from_name, text, at)
+       values ('comment-1', $1, 'frame-1', null, '.old', 'snippet', 'Vera', 'old text', 10)`,
+      [CANVAS],
+    )
   })()
 }
 
@@ -359,6 +375,90 @@ const editList = (): Edit[] => {
       now: t + 14,
       annotation: true,
     },
+    {
+      op: 'save_component',
+      canvasId: CANVAS,
+      component: {
+        id: 'comp-1',
+        name: 'Card v2',
+        description: 'updated',
+        template: '<div>{{slot}}</div>',
+        css: '.y{}',
+        rawCss: '.y {}',
+        head: ['<style></style>'],
+        props: [{ name: 'title', type: 'string' }],
+        slots: [{ name: 'default' }],
+        rev: 2,
+        mainFrameId: 'frame-1',
+        code: { ts: 'x', n: 1.0 },
+        source: { canvasId: CANVAS, componentId: 'comp-1', rev: 1 },
+        history: [{ rev: 1, n: 1.0 }],
+        createdAt: 100,
+        updatedAt: 200,
+        updatedBy: 'Vera',
+      },
+    },
+    {
+      op: 'save_component',
+      canvasId: CANVAS,
+      component: {
+        id: 'comp-2',
+        name: 'Button',
+        description: '',
+        template: '<button></button>',
+        css: '',
+        rawCss: '',
+        head: [],
+        props: [],
+        slots: [],
+        rev: 1,
+        mainFrameId: null,
+        code: null,
+        source: null,
+        history: [],
+        createdAt: 300,
+        updatedAt: 300,
+        updatedBy: 'Vera',
+      },
+    },
+    {
+      op: 'save_comment',
+      comment: {
+        id: 'comment-1',
+        canvasId: CANVAS,
+        frameId: 'frame-1',
+        elementId: 'el-new',
+        elementOrigin: { x: 1.0, y: 2.5, nested: { b: 1, a: 2 } },
+        snippet: 'new snippet',
+        pageId: 'write:p1',
+        x: 10.5,
+        y: 20,
+        from: 'Ignored Author',
+        fromUserId: 'user-x',
+        text: 'new text',
+        at: 999999,
+        forAgent: true,
+        targetAgent: 'Diazo',
+        claimedBy: 'Diazo',
+        claimedAt: 11,
+        resolvedBy: 'Vera',
+        resolvedAt: 12,
+        parentId: 'ignored-parent',
+        timeStart: 0,
+        timeEnd: 3.5,
+        ink: { color: 'red', strokes: [], bbox: { x: 0, y: 0, width: 10, height: 10 }, extra: { b: 1, a: 2 } },
+        intent: 'fix',
+        targets: [{ kind: 'element', selector: '.a', relation: 'points', n: 1.0 }],
+        refs: [{ type: 'url', value: 'x', n: 1.0 }],
+        reviewId: 'review-1',
+      },
+    },
+    {
+      op: 'save_comment',
+      comment: { id: 'comment-2', canvasId: CANVAS, snippet: '', text: 'second', from: 'Vera', at: 400 },
+    },
+    { op: 'delete_comment', id: 'comment-1' },
+    { op: 'delete_component', canvasId: CANVAS, id: 'comp-1' },
   ]
 }
 
@@ -398,8 +498,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
   }
 
   const applyNode = async (edit: Edit) => {
-    const now = 'now' in edit ? edit.now : 0
-    withNow(now, () => {
+    const work = () => {
       switch (edit.op) {
         case 'create_frame':
           if (!store.createFrame(edit.canvasId, edit.input as never, edit.by, edit.id)) throw new Error('no frame')
@@ -432,8 +531,22 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
         case 'save_frame_version':
           persist.saveFrameVersion(edit.version as never, { always: edit.always })
           break
+        case 'save_component':
+          store.saveComponent(edit.canvasId, edit.component as never)
+          break
+        case 'delete_component':
+          store.deleteComponent(edit.canvasId, edit.id)
+          break
+        case 'save_comment':
+          persist.saveComment(edit.comment as never)
+          break
+        case 'delete_comment':
+          persist.deleteComment(CANVAS, edit.id)
+          break
       }
-    })
+    }
+    if ('now' in edit) withNow(edit.now, work)
+    else work()
     await persist.flush((id) => store.getFrame(id))
     await persist.allLanded((id) => store.getFrame(id))
   }
@@ -474,7 +587,23 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
        where f.canvas_id = $1 order by r.asset_id, r.frame_id`,
       [CANVAS],
     )
-    return { frames, canvas, tokens, versions, refs }
+    const components = await pg.query(
+      `select canvas_id, id, name, description, template, css, raw_css, head::text as head,
+              props::text as props, slots::text as slots, rev, main_frame_id, code::text as code,
+              source::text as source, history::text as history, created_at, updated_at, updated_by
+       from components where canvas_id = $1 order by id`,
+      [CANVAS],
+    )
+    const comments = await pg.query(
+      `select id, canvas_id, frame_id, element_id, element_origin::text as element_origin, selector,
+              snippet, page_id, x, y, from_name, from_user_id, text, at, for_agent, target_agent,
+              claimed_by, claimed_at, failed_at, failure_reason, resolved_by, resolved_at, parent_id,
+              time_start, time_end, ink::text as ink, intent, targets::text as targets,
+              refs::text as refs, review_id
+       from comments where canvas_id = $1 order by id`,
+      [CANVAS],
+    )
+    return { frames, canvas, tokens, versions, refs, components, comments }
   }
 
   beforeAll(async () => {
@@ -574,6 +703,17 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     const guides = JSON.parse((final.canvas[0] as { guides: string }).guides) as { id: string }[]
     expect(guides.map((guide) => guide.id)).toEqual(['g1', 'g2'])
     expect(JSON.parse((final.tokens[0] as { themes: string }).themes)).toEqual({ day: '#222' })
+    expect(final.components).toHaveLength(1)
+    expect(final.components[0]).toMatchObject({ id: 'comp-2', name: 'Button', rev: 1 })
+    expect(final.comments).toHaveLength(1)
+    expect(final.comments[0]).toMatchObject({
+      id: 'comment-2',
+      canvas_id: CANVAS,
+      text: 'second',
+      from_name: 'Vera',
+      at: 400,
+      for_agent: false,
+    })
   }, 120_000)
 
   it('reloads the same canvas from Node and Rust after the edits', async () => {

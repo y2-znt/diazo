@@ -43,6 +43,10 @@ const VERSION_LATEST: &str = include_str!("../queries/canvas_edit_version_latest
 const VERSION_EXCESS: &str = include_str!("../queries/canvas_edit_version_excess.sql");
 const PENDING_VERSIONS: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
 const FRAMES_FIRST_PAGE: &str = include_str!("../queries/canvas_edit_frames_first_page.sql");
+const COMPONENT_UPSERT: &str = include_str!("../queries/canvas_edit_component_upsert.sql");
+const COMPONENT_DELETE: &str = include_str!("../queries/canvas_edit_component_delete.sql");
+const COMMENT_UPSERT: &str = include_str!("../queries/canvas_edit_comment_upsert.sql");
+const COMMENT_DELETE: &str = include_str!("../queries/canvas_edit_comment_delete.sql");
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -57,6 +61,10 @@ enum Edit {
     SetTokenThemes(SetTokenThemes),
     RenameTokenTheme(RenameTokenTheme),
     SaveFrameVersion(SaveFrameVersion),
+    SaveComponent(SaveComponent),
+    DeleteComponent(DeleteComponent),
+    SaveComment(SaveComment),
+    DeleteComment(DeleteComment),
 }
 
 #[derive(Deserialize)]
@@ -197,6 +205,88 @@ struct RenameTokenTheme {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveComponent {
+    canvas_id: String,
+    component: ComponentInput,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ComponentInput {
+    id: String,
+    name: String,
+    description: String,
+    template: String,
+    css: String,
+    raw_css: String,
+    head: Value,
+    props: Value,
+    slots: Value,
+    rev: i32,
+    main_frame_id: Option<String>,
+    code: Option<Value>,
+    source: Option<Value>,
+    history: Value,
+    created_at: i64,
+    updated_at: i64,
+    updated_by: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteComponent {
+    canvas_id: String,
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveComment {
+    comment: CommentInput,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommentInput {
+    id: String,
+    canvas_id: String,
+    frame_id: Option<String>,
+    element_id: Option<String>,
+    element_origin: Option<Value>,
+    snippet: String,
+    page_id: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    from: String,
+    from_user_id: Option<String>,
+    text: String,
+    at: i64,
+    for_agent: Option<bool>,
+    target_agent: Option<String>,
+    claimed_by: Option<String>,
+    claimed_at: Option<i64>,
+    failed_at: Option<i64>,
+    failure_reason: Option<String>,
+    resolved_by: Option<String>,
+    resolved_at: Option<i64>,
+    parent_id: Option<String>,
+    time_start: Option<f64>,
+    time_end: Option<f64>,
+    ink: Option<Value>,
+    intent: Option<String>,
+    targets: Option<Value>,
+    refs: Option<Value>,
+    review_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteComment {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveFrameVersion {
     version: VersionInput,
     #[serde(default)]
@@ -291,6 +381,10 @@ impl CanvasEdits {
             Edit::SetTokenThemes(edit) => self.set_token_themes(edit).await,
             Edit::RenameTokenTheme(edit) => self.rename_token_theme(edit).await,
             Edit::SaveFrameVersion(edit) => self.save_frame_version(edit).await,
+            Edit::SaveComponent(edit) => self.save_component(edit).await,
+            Edit::DeleteComponent(edit) => self.delete_component(edit).await,
+            Edit::SaveComment(edit) => self.save_comment(edit).await,
+            Edit::DeleteComment(edit) => self.delete_comment(edit).await,
         }
     }
 
@@ -745,6 +839,90 @@ impl CanvasEdits {
         self.write(steps).await
     }
 
+    async fn save_component(&self, edit: SaveComponent) -> Result<(), EditError> {
+        if self.canvas(&edit.canvas_id).await?.is_none() {
+            return Err(EditError::NotFound);
+        }
+        let component = edit.component;
+        self.write(vec![(
+            COMPONENT_UPSERT,
+            vec![
+                text(&edit.canvas_id),
+                text(&component.id),
+                text(&component.name),
+                text(&component.description),
+                text(&component.template),
+                text(&component.css),
+                text(&component.raw_css),
+                jsonb(Some(&component.head)),
+                jsonb(Some(&component.props)),
+                jsonb(Some(&component.slots)),
+                Param::Integer(component.rev),
+                nullable_text(component.main_frame_id),
+                jsonb(component.code.as_ref()),
+                jsonb(component.source.as_ref()),
+                jsonb(Some(&component.history)),
+                bigint(component.created_at),
+                bigint(component.updated_at),
+                text(&component.updated_by),
+            ],
+        )])
+        .await
+    }
+
+    async fn delete_component(&self, edit: DeleteComponent) -> Result<(), EditError> {
+        self.write(vec![(
+            COMPONENT_DELETE,
+            vec![text(&edit.canvas_id), text(&edit.id)],
+        )])
+        .await
+    }
+
+    async fn save_comment(&self, edit: SaveComment) -> Result<(), EditError> {
+        let comment = edit.comment;
+        self.write(vec![(
+            COMMENT_UPSERT,
+            vec![
+                text(&comment.id),
+                text(&comment.canvas_id),
+                nullable_text(comment.frame_id),
+                nullable_text(comment.element_id),
+                jsonb(comment.element_origin.as_ref()),
+                nullable_text(None),
+                text(&comment.snippet),
+                nullable_text(comment.page_id),
+                nullable_double(comment.x),
+                nullable_double(comment.y),
+                text(&comment.from),
+                nullable_text(comment.from_user_id),
+                text(&comment.text),
+                bigint(comment.at),
+                Param::Bool(comment.for_agent.unwrap_or(false)),
+                nullable_text(comment.target_agent),
+                nullable_text(comment.claimed_by),
+                nullable_bigint(comment.claimed_at),
+                nullable_bigint(comment.failed_at),
+                nullable_text(comment.failure_reason),
+                nullable_text(comment.resolved_by),
+                nullable_bigint(comment.resolved_at),
+                nullable_text(comment.parent_id),
+                nullable_double(comment.time_start),
+                nullable_double(comment.time_end),
+                jsonb(comment.ink.as_ref()),
+                nullable_text(comment.intent),
+                jsonb(comment.targets.as_ref()),
+                jsonb(comment.refs.as_ref()),
+                nullable_text(comment.review_id),
+            ],
+        )])
+        .await
+    }
+
+    async fn delete_comment(&self, edit: DeleteComment) -> Result<(), EditError> {
+        self.write(vec![(COMMENT_DELETE, vec![text(&edit.id)])])
+            .await
+    }
+
     async fn save_frame_version(&self, edit: SaveFrameVersion) -> Result<(), EditError> {
         let version = edit.version;
         let latest = self
@@ -1167,6 +1345,10 @@ fn nullable_bool(value: Option<bool>) -> Param {
 
 fn nullable_double(value: Option<f64>) -> Param {
     Param::NullableDouble(value)
+}
+
+fn nullable_bigint(value: Option<i64>) -> Param {
+    Param::NullableBigint(value)
 }
 
 fn jsonb(value: Option<&Value>) -> Param {
