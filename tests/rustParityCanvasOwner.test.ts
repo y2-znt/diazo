@@ -188,9 +188,16 @@ describe.skipIf(!binary)('Rust owns canvas edits one at a time and survives a ha
           }
         }
       }
-      setTimeout(() => {
-        if (rust.child.exitCode === null) rust.child.kill('SIGKILL')
-      }, wait)
+      /* Arm the kill once at least one edit is confirmed, so a slow start
+         cannot leave the round with nothing to verify. */
+      const started = Date.now()
+      const killTimer = setInterval(() => {
+        const elapsed = Date.now() - started
+        if (elapsed >= wait && (confirmed.length > 0 || elapsed >= wait + 5000)) {
+          clearInterval(killTimer)
+          if (rust.child.exitCode === null) rust.child.kill('SIGKILL')
+        }
+      }, 10)
       await Promise.all(Array.from({ length: 8 }, () => worker()))
       cutInFlight.push(inFlight.size)
       await exited

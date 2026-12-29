@@ -445,4 +445,196 @@ describe.skipIf(!binary)('review of the canvas owner', () => {
     },
     120_000,
   )
+
+  const pagesEdit = (id: string, name: string) => ({
+    op: 'set_pages',
+    canvasId: id,
+    pages: [
+      { id: `${id}:p1`, name },
+      { id: `${id}:p2`, name: 'P2' },
+    ],
+    now: NOW,
+  })
+  const own = (extra: Record<string, string> = {}) =>
+    startRust(binary!, { env: env({ DIAZO_TEST_CANVAS_OWNER: '1', ...extra }) })
+
+  it('N1: an old comment past the window of 100 does not lock the canvas', async () => {
+    await canvas('n1')
+    await frame('n1-f', 'n1')
+    await q(
+      `insert into comments (id, canvas_id, snippet, from_name, text, at)
+       select 'n1-' || g, 'n1', '', 'V', 't', g + 10 from generate_series(1, 100) g`,
+    )
+    await q(
+      `insert into comments (id, canvas_id, frame_id, selector, snippet, from_name, text, at)
+       values ('n1-old', 'n1', 'n1-f', 'div > p', '', 'V', 'old', 1)`,
+    )
+    const d = await comments(direct, 'n1')
+    const o = await comments(owner, 'n1')
+    const e = await edit(owner, {
+      op: 'update_frame',
+      frameId: 'n1-f',
+      patch: { x: 5 },
+      by: 'V',
+      now: NOW,
+    })
+    expect([o[0], e[0]]).toEqual([200, 200])
+    expect(o).toEqual(d)
+  })
+
+  it.skipIf(!real)(
+    'N2: a connection lost without a close does not lock the canvas for good',
+    async () => {
+      await canvas('n2')
+      const target = new URL(database.pg.url)
+      let armed = false
+      const proxy = createTcp((client) => {
+        const up = connect(Number(target.port), '127.0.0.1')
+        let readOnly = false
+        let lost = false
+        client.on('error', () => {})
+        up.on('error', () => {})
+        client.on('close', () => !lost && up.destroy())
+        up.on('close', () => client.destroy())
+        client.on('data', (chunk) => {
+          const said = chunk.toString('latin1')
+          if (said.includes('repeatable read read only')) readOnly = true
+          if (said.includes('commit\0')) {
+            if (readOnly) readOnly = false
+            else if (armed) {
+              armed = false
+              lost = true
+              client.destroy()
+              return
+            }
+          }
+          up.write(chunk)
+        })
+        up.on('data', (chunk) => client.writable && client.write(chunk))
+      })
+      await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+      const url = new URL(database.pg.url)
+      url.port = String((proxy.address() as AddressInfo).port)
+      const server = await own({ DATABASE_URL: url.href })
+      try {
+        expect((await comments(server, 'n2'))[0]).toBe(200)
+        armed = true
+        expect((await edit(server, comment('n2-c', 'n2')))[0]).toBe(503)
+        const start = Date.now()
+        let last = 0
+        while (Date.now() - start < 30_000) {
+          last = (await comments(server, 'n2'))[0]
+          if (last === 200) break
+          await sleep(300)
+        }
+        expect(last).toBe(200)
+      } finally {
+        server.child.kill()
+        await q(
+          `select pg_terminate_backend(pid) from pg_stat_activity
+           where datname = current_database() and state like 'idle in%'`,
+        )
+        proxy.close()
+      }
+    },
+    60_000,
+  )
+
+  it.skipIf(!real)(
+    'N3: an edit answered after 16 s is not saved behind the back of its caller',
+    async () => {
+      await canvas('n3')
+      const server = await own()
+      const locks = q(
+        `with held as (select id from canvases where id = 'n3' for update) select pg_sleep(18), count(*) from held`,
+      )
+      try {
+        expect((await comments(server, 'n3'))[0]).toBe(200)
+        await sleep(200)
+        const start = Date.now()
+        const answers = await Promise.all(
+          Array.from({ length: 6 }, async (_, i) => {
+            await sleep(i * 30)
+            const r = await edit(server, pagesEdit('n3', `E${i}`))
+            return [i, r[0], (Date.now() - start) / 1000] as const
+          }),
+        )
+        const late = answers.filter(([, status, at]) => at > 16 && status === 200)
+        expect(late).toEqual([])
+        expect(await q(`select pages->0->>'name' as name from canvases where id = 'n3'`)).toEqual([{ name: 'P1' }])
+      } finally {
+        await locks
+        server.child.kill()
+      }
+    },
+    60_000,
+  )
+
+  it.skipIf(!real)(
+    'N4: one canvas larger than the budget is not read again at each request',
+    async () => {
+      await canvas('n4')
+      await q(
+        `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+         select 'n4-' || g, 'n4', 'n4:p1', 'F', 0, 0, 1, 1, $1, g, g, 'S' from generate_series(1, 1400) g`,
+        ['x'.repeat(100_000)],
+      )
+      const server = await own()
+      try {
+        for (let i = 0; i < 4; i++) expect((await comments(server, 'n4'))[0]).toBe(200)
+        const after = await health(server)
+        expect(after.loads).toBe(1)
+        expect(after.canvases).toBe(1)
+        expect(after.evictions).toBe(0)
+      } finally {
+        server.child.kill()
+      }
+    },
+    60_000,
+  )
+
+  it.skipIf(!real)(
+    'N5: 80 edits at once: 64 taken, 16 refused, no doubt',
+    async () => {
+      await canvas('n5')
+      const server = await own()
+      expect((await comments(server, 'n5'))[0]).toBe(200)
+      const locks = q(
+        `with held as (select id from canvases where id = 'n5' for update) select pg_sleep(2), count(*) from held`,
+      )
+      try {
+        await sleep(200)
+        const all = await Promise.all(Array.from({ length: 80 }, (_, i) => edit(server, pagesEdit('n5', `E${i}`))))
+        const after = await health(server)
+        const ok = all.filter((a) => a[0] === 200).length
+        const refused = all.filter((a) => a[0] === 503).length
+        expect([ok, refused, after.loads, after.uncertain, after.reloadsAfterDoubt]).toEqual([64, 16, 1, 0, 0])
+        expect((await edit(server, pagesEdit('n5', 'After')))[0]).toBe(200)
+      } finally {
+        await locks
+        server.child.kill()
+      }
+    },
+    30_000,
+  )
+
+  it('N6: a refused comment id leaves both canvases and the memory as they were', async () => {
+    await canvas('n6a')
+    await canvas('n6b')
+    const server = await own()
+    try {
+      expect((await edit(server, comment('n6-c', 'n6b')))[0]).toBe(200)
+      expect((await comments(server, 'n6a'))[0]).toBe(200)
+      const before = await health(server)
+      expect((await edit(server, comment('n6-c', 'n6a', { text: 'moved' })))[0]).toBe(409)
+      expect((await edit(direct, comment('n6-c', 'n6a', { text: 'moved' })))[0]).toBe(409)
+      expect(await q(`select canvas_id, text from comments where id = 'n6-c'`)).toEqual([
+        { canvas_id: 'n6b', text: 'n6-c' },
+      ])
+      const after = await health(server)
+      expect([after.loads, after.uncertain, after.reloadsAfterDoubt]).toEqual([before.loads, 0, 0])
+    } finally {
+      server.child.kill()
+    }
+  })
 })

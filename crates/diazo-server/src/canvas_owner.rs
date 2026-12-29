@@ -46,7 +46,10 @@ const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas
 const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
 const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
 
-/// Bytes of canvas states to keep, as for the proxy canvas cache.
+/// Bytes of canvas states to keep, as for the proxy canvas cache. The least
+/// recently used canvases are evicted while more than one stays in memory; a
+/// single canvas larger than the budget is kept rather than reloaded for every
+/// request.
 const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// Operations one canvas may have queued or running at once. Past this the
@@ -553,13 +556,18 @@ impl Inner {
                 .map(|entry| entry.bytes.load(Ordering::Acquire))
                 .sum();
             if total > self.budget {
+                let mut loaded = entries
+                    .values()
+                    .filter(|entry| entry.has_state.load(Ordering::Acquire))
+                    .count();
                 candidates.sort_by_key(|(_, _, last)| *last);
                 for (canvas, entry, _) in candidates {
-                    if total <= self.budget {
+                    if total <= self.budget || loaded <= 1 {
                         break;
                     }
                     if entries.remove(&canvas).is_some() {
                         total = total.saturating_sub(entry.bytes.load(Ordering::Acquire));
+                        loaded = loaded.saturating_sub(1);
                         stops.push((canvas, entry, true));
                     }
                 }
@@ -597,7 +605,7 @@ impl CanvasActor {
                     _busy: busy,
                 } => {
                     self.note_wait(queued_at);
-                    let response = self.edit(*edit).await;
+                    let response = self.edit(*edit, queued_at).await;
                     self.settle(busy, reply, response);
                 }
                 Command::Read {
@@ -608,7 +616,7 @@ impl CanvasActor {
                     _busy: busy,
                 } => {
                     self.note_wait(queued_at);
-                    let answer = self.read(page.as_deref(), role).await;
+                    let answer = self.read(page.as_deref(), role, queued_at).await;
                     self.settle(busy, reply, answer);
                 }
                 Command::Comments {
@@ -617,7 +625,7 @@ impl CanvasActor {
                     _busy: busy,
                 } => {
                     self.note_wait(queued_at);
-                    let answer = self.comments().await;
+                    let answer = self.comments(queued_at).await;
                     self.settle(busy, reply, answer);
                 }
             }
@@ -673,7 +681,7 @@ impl CanvasActor {
         self.settle_uncertain();
     }
 
-    async fn ensure_loaded(&mut self) -> Result<(), LoadProblem> {
+    async fn ensure_loaded(&mut self, queued_at: Instant) -> Result<(), LoadProblem> {
         if self.state.is_some() {
             return Ok(());
         }
@@ -689,7 +697,11 @@ impl CanvasActor {
             && let Err(error) = self
                 .inner
                 .database
-                .write_owner_steps(Some((CANVAS_LOCK, &self.entry.canvas)), &[])
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &[],
+                    queued_at.into(),
+                )
                 .await
         {
             eprintln!(
@@ -730,8 +742,8 @@ impl CanvasActor {
         eprintln!("canvas {} edit failed: {cause}", self.entry.canvas);
     }
 
-    async fn edit(&mut self, edit: ParsedEdit) -> Response {
-        if let Err(problem) = self.ensure_loaded().await {
+    async fn edit(&mut self, edit: ParsedEdit, queued_at: Instant) -> Response {
+        if let Err(problem) = self.ensure_loaded(queued_at).await {
             return match problem {
                 LoadProblem::Refused(repairs) => refusal(&repairs).await,
                 LoadProblem::Missing => said(StatusCode::NOT_FOUND, "not found").await,
@@ -809,7 +821,11 @@ impl CanvasActor {
             match self
                 .inner
                 .database
-                .write_owner_steps(Some((CANVAS_LOCK, &self.entry.canvas)), &steps)
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &steps,
+                    queued_at.into(),
+                )
                 .await
             {
                 Ok(rows) => {
@@ -852,8 +868,13 @@ impl CanvasActor {
         done().await
     }
 
-    async fn read(&mut self, page: Option<&str>, role: &'static str) -> OwnerCanvasRead {
-        match self.ensure_loaded().await {
+    async fn read(
+        &mut self,
+        page: Option<&str>,
+        role: &'static str,
+        queued_at: Instant,
+    ) -> OwnerCanvasRead {
+        match self.ensure_loaded(queued_at).await {
             Ok(()) => match self
                 .state
                 .as_ref()
@@ -869,8 +890,8 @@ impl CanvasActor {
         }
     }
 
-    async fn comments(&mut self) -> OwnerCommentsRead {
-        match self.ensure_loaded().await {
+    async fn comments(&mut self, queued_at: Instant) -> OwnerCommentsRead {
+        match self.ensure_loaded(queued_at).await {
             Ok(()) => OwnerCommentsRead::Answer(
                 self.state.as_ref().expect("loaded canvas").comments_json(),
             ),
@@ -1020,6 +1041,16 @@ mod tests {
         owner.inner.sweep();
         let health = owner.health();
         assert_eq!((health.canvases, health.evictions), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_single_canvas_over_budget_is_kept() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "huge", BUDGET_BYTES + 1);
+        owner.inner.sweep();
+        let health = owner.health();
+        assert_eq!((health.canvases, health.evictions), (1, 0));
+        assert!(health.bytes > health.budget_bytes);
     }
 
     #[tokio::test]

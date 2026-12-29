@@ -63,6 +63,10 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// shared pooler may give the connection to someone else next.
 const BEGIN: &str = "begin; set local statement_timeout = '4s'";
 
+/// The owner's transaction holds the canvas lock: when its connection is lost
+/// without a close, Postgres must end it by itself, or no reload gets the lock.
+const BEGIN_OWNER: &str = "begin; set local statement_timeout = '4s'; set local idle_in_transaction_session_timeout = '15s'";
+
 /// One consistent read of several tables, all on the same connection.
 const BEGIN_READ_ONLY: &str = "begin transaction isolation level repeatable read read only; set local statement_timeout = '4s'";
 
@@ -241,22 +245,24 @@ impl Database {
             .iter()
             .map(|(query, parameters)| (*query, owned_typed(parameters)))
             .collect();
-        self.write_typed_steps(None, &typed, false).await
+        self.write_typed_steps(None, &typed, None).await
     }
 
-    /// The canvas owner's write: the same transaction, but it may wait up to the
-    /// whole answer budget for a pool connection. The caller keeps its memory
-    /// when the wait ends with `PoolWait`, since nothing reached Postgres.
+    /// The canvas owner's write: the same transaction, with a budget counted
+    /// from `asked_at`, when the operation entered the canvas queue. A pool
+    /// wait ends with `PoolWait`, and the caller keeps its memory since nothing
+    /// reached Postgres.
     pub(crate) async fn write_owner_steps(
         &self,
         lock: Option<(&str, &str)>,
         statements: &[(&str, Vec<Param>)],
+        asked_at: Instant,
     ) -> Result<Vec<Vec<Row>>, Failure> {
         let typed: Vec<_> = statements
             .iter()
             .map(|(query, parameters)| (*query, owned_typed(parameters)))
             .collect();
-        self.write_typed_steps(lock, &typed, true).await
+        self.write_typed_steps(lock, &typed, Some(asked_at)).await
     }
 
     async fn transaction(
@@ -280,7 +286,7 @@ impl Database {
             .iter()
             .map(|(query, parameters)| (*query, typed(parameters)))
             .collect();
-        self.write_typed_steps(lock, &typed, false).await
+        self.write_typed_steps(lock, &typed, None).await
     }
 
     /// Runs typed statements in one transaction: the one place that decides
@@ -289,10 +295,11 @@ impl Database {
         &self,
         lock: Option<(&str, &str)>,
         statements: &[TypedStatement<'_>],
-        owner_wait: bool,
+        asked_at: Option<Instant>,
     ) -> Result<Vec<Vec<Row>>, Failure> {
         let started = Instant::now();
-        let total = started + OWNED_TIMEOUT + COMMIT_TIMEOUT;
+        let owner_wait = asked_at.is_some();
+        let total = asked_at.unwrap_or(started) + OWNED_TIMEOUT + COMMIT_TIMEOUT;
         let connect_by = if owner_wait {
             total
         } else {
@@ -309,7 +316,9 @@ impl Database {
             started + OWNED_TIMEOUT
         };
         let ran = timeout_at(statement_by, async {
-            client.batch_execute(BEGIN).await?;
+            client
+                .batch_execute(if owner_wait { BEGIN_OWNER } else { BEGIN })
+                .await?;
             if let Some((lock, name)) = lock {
                 client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
             }
@@ -329,6 +338,9 @@ impl Database {
                 } else {
                     COMMIT_TIMEOUT
                 };
+                if commit_wait.is_zero() {
+                    return Err("no answer in time".into());
+                }
                 match timeout(commit_wait, client.batch_execute("commit")).await {
                     Ok(Ok(())) => {
                         drop(open.0.take());

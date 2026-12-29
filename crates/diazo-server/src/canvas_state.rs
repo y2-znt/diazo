@@ -1125,9 +1125,15 @@ fn parse_comments_window(
     let mut out: Vec<CanvasComment> = Vec::new();
     for row in comment_rows {
         let review_id = opt_text(row, "review_id")?;
-        if !all && out.len() >= LOG_CAP && !review_id.as_ref().is_some_and(|id| live.contains(id)) {
+        let outside =
+            out.len() >= LOG_CAP && !review_id.as_ref().is_some_and(|id| live.contains(id));
+        if outside && !all {
             continue;
         }
+        // Node never reads nor repairs a comment past the window, so its damage
+        // must not refuse the canvas.
+        let mut ignored = Repairs::default();
+        let repairs = if outside { &mut ignored } else { &mut *repairs };
         let frame_id = opt_text(row, "frame_id")?;
         let element_id = opt_text(row, "element_id")?;
         let selector = opt_text(row, "selector")?;
