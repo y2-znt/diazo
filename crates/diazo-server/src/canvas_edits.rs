@@ -3,7 +3,12 @@
 //! asset references of a frame rewritten in the same transaction. Called by
 //! Node's internal route while Node still owns the canvas memory.
 
-use std::{collections::HashSet, error::Error, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -11,6 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use tokio::sync::Mutex as Turn;
 use tokio_postgres::Row;
 
 use crate::{
@@ -47,6 +53,7 @@ const COMPONENT_UPSERT: &str = include_str!("../queries/canvas_edit_component_up
 const COMPONENT_DELETE: &str = include_str!("../queries/canvas_edit_component_delete.sql");
 const COMMENT_UPSERT: &str = include_str!("../queries/canvas_edit_comment_upsert.sql");
 const COMMENT_DELETE: &str = include_str!("../queries/canvas_edit_comment_delete.sql");
+const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas.sql");
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -311,6 +318,8 @@ struct VersionInput {
 pub struct CanvasEdits {
     database: Arc<Database>,
     versions: PathBuf,
+    /// One turn per canvas: edits of one canvas run one at a time.
+    turns: Mutex<HashMap<String, Arc<Turn<()>>>>,
 }
 
 enum EditError {
@@ -337,7 +346,11 @@ struct Done {
 
 impl CanvasEdits {
     pub fn new(database: Arc<Database>, versions: PathBuf) -> Self {
-        Self { database, versions }
+        Self {
+            database,
+            versions,
+            turns: Mutex::default(),
+        }
     }
 
     pub(crate) fn permits(&self, headers: &HeaderMap) -> bool {
@@ -351,14 +364,35 @@ impl CanvasEdits {
             Ok(edit) => edit,
             Err(_) => return said(StatusCode::BAD_REQUEST, "invalid canvas edit").await,
         };
-        match self.apply(edit).await {
+        let key = match self.canvas_key(&edit).await {
+            Ok(key) => key,
+            Err(error) => return self.failed(error).await,
+        };
+        let result = match key {
+            Some(canvas) => {
+                let turn = self.turn(&canvas);
+                let held = turn.lock().await;
+                let result = self.apply(edit).await;
+                drop(held);
+                self.release(&canvas, &turn);
+                result
+            }
+            None => self.apply(edit).await,
+        };
+        match result {
             Ok(()) => match Json::of(&Done { ok: true }).await {
                 Ok(json) => json.answer_status(&HeaderMap::new(), StatusCode::OK).await,
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             },
-            Err(EditError::Invalid(message)) => said(StatusCode::BAD_REQUEST, message).await,
-            Err(EditError::NotFound) => said(StatusCode::NOT_FOUND, "not found").await,
-            Err(EditError::Database(error)) => {
+            Err(error) => self.failed(error).await,
+        }
+    }
+
+    async fn failed(&self, error: EditError) -> Response {
+        match error {
+            EditError::Invalid(message) => said(StatusCode::BAD_REQUEST, message).await,
+            EditError::NotFound => said(StatusCode::NOT_FOUND, "not found").await,
+            EditError::Database(error) => {
                 eprintln!("canvas edit failed: {}", reasons(&*error));
                 said(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -367,6 +401,61 @@ impl CanvasEdits {
                 .await
             }
         }
+    }
+
+    fn turn(&self, canvas: &str) -> Arc<Turn<()>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            turns
+                .entry(canvas.to_owned())
+                .or_insert_with(|| Arc::new(Turn::new(()))),
+        )
+    }
+
+    fn release(&self, canvas: &str, turn: &Arc<Turn<()>>) {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if turns
+            .get(canvas)
+            .is_some_and(|kept| Arc::ptr_eq(kept, turn) && Arc::strong_count(kept) == 1)
+        {
+            turns.remove(canvas);
+        }
+    }
+
+    async fn canvas_key(&self, edit: &Edit) -> Result<Option<String>, EditError> {
+        Ok(match edit {
+            Edit::CreateFrame(edit) => Some(edit.canvas_id.clone()),
+            Edit::UpdateFrame(edit) => self
+                .frame(&edit.frame_id)
+                .await?
+                .map(|frame| frame.canvas_id),
+            Edit::DeleteFrame(edit) => self
+                .frame(&edit.frame_id)
+                .await?
+                .map(|frame| frame.canvas_id),
+            Edit::SetPages(edit) => Some(edit.canvas_id.clone()),
+            Edit::SetTokens(edit) => Some(edit.canvas_id.clone()),
+            Edit::RenameToken(edit) => Some(edit.canvas_id.clone()),
+            Edit::DeleteToken(edit) => Some(edit.canvas_id.clone()),
+            Edit::SetTokenThemes(edit) => Some(edit.canvas_id.clone()),
+            Edit::RenameTokenTheme(edit) => Some(edit.canvas_id.clone()),
+            Edit::SaveFrameVersion(edit) => Some(edit.version.canvas_id.clone()),
+            Edit::SaveComponent(edit) => Some(edit.canvas_id.clone()),
+            Edit::DeleteComponent(edit) => Some(edit.canvas_id.clone()),
+            Edit::SaveComment(edit) => Some(edit.comment.canvas_id.clone()),
+            Edit::DeleteComment(edit) => {
+                let rows = self.rows(COMMENT_CANVAS, &[&edit.id]).await?;
+                rows.first()
+                    .map(|row| column(row, "canvas_id"))
+                    .transpose()?
+            }
+        })
     }
 
     async fn apply(&self, edit: Edit) -> Result<(), EditError> {
