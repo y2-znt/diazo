@@ -4,11 +4,11 @@
 //! request reloads it from Postgres. Nothing here runs without its test setting.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -23,17 +23,22 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     canvas_edits::{
-        ApplyError, EditTarget, ParsedEdit, apply_on_state, edit_creates_frame, edit_target,
+        ApplyError, Burst, EditTarget, FrameRouteOp, FrameVersionData, ParsedEdit, RouteApplied,
+        RouteFailure, apply_frame_route, apply_on_state, edit_creates_frame, edit_target,
         frame_id_taken, parse_edit,
     },
     canvas_state::{
         self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FRAME_HTML, FRAMES,
         GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
-        SKILLS, TOKENS, attach_history, column, parse_base, refusal_json_text,
+        SKILLS, TOKENS, attach_history, column, frame_json, is_sign_off, parse_base,
+        refusal_json_text, requested_status, statuses_from_db,
     },
     database::{Database, pool_wait, reasons},
+    jsjson::JsValue,
     json::Json,
+    node::Node,
     preferences::secret_matches,
+    session::now_ms,
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -44,7 +49,13 @@ const PENDING_VERSIONS: &str = include_str!("../queries/canvas_load_pending_vers
 const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
 const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas.sql");
 const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
+const FRAME_VERSION: &str = include_str!("../queries/frame_version.sql");
+const FRAME_STATUSES: &str = include_str!("../queries/canvas_frame_statuses.sql");
 const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
+
+pub(crate) const BURST_IDLE_MS: i64 = 2 * 60_000;
+pub(crate) const EDIT_UNAVAILABLE: &str = "the edit was not saved, try again";
+pub(crate) const LOAD_UNAVAILABLE: &str = "the canvas load is not available, try again";
 
 /// Bytes of canvas states to keep, as for the proxy canvas cache. The least
 /// recently used canvases are evicted while more than one stays in memory; a
@@ -56,6 +67,13 @@ const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// request is refused instead of letting a stalled database grow the queue.
 const MAX_PENDING: usize = 64;
 
+/// A room message batch stays well under Node's 12 MB JSON limit, and a
+/// stalled room holds at most this much per canvas.
+const ROOM_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const ROOM_BATCH_MAX: usize = 512;
+const ROOM_QUEUE_MAX_BATCHES: usize = 64;
+const ROOM_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct CanvasOwner {
     inner: Arc<Inner>,
     versions: PathBuf,
@@ -63,9 +81,12 @@ pub struct CanvasOwner {
 
 struct Inner {
     database: Arc<Database>,
+    node: Option<Arc<Node>>,
     idle: Duration,
+    burst_idle_ms: i64,
     budget: usize,
     canvases: Mutex<HashMap<String, Arc<CanvasEntry>>>,
+    room_queues: Mutex<HashMap<String, Weak<RoomQueue>>>,
     pins: Mutex<HashMap<String, Pins>>,
     uncertain: Mutex<HashMap<String, String>>,
     depth: AtomicUsize,
@@ -106,6 +127,19 @@ impl CanvasEntry {
     }
 }
 
+struct RoomQueue {
+    canvas: String,
+    node: Arc<Node>,
+    state: Mutex<RoomQueueState>,
+}
+
+#[derive(Default)]
+struct RoomQueueState {
+    items: VecDeque<Vec<String>>,
+    bytes: usize,
+    running: bool,
+}
+
 enum Command {
     Edit {
         edit: Box<ParsedEdit>,
@@ -123,6 +157,21 @@ enum Command {
     Comments {
         queued_at: Instant,
         reply: oneshot::Sender<OwnerCommentsRead>,
+        _busy: Busy,
+    },
+    Frame {
+        op: Box<FrameRouteOp>,
+        streaming: Option<Result<bool, Failure>>,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        _busy: Busy,
+    },
+    FrameRead {
+        frame_id: String,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
         _busy: Busy,
     },
     Stop,
@@ -203,11 +252,30 @@ struct Queues {
 
 impl CanvasOwner {
     pub fn new(database: Arc<Database>, versions: PathBuf, idle: Duration) -> Self {
+        Self::serving(
+            database,
+            versions,
+            idle,
+            None,
+            Duration::from_millis(BURST_IDLE_MS.unsigned_abs()),
+        )
+    }
+
+    pub fn serving(
+        database: Arc<Database>,
+        versions: PathBuf,
+        idle: Duration,
+        node: Option<Arc<Node>>,
+        burst_idle: Duration,
+    ) -> Self {
         let inner = Arc::new(Inner {
             database,
+            node,
             idle,
+            burst_idle_ms: i64::try_from(burst_idle.as_millis()).unwrap_or(BURST_IDLE_MS),
             budget: BUDGET_BYTES,
             canvases: Mutex::new(HashMap::new()),
+            room_queues: Mutex::new(HashMap::new()),
             pins: Mutex::new(HashMap::new()),
             uncertain: Mutex::new(HashMap::new()),
             depth: AtomicUsize::new(0),
@@ -380,6 +448,88 @@ impl CanvasOwner {
         }
     }
 
+    pub(crate) async fn frame_route(
+        &self,
+        canvas: &str,
+        op: FrameRouteOp,
+        headers: HeaderMap,
+    ) -> Response {
+        let fallback = headers.clone();
+        // Asked before the canvas queue, so a stalled Node only holds this answer.
+        let streaming = match (&op, &self.inner.node) {
+            (FrameRouteOp::ApprovalRequest { frame_id, .. }, Some(node)) => {
+                Some(node.frame_streaming(frame_id).await)
+            }
+            _ => None,
+        };
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Frame {
+                op: Box::new(op),
+                streaming,
+                headers,
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => {
+                return error_response(
+                    &fallback,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    EDIT_UNAVAILABLE,
+                )
+                .await;
+            }
+        };
+        match receiver.await {
+            Ok(response) => response,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await
+            }
+        }
+    }
+
+    pub(crate) async fn read_frame(
+        &self,
+        canvas: &str,
+        frame: &str,
+        headers: HeaderMap,
+    ) -> Response {
+        let fallback = headers.clone();
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::FrameRead {
+                frame_id: frame.to_owned(),
+                headers,
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => {
+                return error_response(
+                    &fallback,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    LOAD_UNAVAILABLE,
+                )
+                .await;
+            }
+        };
+        match receiver.await {
+            Ok(response) => response,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, LOAD_UNAVAILABLE).await
+            }
+        }
+    }
+
     pub(crate) async fn comments(&self, canvas: &str) -> OwnerCommentsRead {
         let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
             Command::Comments {
@@ -402,7 +552,7 @@ impl CanvasOwner {
         }
     }
 
-    async fn frame_canvas(&self, frame: &str) -> Result<Option<String>, Failure> {
+    pub(crate) async fn frame_canvas(&self, frame: &str) -> Result<Option<String>, Failure> {
         let rows = self
             .inner
             .database
@@ -454,6 +604,7 @@ impl Inner {
                     inner: Arc::clone(self),
                     entry: Arc::clone(&entry),
                     state: None,
+                    bursts: HashMap::new(),
                     grew: false,
                 };
                 tokio::spawn(actor.run(receiver));
@@ -478,6 +629,64 @@ impl Inner {
             return Err(());
         }
         Ok(receiver)
+    }
+
+    /// Queues committed room messages for their canvas and returns at once.
+    /// One task per canvas sends them in order; the queue is bounded, so a
+    /// stalled Node loses room messages instead of holding the actor or memory.
+    fn emit_room_messages(&self, canvas: &str, messages: &[String]) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        if messages.is_empty() {
+            return;
+        }
+        self.enqueue_room_batches(canvas, Arc::clone(node), room_batches(messages));
+    }
+
+    fn enqueue_room_batches(&self, canvas: &str, node: Arc<Node>, batches: Vec<Vec<String>>) {
+        let queue = {
+            let mut queues = self
+                .room_queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queues.len() > 64 {
+                queues.retain(|_, weak| weak.strong_count() > 0);
+            }
+            match queues.get(canvas).and_then(Weak::upgrade) {
+                Some(queue) => queue,
+                None => {
+                    let queue = Arc::new(RoomQueue {
+                        canvas: canvas.to_owned(),
+                        node,
+                        state: Mutex::new(RoomQueueState::default()),
+                    });
+                    queues.insert(canvas.to_owned(), Arc::downgrade(&queue));
+                    queue
+                }
+            }
+        };
+        let bytes: usize = batches.iter().flatten().map(String::len).sum();
+        let mut state = queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One commit goes in whole or not at all, and an empty queue always
+        // takes it: a big stack must reach a healthy room entirely.
+        if !state.items.is_empty()
+            && (state.items.len() + batches.len() > ROOM_QUEUE_MAX_BATCHES
+                || state.bytes.saturating_add(bytes) > ROOM_QUEUE_MAX_BYTES)
+        {
+            eprintln!("canvas {canvas} room messages dropped: queue full");
+            return;
+        }
+        state.items.extend(batches);
+        state.bytes += bytes;
+        if !state.running {
+            state.running = true;
+            drop(state);
+            tokio::spawn(run_room_queue(Arc::clone(&queue)));
+        }
     }
 
     fn change_pin(&self, canvas: &str, change: impl FnOnce(&mut Pins)) {
@@ -586,10 +795,65 @@ impl Inner {
     }
 }
 
+fn room_batches(messages: &[String]) -> Vec<Vec<String>> {
+    let mut batches = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut bytes = 0_usize;
+    for message in messages {
+        let size = message.len();
+        if !current.is_empty()
+            && (current.len() >= ROOM_BATCH_MAX
+                || bytes.saturating_add(size).saturating_add(1) > ROOM_BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size).saturating_add(1);
+        current.push(message.clone());
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+async fn run_room_queue(queue: Arc<RoomQueue>) {
+    loop {
+        let next = {
+            let mut state = queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.items.pop_front() {
+                Some(batch) => {
+                    let bytes: usize = batch.iter().map(String::len).sum();
+                    state.bytes = state.bytes.saturating_sub(bytes);
+                    Some(batch)
+                }
+                None => {
+                    state.running = false;
+                    None
+                }
+            }
+        };
+        let Some(batch) = next else {
+            break;
+        };
+        if let Err(error) = queue.node.emit_room_messages(&queue.canvas, &batch).await {
+            eprintln!(
+                "canvas {} room messages not sent: {}",
+                queue.canvas,
+                reasons(&*error)
+            );
+        }
+    }
+}
+
 struct CanvasActor {
     inner: Arc<Inner>,
     entry: Arc<CanvasEntry>,
     state: Option<CanvasState>,
+    bursts: HashMap<String, Burst>,
     grew: bool,
 }
 
@@ -626,6 +890,29 @@ impl CanvasActor {
                 } => {
                     self.note_wait(queued_at);
                     let answer = self.comments(queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
+                Command::Frame {
+                    op,
+                    streaming,
+                    headers,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.frame(*op, streaming, headers, queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
+                Command::FrameRead {
+                    frame_id,
+                    headers,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.frame_read(&frame_id, headers, queued_at).await;
                     self.settle(busy, reply, answer);
                 }
             }
@@ -740,6 +1027,374 @@ impl CanvasActor {
         let cause = reasons(error);
         self.inner.mark_uncertain(&self.entry.canvas, &cause);
         eprintln!("canvas {} edit failed: {cause}", self.entry.canvas);
+    }
+
+    async fn refresh_pending(&mut self, frame: &str) -> Result<(), Failure> {
+        let rows = self
+            .inner
+            .database
+            .owned_rows(PENDING_OF_FRAME, &[frame])
+            .await?;
+        let mut kept = HashSet::new();
+        for row in &rows {
+            let id: Option<String> = row.try_get("before_version_id")?;
+            if let Some(id) = id {
+                kept.insert(id);
+            }
+        }
+        if let Some(state) = self.state.as_mut() {
+            if kept.is_empty() {
+                state.pending_versions.remove(frame);
+            } else {
+                state.pending_versions.insert(frame.to_owned(), kept);
+            }
+        }
+        Ok(())
+    }
+
+    async fn frame(
+        &mut self,
+        mut op: FrameRouteOp,
+        streaming: Option<Result<bool, Failure>>,
+        headers: HeaderMap,
+        queued_at: Instant,
+    ) -> Response {
+        if let Err(problem) = self.ensure_loaded(queued_at).await {
+            return match problem {
+                LoadProblem::Refused(repairs) => refusal_response(&headers, &repairs).await,
+                LoadProblem::Missing => {
+                    error_response(&headers, StatusCode::NOT_FOUND, op.missing_canvas_error()).await
+                }
+                LoadProblem::Unavailable => {
+                    error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                        .await
+                }
+            };
+        }
+        let conflict_frame: Option<JsValue> = {
+            let state = self.state.as_ref().expect("loaded canvas");
+            let find = |frame_id: &str| state.frames.iter().find(|frame| frame.id == frame_id);
+            match &op {
+                FrameRouteOp::UpdateFrame {
+                    frame_id, expected, ..
+                }
+                | FrameRouteOp::Delete {
+                    frame_id, expected, ..
+                } => {
+                    let Some(frame) = find(frame_id) else {
+                        return error_response(&headers, StatusCode::NOT_FOUND, "frame not found")
+                            .await;
+                    };
+                    expected
+                        .is_some_and(|expected| frame.updated_at != expected)
+                        .then(|| frame_json(frame, None, ""))
+                }
+                FrameRouteOp::ApprovalRequest {
+                    frame_id, expected, ..
+                } => {
+                    let Some(frame) = find(frame_id) else {
+                        return error_response(&headers, StatusCode::NOT_FOUND, "frame not found")
+                            .await;
+                    };
+                    (frame.updated_at != *expected).then(|| frame_json(frame, None, ""))
+                }
+                FrameRouteOp::RestoreRequest { frame_id, .. } => {
+                    if find(frame_id).is_none() {
+                        return error_response(&headers, StatusCode::NOT_FOUND, "frame not found")
+                            .await;
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(frame) = conflict_frame {
+            return frame_conflict_response(&headers, frame).await;
+        }
+        if let FrameRouteOp::ApprovalRequest {
+            frame_id,
+            expected: _,
+            status_id,
+            legacy_status,
+            user_id,
+            user_name,
+            actor,
+        } = op
+        {
+            let rows = match self
+                .inner
+                .database
+                .owned_rows(FRAME_STATUSES, &[self.entry.canvas.as_str()])
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    eprintln!(
+                        "canvas {} edit failed: {}",
+                        self.entry.canvas,
+                        reasons(&*error)
+                    );
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            let raw = match rows.first() {
+                Some(row) => match row.try_get::<_, Option<String>>("frame_statuses") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!(
+                            "canvas {} edit failed: {}",
+                            self.entry.canvas,
+                            reasons(&error)
+                        );
+                        return error_response(
+                            &headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            EDIT_UNAVAILABLE,
+                        )
+                        .await;
+                    }
+                },
+                None => None,
+            };
+            let statuses = statuses_from_db(raw);
+            let Some(target) =
+                requested_status(&statuses, status_id.as_deref(), legacy_status.as_deref())
+            else {
+                return error_response(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    "statusId must be one of this canvas’s frame statuses",
+                )
+                .await;
+            };
+            if is_sign_off(target.3)
+                && let Some(streaming) = streaming
+            {
+                match streaming {
+                    Ok(true) => {
+                        return error_response(
+                            &headers,
+                            StatusCode::CONFLICT,
+                            "Wait for the design to finish before approving it.",
+                        )
+                        .await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "canvas {} edit failed, streaming state unknown: {}",
+                            self.entry.canvas,
+                            reasons(&*error)
+                        );
+                        return error_response(
+                            &headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            EDIT_UNAVAILABLE,
+                        )
+                        .await;
+                    }
+                }
+            }
+            op = FrameRouteOp::Approval {
+                frame_id,
+                statuses,
+                target,
+                user_id,
+                user_name,
+                actor,
+            };
+        }
+        if let FrameRouteOp::RestoreRequest {
+            frame_id,
+            version_id,
+            actor,
+        } = op
+        {
+            let rows = match self
+                .inner
+                .database
+                .owned_rows(FRAME_VERSION, &[version_id.as_str(), frame_id.as_str()])
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    eprintln!(
+                        "canvas {} edit failed: {}",
+                        self.entry.canvas,
+                        reasons(&*error)
+                    );
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            let Some(row) = rows.first() else {
+                return error_response(&headers, StatusCode::NOT_FOUND, "version not found").await;
+            };
+            let parsed = (|| -> Result<FrameVersionData, Failure> {
+                Ok(FrameVersionData {
+                    html: column(row, "html")?,
+                    width: column(row, "width")?,
+                    height: column(row, "height")?,
+                })
+            })();
+            let version = match parsed {
+                Ok(version) => version,
+                Err(error) => {
+                    eprintln!(
+                        "canvas {} edit failed: {}",
+                        self.entry.canvas,
+                        reasons(&*error)
+                    );
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            op = FrameRouteOp::Restore {
+                frame_id,
+                version,
+                actor,
+            };
+        }
+        if let Some(frame_id) = op.pending_frame().map(str::to_owned)
+            && let Err(error) = self.refresh_pending(&frame_id).await
+        {
+            eprintln!(
+                "canvas {} edit failed: {}",
+                self.entry.canvas,
+                reasons(&*error)
+            );
+            return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                .await;
+        }
+        let now = now_ms();
+        let burst_idle_ms = self.inner.burst_idle_ms;
+        let outcome = {
+            let state = self.state.as_ref().expect("loaded canvas");
+            apply_frame_route(state, &self.bursts, &op, now, burst_idle_ms)
+        };
+        let RouteApplied {
+            state: next_state,
+            bursts: next_bursts,
+            steps,
+            body,
+            messages,
+        } = match outcome {
+            Ok(applied) => applied,
+            Err(RouteFailure::Invalid(message)) => {
+                return error_response(&headers, StatusCode::BAD_REQUEST, message).await;
+            }
+            Err(RouteFailure::Conflict(message)) => {
+                return error_response(&headers, StatusCode::CONFLICT, message).await;
+            }
+            Err(RouteFailure::FrameNotFound) => {
+                return error_response(&headers, StatusCode::NOT_FOUND, "frame not found").await;
+            }
+            Err(RouteFailure::Random) => {
+                eprintln!("canvas {} edit failed: no random id", self.entry.canvas);
+                return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                    .await;
+            }
+        };
+        if !steps.is_empty() {
+            match self
+                .inner
+                .database
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &steps,
+                    queued_at.into(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    let bytes = next_state.bytes();
+                    self.entry.bytes.store(bytes, Ordering::Release);
+                    self.entry.has_state.store(true, Ordering::Release);
+                    self.state = Some(next_state);
+                    self.bursts = next_bursts;
+                    self.grew = true;
+                    self.inner.emit_room_messages(&self.entry.canvas, &messages);
+                }
+                Err(error) if pool_wait(&*error) => {
+                    eprintln!(
+                        "canvas {} edit waited too long for a connection",
+                        self.entry.canvas
+                    );
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.doubt(&*error);
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            }
+        }
+        match Json::from_text(body) {
+            Ok(json) => json.changed_status(&headers, StatusCode::OK).await,
+            Err(_) => {
+                error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await
+            }
+        }
+    }
+
+    async fn frame_read(
+        &mut self,
+        frame_id: &str,
+        headers: HeaderMap,
+        queued_at: Instant,
+    ) -> Response {
+        match self.ensure_loaded(queued_at).await {
+            Ok(()) => {
+                let Some(frame) = self
+                    .state
+                    .as_ref()
+                    .expect("loaded canvas")
+                    .frames
+                    .iter()
+                    .find(|frame| frame.id == frame_id)
+                else {
+                    return error_response(&headers, StatusCode::NOT_FOUND, "frame not found")
+                        .await;
+                };
+                let body = frame_json(frame, None, "").to_json();
+                match Json::from_text(body) {
+                    Ok(json) => json.answer_status(&headers, StatusCode::OK).await,
+                    Err(_) => {
+                        error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, LOAD_UNAVAILABLE)
+                            .await
+                    }
+                }
+            }
+            Err(LoadProblem::Refused(repairs)) => refusal_response(&headers, &repairs).await,
+            Err(LoadProblem::Missing) => {
+                error_response(&headers, StatusCode::NOT_FOUND, "frame not found").await
+            }
+            Err(LoadProblem::Unavailable) => {
+                error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, LOAD_UNAVAILABLE).await
+            }
+        }
     }
 
     async fn edit(&mut self, edit: ParsedEdit, queued_at: Instant) -> Response {
@@ -957,6 +1612,56 @@ async fn done() -> Response {
     }
 }
 
+pub(crate) async fn error_response(
+    headers: &HeaderMap,
+    status: StatusCode,
+    message: &'static str,
+) -> Response {
+    let body = JsValue::object(vec![("error", JsValue::from(message))]).to_json();
+    match Json::from_text(body) {
+        Ok(json) => json.changed_status(headers, status).await,
+        Err(_) => status.into_response(),
+    }
+}
+
+pub(crate) async fn error_with_role(
+    headers: &HeaderMap,
+    message: &'static str,
+    role: &'static str,
+) -> Response {
+    let body = JsValue::object(vec![
+        ("error", JsValue::from(message)),
+        ("role", JsValue::from(role)),
+    ])
+    .to_json();
+    match Json::from_text(body) {
+        Ok(json) => json.changed_status(headers, StatusCode::FORBIDDEN).await,
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+pub(crate) async fn refusal_response(headers: &HeaderMap, repairs: &Repairs) -> Response {
+    match Json::from_text(refusal_json_text(repairs)) {
+        Ok(json) => json.changed_status(headers, StatusCode::CONFLICT).await,
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+pub(crate) async fn frame_conflict_response(headers: &HeaderMap, frame: JsValue) -> Response {
+    let body = JsValue::object(vec![
+        (
+            "error",
+            JsValue::from("The frame changed while you were editing. Please try again."),
+        ),
+        ("frame", frame),
+    ])
+    .to_json();
+    match Json::from_text(body) {
+        Ok(json) => json.changed_status(headers, StatusCode::CONFLICT).await,
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1095,6 +1800,26 @@ mod tests {
         assert_eq!(entry.pending.load(Ordering::Acquire), MAX_PENDING);
         let health = owner.health();
         assert_eq!((health.queues.depth, health.queues.ops), (0, 0));
+    }
+
+    #[test]
+    fn room_batches_stay_under_the_http_limit_and_keep_order() {
+        let small: Vec<String> = (0..600).map(|at| format!("m{at}")).collect();
+        let batches = room_batches(&small);
+        assert_eq!(batches.len(), 2);
+        assert_eq!((batches[0].len(), batches[1].len()), (512, 88));
+        assert_eq!(batches[0][0], "m0");
+        assert_eq!(batches[1][87], "m599");
+        let big = vec!["x".repeat(5 * 1024 * 1024); 3];
+        let batches = room_batches(&big);
+        assert_eq!(batches.len(), 3);
+        assert!(batches.iter().all(|batch| batch.len() == 1));
+        let mixed = vec![
+            "y".repeat(4 * 1024 * 1024),
+            "z".repeat(4 * 1024 * 1024),
+            "tiny".to_owned(),
+        ];
+        assert_eq!(room_batches(&mixed).len(), 2);
     }
 
     #[tokio::test]

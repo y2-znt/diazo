@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     database::{Database, Value as Param, reasons},
+    express_route,
     json::Json,
     preferences::{fail, is_js_space, parsed_body, secret_matches},
     session::{Sessions, now_ms},
@@ -77,21 +78,23 @@ struct Done {
 
 /// What is asked for, when it is written as the app writes it.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
-    let path = uri.path();
-    let rest = path
-        .strip_suffix('/')
-        .unwrap_or(path)
-        .strip_prefix("/api/agent-keys")?;
-    if rest.is_empty() {
-        return match *method {
-            Method::GET => Some(Asked::List),
-            Method::POST => Some(Asked::Create),
-            _ => None,
-        };
+    let parts = express_route::segments(uri)?;
+    let [api, keys, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    if !express_route::literal(api, "api") || !express_route::literal(keys, "agent-keys") {
+        return None;
     }
-    let id = rest.strip_prefix('/')?;
-    let plain = !id.is_empty() && id.bytes().all(|byte| LETTERS.contains(&byte));
-    (*method == Method::DELETE && plain).then(|| Asked::Delete(id.to_owned()))
+    match (method, rest) {
+        (&Method::GET, []) => Some(Asked::List),
+        (&Method::POST, []) => Some(Asked::Create),
+        (&Method::DELETE, [id]) => {
+            let id = express_route::param(id)?;
+            let plain = !id.is_empty() && id.bytes().all(|byte| LETTERS.contains(&byte));
+            plain.then_some(Asked::Delete(id))
+        }
+        _ => None,
+    }
 }
 
 impl AgentKeys {
@@ -287,13 +290,26 @@ mod tests {
             assert_eq!(asked(Method::DELETE, uri), key, "{uri}");
             assert_eq!(asked(Method::GET, uri), None, "{uri}");
         }
+        for uri in ["/api/Agent-Keys/", "/api/AGENT-KEYS?x=1"] {
+            assert_eq!(asked(Method::GET, uri), Some(Asked::List), "{uri}");
+            assert_eq!(asked(Method::POST, uri), Some(Asked::Create), "{uri}");
+        }
+        assert_eq!(
+            asked(Method::DELETE, "/api/agent-keys/a%62/"),
+            Some(Asked::Delete("ab".to_owned()))
+        );
+        assert_eq!(
+            asked(Method::DELETE, "/API/Agent-Keys/a-B_9"),
+            Some(Asked::Delete("a-B_9".to_owned()))
+        );
         for uri in [
             "/api/agent-keys//",
             "/api/agent-keys/a/b",
-            "/api/agent-keys/a%62",
+            "/api/agent-keys/a%2Fb",
+            "/api/agent-keys/%62%61%64!",
             "/api/agent-keysabc",
-            "/api/Agent-keys/a",
             "/api/agent-runners",
+            "/api/%61gent-keys/a",
         ] {
             for method in [Method::GET, Method::POST, Method::DELETE] {
                 assert_eq!(asked(method, uri), None, "{uri}");

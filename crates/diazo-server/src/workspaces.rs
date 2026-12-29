@@ -24,7 +24,6 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::sleep};
@@ -33,6 +32,7 @@ use tokio_postgres::Row;
 use crate::{
     canvases::lock,
     database::{Database, Value as Param, commit_uncertain, reasons},
+    express_route,
     json::Json,
     node::{AWAY, Node},
     preferences::{fail, is_js_space, parsed_body, secret_matches},
@@ -421,53 +421,43 @@ struct SeatsBody {
 /// What is asked for, when it is written as the app writes it. Express matches
 /// `/api/workspaces` and its literal parts whatever their case.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
-    let path = uri.path();
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let lower = path.to_ascii_lowercase();
-    const PREFIX: &str = "/api/workspaces";
-    if lower == PREFIX {
+    let parts = express_route::segments(uri)?;
+    let literal = express_route::literal;
+    let [api, workspaces, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    if !literal(api, "api") || !literal(workspaces, "workspaces") {
+        return None;
+    }
+    if rest.is_empty() {
         return match *method {
             Method::GET => Some(Asked::List),
             Method::POST => Some(Asked::Create),
             _ => None,
         };
     }
-    lower.strip_prefix("/api/workspaces/")?;
-    let rest = &path[PREFIX.len() + 1..];
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.iter().any(|part| part.is_empty()) {
-        return None;
-    }
-    let decode = |part: &str| {
-        percent_decode_str(part)
-            .decode_utf8()
-            .ok()
-            .map(|s| s.into_owned())
-    };
-    let id = decode(parts[0])?;
-    match parts.len() {
+    let id = express_route::param(rest[0])?;
+    match rest.len() {
         1 => match *method {
             Method::GET => Some(Asked::Detail(id)),
             Method::PATCH => Some(Asked::Rename(id)),
             Method::DELETE => Some(Asked::Delete(id)),
             _ => None,
         },
-        2 if parts[1].eq_ignore_ascii_case("frame-statuses") && *method == Method::PUT => {
+        2 if literal(rest[1], "frame-statuses") && *method == Method::PUT => {
             Some(Asked::FrameStatuses(id))
         }
-        2 if parts[1].eq_ignore_ascii_case("members") && *method == Method::POST => {
-            Some(Asked::AddMember(id))
-        }
-        3 if parts[1].eq_ignore_ascii_case("members") => {
-            let user = decode(parts[2])?;
+        2 if literal(rest[1], "members") && *method == Method::POST => Some(Asked::AddMember(id)),
+        3 if literal(rest[1], "members") => {
+            let user = express_route::param(rest[2])?;
             match *method {
                 Method::PATCH => Some(Asked::SetRole(id, user)),
                 Method::DELETE => Some(Asked::RemoveMember(id, user)),
                 _ => None,
             }
         }
-        3 if parts[1].eq_ignore_ascii_case("invites") && *method == Method::DELETE => {
-            let invite = decode(parts[2])?;
+        3 if literal(rest[1], "invites") && *method == Method::DELETE => {
+            let invite = express_route::param(rest[2])?;
             Some(Asked::DeleteInvite(id, invite))
         }
         _ => None,
@@ -2187,7 +2177,7 @@ fn avatar_url(image: Option<&str>) -> Option<String> {
     (plain && ["png", "jpg", "webp", "gif"].contains(&ext)).then(|| image.to_owned())
 }
 
-fn random_id<const N: usize>() -> Result<String, Failure> {
+pub(crate) fn random_id<const N: usize>() -> Result<String, Failure> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes)?;
     Ok(bytes
@@ -2366,6 +2356,14 @@ mod tests {
             Some(Asked::DeleteInvite("abc".to_owned(), "i-1".to_owned()))
         );
         assert_eq!(
+            asked(Method::PATCH, "/API/Workspaces/%61bc/Members/%75-1/"),
+            Some(Asked::SetRole("abc".to_owned(), "u-1".to_owned()))
+        );
+        assert_eq!(
+            asked(Method::PUT, "/api/workspaces/abc/FRAME-STATUSES/"),
+            Some(Asked::FrameStatuses("abc".to_owned()))
+        );
+        assert_eq!(
             asked(Method::PATCH, "/api/Workspaces/abc"),
             Some(Asked::Rename("abc".to_owned()))
         );
@@ -2387,6 +2385,8 @@ mod tests {
             (Method::GET, "/api/workspaces//"),
             (Method::GET, "/api/workspaces/a/b/c/d"),
             (Method::HEAD, "/api/workspaces"),
+            (Method::PATCH, "/api/workspaces/%"),
+            (Method::GET, "/api/%77orkspaces/abc"),
         ] {
             assert_eq!(asked(method.clone(), uri), None, "{method} {uri}");
         }

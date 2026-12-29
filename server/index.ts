@@ -777,6 +777,41 @@ if (versionsFile) {
     await resumeCanvasWrites()
     res.json({ ok: true })
   })
+  /* DIA-60-3: whether Node holds a live stream or playback for a frame, so a
+     sign-off through the Rust owner is refused while the design is written. */
+  app.get('/internal/frames/:id/streaming', (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+    res.json({ streaming: actions.isFrameStreaming(req.params.id) })
+  })
+  /* DIA-60-3: frame mutations committed by the Rust owner, told to the room
+     Node still holds. Only the messages the owner routes produce; a stack
+     arrives as one batch, in order. */
+  const ownerRoomMessages = new Set(['frame:created', 'frame:updated', 'frame:deleted', 'frame:lint'])
+  const isOwnerRoomMessage = (value: unknown) =>
+    !!value &&
+    typeof value === 'object' &&
+    typeof (value as { type?: unknown }).type === 'string' &&
+    ownerRoomMessages.has((value as { type: string }).type)
+  app.post(
+    '/internal/rooms/:canvas/emit',
+    (req, res, next) => {
+      if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+      next()
+    },
+    express.json({ limit: '12mb' }),
+    (req, res) => {
+      const body = req.body as unknown
+      const messages = Array.isArray(body)
+        ? body
+        : body && typeof body === 'object' && Array.isArray((body as { messages?: unknown }).messages)
+          ? (body as { messages: unknown[] }).messages
+          : [body]
+      if (messages.length === 0 || messages.length > 2000 || !messages.every(isOwnerRoomMessage))
+        return res.status(400).json({ error: 'bad room message' })
+      for (const message of messages) broadcast(req.params.canvas, message as ServerMessage)
+      res.status(204).end()
+    },
+  )
 }
 
 /* how many canvases have their frame HTML in memory (store.load / evictIdle) */

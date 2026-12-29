@@ -557,7 +557,7 @@ impl CanvasState {
     }
 }
 
-fn frame_json(frame: &CanvasFrame, page: Option<&str>, first_page: &str) -> JsValue {
+pub(crate) fn frame_json(frame: &CanvasFrame, page: Option<&str>, first_page: &str) -> JsValue {
     let mut fields = vec![
         ("id", JsValue::from(frame.id.clone())),
         ("canvasId", JsValue::from(frame.canvas_id.clone())),
@@ -1224,7 +1224,155 @@ fn pages_of(canvas: &str, raw: Option<String>, repairs: &mut Repairs) -> Pages {
     Pages { value, ids }
 }
 
-type Status = (String, String, String, &'static str);
+pub(crate) type Status = (String, String, String, &'static str);
+
+pub(crate) fn statuses_from_db(raw: Option<String>) -> Vec<Status> {
+    let mut repairs = Repairs::default();
+    statuses_of(raw, &mut repairs)
+}
+
+fn default_status(item: (&'static str, &'static str, &'static str, &'static str)) -> Status {
+    (
+        item.0.to_owned(),
+        item.1.to_owned(),
+        item.2.to_owned(),
+        item.3,
+    )
+}
+
+pub(crate) fn first_of_category(statuses: &[Status], category: &str) -> Status {
+    if let Some(found) = statuses.iter().find(|status| status.3 == category) {
+        return found.clone();
+    }
+    if let Some(found) = DEFAULT_FRAME_STATUSES
+        .iter()
+        .find(|status| status.3 == category)
+    {
+        return default_status(*found);
+    }
+    default_status(DEFAULT_FRAME_STATUSES[0])
+}
+
+pub(crate) fn approval_category(approval: &JsValue) -> String {
+    if let Some(category) = approval.get("category")
+        && category.truthy()
+    {
+        return category
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "\0".to_owned());
+    }
+    match approval.get("status").and_then(JsValue::as_str) {
+        Some("ready_for_dev") => "approved".to_owned(),
+        Some("needs_review") => "review".to_owned(),
+        _ => "draft".to_owned(),
+    }
+}
+
+pub(crate) fn is_sign_off(category: &str) -> bool {
+    matches!(category, "approved" | "done")
+}
+
+pub(crate) fn is_approved_approval(approval: &JsValue) -> bool {
+    is_sign_off(&approval_category(approval))
+}
+
+pub(crate) fn is_reopened_approval(approval: &JsValue) -> bool {
+    if !approval.truthy() {
+        return false;
+    }
+    if matches!(approval.get("reopened"), Some(JsValue::Bool(true))) {
+        return true;
+    }
+    let no_category = approval
+        .get("category")
+        .is_none_or(|category| !category.truthy());
+    no_category && approval.get("status").and_then(JsValue::as_str) == Some("needs_review")
+}
+
+pub(crate) fn frame_status_of(approval: &JsValue, statuses: &[Status]) -> Status {
+    let category = approval_category(approval);
+    let own = approval
+        .get("statusId")
+        .and_then(JsValue::as_str)
+        .and_then(|id| statuses.iter().find(|status| status.0 == id));
+    if let Some(own) = own
+        && own.3 == category
+    {
+        return own.clone();
+    }
+    first_of_category(statuses, &category)
+}
+
+pub(crate) fn find_frame_status(statuses: &[Status], query: &str) -> Option<Status> {
+    let query = js_trim(query);
+    if query.is_empty() {
+        return None;
+    }
+    if let Some(found) = statuses.iter().find(|status| status.0 == query) {
+        return Some(found.clone());
+    }
+    let lower = query.to_lowercase();
+    if let Some(found) = statuses
+        .iter()
+        .find(|status| status.1.to_lowercase() == lower)
+    {
+        return Some(found.clone());
+    }
+    let category = match lower.as_str() {
+        "ready_for_dev" => "approved",
+        "needs_review" => "review",
+        "draft" => "draft",
+        "review" => "review",
+        "approved" => "approved",
+        "done" => "done",
+        _ => return None,
+    };
+    Some(first_of_category(statuses, category))
+}
+
+pub(crate) fn requested_status(
+    statuses: &[Status],
+    status_id: Option<&str>,
+    legacy_status: Option<&str>,
+) -> Option<Status> {
+    if let Some(id) = status_id {
+        return statuses.iter().find(|status| status.0 == id).cloned();
+    }
+    match legacy_status {
+        Some(status @ ("ready_for_dev" | "draft")) => find_frame_status(statuses, status),
+        _ => None,
+    }
+}
+
+pub(crate) fn clears_status(target: &Status, statuses: &[Status]) -> bool {
+    target.0 == first_of_category(statuses, "draft").0
+}
+
+pub(crate) fn status_record_json(
+    target: &Status,
+    user_name: &str,
+    user_id: &str,
+    at: i64,
+    frame_updated_at: i64,
+) -> JsValue {
+    let legacy = if is_sign_off(target.3) {
+        "ready_for_dev"
+    } else if target.3 == "review" {
+        "needs_review"
+    } else {
+        "draft"
+    };
+    JsValue::object(vec![
+        ("status", JsValue::from(legacy)),
+        ("statusId", JsValue::from(target.0.clone())),
+        ("category", JsValue::from(target.3)),
+        ("approvedBy", JsValue::from(user_name)),
+        ("approvedByUserId", JsValue::from(user_id)),
+        ("approvedAt", JsValue::from(at)),
+        ("approvedFrameUpdatedAt", JsValue::from(frame_updated_at)),
+    ])
+}
 
 fn default_statuses() -> Vec<Status> {
     DEFAULT_FRAME_STATUSES
@@ -1369,7 +1517,7 @@ fn collapse_spaces(text: &str) -> String {
     out
 }
 
-fn js_len(text: &str) -> usize {
+pub(crate) fn js_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
