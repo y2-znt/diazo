@@ -28,10 +28,11 @@ pub struct CanvasRoute {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Asked<'a> {
+pub(crate) enum Asked<'a> {
     Canvas { id: &'a str, page: Option<&'a str> },
     Guideline { canvas: &'a str, name: &'a str },
     FrameVersion { frame: &'a str, id: &'a str },
+    FrameVersions { frame: &'a str },
 }
 
 impl CanvasRoute {
@@ -64,6 +65,7 @@ impl CanvasRoute {
             Asked::FrameVersion { frame, id } => {
                 self.history.frame_version(frame, id).await.map(Arc::new)
             }
+            Asked::FrameVersions { .. } => None,
         }
     }
 }
@@ -73,7 +75,7 @@ impl<'a> Asked<'a> {
         match *self {
             Asked::Canvas { id, .. } => On::Canvas(id),
             Asked::Guideline { canvas, .. } => On::Canvas(canvas),
-            Asked::FrameVersion { frame, .. } => On::Frame(frame),
+            Asked::FrameVersion { frame, .. } | Asked::FrameVersions { frame } => On::Frame(frame),
         }
     }
 }
@@ -87,7 +89,7 @@ async fn in_time<T>(work: impl Future<Output = Option<T>>) -> Option<T> {
 
 /// What is asked for, when it is written as the app writes it. The other ways
 /// Express reads an address are its own business.
-fn asked<'a>(method: &Method, uri: &'a Uri) -> Option<Asked<'a>> {
+pub(crate) fn asked<'a>(method: &Method, uri: &'a Uri) -> Option<Asked<'a>> {
     if method != Method::GET {
         return None;
     }
@@ -105,6 +107,9 @@ fn asked<'a>(method: &Method, uri: &'a Uri) -> Option<Asked<'a>> {
         }
         (&["frames", frame, "versions", id], None) => {
             (is_plain(frame) && is_plain(id)).then_some(Asked::FrameVersion { frame, id })
+        }
+        (&["frames", frame, "versions"], None) => {
+            is_plain(frame).then_some(Asked::FrameVersions { frame })
         }
         _ => None,
     }
@@ -155,6 +160,10 @@ mod tests {
                     id: "v-1",
                 },
             ),
+            (
+                "/api/frames/f/versions",
+                Asked::FrameVersions { frame: "f" },
+            ),
         ] {
             let uri = Uri::from_static(uri);
             assert_eq!(asked(&Method::GET, &uri), Some(expected), "{uri}");
@@ -187,7 +196,6 @@ mod tests {
             "/api/canvases/a/guidelines/my%20doc/history",
             "/api/canvases/a/guidelines/../history",
             "/api/canvases/a:b/guidelines/design.md/history",
-            "/api/frames/f/versions",
             "/api/frames/f/versions/",
             "/api/frames/f/versions/v/",
             "/api/frames/f/versions/v?x=1",

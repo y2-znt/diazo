@@ -15,6 +15,7 @@ use diazo_server::{
     access::Access,
     agent_default::AgentDefault,
     agent_keys::AgentKeys,
+    canvas_load::CanvasLoad,
     canvas_route::CanvasRoute,
     canvases::Canvases,
     database::Database,
@@ -67,10 +68,12 @@ fn check_trial_settings(
     production: bool,
     writes: Option<&str>,
     preview: Option<&str>,
+    load: Option<&str>,
 ) -> Result<(), Failure> {
     for (name, value) in [
         ("DIAZO_TEST_SESSION_WRITES", writes),
         ("DIAZO_TEST_SESSION_PREVIEW", preview),
+        ("DIAZO_TEST_CANVAS_LOAD", load),
     ] {
         if value == Some("1") && (!debug || production) {
             return Err(
@@ -89,6 +92,7 @@ async fn serve_http() -> Result<(), Failure> {
         production,
         variable("DIAZO_TEST_SESSION_WRITES")?.as_deref(),
         variable("DIAZO_TEST_SESSION_PREVIEW")?.as_deref(),
+        variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref(),
     )?;
     let port = match env::var("PORT") {
         Ok(value) => value
@@ -146,10 +150,25 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
+                    let canvas_load = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| {
+                            CanvasLoad::new(
+                                Arc::clone(&core.database),
+                                Access::new(core.sessions.clone(), Arc::clone(&node)),
+                                versions.clone(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
                     Parts {
                         rooms: Some(rooms),
                         session_preview,
                         session_writes,
+                        canvas_load,
                         canvases: core
                             .as_ref()
                             .map(|core| canvas_route(Arc::clone(&node), core)),
@@ -382,10 +401,12 @@ mod tests {
 
     #[test]
     fn trial_settings_need_a_debug_build_outside_production() {
-        assert!(check_trial_settings(true, false, Some("1"), Some("1")).is_ok());
-        assert!(check_trial_settings(true, false, Some(""), None).is_ok());
-        assert!(check_trial_settings(false, false, Some("1"), None).is_err());
-        assert!(check_trial_settings(true, true, Some("1"), None).is_err());
-        assert!(check_trial_settings(false, false, None, Some("1")).is_err());
+        assert!(check_trial_settings(true, false, Some("1"), Some("1"), Some("1")).is_ok());
+        assert!(check_trial_settings(true, false, Some(""), None, None).is_ok());
+        assert!(check_trial_settings(false, false, Some("1"), None, None).is_err());
+        assert!(check_trial_settings(true, true, Some("1"), None, None).is_err());
+        assert!(check_trial_settings(false, false, None, Some("1"), None).is_err());
+        assert!(check_trial_settings(false, false, None, None, Some("1")).is_err());
+        assert!(check_trial_settings(true, true, None, None, Some("1")).is_err());
     }
 }

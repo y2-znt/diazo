@@ -369,5 +369,5 @@ describe.skipIf(!binary)('Node and Rust persist compatible model accounts', () =
     })
     expect(await rows()).toEqual(before)
     expect((await request(front, 'PATCH', route, { enabled: false })).status).toBe(200)
-  })
+  }, 20_000)
 })

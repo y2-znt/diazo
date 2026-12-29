@@ -128,6 +128,7 @@ const schema = {
   /* ---------------------------------------------------------- auth */
   DIAZO_TEST_PASSWORD_BIN: str({ default: undefined }),
   DIAZO_TEST_SESSION_WRITES: bool({ default: false }),
+  DIAZO_TEST_CANVAS_LOAD: bool({ default: false }),
   BETTER_AUTH_SECRET: str({
     devDefault: 'doop-dev-secret-not-for-production',
     desc: 'Signs sessions and OAuth tokens; must be set in production',
@@ -428,8 +429,13 @@ function parse() {
      development (bun run dev, the test harness), so say so */
   source.NODE_ENV ??= 'development'
   const parsed = cleanEnv(source, schema, { reporter })
-  if (parsed.isProduction && (parsed.DIAZO_TEST_SESSION_WRITES || parsed.DIAZO_TEST_PASSWORD_BIN)) {
-    throw new Error('DIAZO_TEST_SESSION_WRITES and DIAZO_TEST_PASSWORD_BIN are only available outside production')
+  if (
+    parsed.isProduction &&
+    (parsed.DIAZO_TEST_SESSION_WRITES || parsed.DIAZO_TEST_PASSWORD_BIN || parsed.DIAZO_TEST_CANVAS_LOAD)
+  ) {
+    throw new Error(
+      'DIAZO_TEST_SESSION_WRITES, DIAZO_TEST_PASSWORD_BIN and DIAZO_TEST_CANVAS_LOAD are only available outside production',
+    )
   }
   return parsed
 }

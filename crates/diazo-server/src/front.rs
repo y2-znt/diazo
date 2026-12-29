@@ -22,7 +22,7 @@ use axum::{
         uri::Scheme,
     },
     response::{IntoResponse, Response},
-    routing::{delete, post},
+    routing::{delete, get, post},
 };
 use hyper::upgrade::{self, OnUpgrade};
 use hyper_util::{
@@ -35,6 +35,7 @@ use tokio::io::copy_bidirectional;
 use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
+    canvas_load::CanvasLoad,
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
     mcp_connections::McpConnections,
@@ -90,6 +91,7 @@ pub struct Parts {
     pub mcp_metadata: Option<McpMetadata>,
     pub mcp_connections: Option<McpConnections>,
     pub canvases: Option<CanvasRoute>,
+    pub canvas_load: Option<CanvasLoad>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
@@ -213,6 +215,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             post(model_account_change),
         );
     }
+    if front.parts.canvas_load.is_some() {
+        router = router.route(
+            "/internal/test/canvases/{canvas}/comments",
+            get(canvas_comments),
+        );
+    }
     if front.parts.workspaces.is_some() {
         router = router
             .route("/internal/users/{user}/purge", delete(workspace_purge))
@@ -264,6 +272,21 @@ async fn session_write(
     tokio::spawn(async move { writes.write(&body).await })
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn canvas_comments(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(canvas): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(load) = front.parts.canvas_load.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !load.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    load.comments(&canvas, &headers).await
 }
 
 async fn model_account_change(
@@ -488,12 +511,16 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
     {
         return answer;
     }
-    if let Some(canvases) = &front.parts.canvases
-        && protocol.is_none()
-        && request.body().is_end_stream()
-    {
+    if protocol.is_none() && request.body().is_end_stream() {
         let (method, uri, headers) = (request.method(), request.uri(), request.headers());
-        if let Some(answer) = canvases.answer(method, uri, headers).await {
+        if let Some(load) = &front.parts.canvas_load
+            && let Some(answer) = load.answer(method, uri, headers).await
+        {
+            return answer;
+        }
+        if let Some(canvases) = &front.parts.canvases
+            && let Some(answer) = canvases.answer(method, uri, headers).await
+        {
             return answer;
         }
     }

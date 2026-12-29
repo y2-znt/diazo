@@ -51,6 +51,13 @@ impl Json {
         }
     }
 
+    /// Bytes already written as `JSON.stringify` writes them.
+    pub fn from_text(text: String) -> Result<Self, Failure> {
+        let bytes = Bytes::from(text);
+        let etag = express_etag(&bytes).try_into()?;
+        Ok(Self::new(bytes, etag))
+    }
+
     /// Bytes of text, before it is packed.
     pub fn unpacked(&self) -> usize {
         self.text.len()
