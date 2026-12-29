@@ -17,6 +17,7 @@ use diazo_server::{
     agent_keys::AgentKeys,
     canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
+    canvas_frames::FrameRoutes,
     canvas_load::CanvasLoad,
     canvas_owner::CanvasOwner,
     canvas_route::CanvasRoute,
@@ -162,10 +163,10 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
-                    let canvas_access = if cfg!(debug_assertions)
+                    let owner_trial = cfg!(debug_assertions)
                         && !production
-                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1")
-                    {
+                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1");
+                    let canvas_access = if owner_trial {
                         core.as_ref().map(|core| {
                             Arc::new(CanvasAccess::new(
                                 Arc::clone(&core.database),
@@ -176,20 +177,26 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
-                    let canvas_owner = if cfg!(debug_assertions)
-                        && !production
-                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1")
-                    {
+                    let canvas_owner = if owner_trial {
                         let idle = Duration::from_millis(canvas_idle_ms()?);
+                        let burst_idle = Duration::from_millis(canvas_burst_idle_ms()?);
                         core.as_ref().map(|core| {
-                            Arc::new(CanvasOwner::new(
+                            Arc::new(CanvasOwner::serving(
                                 Arc::clone(&core.database),
                                 versions.clone(),
                                 idle,
+                                Some(Arc::clone(&node)),
+                                burst_idle,
                             ))
                         })
                     } else {
                         None
+                    };
+                    let frame_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => {
+                            Some(FrameRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
+                        _ => None,
                     };
                     let canvas_load = if cfg!(debug_assertions)
                         && !production
@@ -231,6 +238,7 @@ async fn serve_http() -> Result<(), Failure> {
                         canvas_load,
                         canvas_edits,
                         canvas_owner,
+                        frame_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {
@@ -347,6 +355,16 @@ fn canvas_idle_ms() -> Result<u64, Failure> {
             .parse()
             .map_err(|_| format!("CANVAS_IDLE_MS is not a number of milliseconds: {value}").into()),
         None => Ok(CANVAS_IDLE_MS),
+    }
+}
+
+/// Test-only window for open version bursts; two minutes when unset.
+fn canvas_burst_idle_ms() -> Result<u64, Failure> {
+    match variable("DIAZO_TEST_BURST_IDLE_MS")? {
+        Some(value) => value.parse().map_err(|_| {
+            format!("DIAZO_TEST_BURST_IDLE_MS is not a number of milliseconds: {value}").into()
+        }),
+        None => Ok(120_000),
     }
 }
 

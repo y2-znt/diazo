@@ -21,13 +21,15 @@ use tokio_postgres::Row;
 
 use crate::{
     canvas_state::{
-        CanvasComment, CanvasComponent, CanvasFrame, CanvasState, CanvasToken, LatestVersion,
-        Pages, VersionRow,
+        self, CanvasComment, CanvasComponent, CanvasFrame, CanvasState, CanvasToken, LatestVersion,
+        Pages, Status, VersionRow, clears_status, frame_json, is_approved_approval, js_len,
+        status_record_json,
     },
     database::{Database, Param, reasons},
     jsjson::JsValue,
     json::Json,
     preferences::secret_matches,
+    workspaces::random_id,
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -320,6 +322,181 @@ struct VersionInput {
     saved_by: String,
     saved_by_kind: Option<String>,
     run_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RouteActor {
+    pub name: String,
+    pub kind: &'static str,
+    pub run_id: Option<String>,
+    pub client_id: Option<String>,
+}
+
+impl RouteActor {
+    pub(crate) fn message_json(&self) -> JsValue {
+        let mut fields = vec![
+            ("name", JsValue::from(self.name.clone())),
+            ("kind", JsValue::from(self.kind)),
+            ("color", JsValue::from(color_for(&self.name))),
+        ];
+        if let Some(client_id) = &self.client_id {
+            fields.push(("clientId", JsValue::from(client_id.clone())));
+        }
+        JsValue::object(fields)
+    }
+}
+
+/// `colorFor` of `shared/types.ts`, over UTF-16 code units as JavaScript reads it.
+pub(crate) fn color_for(key: &str) -> String {
+    const PALETTE: [&str; 8] = [
+        "#2743EE", "#0E9F6E", "#8B5CF6", "#D0341F", "#C77800", "#D62A7E", "#6B7A0C", "#8E2E5C",
+    ];
+    let mut hash = 0_u32;
+    for unit in key.encode_utf16() {
+        hash = hash.wrapping_mul(31).wrapping_add(u32::from(unit));
+    }
+    PALETTE[usize::try_from(hash % PALETTE.len() as u32).unwrap_or(0)].to_owned()
+}
+
+#[derive(Clone)]
+pub(crate) struct Burst {
+    pub actor_name: String,
+    pub actor_kind: &'static str,
+    pub actor_run_id: Option<String>,
+    pub last_at: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct FrameVersionData {
+    pub html: String,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone)]
+pub(crate) enum FrameRouteOp {
+    Create {
+        body: Value,
+        actor: RouteActor,
+    },
+    UpdateFrame {
+        frame_id: String,
+        expected: Option<i64>,
+        body: Value,
+        actor: RouteActor,
+    },
+    Delete {
+        frame_id: String,
+        expected: Option<i64>,
+        actor: RouteActor,
+    },
+    Stack {
+        writes: Vec<(String, f64)>,
+        actor: RouteActor,
+    },
+    Lint {
+        frame_id: String,
+        lint: JsValue,
+        actor: RouteActor,
+    },
+    RestoreRequest {
+        frame_id: String,
+        version_id: String,
+        actor: RouteActor,
+    },
+    Restore {
+        frame_id: String,
+        version: FrameVersionData,
+        actor: RouteActor,
+    },
+    ApprovalRequest {
+        frame_id: String,
+        expected: i64,
+        status_id: Option<String>,
+        legacy_status: Option<String>,
+        user_id: String,
+        user_name: String,
+        actor: RouteActor,
+    },
+    Approval {
+        frame_id: String,
+        statuses: Vec<Status>,
+        target: Status,
+        user_id: String,
+        user_name: String,
+        actor: RouteActor,
+    },
+}
+
+impl FrameRouteOp {
+    pub(crate) fn missing_canvas_error(&self) -> &'static str {
+        match self {
+            Self::Create { .. } | Self::Stack { .. } => "not found",
+            _ => "frame not found",
+        }
+    }
+
+    pub(crate) fn pending_frame(&self) -> Option<&str> {
+        match self {
+            Self::UpdateFrame { frame_id, .. }
+            | Self::RestoreRequest { frame_id, .. }
+            | Self::Restore { frame_id, .. } => Some(frame_id),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum RouteFailure {
+    Invalid(&'static str),
+    Conflict(&'static str),
+    FrameNotFound,
+    Random,
+}
+
+pub(crate) struct RouteApplied {
+    pub state: CanvasState,
+    pub bursts: HashMap<String, Burst>,
+    pub steps: Vec<Step>,
+    pub body: String,
+    pub messages: Vec<String>,
+}
+
+struct RoutePrior {
+    id: String,
+    canvas_id: String,
+    html: String,
+    width: f64,
+    height: f64,
+    updated_at: i64,
+    updated_by: String,
+}
+
+impl RoutePrior {
+    fn of(frame: &CanvasFrame) -> Self {
+        Self {
+            id: frame.id.clone(),
+            canvas_id: frame.canvas_id.clone(),
+            html: frame.html.clone(),
+            width: frame.width,
+            height: frame.height,
+            updated_at: frame.updated_at,
+            updated_by: frame.updated_by.clone(),
+        }
+    }
+}
+
+struct RoutePatch {
+    name: Option<String>,
+    page_id: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    html: Option<String>,
+    hidden: Option<bool>,
+    locked: Option<bool>,
+    z: Option<f64>,
+    rotation: Option<Option<f64>>,
 }
 
 pub struct CanvasEdits {
@@ -2384,6 +2561,857 @@ fn owner_delete_comment(
     Ok(steps)
 }
 
+/// Applies one public frame route request to a copy of the canvas state. The
+/// steps commit it; moving the copy into memory and telling the room happen
+/// only after the commit.
+pub(crate) fn apply_frame_route(
+    state: &CanvasState,
+    bursts: &HashMap<String, Burst>,
+    op: &FrameRouteOp,
+    now: i64,
+    burst_idle_ms: i64,
+) -> Result<RouteApplied, RouteFailure> {
+    let mut next = state.clone();
+    let mut next_bursts = bursts.clone();
+    let (steps, body, messages) = match op {
+        FrameRouteOp::Create { body, actor } => {
+            apply_route_create(&mut next, &mut next_bursts, body, actor, now)?
+        }
+        FrameRouteOp::UpdateFrame {
+            frame_id,
+            body,
+            actor,
+            ..
+        } => apply_route_update(
+            &mut next,
+            &mut next_bursts,
+            frame_id,
+            body,
+            actor,
+            now,
+            burst_idle_ms,
+        )?,
+        FrameRouteOp::Delete {
+            frame_id, actor, ..
+        } => apply_route_delete(&mut next, &mut next_bursts, frame_id, actor, now)?,
+        FrameRouteOp::Stack { writes, actor } => apply_route_stack(&mut next, writes, actor, now)?,
+        FrameRouteOp::Lint {
+            frame_id,
+            lint,
+            actor,
+        } => apply_route_lint(&mut next, frame_id, lint, actor, now)?,
+        FrameRouteOp::Restore {
+            frame_id,
+            version,
+            actor,
+        } => apply_route_restore(
+            &mut next,
+            &mut next_bursts,
+            frame_id,
+            version,
+            actor,
+            now,
+            burst_idle_ms,
+        )?,
+        FrameRouteOp::Approval {
+            frame_id,
+            statuses,
+            target,
+            user_id,
+            user_name,
+            actor,
+        } => apply_route_approval(
+            &mut next, frame_id, statuses, target, user_id, user_name, actor, now,
+        )?,
+        FrameRouteOp::ApprovalRequest { .. } | FrameRouteOp::RestoreRequest { .. } => {
+            return Err(RouteFailure::Random);
+        }
+    };
+    Ok(RouteApplied {
+        state: next,
+        bursts: next_bursts,
+        steps,
+        body,
+        messages,
+    })
+}
+
+fn frame_index(state: &CanvasState, frame_id: &str) -> Result<usize, RouteFailure> {
+    state
+        .frames
+        .iter()
+        .position(|frame| frame.id == frame_id)
+        .ok_or(RouteFailure::FrameNotFound)
+}
+
+fn body_map(body: &Value) -> serde_json::Map<String, Value> {
+    body.as_object().cloned().unwrap_or_default()
+}
+
+fn finite_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
+        _ => None,
+    }
+}
+
+fn js_number(value: f64) -> String {
+    JsValue::Number(value).to_json()
+}
+
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(number) => number.as_f64().map_or_else(|| "NaN".to_owned(), js_number),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".to_owned(),
+    }
+}
+
+fn route_name(value: Option<&Value>) -> String {
+    match value {
+        Some(value) if js_truthy(value) => js_string(value),
+        _ => "Frame".to_owned(),
+    }
+}
+
+fn js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+fn normalize_rotation(deg: f64) -> Option<f64> {
+    if !deg.is_finite() {
+        return None;
+    }
+    let wrapped = (((deg % 360.0) + 540.0) % 360.0) - 180.0;
+    let mut rounded = js_round(wrapped * 100.0) / 100.0;
+    if rounded == -180.0 {
+        rounded = 180.0;
+    }
+    (rounded != 0.0).then_some(rounded)
+}
+
+fn shared_span(left: &str, right: &str) -> usize {
+    let a: Vec<u16> = left.encode_utf16().collect();
+    let b: Vec<u16> = right.encode_utf16().collect();
+    let mut prefix = 0;
+    let limit = a.len().min(b.len());
+    while prefix < limit && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    let room = limit - prefix;
+    while suffix < room && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    prefix + suffix
+}
+
+fn base36(mut value: u32) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if value == 0 {
+        return "0".to_owned();
+    }
+    let mut out = Vec::new();
+    while value > 0 {
+        out.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn lint_doc_key(frame: &CanvasFrame) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in frame.html.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!(
+        "{}.{}@{}x{}",
+        base36(hash),
+        js_len(&frame.html),
+        js_number(js_round(frame.width)),
+        js_number(js_round(frame.height))
+    )
+}
+
+fn created_frame_json(frame: &CanvasFrame) -> JsValue {
+    let mut fields = vec![
+        ("id", JsValue::from(frame.id.clone())),
+        ("canvasId", JsValue::from(frame.canvas_id.clone())),
+        ("name", JsValue::from(frame.name.clone())),
+        ("x", JsValue::from(frame.x)),
+        ("y", JsValue::from(frame.y)),
+        ("width", JsValue::from(frame.width)),
+        ("height", JsValue::from(frame.height)),
+        ("html", JsValue::from(frame.html.clone())),
+        ("createdAt", JsValue::from(frame.created_at)),
+        ("updatedAt", JsValue::from(frame.updated_at)),
+        ("updatedBy", JsValue::from(frame.updated_by.clone())),
+    ];
+    // `pageId` sits before `name` in the object `store.createFrame` builds.
+    fields.insert(
+        2,
+        (
+            "pageId",
+            JsValue::from(frame.page_id.clone().unwrap_or_default()),
+        ),
+    );
+    if let Some(z) = frame.z {
+        fields.push(("z", JsValue::from(z)));
+    }
+    if let Some(demo) = frame.demo {
+        fields.push(("demo", JsValue::Bool(demo)));
+    }
+    if let Some(hidden) = frame.hidden {
+        fields.push(("hidden", JsValue::Bool(hidden)));
+    }
+    if let Some(locked) = frame.locked {
+        fields.push(("locked", JsValue::Bool(locked)));
+    }
+    if let Some(rotation) = frame.rotation {
+        fields.push(("rotation", JsValue::from(rotation)));
+    }
+    JsValue::object(fields)
+}
+
+fn message_frame(kind: &str, frame: JsValue, actor: &RouteActor) -> String {
+    JsValue::object(vec![
+        ("type", JsValue::from(kind)),
+        ("frame", frame),
+        ("actor", actor.message_json()),
+    ])
+    .to_json()
+}
+
+fn reopen_approval(approval: &JsValue) -> JsValue {
+    let mut fields: Vec<(String, JsValue)> = match approval {
+        JsValue::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| key != "statusId")
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    upsert_field(&mut fields, "status", JsValue::from("needs_review"));
+    upsert_field(&mut fields, "category", JsValue::from("review"));
+    upsert_field(&mut fields, "reopened", JsValue::Bool(true));
+    JsValue::Object(fields).canonical()
+}
+
+fn apply_route_create(
+    next: &mut CanvasState,
+    bursts: &mut HashMap<String, Burst>,
+    body: &Value,
+    actor: &RouteActor,
+    now: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    let map = body_map(body);
+    let first = next
+        .pages
+        .ids
+        .first()
+        .cloned()
+        .ok_or(RouteFailure::Invalid("canvas has no page"))?;
+    let page_id = if let Some(value) = map.get("pageId") {
+        match value {
+            Value::String(id) if next.pages.ids.iter().any(|page| page == id) => id.clone(),
+            _ => return Err(RouteFailure::Invalid("page not found")),
+        }
+    } else {
+        first.clone()
+    };
+    let on_page: Vec<&CanvasFrame> = next
+        .frames
+        .iter()
+        .filter(|frame| frame.page(&first) == page_id)
+        .collect();
+    let mut x = map.get("x").and_then(finite_number);
+    let mut y = map.get("y").and_then(finite_number);
+    if x.is_none() || y.is_none() {
+        let rightmost = on_page
+            .iter()
+            .fold(0.0_f64, |most, frame| most.max(frame.x + frame.width));
+        x = Some(x.unwrap_or(if on_page.is_empty() {
+            120.0
+        } else {
+            rightmost + 80.0
+        }));
+        y = Some(y.unwrap_or(120.0));
+    }
+    let front = on_page
+        .iter()
+        .map(|frame| frame.z.unwrap_or(frame.created_at as f64))
+        .fold(None, |most: Option<f64>, value| {
+            Some(most.map_or(value, |old| old.max(value)))
+        })
+        .map(|most| most + 1.0);
+    let z = map
+        .get("z")
+        .and_then(finite_number)
+        .or(front)
+        .unwrap_or(now as f64);
+    let rotation = map
+        .get("rotation")
+        .and_then(finite_number)
+        .and_then(normalize_rotation);
+    let id = loop {
+        let id = random_id::<10>().map_err(|_| RouteFailure::Random)?;
+        if !next.frames.iter().any(|frame| frame.id == id) {
+            break id;
+        }
+    };
+    let frame = CanvasFrame {
+        id: id.clone(),
+        canvas_id: next.id.clone(),
+        page_id: Some(page_id),
+        name: route_name(map.get("name")),
+        x: x.unwrap_or(120.0),
+        y: y.unwrap_or(120.0),
+        width: map.get("width").and_then(finite_number).unwrap_or(640.0),
+        height: map.get("height").and_then(finite_number).unwrap_or(480.0),
+        html: match map.get("html") {
+            Some(Value::String(html)) => html.clone(),
+            _ => String::new(),
+        },
+        created_at: now,
+        updated_at: now,
+        updated_by: actor.name.clone(),
+        demo: None,
+        hidden: (map.get("hidden") == Some(&Value::Bool(true))).then_some(true),
+        locked: (map.get("locked") == Some(&Value::Bool(true))).then_some(true),
+        z: Some(z),
+        rotation,
+        approval: JsValue::Null,
+        lint: None,
+        checks: None,
+    };
+    let mut steps = owner_frame_steps(&frame, FRAME_INSERT);
+    steps.push((CANVAS_TOUCH, vec![text(&next.id), bigint(now)]));
+    next.frames.push(frame.clone());
+    next.sort_frames();
+    next.updated_at = now;
+    bursts.insert(
+        id,
+        Burst {
+            actor_name: actor.name.clone(),
+            actor_kind: actor.kind,
+            actor_run_id: actor.run_id.clone(),
+            last_at: now,
+        },
+    );
+    let body = created_frame_json(&frame);
+    let message = message_frame("frame:created", created_frame_json(&frame), actor);
+    Ok((steps, body.to_json(), vec![message]))
+}
+
+fn route_patch(body: &Value, pages: &[String]) -> Result<RoutePatch, RouteFailure> {
+    let map = body_map(body);
+    let page_id = if let Some(value) = map.get("pageId") {
+        match value {
+            Value::String(id) if pages.iter().any(|page| page == id) => Some(id.clone()),
+            _ => return Err(RouteFailure::Invalid("page not found")),
+        }
+    } else {
+        None
+    };
+    let z = if let Some(value) = map.get("z") {
+        Some(finite_number(value).ok_or(RouteFailure::Invalid("z must be a finite number"))?)
+    } else {
+        None
+    };
+    let rotation = if let Some(value) = map.get("rotation") {
+        match value {
+            Value::Null => Some(None),
+            Value::Number(number) => {
+                let deg = number.as_f64().filter(|value| value.is_finite()).ok_or(
+                    RouteFailure::Invalid("rotation must be a finite number of degrees"),
+                )?;
+                Some(normalize_rotation(deg))
+            }
+            _ => {
+                return Err(RouteFailure::Invalid(
+                    "rotation must be a finite number of degrees",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(RoutePatch {
+        name: map.get("name").and_then(Value::as_str).map(str::to_owned),
+        page_id,
+        x: map.get("x").and_then(finite_number),
+        y: map.get("y").and_then(finite_number),
+        width: map.get("width").and_then(finite_number),
+        height: map.get("height").and_then(finite_number),
+        html: map.get("html").and_then(Value::as_str).map(str::to_owned),
+        hidden: map.get("hidden").map(|value| value == &Value::Bool(true)),
+        locked: map.get("locked").map(js_truthy),
+        z,
+        rotation,
+    })
+}
+
+fn burst_joins(
+    tweak: bool,
+    open: Option<&Burst>,
+    actor: &RouteActor,
+    now: i64,
+    burst_idle_ms: i64,
+) -> bool {
+    tweak
+        && open.is_some_and(|burst| {
+            burst.actor_name == actor.name
+                && burst.actor_kind == actor.kind
+                && burst.actor_run_id == actor.run_id
+                && now - burst.last_at < burst_idle_ms
+        })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one route's edit and its burst rule"
+)]
+fn note_html_change(
+    next: &mut CanvasState,
+    bursts: &mut HashMap<String, Burst>,
+    prior: &RoutePrior,
+    actor: &RouteActor,
+    tweak: bool,
+    written_updated_at: i64,
+    now: i64,
+    burst_idle_ms: i64,
+    steps: &mut Vec<Step>,
+) -> Result<Option<String>, RouteFailure> {
+    let open = bursts.get(&prior.id).cloned();
+    let now = now.max(written_updated_at);
+    let joins = burst_joins(tweak, open.as_ref(), actor, now, burst_idle_ms);
+    let filed = if joins || prior.html.is_empty() {
+        None
+    } else {
+        let id = random_id::<10>().map_err(|_| RouteFailure::Random)?;
+        let saved_at = open
+            .as_ref()
+            .map_or(prior.updated_at, |burst| burst.last_at);
+        let saved_by = open.as_ref().map_or_else(
+            || prior.updated_by.clone(),
+            |burst| burst.actor_name.clone(),
+        );
+        let saved_by_kind = open.as_ref().map(|burst| burst.actor_kind.to_owned());
+        let version = SaveFrameVersion {
+            version: VersionInput {
+                id: id.clone(),
+                frame_id: prior.id.clone(),
+                canvas_id: prior.canvas_id.clone(),
+                html: prior.html.clone(),
+                width: prior.width,
+                height: prior.height,
+                saved_at,
+                saved_by,
+                saved_by_kind,
+                run_id: actor.run_id.clone(),
+            },
+            always: false,
+        };
+        let more = owner_save_frame_version(next, &version).map_err(|_| RouteFailure::Random)?;
+        steps.extend(more);
+        Some(id)
+    };
+    bursts.insert(
+        prior.id.clone(),
+        Burst {
+            actor_name: actor.name.clone(),
+            actor_kind: actor.kind,
+            actor_run_id: actor.run_id.clone(),
+            last_at: now,
+        },
+    );
+    Ok(filed)
+}
+
+fn resize_takes_over(burst: Option<&Burst>, actor: &RouteActor) -> bool {
+    burst.is_some_and(|burst| burst.actor_run_id != actor.run_id)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one route's edit and its burst rule"
+)]
+fn apply_route_update(
+    next: &mut CanvasState,
+    bursts: &mut HashMap<String, Burst>,
+    frame_id: &str,
+    body: &Value,
+    actor: &RouteActor,
+    now: i64,
+    burst_idle_ms: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    let index = frame_index(next, frame_id)?;
+    let patch = route_patch(body, &next.pages.ids)?;
+    let before = next.frames[index].clone();
+    let first = next.pages.ids.first().cloned().unwrap_or_default();
+    let prior = RoutePrior::of(&before);
+    let mut frame = before.clone();
+    if let Some(page_id) = &patch.page_id {
+        if frame.page_id.as_deref() != Some(page_id.as_str()) && patch.z.is_none() {
+            let front = next
+                .frames
+                .iter()
+                .filter(|other| other.id != frame.id && other.page(&first) == *page_id)
+                .map(|other| other.z.unwrap_or(other.created_at as f64))
+                .fold(None, |most: Option<f64>, value| {
+                    Some(most.map_or(value, |old| old.max(value)))
+                })
+                .map(|most| most + 1.0);
+            if let Some(front) = front {
+                frame.z = Some(front);
+            }
+        }
+        frame.page_id = Some(page_id.clone());
+    }
+    if let Some(name) = &patch.name {
+        frame.name = name.clone();
+    }
+    if let Some(x) = patch.x {
+        frame.x = x;
+    }
+    if let Some(y) = patch.y {
+        frame.y = y;
+    }
+    if let Some(width) = patch.width {
+        frame.width = width;
+    }
+    if let Some(height) = patch.height {
+        frame.height = height;
+    }
+    if let Some(html) = &patch.html {
+        frame.html = html.clone();
+    }
+    if let Some(hidden) = patch.hidden {
+        frame.hidden = Some(hidden);
+    }
+    if let Some(locked) = patch.locked {
+        frame.locked = Some(locked);
+    }
+    if let Some(z) = patch.z {
+        frame.z = Some(z);
+    }
+    if let Some(rotation) = patch.rotation {
+        frame.rotation = rotation;
+    }
+    let design_changed = patch
+        .html
+        .as_ref()
+        .is_some_and(|value| *value != before.html)
+        || patch.width.is_some_and(|value| value != before.width)
+        || patch.height.is_some_and(|value| value != before.height);
+    if design_changed && is_approved_approval(&before.approval) {
+        frame.approval = reopen_approval(&before.approval);
+    }
+    let updated_at = now.max(before.updated_at + 1);
+    frame.updated_at = updated_at;
+    frame.updated_by = actor.name.clone();
+    let html_changed = patch
+        .html
+        .as_ref()
+        .is_some_and(|value| *value != before.html);
+    let resized = before.width != frame.width || before.height != frame.height;
+    let mut steps = owner_frame_steps(&frame, FRAME_UPSERT);
+    steps.push((
+        CANVAS_TOUCH,
+        vec![text(&frame.canvas_id), bigint(updated_at)],
+    ));
+    next.frames[index] = frame.clone();
+    next.sort_frames();
+    next.updated_at = updated_at;
+    if html_changed {
+        let next_html = patch.html.as_deref().unwrap_or("");
+        let shared = shared_span(&before.html, next_html) as f64;
+        let small =
+            shared >= js_len(next_html) as f64 * 0.5 && shared >= js_len(&before.html) as f64 * 0.5;
+        note_html_change(
+            next,
+            bursts,
+            &prior,
+            actor,
+            small,
+            updated_at,
+            now,
+            burst_idle_ms,
+            &mut steps,
+        )?;
+    } else if resized && resize_takes_over(bursts.get(frame_id), actor) {
+        note_html_change(
+            next,
+            bursts,
+            &prior,
+            actor,
+            false,
+            updated_at,
+            now,
+            burst_idle_ms,
+            &mut steps,
+        )?;
+    }
+    let body = frame_json(&frame, None, "").to_json();
+    let message = message_frame("frame:updated", frame_json(&frame, None, ""), actor);
+    Ok((steps, body, vec![message]))
+}
+
+fn apply_route_delete(
+    next: &mut CanvasState,
+    bursts: &mut HashMap<String, Burst>,
+    frame_id: &str,
+    actor: &RouteActor,
+    now: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    let index = frame_index(next, frame_id)?;
+    let frame = next.frames.remove(index);
+    let steps = vec![
+        (ASSET_CLEAR, vec![text(&frame.id)]),
+        (FRAME_DELETE, vec![text(&frame.id)]),
+        (VERSIONS_FRAME_DELETE, vec![text(&frame.id)]),
+        (CANVAS_TOUCH, vec![text(&frame.canvas_id), bigint(now)]),
+    ];
+    next.remove_versions_for_frame(&frame.id);
+    next.updated_at = now;
+    bursts.remove(frame_id);
+    let body = JsValue::object(vec![("ok", JsValue::Bool(true))]).to_json();
+    let message = JsValue::object(vec![
+        ("type", JsValue::from("frame:deleted")),
+        ("frameId", JsValue::from(frame.id)),
+        ("actor", actor.message_json()),
+    ])
+    .to_json();
+    Ok((steps, body, vec![message]))
+}
+
+fn apply_route_stack(
+    next: &mut CanvasState,
+    writes: &[(String, f64)],
+    actor: &RouteActor,
+    now: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    if writes
+        .iter()
+        .any(|(id, _)| !next.frames.iter().any(|frame| &frame.id == id))
+    {
+        return Err(RouteFailure::FrameNotFound);
+    }
+    let mut last_updated = next.updated_at;
+    for (id, z) in writes {
+        let index = frame_index(next, id)?;
+        let frame = &mut next.frames[index];
+        frame.z = Some(*z);
+        frame.updated_at = now.max(frame.updated_at + 1);
+        frame.updated_by = actor.name.clone();
+        last_updated = frame.updated_at;
+    }
+    next.sort_frames();
+    next.updated_at = last_updated;
+    let mut steps = Vec::new();
+    let mut seen = HashSet::new();
+    for (id, _) in writes {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let frame = next
+            .frames
+            .iter()
+            .find(|frame| &frame.id == id)
+            .ok_or(RouteFailure::FrameNotFound)?;
+        steps.extend(owner_frame_steps(frame, FRAME_UPSERT));
+    }
+    steps.push((CANVAS_TOUCH, vec![text(&next.id), bigint(last_updated)]));
+    let mut frames_json = Vec::with_capacity(writes.len());
+    let mut messages = Vec::with_capacity(writes.len());
+    for (id, _) in writes {
+        let frame = next
+            .frames
+            .iter()
+            .find(|frame| &frame.id == id)
+            .ok_or(RouteFailure::FrameNotFound)?;
+        let json = frame_json(frame, None, "");
+        messages.push(message_frame("frame:updated", json.clone(), actor));
+        frames_json.push(json);
+    }
+    Ok((steps, JsValue::Array(frames_json).to_json(), messages))
+}
+
+fn apply_route_lint(
+    next: &mut CanvasState,
+    frame_id: &str,
+    lint: &JsValue,
+    actor: &RouteActor,
+    now: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    let index = frame_index(next, frame_id)?;
+    let frame = &next.frames[index];
+    if let Some(doc) = lint.get("doc").and_then(JsValue::as_str)
+        && doc != lint_doc_key(frame)
+    {
+        return Err(RouteFailure::Conflict(
+            "the frame changed since this verdict was scored",
+        ));
+    }
+    let mut fields = match lint {
+        JsValue::Object(fields) => fields.clone(),
+        _ => Vec::new(),
+    };
+    let now_f = now as f64;
+    if let Some((_, value)) = fields.iter_mut().find(|(key, _)| key == "checkedAt") {
+        let raw = match value {
+            JsValue::Number(number) => *number,
+            _ => now_f,
+        };
+        *value = JsValue::Number(raw.min(now_f));
+    } else {
+        fields.push(("checkedAt".to_owned(), JsValue::Number(now_f)));
+    }
+    let lint_message = JsValue::Object(fields);
+    let mut frame = next.frames[index].clone();
+    frame.lint = Some(lint_message.canonical());
+    next.frames[index] = frame.clone();
+    let steps = owner_frame_steps(&frame, FRAME_UPSERT);
+    let body = JsValue::object(vec![("ok", JsValue::Bool(true))]).to_json();
+    let message = JsValue::object(vec![
+        ("type", JsValue::from("frame:lint")),
+        ("frameId", JsValue::from(frame.id)),
+        ("lint", lint_message),
+        ("actor", actor.message_json()),
+    ])
+    .to_json();
+    Ok((steps, body, vec![message]))
+}
+
+fn apply_route_restore(
+    next: &mut CanvasState,
+    bursts: &mut HashMap<String, Burst>,
+    frame_id: &str,
+    version: &FrameVersionData,
+    actor: &RouteActor,
+    now: i64,
+    burst_idle_ms: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    let index = frame_index(next, frame_id)?;
+    let before = next.frames[index].clone();
+    let replaced = JsValue::object(vec![
+        ("html", JsValue::from(before.html.clone())),
+        ("width", JsValue::from(before.width)),
+        ("height", JsValue::from(before.height)),
+    ]);
+    if before.html == version.html
+        && before.width == version.width
+        && before.height == version.height
+    {
+        let body = JsValue::object(vec![
+            ("frame", frame_json(&before, None, "")),
+            ("replaced", replaced),
+        ])
+        .to_json();
+        return Ok((Vec::new(), body, Vec::new()));
+    }
+    let prior = RoutePrior::of(&before);
+    let mut frame = before.clone();
+    frame.html = version.html.clone();
+    frame.width = version.width;
+    frame.height = version.height;
+    if is_approved_approval(&before.approval) {
+        frame.approval = reopen_approval(&before.approval);
+    }
+    let updated_at = now.max(before.updated_at + 1);
+    frame.updated_at = updated_at;
+    frame.updated_by = actor.name.clone();
+    let mut steps = owner_frame_steps(&frame, FRAME_UPSERT);
+    steps.push((
+        CANVAS_TOUCH,
+        vec![text(&frame.canvas_id), bigint(updated_at)],
+    ));
+    next.frames[index] = frame.clone();
+    next.updated_at = updated_at;
+    let replaced_version = note_html_change(
+        next,
+        bursts,
+        &prior,
+        actor,
+        false,
+        updated_at,
+        now,
+        burst_idle_ms,
+        &mut steps,
+    )?;
+    let mut fields = vec![
+        ("frame", frame_json(&frame, None, "")),
+        ("replaced", replaced),
+    ];
+    if let Some(id) = replaced_version {
+        fields.push(("replacedVersionId", JsValue::from(id)));
+    }
+    let body = JsValue::object(fields).to_json();
+    let message = message_frame("frame:updated", frame_json(&frame, None, ""), actor);
+    Ok((steps, body, vec![message]))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one route's edit and its status rule"
+)]
+fn apply_route_approval(
+    next: &mut CanvasState,
+    frame_id: &str,
+    statuses: &[Status],
+    target: &Status,
+    user_id: &str,
+    user_name: &str,
+    actor: &RouteActor,
+    now: i64,
+) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+    let index = frame_index(next, frame_id)?;
+    let before = next.frames[index].clone();
+    let before_status = canvas_state::frame_status_of(&before.approval, statuses);
+    if before_status.0 == target.0 && !canvas_state::is_reopened_approval(&before.approval) {
+        let body = frame_json(&before, None, "").to_json();
+        return Ok((Vec::new(), body, Vec::new()));
+    }
+    let mut frame = before.clone();
+    let at = now.max(before.updated_at + 1);
+    frame.approval = if clears_status(target, statuses) {
+        JsValue::Null
+    } else {
+        status_record_json(target, user_name, user_id, at, before.updated_at).canonical()
+    };
+    frame.updated_at = at;
+    frame.updated_by = actor.name.clone();
+    let mut steps = owner_frame_steps(&frame, FRAME_UPSERT);
+    steps.push((CANVAS_TOUCH, vec![text(&frame.canvas_id), bigint(at)]));
+    next.frames[index] = frame.clone();
+    next.updated_at = at;
+    let body = frame_json(&frame, None, "").to_json();
+    let message = message_frame("frame:updated", frame_json(&frame, None, ""), actor);
+    Ok((steps, body, vec![message]))
+}
+
 fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step> {
     let mut steps = vec![(
         write_frame,
@@ -2510,6 +3538,33 @@ async fn said(status: StatusCode, message: &'static str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_lasts_two_minutes_for_the_same_actor() {
+        let actor = RouteActor {
+            name: "Vera".to_owned(),
+            kind: "user",
+            run_id: None,
+            client_id: None,
+        };
+        let other = RouteActor {
+            name: "Ann".to_owned(),
+            ..actor.clone()
+        };
+        let idle = 2 * 60_000;
+        let open = Burst {
+            actor_name: "Vera".to_owned(),
+            actor_kind: "user",
+            actor_run_id: None,
+            last_at: 1_000_000,
+        };
+        assert!(burst_joins(true, Some(&open), &actor, 1_119_999, idle));
+        assert!(!burst_joins(true, Some(&open), &actor, 1_120_000, idle));
+        assert!(!burst_joins(true, Some(&open), &other, 1_000_001, idle));
+        assert!(!burst_joins(false, Some(&open), &actor, 1_000_001, idle));
+        assert!(!burst_joins(true, None, &actor, 1_000_001, idle));
+        assert_eq!(crate::canvas_owner::BURST_IDLE_MS, idle);
+    }
 
     fn edits() -> CanvasEdits {
         let database = Database::new("postgres://u@127.0.0.1:1/db", None)

@@ -777,6 +777,29 @@ if (versionsFile) {
     await resumeCanvasWrites()
     res.json({ ok: true })
   })
+  /* DIA-60-3: a frame mutation committed by the Rust owner, told to the room
+     Node still holds. Only the messages the owner routes produce. */
+  const ownerRoomMessages = new Set(['frame:created', 'frame:updated', 'frame:deleted', 'frame:lint'])
+  app.post(
+    '/internal/rooms/:canvas/emit',
+    (req, res, next) => {
+      if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+      next()
+    },
+    express.json({ limit: '2mb' }),
+    (req, res) => {
+      const message = req.body as { type?: unknown } | undefined
+      if (
+        !message ||
+        typeof message !== 'object' ||
+        typeof message.type !== 'string' ||
+        !ownerRoomMessages.has(message.type)
+      )
+        return res.status(400).json({ error: 'bad room message' })
+      broadcast(req.params.canvas, message as ServerMessage)
+      res.status(204).end()
+    },
+  )
 }
 
 /* how many canvases have their frame HTML in memory (store.load / evictIdle) */

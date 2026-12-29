@@ -380,6 +380,26 @@ impl CanvasAccess {
             .and_then(|(viewer, facts)| facts.rights(&viewer.user_id, viewer.impersonated)))
     }
 
+    /// The signed-in viewer of a request, or `None` without a valid session.
+    /// An error is the database not answering.
+    pub(crate) async fn signed_in(&self, headers: &HeaderMap) -> Result<Option<Viewer>, Failure> {
+        self.sessions.current(headers).await
+    }
+
+    /// The canvas row and this viewer's memberships now, or `None` when there
+    /// is no such canvas. A row says nothing about access; `Facts::role` does.
+    pub(crate) async fn facts_for(
+        &self,
+        viewer: &Viewer,
+        canvas: &str,
+    ) -> Result<Option<Facts>, Failure> {
+        let rows = self
+            .database
+            .owned_rows(ACCESS, &[canvas, &viewer.user_id])
+            .await?;
+        rows.first().map(facts_of).transpose()
+    }
+
     /// What a room connection gets when it joins now. A cookie that no longer
     /// resolves is a guest, as Node's join treats it.
     pub async fn join(&self, who: Who<'_>, canvas: &str) -> Join {

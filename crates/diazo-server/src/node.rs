@@ -112,6 +112,27 @@ impl Node {
         Ok(self.client.request(request).await?)
     }
 
+    /// Node's room for a canvas hears a message Rust committed, while the room
+    /// still lives on Node (DIA-60-3).
+    pub(crate) async fn emit_room_message(
+        &self,
+        canvas: &str,
+        message: &str,
+    ) -> Result<(), Failure> {
+        let path = format!("rooms/{}/emit", encoded(canvas));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}/internal/{path}", self.origin))
+            .header(SECRET, secret_in(&self.versions)?)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(message.to_owned()))?;
+        let response = timeout(EVENT_TIMEOUT, self.client.request(request)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// Node learns of a workspace change from Rust before the write answers.
     pub(crate) async fn workspace_event(&self, event: &Value) -> Result<(), Failure> {
         let response = timeout(

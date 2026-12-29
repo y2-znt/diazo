@@ -44,6 +44,7 @@ pub struct Sessions {
 
 struct Session {
     user_id: String,
+    name: String,
     expires_at_ms: i64,
     /// An admin viewing as this person: only reads are theirs.
     impersonated: bool,
@@ -53,6 +54,7 @@ struct Session {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Viewer {
     pub user_id: String,
+    pub name: String,
     /// An admin viewing as this person: reads are theirs, changes are not.
     pub impersonated: bool,
 }
@@ -81,6 +83,7 @@ impl Sessions {
         let (session, _) = self.checked(headers).await?;
         Some(Viewer {
             user_id: session.user_id,
+            name: session.name,
             impersonated: session.impersonated,
         })
     }
@@ -101,6 +104,7 @@ impl Sessions {
             .filter(|session| session.expires_at_ms >= now_ms())
             .map(|session| Viewer {
                 user_id: session.user_id,
+                name: session.name,
                 impersonated: session.impersonated,
             }))
     }
@@ -152,6 +156,7 @@ impl Sessions {
 fn session_of(row: &Row) -> Result<Session, Failure> {
     Ok(Session {
         user_id: row.try_get("user_id")?,
+        name: row.try_get("user_name")?,
         expires_at_ms: row.try_get("expires_at_ms")?,
         impersonated: row.try_get("impersonated")?,
     })

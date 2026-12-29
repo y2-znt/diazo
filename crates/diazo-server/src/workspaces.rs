@@ -2187,7 +2187,7 @@ fn avatar_url(image: Option<&str>) -> Option<String> {
     (plain && ["png", "jpg", "webp", "gif"].contains(&ext)).then(|| image.to_owned())
 }
 
-fn random_id<const N: usize>() -> Result<String, Failure> {
+pub(crate) fn random_id<const N: usize>() -> Result<String, Failure> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes)?;
     Ok(bytes
