@@ -23,7 +23,7 @@ ring = "0.17.14"
 ryu-js = "1.0.4"
 scrypt = { version = "0.11.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 socket2 = "0.6.7"

@@ -43,6 +43,8 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
   let memberId: string
   let mateId: string
   let secret: string
+  let floatNumbers: number[] = []
+  const FLOATS = 'floats'
   const RICH = 'rich'
   const OLD = 'old'
   const COMMENTS = 'comments'
@@ -320,7 +322,7 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
         name: '--color-primary',
         type: 'color',
         value: '#fff',
-        themes: '{"dark":"#000","light":"#fff","b":1.0,"a":2}',
+        themes: '{"dark":"#000","light":"#fff","b":1.0,"a":2,"10":3,"9":4}',
         description: '',
         order: 0,
         updated_at: 10,
@@ -621,6 +623,45 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
        from generate_series(1, 120) g`,
       [BIG],
     )
+
+    await insert(
+      'canvases',
+      {
+        id: FLOATS,
+        name: 'Floats',
+        pages: json([{ id: 'floats:p1', name: 'P1' }]),
+        owner_id: ownerId,
+        link_access: 'view',
+        created_at: 1,
+        updated_at: 2,
+      },
+      ['pages'],
+    )
+    let seed = 5959
+    const random = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      return seed / 2147483648
+    }
+    floatNumbers = Array.from({ length: 2000 }, () => (random() - 0.5) * 4000 + random() / 1e6)
+    await insert(
+      'compositions',
+      {
+        id: 'floats-comp',
+        canvas_id: FLOATS,
+        page_id: 'floats:p1',
+        duration: 1,
+        fps: 30,
+        width: 10,
+        height: 10,
+        poster_time: 0,
+        tracks: json(floatNumbers),
+        revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        updated_by: 'Owner',
+      },
+      ['tracks'],
+    )
   }
 
   beforeAll(async () => {
@@ -820,6 +861,13 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
     expect(body.library).toMatchObject({ description: 'A library', items: 1, variants: 1, rulesVersion: 3 })
   })
 
+  it('keeps every digit of 2000 fractional numbers', async () => {
+    const loaded = await both(`/api/canvases/${FLOATS}`, owner)
+    expect(loaded.by).toBe('rust')
+    const body = JSON.parse(loaded.text) as { compositions: { tracks: number[] }[] }
+    expect(body.compositions[0]?.tracks).toEqual(floatNumbers)
+  })
+
   it('stops answering once access is removed', async () => {
     const id = (await made<{ id: string }>(owner.post('/api/canvases', { name: 'Public' }))).id
     await settled('select id from canvases where id = $1', [id])
@@ -967,6 +1015,22 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
       await settled('select id from canvases where id = $1 and pages is null', [shape])
       const repaired = await send(rust.port, 'GET', `/api/canvases/${shape}`, { cookie: owner.header() })
       expect([writtenBy(repaired), repaired.status]).toEqual(['rust', 200])
+    })
+
+    it('a frame whose z is NaN is refused as a shape it cannot order', async () => {
+      const nan = await newCanvas('nan-frames')
+      await database.pg.query(
+        `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by, z)
+         select 'nan-f' || g, $1, $1 || ':page1', 'F' || g, 0, 0, 10, 10, '', g, g, 'Owner',
+                case when g % 3 = 0 then 'NaN'::float8 else (100 - g)::float8 end
+         from generate_series(1, 40) g`,
+        [nan],
+      )
+      const refused = await refusal(nan, owner, ['unsupported-shape'])
+      expect(JSON.parse(unpack(refused))).toEqual({
+        error: 'canvas needs repair before Rust can load it',
+        repairs: ['unsupported-shape'],
+      })
     })
   })
 

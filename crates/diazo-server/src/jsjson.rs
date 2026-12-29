@@ -1,6 +1,7 @@
 //! JSON as JavaScript writes it with `JSON.stringify`: numbers in the shortest
 //! ECMAScript form, strings escaped the way V8 does, and object keys in the
-//! order they were inserted. JSONB columns keep the order Postgres gives them.
+//! order JavaScript enumerates them: integer indices ascending first, then the
+//! other keys in insertion order (for JSONB, the order Postgres gives them).
 
 use std::fmt::Write as _;
 
@@ -50,11 +51,11 @@ impl JsValue {
             serde_json::Value::Array(items) => {
                 Self::Array(items.iter().map(Self::from_serde).collect())
             }
-            serde_json::Value::Object(map) => Self::Object(
+            serde_json::Value::Object(map) => Self::Object(js_key_order(
                 map.iter()
                     .map(|(key, value)| (key.clone(), Self::from_serde(value)))
                     .collect(),
-            ),
+            )),
         }
     }
 
@@ -173,6 +174,38 @@ pub enum JsonbError {
     Text,
 }
 
+/// An array index as JavaScript defines one: `0` to `4294967294`, written in
+/// canonical decimal form.
+fn array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    if !key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let index: u32 = key.parse().ok()?;
+    (index != u32::MAX).then_some(index)
+}
+
+/// Object keys in the order `Object.keys` gives them: integer indices
+/// ascending, then every other key in the order it came.
+fn js_key_order(fields: Vec<(String, JsValue)>) -> Vec<(String, JsValue)> {
+    let mut indices = Vec::new();
+    let mut others = Vec::new();
+    for field in fields {
+        match array_index(&field.0) {
+            Some(index) => indices.push((index, field)),
+            None => others.push(field),
+        }
+    }
+    indices.sort_by_key(|(index, _)| *index);
+    indices
+        .into_iter()
+        .map(|(_, field)| field)
+        .chain(others)
+        .collect()
+}
+
 /// JavaScript's `JSON.stringify` for a string: control characters only with
 /// their short escapes, or `\u00xx` in lowercase; every other character as UTF-8.
 fn write_string(text: &str, out: &mut String) {
@@ -271,6 +304,24 @@ mod tests {
             JsValue::from_jsonb(r#"{"b":1.0,"a":-0,"c":1e2,"d":[0.10]}"#)
                 .map(|value| value.to_json()),
             Ok(r#"{"b":1,"a":0,"c":100,"d":[0.1]}"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn jsonb_object_keys_follow_javascript_order() {
+        assert_eq!(
+            JsValue::from_jsonb(r#"{"a":1,"10":2,"9":3,"01":4,"-1":5,"4294967295":6,"0":7,"b":8}"#)
+                .map(|value| value.to_json()),
+            Ok(r#"{"0":7,"9":3,"10":2,"a":1,"01":4,"-1":5,"4294967295":6,"b":8}"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn numbers_keep_every_digit_when_read_from_json() {
+        assert_eq!(
+            JsValue::from_jsonb("[-1669.6823831726215,-1225.4965300672295]")
+                .map(|value| value.to_json()),
+            Ok("[-1669.6823831726215,-1225.4965300672295]".to_owned())
         );
     }
 

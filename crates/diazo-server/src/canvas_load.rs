@@ -29,7 +29,10 @@ use crate::{
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole load a request is answered by Rust for: session and role,
+/// the read-only snapshot, assembly, encoding and the role re-check. Past it
+/// Node answers (or the internal comments route says 503).
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 const CANVAS: &str = include_str!("../queries/canvas_load_canvas.sql");
 const FRAMES: &str = include_str!("../queries/canvas_load_frames.sql");
@@ -151,41 +154,52 @@ impl CanvasLoad {
         page: Option<&str>,
         headers: &HeaderMap,
     ) -> Option<Response> {
-        let (role, read) = in_time(async {
+        in_time(async {
             let role = self.access.role(headers, On::Canvas(id)).await?;
-            Some((role, self.read_canvas(id, page, role).await))
+            let (json, status) = match self.read_canvas(id, page, role).await {
+                ReadOutcome::NotOurs => return None,
+                ReadOutcome::Refused(repairs) => {
+                    (refusal_json(&repairs).ok()?, StatusCode::CONFLICT)
+                }
+                ReadOutcome::Answer { json, status } => (json, status),
+            };
+            let response = json.answer_status(headers, status).await;
+            let now = self.access.role(headers, On::Canvas(id)).await?;
+            (now == role).then_some(response)
         })
-        .await?;
-        let (json, status) = match read {
-            ReadOutcome::NotOurs => return None,
-            ReadOutcome::Refused(repairs) => (refusal_json(&repairs).ok()?, StatusCode::CONFLICT),
-            ReadOutcome::Answer { json, status } => (json, status),
-        };
-        let response = json.answer_status(headers, status).await;
-        let now = in_time(self.access.role(headers, On::Canvas(id))).await?;
-        (now == role).then_some(response)
+        .await
     }
 
     async fn answer_versions(&self, frame: &str, headers: &HeaderMap) -> Option<Response> {
-        let role = in_time(self.access.role(headers, On::Frame(frame))).await?;
-        let json = in_time(async {
-            match self.read_versions(frame).await {
-                Ok(Some(json)) => Some(json),
-                Ok(None) => None,
+        in_time(async {
+            let role = self.access.role(headers, On::Frame(frame)).await?;
+            let json = match self.read_versions(frame).await {
+                Ok(Some(json)) => json,
+                Ok(None) => return None,
                 Err(error) => {
                     eprintln!("canvas versions left to node: {error}");
-                    None
+                    return None;
                 }
-            }
+            };
+            let response = json.answer(headers).await;
+            let now = self.access.role(headers, On::Frame(frame)).await?;
+            (now == role).then_some(response)
         })
-        .await?;
-        let response = json.answer(headers).await;
-        let now = in_time(self.access.role(headers, On::Frame(frame))).await?;
-        (now == role).then_some(response)
+        .await
     }
 
     /// The comments of a member opening the room, for the internal test route.
     pub async fn comments(&self, canvas: &str, headers: &HeaderMap) -> Response {
+        match timeout(TIMEOUT, self.comments_in_time(canvas, headers)).await {
+            Ok(response) => response,
+            Err(_) => {
+                eprintln!("canvas comments took more than 5 s");
+                unavailable(headers).await
+            }
+        }
+    }
+
+    async fn comments_in_time(&self, canvas: &str, headers: &HeaderMap) -> Response {
         let statements: [(&str, &[&str]); 2] = [(REVIEWS, &[canvas]), (COMMENTS, &[canvas])];
         let rows = match self.database.owned_snapshot(&statements).await {
             Ok(rows) => rows,
@@ -287,7 +301,7 @@ impl CanvasLoad {
 async fn in_time<T>(work: impl Future<Output = Option<T>>) -> Option<T> {
     timeout(TIMEOUT, work)
         .await
-        .inspect_err(|_| eprintln!("left to node: no answer in time"))
+        .inspect_err(|_| eprintln!("left to node: canvas load took more than 5 s"))
         .ok()?
 }
 
@@ -379,7 +393,14 @@ async fn build_canvas(
             repairs.orphan = true;
         }
     }
-    frames.sort_by(compare_stack);
+    if frames
+        .iter()
+        .any(|frame| frame.z.is_some_and(|z| !z.is_finite()))
+    {
+        repairs.shape = true;
+    } else {
+        frames.sort_by(compare_stack);
+    }
 
     let mut html = HashMap::with_capacity(rows[2].len());
     for row in &rows[2] {
