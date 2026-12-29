@@ -322,6 +322,19 @@ pub struct CanvasEdits {
     turns: Mutex<HashMap<String, Arc<Turn<()>>>>,
 }
 
+/// A place in a canvas's queue. Left on drop, also when the caller hangs up.
+struct Place<'a> {
+    edits: &'a CanvasEdits,
+    canvas: &'a str,
+    turn: Arc<Turn<()>>,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.edits.release(self.canvas, &self.turn);
+    }
+}
+
 enum EditError {
     Invalid(&'static str),
     NotFound,
@@ -370,12 +383,13 @@ impl CanvasEdits {
         };
         let result = match key {
             Some(canvas) => {
-                let turn = self.turn(&canvas);
-                let held = turn.lock().await;
-                let result = self.apply(edit).await;
-                drop(held);
-                self.release(&canvas, &turn);
-                result
+                let place = Place {
+                    edits: self,
+                    canvas: &canvas,
+                    turn: self.turn(&canvas),
+                };
+                let _held = place.turn.lock().await;
+                self.apply(edit).await
             }
             None => self.apply(edit).await,
         };
@@ -1512,6 +1526,26 @@ mod tests {
         assert_eq!(kept(&edits), 1);
         drop(first);
         edits.release("canvas", &second);
+        assert_eq!(kept(&edits), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_leaves_its_turn() {
+        // A database that accepts and never answers; the caller then hangs up.
+        let deaf = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = deaf.local_addr().expect("address").port();
+        let database = Database::new(&format!("postgres://u@127.0.0.1:{port}/db"), None)
+            .map(Arc::new)
+            .expect("database");
+        let edits = CanvasEdits::new(database, PathBuf::from("versions"));
+        for n in 0..5 {
+            let body = format!(r#"{{"op":"delete_component","canvasId":"c{n}","id":"x"}}"#);
+            let wait = std::time::Duration::from_millis(50);
+            let gave_up = tokio::time::timeout(wait, edits.edit(body.as_bytes())).await;
+            assert!(gave_up.is_err());
+        }
         assert_eq!(kept(&edits), 0);
     }
 }
