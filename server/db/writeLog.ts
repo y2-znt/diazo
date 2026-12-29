@@ -23,8 +23,12 @@ import { loggable, refusal, writeTable, WriteLost } from './failure.ts'
  * successful write clears older kept writes whose scopes it covers; a newer
  * write overlapping but not covering an older refusal is kept after it and
  * replayed in order. While an older write is still in flight, newer overlapping
- * writes are kept so a late completion cannot win over them. Replays go through
- * the same `inOrder` queue as new writes and re-check their place inside it.
+ * writes are kept so a late completion cannot win over them. If an older write
+ * lands late, or fails with an error that leaves it possibly in the database,
+ * the newer overlapping writes are marked dirty and made again after it. A
+ * replay that a newer clean success already covers is dropped before it runs.
+ * Replays go through the same `inOrder` queue as new writes and re-check their
+ * place inside it.
  *
  * Writes without a slot keep the old ordered log, where later writes replay too
  * so the last one still has the last word. A missing key is a wildcard: it can
@@ -54,7 +58,7 @@ interface Write {
   recent?: { error: unknown; until: number }
   /** a refusal no later write has fixed yet; kept for the verified drain */
   unlanded?: { error: unknown }
-  /** a landed follower that a late older success may have overwritten */
+  /** may have been overwritten by an older write; replayed once settled */
   dirty?: boolean
   /** cleanup for a pending write dropped as superseded */
   dropped?: () => void
@@ -260,6 +264,16 @@ function hasOlderActive(write: Write): boolean {
   return legacyPendingBefore(write.id)
 }
 
+/** Drop a superseded entry that will never be replayed. */
+function abandonWrite(write: Write): void {
+  if (write.unlanded !== undefined && write.dropped) {
+    const dropped = write.dropped
+    delete write.dropped
+    dropped()
+  }
+  detachWrite(write)
+}
+
 /** Remove settled active writes and the clean followers left without an older
  *  entry, stopping at pending/dirty writes and writes still in flight. */
 function retireWrites(initial: readonly Write[]): void {
@@ -274,12 +288,7 @@ function retireWrites(initial: readonly Write[]): void {
     for (const entry of overlappingActive(write.keys)) {
       if (entry !== write && entry.id > write.id && entry.settled && journalSet.has(entry)) affected.push(entry)
     }
-    if (write.unlanded !== undefined && write.dropped) {
-      const dropped = write.dropped
-      delete write.dropped
-      dropped()
-    }
-    detachWrite(write)
+    abandonWrite(write)
     for (const entry of affected) {
       if (!journalSet.has(entry)) continue
       if (entry.unlanded !== undefined || entry.dirty) continue
@@ -328,6 +337,17 @@ function finalizeJournal(): void {
   }
 }
 
+/** A newer write that landed cleanly and covers this one: replaying the older
+ *  write could only undo it. */
+function coveredByCleanNewer(write: Write): boolean {
+  for (const entry of overlappingActive(write.keys)) {
+    if (entry === write || entry.id <= write.id) continue
+    if (!entry.settled || !journalSet.has(entry) || entry.dirty || entry.unlanded !== undefined) continue
+    if (isCoveredBy(entry, write)) return true
+  }
+  return false
+}
+
 function handleKeyedLanded(write: Write, schedule = true): void {
   write.settled = true
   const overlaps = [...overlappingActive(write.keys)]
@@ -336,18 +356,21 @@ function handleKeyedLanded(write: Write, schedule = true): void {
       entry !== write && entry.id < write.id && entry.settled && journalSet.has(entry) && isCoveredBy(write, entry),
   )
   let markedDirty = false
-  for (const entry of overlappingActive(write.keys)) {
+  for (const entry of overlaps) {
     if (entry === write || entry.id <= write.id) continue
-    if (!entry.settled || !journalSet.has(entry)) continue
-    if (entry.unlanded === undefined) {
-      entry.dirty = true
-      markedDirty = true
+    if (!entry.settled) {
+      if (entry.keys) entry.dirty = true
+      continue
     }
+    if (!journalSet.has(entry) || entry.unlanded !== undefined) continue
+    entry.dirty = true
+    markedDirty = true
   }
   if (superseded.length) retireWrites(superseded)
-  if (hasOlderActive(write)) journalSet.add(write)
+  if (hasOlderActive(write) || write.dirty) journalSet.add(write)
   else detachWrite(write)
-  if (markedDirty && schedule && !sealed) scheduleDirtyReplay()
+  /* a write marked dirty while its own replay was in flight needs another one */
+  if ((markedDirty || write.dirty) && !sealed && (schedule || write.dirty)) scheduleDirtyReplay()
 }
 
 function handleKeyedFailed(write: Write, reason: unknown): void {
@@ -360,22 +383,29 @@ function handleKeyedFailed(write: Write, reason: unknown): void {
       entry !== write && entry.id < write.id && entry.settled && journalSet.has(entry) && isCoveredBy(write, entry),
   )
   if (superseded.length) retireWrites(superseded)
-  /* Only a settled newer write may erase this refusal: an in-flight waitedFor
-   * that later fails detaches itself without keeping anything, so dropping
-   * this refusal now would lose both. A newer in-flight write that fails later
-   * retires this entry from its own failure handler, and one that succeeds
-   * retires it from its success handler. */
-  const coveredByNewer = [...overlappingActive(write.keys)].some(
-    (entry) => entry !== write && entry.id > write.id && entry.settled && isCoveredBy(entry, write),
-  )
-  if (coveredByNewer) {
-    if (write.dropped) {
-      const dropped = write.dropped
-      delete write.dropped
-      dropped()
+  if (reason instanceof WriteLost) {
+    /* Only a settled newer write may erase this refusal: an in-flight waitedFor
+     * that later fails detaches itself without keeping anything, so dropping
+     * this refusal now would lose both. A newer in-flight write that fails later
+     * retires this entry from its own failure handler, and one that succeeds
+     * retires it from its success handler. */
+    const coveredByNewer = [...overlappingActive(write.keys)].some(
+      (entry) => entry !== write && entry.id > write.id && entry.settled && isCoveredBy(entry, write),
+    )
+    if (coveredByNewer) {
+      retireWrites([write])
+      return
     }
-    retireWrites([write])
-    return
+  } else {
+    /* The write may be in the database: a newer write it overlapped may have
+     * to be made again after this one, once settled or when it lands. */
+    for (const entry of overlappingActive(write.keys)) {
+      if (entry === write || entry.id <= write.id || !entry.keys) continue
+      if (entry.settled) {
+        if (!journalSet.has(entry) || entry.unlanded !== undefined) continue
+      }
+      entry.dirty = true
+    }
   }
   if (stopping || write.job) write.refused = { error: reason }
   journalSet.add(write)
@@ -499,7 +529,9 @@ function prune() {
 const queues = new Map<string, Promise<void>>()
 
 /** A write that takes longer lets the next ones go: its connection may be dead,
- *  and they must not wait for it for ever. */
+ *  and they must not wait for it for ever. If its answer comes later, it may
+ *  have landed after them: the newer writes still active are marked dirty and
+ *  made again after it. */
 export const WRITE_TURN_MS = 10_000
 
 const turn = (write: Promise<unknown>) =>
@@ -756,17 +788,20 @@ async function replayJournalEntry(write: Write): Promise<ReplayOutcome> {
       write.settled = true
       return { skipped: true }
     }
+    if (coveredByCleanNewer(write)) {
+      retireWrites([write])
+      return { skipped: true }
+    }
+    delete write.dirty
     try {
       await again()
       delete write.unlanded
       delete write.refused
       delete write.recent
-      delete write.dirty
       handleKeyedLanded(write, false)
       return {}
     } catch (err) {
       const error = refusal(err)
-      delete write.dirty
       handleKeyedFailed(write, error)
       return { error: err }
     }
