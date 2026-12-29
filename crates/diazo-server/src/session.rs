@@ -184,4 +184,25 @@ mod tests {
         assert!(!node_would_write(now, now, false), "its last millisecond");
         assert!(node_would_write(now - 1, now, false), "expired");
     }
+
+    #[tokio::test]
+    async fn a_session_the_database_cannot_read_is_not_a_signed_out_visitor() -> Result<(), Failure>
+    {
+        let settings = Settings {
+            secret: "secret",
+            origin: "http://127.0.0.1",
+        };
+        let database = Arc::new(Database::new("postgres://127.0.0.1:9/none", None)?);
+        let sessions = Sessions::new(database, &settings);
+        let mut headers = HeaderMap::new();
+        assert!(sessions.current(&headers).await?.is_none(), "no cookie");
+        // Signed by better-call 1's `signCookieValue('token', 'secret')`.
+        headers.insert(
+            COOKIE,
+            "better-auth.session_token=token.6UERDj0r%2FoJiHw4%2BFDRzDXMF0QbF9oyHFl0LJ6RhGko%3D"
+                .parse()?,
+        );
+        assert!(sessions.current(&headers).await.is_err());
+        Ok(())
+    }
 }
