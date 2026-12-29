@@ -4,7 +4,7 @@
 //! request reloads it from Postgres. Nothing here runs without its test setting.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     path::PathBuf,
     sync::{
@@ -31,7 +31,7 @@ use crate::{
         GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
         SKILLS, TOKENS, attach_history, column, parse_base, refusal_json_text,
     },
-    database::{Database, reasons},
+    database::{Database, pool_wait, reasons},
     json::Json,
     preferences::secret_matches,
 };
@@ -41,11 +41,17 @@ type Failure = Box<dyn Error + Send + Sync>;
 const VERSIONS: &str = include_str!("../queries/canvas_load_versions.sql");
 const LATEST_VERSIONS: &str = include_str!("../queries/canvas_load_latest_versions.sql");
 const PENDING_VERSIONS: &str = include_str!("../queries/canvas_load_pending_versions.sql");
-const FRAME_ROW: &str = include_str!("../queries/canvas_edit_frame_row.sql");
+const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
 const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas.sql");
+const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
+const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
 
 /// Bytes of canvas states to keep, as for the proxy canvas cache.
 const BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Operations one canvas may have queued or running at once. Past this the
+/// request is refused instead of letting a stalled database grow the queue.
+const MAX_PENDING: usize = 64;
 
 pub struct CanvasOwner {
     inner: Arc<Inner>,
@@ -394,7 +400,11 @@ impl CanvasOwner {
     }
 
     async fn frame_canvas(&self, frame: &str) -> Result<Option<String>, Failure> {
-        let rows = self.inner.database.owned_rows(FRAME_ROW, &[frame]).await?;
+        let rows = self
+            .inner
+            .database
+            .owned_rows(FRAME_CANVAS, &[frame])
+            .await?;
         rows.first().map(|row| column(row, "canvas_id")).transpose()
     }
 
@@ -429,6 +439,9 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = if let Some(entry) = entries.get(canvas).cloned() {
+                if entry.pending.load(Ordering::Acquire) >= MAX_PENDING {
+                    return Err(());
+                }
                 entry
             } else {
                 let (sender, receiver) = mpsc::unbounded_channel();
@@ -438,6 +451,7 @@ impl Inner {
                     inner: Arc::clone(self),
                     entry: Arc::clone(&entry),
                     state: None,
+                    grew: false,
                 };
                 tokio::spawn(actor.run(receiver));
                 entry
@@ -568,6 +582,7 @@ struct CanvasActor {
     inner: Arc<Inner>,
     entry: Arc<CanvasEntry>,
     state: Option<CanvasState>,
+    grew: bool,
 }
 
 impl CanvasActor {
@@ -579,35 +594,45 @@ impl CanvasActor {
                     edit,
                     queued_at,
                     reply,
-                    _busy,
+                    _busy: busy,
                 } => {
                     self.note_wait(queued_at);
                     let response = self.edit(*edit).await;
-                    let _ = reply.send(response);
+                    self.settle(busy, reply, response);
                 }
                 Command::Read {
                     page,
                     role,
                     queued_at,
                     reply,
-                    _busy,
+                    _busy: busy,
                 } => {
                     self.note_wait(queued_at);
                     let answer = self.read(page.as_deref(), role).await;
-                    let _ = reply.send(answer);
+                    self.settle(busy, reply, answer);
                 }
                 Command::Comments {
                     queued_at,
                     reply,
-                    _busy,
+                    _busy: busy,
                 } => {
                     self.note_wait(queued_at);
                     let answer = self.comments().await;
-                    let _ = reply.send(answer);
+                    self.settle(busy, reply, answer);
                 }
             }
         }
         self.clear_state();
+    }
+
+    /// Gives the operation's slot back, trims memory to the budget if this
+    /// operation loaded or grew a canvas, then answers the caller.
+    fn settle<T>(&mut self, busy: Busy, reply: oneshot::Sender<T>, value: T) {
+        drop(busy);
+        if std::mem::take(&mut self.grew) {
+            self.inner.sweep();
+        }
+        let _ = reply.send(value);
     }
 
     fn note_wait(&self, queued_at: Instant) {
@@ -643,6 +668,7 @@ impl CanvasActor {
         self.entry.bytes.store(bytes, Ordering::Release);
         self.entry.has_state.store(true, Ordering::Release);
         self.state = Some(state);
+        self.grew = true;
         self.inner.loads.fetch_add(1, Ordering::Relaxed);
         self.settle_uncertain();
     }
@@ -650,6 +676,28 @@ impl CanvasActor {
     async fn ensure_loaded(&mut self) -> Result<(), LoadProblem> {
         if self.state.is_some() {
             return Ok(());
+        }
+        let doubted = self
+            .inner
+            .uncertain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&self.entry.canvas);
+        // A COMMIT whose answer was lost may still land: its transaction holds
+        // this lock, so the snapshot is only taken once it has ended.
+        if doubted
+            && let Err(error) = self
+                .inner
+                .database
+                .write_owner_steps(Some((CANVAS_LOCK, &self.entry.canvas)), &[])
+                .await
+        {
+            eprintln!(
+                "canvas {} reload lock failed: {}",
+                self.entry.canvas,
+                reasons(&*error)
+            );
+            return Err(LoadProblem::Unavailable);
         }
         match load_canvas(&self.inner.database, &self.entry.canvas).await {
             Ok(LoadedCanvas::State(state)) => {
@@ -696,6 +744,57 @@ impl CanvasActor {
                 }
             };
         }
+        // Node writes run_frames: what is kept is read again at each save.
+        if let Some(frame) = edit.version_frame() {
+            match self
+                .inner
+                .database
+                .owned_rows(PENDING_OF_FRAME, &[frame])
+                .await
+            {
+                Ok(rows) => {
+                    let mut kept = HashSet::new();
+                    for row in &rows {
+                        let id: Option<String> = match row.try_get("before_version_id") {
+                            Ok(id) => id,
+                            Err(error) => {
+                                eprintln!(
+                                    "canvas {} edit failed: {}",
+                                    self.entry.canvas,
+                                    reasons(&error)
+                                );
+                                return said(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "the edit was not saved, try again",
+                                )
+                                .await;
+                            }
+                        };
+                        if let Some(id) = id {
+                            kept.insert(id);
+                        }
+                    }
+                    let state = self.state.as_mut().expect("loaded canvas");
+                    if kept.is_empty() {
+                        state.pending_versions.remove(frame);
+                    } else {
+                        state.pending_versions.insert(frame.to_owned(), kept);
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "canvas {} edit failed: {}",
+                        self.entry.canvas,
+                        reasons(&*error)
+                    );
+                    return said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the edit was not saved, try again",
+                    )
+                    .await;
+                }
+            }
+        }
         let state = self.state.as_ref().expect("loaded canvas");
         let (next, steps) = match apply_on_state(state, &edit) {
             Ok(applied) => applied,
@@ -707,11 +806,33 @@ impl CanvasActor {
             }
         };
         if !steps.is_empty() {
-            match self.inner.database.write_owned_steps(&steps).await {
-                Ok(_) => {}
+            match self
+                .inner
+                .database
+                .write_owner_steps(Some((CANVAS_LOCK, &self.entry.canvas)), &steps)
+                .await
+            {
+                Ok(rows) => {
+                    if edit.saves_comment() && rows.first().is_none_or(Vec::is_empty) {
+                        return said(StatusCode::CONFLICT, "comment belongs to another canvas")
+                            .await;
+                    }
+                }
                 Err(error) if edit_creates_frame(&edit) && frame_id_taken(&error) => {
                     // The transaction rolled back on a taken id: a refusal, not a doubt.
                     return said(StatusCode::BAD_REQUEST, "frame already exists").await;
+                }
+                Err(error) if pool_wait(&*error) => {
+                    // No connection was taken: nothing was sent, the state stays good.
+                    eprintln!(
+                        "canvas {} edit waited too long for a connection",
+                        self.entry.canvas
+                    );
+                    return said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the edit was not saved, try again",
+                    )
+                    .await;
                 }
                 Err(error) => {
                     self.doubt(&*error);
@@ -727,6 +848,7 @@ impl CanvasActor {
         self.entry.bytes.store(bytes, Ordering::Release);
         self.entry.has_state.store(true, Ordering::Release);
         self.state = Some(next);
+        self.grew = true;
         done().await
     }
 
@@ -780,7 +902,7 @@ async fn load_canvas(database: &Database, canvas: &str) -> Result<LoadedCanvas, 
         (PENDING_VERSIONS, &[canvas]),
     ];
     let rows = database.owned_snapshot(&statements).await?;
-    match parse_base(&rows[..14])? {
+    match parse_base(&rows[..14], true)? {
         LoadedCanvas::State(mut state) => {
             attach_history(&mut state, &rows[14], &rows[15], &rows[16])?;
             Ok(LoadedCanvas::State(state))
@@ -916,6 +1038,32 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(entries.contains_key("new"));
+    }
+
+    #[tokio::test]
+    async fn operations_past_the_queue_bound_are_refused() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "busy", 1024);
+        let entry = owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("busy")
+            .cloned()
+            .expect("entry");
+        entry.pending.store(MAX_PENDING, Ordering::Release);
+        let refused = owner
+            .inner
+            .submit::<OwnerCommentsRead>("busy", |busy, queued_at, reply| Command::Comments {
+                queued_at,
+                reply,
+                _busy: busy,
+            });
+        assert!(refused.is_err());
+        assert_eq!(entry.pending.load(Ordering::Acquire), MAX_PENDING);
+        let health = owner.health();
+        assert_eq!((health.queues.depth, health.queues.ops), (0, 0));
     }
 
     #[tokio::test]

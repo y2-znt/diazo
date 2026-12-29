@@ -605,6 +605,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     )
     return { frames, canvas, tokens, versions, refs, components, comments }
   }
+  let expectedAfterEdits: Awaited<ReturnType<typeof snapshot>> | undefined
 
   beforeAll(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'diazo-canvas-writes-'))
@@ -666,6 +667,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     )
 
     const final = await snapshot(nodeDb.pg)
+    expectedAfterEdits = final
     const frame1 = final.frames.find((frame) => (frame as { id: string }).id === 'frame-1') as {
       approval: string
       name: string
@@ -714,6 +716,24 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       at: 400,
       for_agent: false,
     })
+  }, 120_000)
+
+  it('applies the same edit list through the direct CanvasEdits path', async () => {
+    const directDb = await startDatabase()
+    const direct = await startRust(binary!, {
+      env: { ...baseEnv(), DATABASE_URL: directDb.pg.url, DIAZO_TEST_CANVAS_EDITS: '1' },
+    })
+    try {
+      await seedSql(directDb.pg)
+      for (const [index, edit] of editList().entries()) {
+        const answer = await postEdit(edit, direct.port)
+        expect([index, edit.op, answer.status, await answer.text()]).toEqual([index, edit.op, 200, '{"ok":true}'])
+      }
+      expect(await snapshot(directDb.pg)).toEqual(expectedAfterEdits)
+    } finally {
+      direct.child.kill()
+      await directDb.remove()
+    }
   }, 120_000)
 
   it('reloads the same canvas from Node and Rust after the edits', async () => {

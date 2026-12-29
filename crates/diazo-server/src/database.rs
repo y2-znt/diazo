@@ -30,6 +30,23 @@ pub(crate) fn commit_uncertain(error: &(dyn Error + 'static)) -> bool {
     error.downcast_ref::<CommitUncertain>().is_some()
 }
 
+/// No pool connection could be taken in time: nothing was sent to Postgres, so
+/// a canvas owner keeps its state instead of treating this as a doubt.
+#[derive(Debug)]
+pub(crate) struct PoolWait;
+
+impl fmt::Display for PoolWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no database connection in time")
+    }
+}
+
+impl Error for PoolWait {}
+
+pub(crate) fn pool_wait(error: &(dyn Error + 'static)) -> bool {
+    error.downcast_ref::<PoolWait>().is_some()
+}
+
 /// Past this Node answers, sooner than a person would notice.
 const TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -177,11 +194,16 @@ impl Database {
     async fn connection(&self, deadline: Instant) -> Result<Object, Failure> {
         let pool = self.0.clone();
         let timeouts = Timeouts {
-            wait: Some(deadline - Instant::now()),
+            wait: Some(deadline.saturating_duration_since(Instant::now())),
             ..pool.timeouts()
         };
         let opening = tokio::spawn(async move { pool.timeout_get(&timeouts).await });
-        Ok(timeout_at(deadline, opening).await???)
+        match timeout_at(deadline, opening).await {
+            Ok(Ok(Ok(client))) => Ok(client),
+            Ok(Ok(Err(deadpool_postgres::PoolError::Timeout(_)))) | Err(_) => Err(PoolWait.into()),
+            Ok(Ok(Err(error))) => Err(error.into()),
+            Ok(Err(error)) => Err(error.into()),
+        }
     }
 
     /// Runs one statement in a transaction, and returns its `returning` rows.
@@ -219,7 +241,22 @@ impl Database {
             .iter()
             .map(|(query, parameters)| (*query, owned_typed(parameters)))
             .collect();
-        self.write_typed_steps(None, &typed).await
+        self.write_typed_steps(None, &typed, false).await
+    }
+
+    /// The canvas owner's write: the same transaction, but it may wait up to the
+    /// whole answer budget for a pool connection. The caller keeps its memory
+    /// when the wait ends with `PoolWait`, since nothing reached Postgres.
+    pub(crate) async fn write_owner_steps(
+        &self,
+        lock: Option<(&str, &str)>,
+        statements: &[(&str, Vec<Param>)],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
+        let typed: Vec<_> = statements
+            .iter()
+            .map(|(query, parameters)| (*query, owned_typed(parameters)))
+            .collect();
+        self.write_typed_steps(lock, &typed, true).await
     }
 
     async fn transaction(
@@ -243,7 +280,7 @@ impl Database {
             .iter()
             .map(|(query, parameters)| (*query, typed(parameters)))
             .collect();
-        self.write_typed_steps(lock, &typed).await
+        self.write_typed_steps(lock, &typed, false).await
     }
 
     /// Runs typed statements in one transaction: the one place that decides
@@ -252,11 +289,26 @@ impl Database {
         &self,
         lock: Option<(&str, &str)>,
         statements: &[TypedStatement<'_>],
+        owner_wait: bool,
     ) -> Result<Vec<Vec<Row>>, Failure> {
-        let deadline = Instant::now() + OWNED_TIMEOUT;
-        let mut open = Open(Some(self.connection(deadline).await?));
+        let started = Instant::now();
+        let total = started + OWNED_TIMEOUT + COMMIT_TIMEOUT;
+        let connect_by = if owner_wait {
+            total
+        } else {
+            started + OWNED_TIMEOUT
+        };
+        let mut open = Open(Some(self.connection(connect_by).await?));
         let client = open.0.as_ref().ok_or("no connection")?;
-        let ran = timeout_at(deadline, async {
+        if owner_wait && Instant::now() >= total {
+            return Err(PoolWait.into());
+        }
+        let statement_by = if owner_wait {
+            (Instant::now() + OWNED_TIMEOUT).min(total)
+        } else {
+            started + OWNED_TIMEOUT
+        };
+        let ran = timeout_at(statement_by, async {
             client.batch_execute(BEGIN).await?;
             if let Some((lock, name)) = lock {
                 client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
@@ -269,15 +321,24 @@ impl Database {
         })
         .await;
         let failure: Failure = match ran {
-            Ok(Ok(rows)) => match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
-                Ok(Ok(())) => {
-                    drop(open.0.take());
-                    return Ok(rows);
+            Ok(Ok(rows)) => {
+                let commit_wait = if owner_wait {
+                    total
+                        .saturating_duration_since(Instant::now())
+                        .min(COMMIT_TIMEOUT)
+                } else {
+                    COMMIT_TIMEOUT
+                };
+                match timeout(commit_wait, client.batch_execute("commit")).await {
+                    Ok(Ok(())) => {
+                        drop(open.0.take());
+                        return Ok(rows);
+                    }
+                    Ok(Err(error)) if error.as_db_error().is_some() => error.into(),
+                    Ok(Err(_)) => CommitUncertain.into(),
+                    Err(_) => CommitUncertain.into(),
                 }
-                Ok(Err(error)) if error.as_db_error().is_some() => error.into(),
-                Ok(Err(_)) => CommitUncertain.into(),
-                Err(_) => CommitUncertain.into(),
-            },
+            }
             Ok(Err(error)) => error.into(),
             Err(_) => "no answer in time".into(),
         };

@@ -62,6 +62,14 @@ impl Repairs {
         self.legacy || self.interrupted || self.orphan || self.shape || self.text
     }
 
+    /// A comment an agent is working on is not damage: the owner keeps it and
+    /// lets the edit that resolves or fails it through. Node's boot marks claims
+    /// left by a dead process as failed; under the owner, the agent lifecycle
+    /// (60-9/61) closes a work that is truly interrupted.
+    pub(crate) fn blocks_owner(&self) -> bool {
+        self.legacy || self.orphan || self.shape || self.text
+    }
+
     pub(crate) fn codes(&self) -> Vec<&'static str> {
         let mut codes = Vec::new();
         if self.legacy {
@@ -371,8 +379,23 @@ impl CanvasState {
         CanvasAnswer::Answer(JsValue::object(fields).to_json())
     }
 
+    /// The state keeps every comment so a deletion past the window matches a
+    /// reload; the window is applied only here, as `parse_comments_window` does.
     pub(crate) fn comments_json(&self) -> String {
-        comments_json(&self.comments)
+        let live = live_reviews(&self.reviews);
+        let mut kept = Vec::new();
+        for comment in &self.comments {
+            if kept.len() >= LOG_CAP
+                && !comment
+                    .review_id
+                    .as_ref()
+                    .is_some_and(|id| live.contains(id))
+            {
+                continue;
+            }
+            kept.push(comment_json(comment));
+        }
+        JsValue::Array(kept).to_json()
     }
 
     pub(crate) fn sort_frames(&mut self) {
@@ -738,7 +761,7 @@ pub(crate) fn refusal_json_text(repairs: &Repairs) -> String {
     value.to_json()
 }
 
-pub(crate) fn parse_base(rows: &[Vec<Row>]) -> Result<LoadedCanvas, Failure> {
+pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas, Failure> {
     if rows.len() < 14 {
         return Err("canvas load rows missing".into());
     }
@@ -964,10 +987,10 @@ pub(crate) fn parse_base(rows: &[Vec<Row>]) -> Result<LoadedCanvas, Failure> {
     }
 
     let reviews = parse_reviews(&rows[10])?;
-    let comments = parse_comments_window(&reviews, &rows[11], &mut repairs)?;
+    let comments = parse_comments_window(&reviews, &rows[11], &mut repairs, owner)?;
     let library = library_of(&rows[12], &rows[13], &mut repairs)?;
 
-    if repairs.any() {
+    if (owner && repairs.blocks_owner()) || (!owner && repairs.any()) {
         return Ok(LoadedCanvas::Refused(repairs));
     }
     Ok(LoadedCanvas::State(Box::new(CanvasState {
@@ -1060,7 +1083,7 @@ pub(crate) fn comments_route(
 ) -> Result<CommentsRoute, Failure> {
     let mut repairs = Repairs::default();
     let reviews = parse_reviews(review_rows)?;
-    let comments = parse_comments_window(&reviews, comment_rows, &mut repairs)?;
+    let comments = parse_comments_window(&reviews, comment_rows, &mut repairs, false)?;
     if repairs.any() {
         return Ok(CommentsRoute::Refused(repairs));
     }
@@ -1096,12 +1119,13 @@ fn parse_comments_window(
     reviews: &[CanvasReview],
     comment_rows: &[Row],
     repairs: &mut Repairs,
+    all: bool,
 ) -> Result<Vec<CanvasComment>, Failure> {
     let live = live_reviews(reviews);
     let mut out: Vec<CanvasComment> = Vec::new();
     for row in comment_rows {
         let review_id = opt_text(row, "review_id")?;
-        if out.len() >= LOG_CAP && !review_id.as_ref().is_some_and(|id| live.contains(id)) {
+        if !all && out.len() >= LOG_CAP && !review_id.as_ref().is_some_and(|id| live.contains(id)) {
             continue;
         }
         let frame_id = opt_text(row, "frame_id")?;

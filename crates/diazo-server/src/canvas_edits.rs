@@ -21,8 +21,8 @@ use tokio_postgres::Row;
 
 use crate::{
     canvas_state::{
-        CanvasComment, CanvasComponent, CanvasFrame, CanvasReview, CanvasState, CanvasToken,
-        LOG_CAP, LatestVersion, Pages, VersionRow, live_reviews,
+        CanvasComment, CanvasComponent, CanvasFrame, CanvasState, CanvasToken, LatestVersion,
+        Pages, VersionRow,
     },
     database::{Database, Param, reasons},
     jsjson::JsValue,
@@ -47,6 +47,7 @@ const VERSION_DELETE: &str = include_str!("../queries/canvas_edit_version_delete
 const VERSIONS_FRAME_DELETE: &str =
     include_str!("../queries/canvas_edit_versions_frame_delete.sql");
 const FRAME_ROW: &str = include_str!("../queries/canvas_edit_frame_row.sql");
+const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
 const CANVAS_ROW: &str = include_str!("../queries/canvas_edit_canvas_row.sql");
 const FRAMES_STACK: &str = include_str!("../queries/canvas_edit_frames_stack.sql");
 const TOKEN_ROW: &str = include_str!("../queries/canvas_edit_token_row.sql");
@@ -344,6 +345,7 @@ impl Drop for Place<'_> {
 enum EditError {
     Invalid(&'static str),
     NotFound,
+    Conflict(&'static str),
     Database(Failure),
 }
 
@@ -412,6 +414,7 @@ impl CanvasEdits {
         match error {
             EditError::Invalid(message) => said(StatusCode::BAD_REQUEST, message).await,
             EditError::NotFound => said(StatusCode::NOT_FOUND, "not found").await,
+            EditError::Conflict(message) => said(StatusCode::CONFLICT, message).await,
             EditError::Database(error) => {
                 eprintln!("canvas edit failed: {}", reasons(&*error));
                 said(
@@ -451,14 +454,8 @@ impl CanvasEdits {
     async fn canvas_key(&self, edit: &Edit) -> Result<Option<String>, EditError> {
         Ok(match edit {
             Edit::CreateFrame(edit) => Some(edit.canvas_id.clone()),
-            Edit::UpdateFrame(edit) => self
-                .frame(&edit.frame_id)
-                .await?
-                .map(|frame| frame.canvas_id),
-            Edit::DeleteFrame(edit) => self
-                .frame(&edit.frame_id)
-                .await?
-                .map(|frame| frame.canvas_id),
+            Edit::UpdateFrame(edit) => self.frame_canvas(&edit.frame_id).await?,
+            Edit::DeleteFrame(edit) => self.frame_canvas(&edit.frame_id).await?,
             Edit::SetPages(edit) => Some(edit.canvas_id.clone()),
             Edit::SetTokens(edit) => Some(edit.canvas_id.clone()),
             Edit::RenameToken(edit) => Some(edit.canvas_id.clone()),
@@ -994,7 +991,7 @@ impl CanvasEdits {
 
     async fn save_comment(&self, edit: SaveComment) -> Result<(), EditError> {
         let comment = edit.comment;
-        self.write(vec![(
+        let steps = vec![(
             COMMENT_UPSERT,
             vec![
                 text(&comment.id),
@@ -1028,8 +1025,16 @@ impl CanvasEdits {
                 jsonb(comment.refs.as_ref()),
                 nullable_text(comment.review_id),
             ],
-        )])
-        .await
+        )];
+        let rows = self
+            .database
+            .write_owned_steps(&steps)
+            .await
+            .map_err(EditError::Database)?;
+        if rows.first().is_none_or(Vec::is_empty) {
+            return Err(EditError::Conflict("comment belongs to another canvas"));
+        }
+        Ok(())
     }
 
     async fn delete_comment(&self, edit: DeleteComment) -> Result<(), EditError> {
@@ -1135,6 +1140,11 @@ impl CanvasEdits {
             return Ok(None);
         };
         Ok(Some(FrameRow::from_row(row)?))
+    }
+
+    async fn frame_canvas(&self, id: &str) -> Result<Option<String>, EditError> {
+        let rows = self.rows(FRAME_CANVAS, &[id]).await?;
+        rows.first().map(|row| column(row, "canvas_id")).transpose()
     }
 
     async fn frames(&self, canvas_id: &str) -> Result<Vec<StackFrame>, EditError> {
@@ -1525,6 +1535,19 @@ pub(crate) fn edit_creates_frame(edit: &ParsedEdit) -> bool {
     matches!(edit.0, Edit::CreateFrame(_))
 }
 
+impl ParsedEdit {
+    pub(crate) fn version_frame(&self) -> Option<&str> {
+        match &self.0 {
+            Edit::SaveFrameVersion(edit) => Some(&edit.version.frame_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn saves_comment(&self) -> bool {
+        matches!(self.0, Edit::SaveComment(_))
+    }
+}
+
 pub(crate) fn edit_target(edit: &ParsedEdit) -> EditTarget {
     match &edit.0 {
         Edit::CreateFrame(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
@@ -1771,6 +1794,13 @@ fn owner_delete_frame(next: &mut CanvasState, edit: &DeleteFrame) -> Result<Vec<
 }
 
 fn owner_set_pages(next: &mut CanvasState, edit: &SetPages) -> Result<Vec<Step>, ApplyError> {
+    if edit.pages.is_empty() {
+        return Err(ApplyError::Invalid("pages must not be empty"));
+    }
+    let max_pages = if next.library.is_some() { 1000 } else { 100 };
+    if edit.pages.len() > max_pages {
+        return Err(ApplyError::Invalid("too many pages"));
+    }
     let current = next
         .pages
         .value
@@ -1783,11 +1813,27 @@ fn owner_set_pages(next: &mut CanvasState, edit: &SetPages) -> Result<Vec<Step>,
         .and_then(JsValue::as_str)
         .unwrap_or_default()
         .to_owned();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(edit.pages.len());
     let mut merged = Vec::with_capacity(edit.pages.len());
     for page in &edit.pages {
         let Value::Object(source) = page else {
             return Err(ApplyError::Invalid("pages must be objects"));
         };
+        let page_id = source
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty() && id.encode_utf16().count() <= 100)
+            .ok_or(ApplyError::Invalid("invalid page id"))?;
+        let name_ok = source
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty() && name.encode_utf16().count() <= 100);
+        if !name_ok {
+            return Err(ApplyError::Invalid("invalid page name"));
+        }
+        if !seen.insert(page_id) {
+            return Err(ApplyError::Invalid("duplicate page id"));
+        }
         let mut next_page = JsValue::from_serde(&Value::Object(source.clone())).canonical();
         if let JsValue::Object(fields) = &mut next_page {
             fields.retain(|(key, _)| key != "startFrameId" && key != "background");
@@ -1814,6 +1860,15 @@ fn owner_set_pages(next: &mut CanvasState, edit: &SetPages) -> Result<Vec<Step>,
             next_page = JsValue::Object(fields);
         }
         merged.push(next_page.canonical());
+    }
+    if next
+        .frames
+        .iter()
+        .any(|frame| !seen.contains(frame.page(&first).as_str()))
+    {
+        return Err(ApplyError::Invalid(
+            "move frames before deleting their page",
+        ));
     }
     let ids: Vec<String> = merged
         .iter()
@@ -2317,7 +2372,6 @@ fn owner_save_comment(next: &mut CanvasState, edit: &SaveComment) -> Result<Vec<
         next.comments
             .sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
     }
-    trim_comments(&mut next.comments, &next.reviews);
     Ok(steps)
 }
 
@@ -2444,26 +2498,6 @@ fn is_approved_js(approval: &JsValue) -> bool {
         },
     };
     matches!(category, "approved" | "done")
-}
-
-fn trim_comments(comments: &mut Vec<CanvasComment>, reviews: &[CanvasReview]) {
-    if comments.len() <= LOG_CAP {
-        return;
-    }
-    let live = live_reviews(reviews);
-    let mut kept = Vec::with_capacity(comments.len());
-    for comment in comments.drain(..) {
-        if kept.len() >= LOG_CAP
-            && !comment
-                .review_id
-                .as_ref()
-                .is_some_and(|id| live.contains(id))
-        {
-            continue;
-        }
-        kept.push(comment);
-    }
-    *comments = kept;
 }
 
 async fn said(status: StatusCode, message: &'static str) -> Response {

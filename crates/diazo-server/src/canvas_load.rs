@@ -237,7 +237,7 @@ impl CanvasLoad {
                 return ReadOutcome::NotOurs;
             }
         };
-        match parse_base(&rows) {
+        match parse_base(&rows, false) {
             Ok(LoadedCanvas::Missing) => ReadOutcome::NotOurs,
             Ok(LoadedCanvas::Refused(repairs)) => ReadOutcome::Refused(repairs),
             Ok(LoadedCanvas::State(state)) => match state.answer(page, role) {
