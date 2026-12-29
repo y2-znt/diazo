@@ -411,8 +411,10 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
 
     const snap = await decision('private', cookie)
     expect(snap.read).toBe('edit')
-    expect(snap.rights).toEqual({ role: 'view', durable: true, manage: true })
+    expect(snap.rights).toEqual({ role: 'view', durable: true, manage: false })
     expect(snap.join).toEqual({ kind: 'enter', role: 'view', guest: false, silent: true })
+    // Node's room announces the real role of the person viewed; Rust decides view.
+    expect(await nodeJoin('private', cookie)).toEqual({ role: 'edit' })
     expect(snap.message).toBe('drop')
     expect((await decision('private', cookie, { message: 'editing' })).message).toBe('drop')
     expect((await decision('private', cookie, { message: 'frames:load' })).message).toBe('allow')
@@ -428,6 +430,11 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
     expect(gates.comment.status).toBe(403)
     expect(gates.comment.text).toBe('{"error":"viewing as another user — read only"}')
     expect(gates.durable.status).toBe(200)
+    const readOnly = '{"error":"viewing as another user — read only"}'
+    const minted = await call(node.port, 'POST', '/api/canvases/private/sync-keys', cookie, {})
+    expect([minted.status, minted.text]).toEqual([403, readOnly])
+    const removed = await call(node.port, 'DELETE', '/api/canvases/private', cookie)
+    expect([removed.status, removed.text]).toEqual([403, readOnly])
 
     expect((await boss.post('/api/auth/admin/stop-impersonating', {})).status).toBe(200)
     expect(await decision('private', boss.header())).toMatchObject({
@@ -594,7 +601,9 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
       const gate = new Promise<void>((resolve) => {
         release = resolve
       })
-      const read = new RegExp(`^/internal/canvases/${id}\\?role=view`)
+      // Rust encodes `-` and `_`, which a canvas id may hold.
+      const asked = id.replace(/[-_]/g, (sign) => (sign === '-' ? '%2D' : '%5F'))
+      const read = new RegExp(`^/internal/canvases/${asked}\\?role=view`)
       middle.asked = []
       middle.holds = [{ match: read, release: gate }]
       const pending = send(proxy.port, 'GET', `/api/canvases/${id}`, { cookie: people.stranger.header() })
@@ -612,6 +621,29 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
       expect(middle.asked.filter((url) => /\/role\?/.test(url))).toEqual([])
     } finally {
       proxy.child.kill()
+    }
+  })
+
+  it('accepts a valid session Node would only extend', async () => {
+    const id = (await made<{ id: string }>(people.owner.post('/api/canvases', { name: 'aged' }))).id
+    await settled('select id from canvases where id = $1', [id])
+    const remember = people.owner.header()
+    try {
+      await database.pg.query(
+        `update "session" set expires_at = now() + interval '5 days 23 hours' where user_id = $1`,
+        [ids.owner],
+      )
+      expect(await decision(id, remember)).toMatchObject({
+        rights: { role: 'edit', durable: true, manage: true },
+        join: { kind: 'enter', role: 'edit', guest: false, silent: false },
+        message: 'allow',
+        refresh: { kind: 'tell', role: 'edit', clearEditing: false },
+      })
+    } finally {
+      await database.pg.query(
+        `update "session" set expires_at = now() + interval '6 days 23 hours' where user_id = $1`,
+        [ids.owner],
+      )
     }
   })
 

@@ -17,7 +17,7 @@ use crate::{
     database::{Database, reasons},
     json::Json,
     preferences::secret_matches,
-    session::Sessions,
+    session::{Sessions, Viewer},
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -143,13 +143,14 @@ impl Facts {
         self.owner_id.as_deref() == Some(user) || (self.in_workspace() && self.workspace_admin)
     }
 
-    /// What a signed-in session may do: a view-as session only views.
+    /// What a signed-in session may do: a view-as session only views and may
+    /// not manage the canvas. It keeps durable access, to read sync keys.
     pub fn rights(&self, user: &str, impersonated: bool) -> Option<Rights> {
         let role = self.role(Some(user))?;
         Some(Rights {
             role: acting_role(role, impersonated),
             durable: self.durable(Some(user)),
-            manage: self.manage(Some(user)),
+            manage: !impersonated && self.manage(Some(user)),
         })
     }
 
@@ -244,6 +245,14 @@ pub struct Rights {
     pub manage: bool,
 }
 
+impl Rights {
+    /// A durable write, such as minting or removing a sync key, needs edit
+    /// rights as well: a view-as session may read keys, never change them.
+    pub fn may_write_durable(&self) -> bool {
+        self.durable && self.role.allows(Role::Edit)
+    }
+}
+
 /// What a room connection gets when it joins, read from Postgres now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Join {
@@ -255,6 +264,8 @@ pub enum Join {
     },
     /// Refused with this WebSocket close code.
     Close(u16),
+    /// Postgres did not answer: nothing is known. Not a refusal; try again.
+    Unavailable,
 }
 
 /// What a room does with one message, checked against the role read now.
@@ -263,6 +274,8 @@ pub enum Message {
     Allow,
     Drop,
     Close,
+    /// Postgres did not answer: not sent on, and the connection is kept.
+    Unavailable,
 }
 
 /// What a room does with one connection once access may have changed:
@@ -270,7 +283,12 @@ pub enum Message {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Cut,
-    Tell { role: Role, clear_editing: bool },
+    Tell {
+        role: Role,
+        clear_editing: bool,
+    },
+    /// Postgres did not answer: nothing changes, ask again.
+    Unavailable,
 }
 
 /// Who a room decision is about.
@@ -332,93 +350,83 @@ impl CanvasAccess {
         }
     }
 
+    /// The facts of a decision Rust makes alone, and who it is about: `None`
+    /// for a visitor without a session. An error is no answer, never a refusal.
+    async fn current(
+        &self,
+        who: Who<'_>,
+        canvas: &str,
+    ) -> Result<(Option<Viewer>, Option<Facts>), Failure> {
+        let viewer = match who {
+            Who::SignedIn(headers) => self.sessions.current(headers).await?,
+            Who::Guest => None,
+        };
+        let user = viewer.as_ref().map_or("", |viewer| &viewer.user_id);
+        let rows = self.database.owned_rows(ACCESS, &[canvas, user]).await?;
+        let facts = rows.first().map(facts_of).transpose()?;
+        Ok((viewer, facts))
+    }
+
     /// What a signed-in session may do right now: a view-as session only views.
-    pub async fn rights(&self, headers: &HeaderMap, on: On<'_>) -> Option<Rights> {
-        let viewer = self.sessions.viewer(headers).await?;
-        match self.facts_of(on, &viewer.user_id).await {
-            Ok(facts) => facts.and_then(|facts| facts.rights(&viewer.user_id, viewer.impersonated)),
-            Err(error) => {
-                eprintln!("canvas access left to node: {}", reasons(&*error));
-                None
-            }
-        }
+    /// An error is no answer (503), `None` is no access.
+    pub async fn rights(
+        &self,
+        headers: &HeaderMap,
+        canvas: &str,
+    ) -> Result<Option<Rights>, Failure> {
+        let (viewer, facts) = self.current(Who::SignedIn(headers), canvas).await?;
+        Ok(viewer
+            .zip(facts)
+            .and_then(|(viewer, facts)| facts.rights(&viewer.user_id, viewer.impersonated)))
     }
 
     /// What a room connection gets when it joins now. A cookie that no longer
     /// resolves is a guest, as Node's join treats it.
     pub async fn join(&self, who: Who<'_>, canvas: &str) -> Join {
-        let viewer = match who {
-            Who::SignedIn(headers) => self.sessions.viewer(headers).await,
-            Who::Guest => None,
-        };
-        match viewer {
-            Some(viewer) => match self.facts(canvas, &viewer.user_id).await {
-                Ok(Some(facts)) => facts.join_member(&viewer.user_id, viewer.impersonated),
-                Ok(None) => Join::Close(MISSING_CANVAS),
-                Err(error) => {
-                    eprintln!("canvas access failed: {}", reasons(&*error));
-                    Join::Close(NO_ACCESS)
-                }
-            },
-            None => match self.facts(canvas, "").await {
-                Ok(Some(facts)) => facts.join_guest(),
-                Ok(None) => Join::Close(GUEST_REFUSED),
-                Err(error) => {
-                    eprintln!("canvas access failed: {}", reasons(&*error));
-                    Join::Close(GUEST_REFUSED)
-                }
-            },
+        match self.current(who, canvas).await {
+            Ok((Some(viewer), Some(facts))) => {
+                facts.join_member(&viewer.user_id, viewer.impersonated)
+            }
+            Ok((Some(_), None)) => Join::Close(MISSING_CANVAS),
+            Ok((None, Some(facts))) => facts.join_guest(),
+            Ok((None, None)) => Join::Close(GUEST_REFUSED),
+            Err(error) => {
+                eprintln!("canvas access failed: {}", reasons(&*error));
+                Join::Unavailable
+            }
         }
     }
 
     /// What a room connection may send now: session and role are read again.
+    /// Two reads per message, cursors included; the native room (60-6) decides
+    /// whether every message keeps its own check.
     pub async fn message(&self, who: Who<'_>, canvas: &str, kind: &str) -> Message {
-        match who {
-            Who::SignedIn(headers) => match self.sessions.viewer(headers).await {
-                None => Message::Close,
-                Some(viewer) => match self.facts(canvas, &viewer.user_id).await {
-                    Ok(Some(facts)) => facts.message(&viewer.user_id, viewer.impersonated, kind),
-                    Ok(None) => Message::Close,
-                    Err(error) => {
-                        eprintln!("canvas access failed: {}", reasons(&*error));
-                        Message::Close
-                    }
-                },
-            },
-            Who::Guest => match self.facts(canvas, "").await {
-                Ok(Some(facts)) => facts.guest_message(kind),
-                Ok(None) => Message::Close,
-                Err(error) => {
-                    eprintln!("canvas access failed: {}", reasons(&*error));
-                    Message::Close
-                }
-            },
+        match self.current(who, canvas).await {
+            Ok((Some(viewer), Some(facts))) => {
+                facts.message(&viewer.user_id, viewer.impersonated, kind)
+            }
+            Ok((None, Some(facts))) if matches!(who, Who::Guest) => facts.guest_message(kind),
+            Ok(_) => Message::Close,
+            Err(error) => {
+                eprintln!("canvas access failed: {}", reasons(&*error));
+                Message::Unavailable
+            }
         }
     }
 
     /// What a room does with one connection after a link, member or workspace
     /// change (and on every check): cut it, or tell its role and clear editing.
     pub async fn refresh(&self, who: Who<'_>, canvas: &str, editing: bool) -> Change {
-        match who {
-            Who::SignedIn(headers) => match self.sessions.viewer(headers).await {
-                None => Change::Cut,
-                Some(viewer) => match self.facts(canvas, &viewer.user_id).await {
-                    Ok(Some(facts)) => facts.change(&viewer.user_id, viewer.impersonated, editing),
-                    Ok(None) => Change::Cut,
-                    Err(error) => {
-                        eprintln!("canvas access failed: {}", reasons(&*error));
-                        Change::Cut
-                    }
-                },
-            },
-            Who::Guest => match self.facts(canvas, "").await {
-                Ok(Some(facts)) => facts.guest_change(editing),
-                Ok(None) => Change::Cut,
-                Err(error) => {
-                    eprintln!("canvas access failed: {}", reasons(&*error));
-                    Change::Cut
-                }
-            },
+        match self.current(who, canvas).await {
+            Ok((Some(viewer), Some(facts))) => {
+                facts.change(&viewer.user_id, viewer.impersonated, editing)
+            }
+            Ok((None, Some(facts))) if matches!(who, Who::Guest) => facts.guest_change(editing),
+            Ok(_) => Change::Cut,
+            Err(error) => {
+                eprintln!("canvas access failed: {}", reasons(&*error));
+                Change::Unavailable
+            }
         }
     }
 
@@ -443,7 +451,7 @@ impl CanvasAccess {
             None
         };
         let rights = if signed_in {
-            self.rights(headers, On::Canvas(canvas)).await
+            self.rights(headers, canvas).await?
         } else {
             None
         };
@@ -459,9 +467,11 @@ impl CanvasAccess {
                     "kind": "enter", "role": role.as_str(), "guest": guest, "silent": silent,
                 }),
                 Join::Close(code) => json!({"kind": "close", "code": code}),
+                Join::Unavailable => json!({"kind": "unavailable"}),
             },
             "refresh": match self.refresh(who, canvas, editing).await {
                 Change::Cut => json!({"kind": "cut"}),
+                Change::Unavailable => json!({"kind": "unavailable"}),
                 Change::Tell { role, clear_editing } => json!({
                     "kind": "tell", "role": role.as_str(), "clearEditing": clear_editing,
                 }),
@@ -470,6 +480,7 @@ impl CanvasAccess {
                 Message::Allow => "allow",
                 Message::Drop => "drop",
                 Message::Close => "close",
+                Message::Unavailable => "unavailable",
             },
         }))
     }
@@ -509,6 +520,32 @@ fn facts_of(row: &Row) -> Result<Facts, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Settings;
+
+    #[tokio::test]
+    async fn a_database_that_does_not_answer_is_not_a_refusal() -> Result<(), Failure> {
+        let database = Arc::new(Database::new("postgres://127.0.0.1:9/none", None)?);
+        let settings = Settings {
+            secret: "secret",
+            origin: "http://127.0.0.1",
+        };
+        let access = CanvasAccess::new(
+            Arc::clone(&database),
+            Sessions::new(database, &settings),
+            PathBuf::from("/nonexistent"),
+        );
+        assert_eq!(access.join(Who::Guest, "c").await, Join::Unavailable);
+        assert_eq!(
+            access.message(Who::Guest, "c", "cursor").await,
+            Message::Unavailable
+        );
+        assert_eq!(
+            access.refresh(Who::Guest, "c", true).await,
+            Change::Unavailable
+        );
+        assert!(access.rights(&HeaderMap::new(), "c").await.is_err());
+        Ok(())
+    }
 
     fn facts(
         owner: Option<&str>,
@@ -619,13 +656,48 @@ mod tests {
                 manage: true
             })
         );
+        assert!(
+            owner
+                .rights("owner", false)
+                .is_some_and(|rights| rights.may_write_durable())
+        );
         assert_eq!(
             owner.rights("owner", true),
             Some(Rights {
                 role: Role::View,
                 durable: true,
-                manage: true
+                manage: false
             })
+        );
+        assert!(
+            !owner
+                .rights("owner", true)
+                .is_some_and(|rights| rights.may_write_durable()),
+            "a view-as session never writes"
+        );
+        let admin = facts(Some("owner"), None, Some("ws"), false, true, true);
+        assert_eq!(
+            admin.rights("teammate", false).map(|rights| rights.manage),
+            Some(true)
+        );
+        assert_eq!(
+            admin.rights("teammate", true).map(|rights| rights.manage),
+            Some(false)
+        );
+        let shared = facts(Some("owner"), Some("edit"), None, false, false, false);
+        assert_eq!(
+            shared.rights("visitor", false),
+            Some(Rights {
+                role: Role::Edit,
+                durable: false,
+                manage: false
+            })
+        );
+        assert!(
+            !shared
+                .rights("visitor", false)
+                .is_some_and(|rights| rights.may_write_durable()),
+            "a share link is never durable"
         );
         assert_eq!(
             owner.join_member("owner", true),

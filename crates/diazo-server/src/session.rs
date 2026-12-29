@@ -14,6 +14,7 @@ use std::{
 };
 
 use axum::http::{HeaderMap, header::COOKIE};
+use tokio_postgres::Row;
 
 use crate::database::{Database, reasons};
 use cookies::{Cookies, Secret};
@@ -84,6 +85,26 @@ impl Sessions {
         })
     }
 
+    /// Who a request comes from now, for a decision Rust makes alone. A session
+    /// Node would only extend still holds, and no answer from the database is an
+    /// error, not a signed-out visitor. Extending such a session is left to the
+    /// native room and session work in 60-6.
+    pub(crate) async fn current(&self, headers: &HeaderMap) -> Result<Option<Viewer>, Failure> {
+        let Some(token) = Cookies::read(headers.get_all(COOKIE))
+            .and_then(|cookies| cookies.signed(&self.session_cookie, &self.secret))
+        else {
+            return Ok(None);
+        };
+        let rows = self.database.owned_rows(QUERY, &[&token]).await?;
+        let session = rows.first().map(session_of).transpose()?;
+        Ok(session
+            .filter(|session| session.expires_at_ms >= now_ms())
+            .map(|session| Viewer {
+                user_id: session.user_id,
+                impersonated: session.impersonated,
+            }))
+    }
+
     /// The id of the user a GET request comes from.
     pub async fn user(&self, headers: &HeaderMap) -> Option<String> {
         self.viewer(headers).await.map(|viewer| viewer.user_id)
@@ -124,15 +145,16 @@ impl Sessions {
 
     async fn look_up(&self, token: &str) -> Result<Option<Session>, Failure> {
         let rows = self.database.rows(QUERY, &[token]).await?;
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        Ok(Some(Session {
-            user_id: row.try_get("user_id")?,
-            expires_at_ms: row.try_get("expires_at_ms")?,
-            impersonated: row.try_get("impersonated")?,
-        }))
+        rows.first().map(session_of).transpose()
     }
+}
+
+fn session_of(row: &Row) -> Result<Session, Failure> {
+    Ok(Session {
+        user_id: row.try_get("user_id")?,
+        expires_at_ms: row.try_get("expires_at_ms")?,
+        impersonated: row.try_get("impersonated")?,
+    })
 }
 
 pub(crate) fn now_ms() -> i64 {
