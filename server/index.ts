@@ -77,11 +77,11 @@ import { BUILT_BODY_LIMIT, handleBuiltDelivery } from './builtRoutes.ts'
 import { compareFrameWithUrl, driftErrorMessage, getComparison, listComparisons } from './drift.ts'
 import { classifyDriftUrl } from '../shared/drift.ts'
 import { usageReport } from './agentRuns.ts'
-import { RUN_PAGE_MAX, findRun, flushRuns, getRun, hydrateRuns, listRuns, readRun, roomRuns, wireRuns } from './runs.ts'
+import { RUN_PAGE_MAX, findRun, getRun, hydrateRuns, listRuns, readRun, roomRuns, wireRuns } from './runs.ts'
 import * as externalRuns from './externalRuns.ts'
-import { LAST_SAVE_MS, saveAgain } from './lastSave.ts'
-import { followAll } from './db/writeLog.ts'
-import { flushRunFrames, hydrateRunFrames, pendingFrames, removedFrame, wireRunFrames } from './runFrames.ts'
+import { LAST_SAVE_MS, finishCanvasWrites } from './lastSave.ts'
+import { beginCanvasWork, canvasWritesClosed, drainCanvas, resumeCanvasWrites } from './canvasDrain.ts'
+import { hydrateRunFrames, pendingFrames, removedFrame, wireRunFrames } from './runFrames.ts'
 import { decide, refusalOf, reviewFrames, rollBackExecution } from './runReview.ts'
 import { hydrateOpenAsks, openAskOf } from './runLifecycle.ts'
 import { AskContextError, checkAskContext } from './askContext.ts'
@@ -397,14 +397,15 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     if (shuttingDown) return
     shuttingDown = true
     const ownPostgres = databaseUrl !== undefined && !env.DATABASE_URL
-    if (ownPostgres) followAll()
-    const flush = async () => {
-      await persist.flush((id) => store.getFrame(id))
-      if (ownPostgres) await saveAgain((id) => store.getFrame(id))
-    }
     const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
     const lastSave = ownPostgres ? LAST_SAVE_MS : 0
-    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + lastSave + 1500).unref()
+    setTimeout(
+      () => {
+        console.error('[db] shutdown timed out before every write was verified; forcing exit')
+        process.exit(0)
+      },
+      env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + lastSave + 1500,
+    ).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
       .catch((err) => console.error('runner drain on shutdown failed', loggable(err)))
       // Rust first: the last requests it lets finish still need this server
@@ -415,9 +416,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
       })
       .then(() => closeHttp())
       .catch((err) => console.error('closing the http server on shutdown failed', loggable(err)))
-      .then(() => Promise.all([flushRuns(), flushRunFrames()]))
-      .catch((err) => console.error('saving the runs on shutdown failed', loggable(err)))
-      .then(flush)
+      .then(() => finishCanvasWrites(ownPostgres))
       .catch((err) => console.error('flush on shutdown failed', loggable(err)))
       .then(closeDb)
       .catch((err) => console.error('closing the database failed', loggable(err)))
@@ -609,6 +608,7 @@ function agentTouch(
 }
 
 setInterval(() => {
+  if (canvasWritesClosed()) return
   const now = Date.now()
   for (const [canvasId, byName] of agentPresences) {
     for (const [name, p] of byName) {
@@ -631,8 +631,15 @@ wireRunFrames(broadcast)
 wireDevTasks(broadcast)
 /* a `queued` dev task's launch job lives in this process's memory — after a
    restart nothing can claim it, so it is failed like an expired one */
-void failStaleDevTasks()
-setInterval(() => void failStaleDevTasks(), 60_000).unref()
+const sweepStaleDevTasks = () => {
+  const release = beginCanvasWork()
+  if (!release) return
+  void failStaleDevTasks()
+    .catch((err: unknown) => console.error('[dev-tasks] stale sweep failed', loggable(err)))
+    .finally(release)
+}
+sweepStaleDevTasks()
+setInterval(sweepStaleDevTasks, 60_000).unref()
 wireRenderJobs(broadcast)
 /* after the room has been told: email for the people who were not in it */
 onCanvasEvent(commentNotifications.onCanvasEvent)
@@ -646,6 +653,81 @@ const app = express()
 /* Railway/Fly terminate TLS in front of us; trust the proxy so req.protocol
    and secure cookies see https, and OAuth metadata echoes the right origin */
 app.set('trust proxy', 1)
+
+/* ADR 0019: while canvases are drained for a handover (or handed over), no
+   new write or work is taken; reads still answer. The internal drain routes
+   below keep their secret check and stay reachable. A non-read request that
+   got in before the drain started is counted until its response is over, so
+   the drain waits for it before sealing instead of losing its write. The
+   desktop long polls below write nothing on a canvas: they stay open for
+   twenty seconds and are not counted. */
+app.use((req, res, next) => {
+  if (req.path === '/internal/canvas-drain' || req.path === '/internal/canvas-drain/resume') return next()
+  if (req.path === '/api/local-repo/poll' || req.path === '/api/local-drift/poll') return next()
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  if (canvasWritesClosed()) {
+    req.resume()
+    res.set('Retry-After', '1').status(503).json({ error: 'the server is handing off canvas writes, try again' })
+    return
+  }
+  const done = beginCanvasWork()
+  if (!done) {
+    req.resume()
+    res.set('Retry-After', '1').status(503).json({ error: 'the server is handing off canvas writes, try again' })
+    return
+  }
+  let released = false
+  let responseDone = false
+  let peerClosed = false
+  let holds = 0
+  const release = () => {
+    if (released || !responseDone || holds > 0) return
+    released = true
+    done()
+  }
+  const finish = () => {
+    responseDone = true
+    release()
+  }
+  const locals = res.locals as {
+    holdCanvasWork?: () => () => void
+    finishCanvasWork?: () => void
+  }
+  locals.holdCanvasWork = () => {
+    holds++
+    if (peerClosed) finish()
+    let open = true
+    return () => {
+      if (!open) return
+      open = false
+      holds--
+      release()
+    }
+  }
+  locals.finishCanvasWork = finish
+  const end = res.end.bind(res)
+  res.end = ((...args: unknown[]) => {
+    try {
+      return (end as (...a: unknown[]) => express.Response)(...args)
+    } finally {
+      finish()
+    }
+  }) as typeof res.end
+  res.once('finish', finish)
+  /* a client that cut a full request does not stop the handler; keep it
+   * counted until the handler ends its response, not on this early close.
+   * A handler that holds its work (an MCP tool) is the one that ends it. */
+  res.once('close', () => {
+    peerClosed = true
+    if (!req.complete) {
+      released = true
+      done()
+    } else if (holds > 0) {
+      finish()
+    }
+  })
+  next()
+})
 
 /* `runner`: who executes the agent's runs here and how many it holds now */
 app.get('/healthz', forwardToRust, (_req, res) => {
@@ -682,6 +764,18 @@ if (versionsFile) {
     } catch (err) {
       next(err)
     }
+  })
+  /* ADR 0019 step 2: a verified drain of canvas writes. 200 {ok:true}, or 503
+     {ok:false, failed:[{table, error}]} and Node stays (or becomes again) owner. */
+  app.post('/internal/canvas-drain', async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+    const result = await drainCanvas()
+    res.status(result.ok ? 200 : 503).json(result)
+  })
+  app.post('/internal/canvas-drain/resume', async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+    await resumeCanvasWrites()
+    res.json({ ok: true })
   })
 }
 
@@ -3549,7 +3643,7 @@ app.delete('/api/canvases/:id/pages/:pageId/media/:mediaId', async (req, res) =>
   if (!canvas) return
   const media = await persist.getSceneMedia(canvas.id, req.params.mediaId)
   if (!media || media.pageId !== req.params.pageId) return res.status(404).json({ error: 'no such media row' })
-  persist.deleteSceneMedia(canvas.id, media.id)
+  persist.deleteSceneMedia(canvas.id, media.id, media.pageId)
   res.json({ ok: true })
 })
 
@@ -5386,7 +5480,7 @@ function serveRoom(ws: RoomSocket, headers: Headers) {
       broadcast(msg.canvasId, { type: 'presence:join', presence }, presence.clientId)
       /* the demo and the card kick are the owner's team at work — a share
          link visitor without edit rights is only looking */
-      if (role !== 'edit') return
+      if (role !== 'edit' || canvasWritesClosed()) return
       demo.maybePlay(msg.canvasId) // first visit to a fresh signup canvas: the demo agent performs
       /* Start queued cards and asks. Failed/interrupted ones are excluded. */
       if (actions.hasQueuedWork(msg.canvasId)) {

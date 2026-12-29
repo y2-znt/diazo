@@ -1,6 +1,7 @@
 import { nanoid } from 'nanoid'
 import { and, desc, eq, getTableColumns, inArray, lt, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
+import { writesSealed } from './db/writeLog.ts'
 import { frameDevTasks } from './db/schema.ts'
 import { env } from './env.ts'
 import { localRepo } from './localRepo.ts'
@@ -531,6 +532,7 @@ export async function cancelDevTask(taskId: string): Promise<DevTask | undefined
  *  once at boot and then every minute — a live request expires on its own
  *  TTL, so this only ever catches orphans. */
 export async function failStaleDevTasks(now = Date.now()): Promise<number> {
+  if (writesSealed()) return 0
   const rows = await db
     .update(frameDevTasks)
     .set({

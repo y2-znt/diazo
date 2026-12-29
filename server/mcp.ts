@@ -192,6 +192,7 @@ function cardForAgent(canvas: Canvas, card: AgentTask, run: Run) {
   }
 }
 import { loadToolTargets } from './toolLoads.ts'
+import { finishRequestWork, holdRequestWork } from './requestWork.ts'
 import { mcpResult, requireSharedTool } from './tools/registry.ts'
 import { frameSummary } from './tools/frameSummary.ts'
 import { REVIEW_NUDGE, withComponentNotes, withEscapeNote } from './tools/frameNotes.ts'
@@ -340,6 +341,7 @@ export function buildMcpServer(
   owner?: string,
   ownerId?: string,
   clientName?: () => Promise<string | undefined>,
+  holdWork?: () => () => void,
 ): McpServer {
   const actorFrom = (agent_name?: string) =>
     externalRuns.actingFor(actions.resolveActor({ name: agent_name, kind: 'agent', owner }), ownerId)
@@ -481,7 +483,7 @@ export function buildMcpServer(
       (async (input: Record<string, unknown>) => mcpResult(await tool.handler(toolContext(tool), input))) as never,
     )
   }
-  loadToolTargets(server)
+  loadToolTargets(server, holdWork)
   registerFramePreview(server)
 
   server.registerTool(
@@ -2187,6 +2189,14 @@ async function oauthClientName(clientId: string): Promise<string | undefined> {
 }
 
 export async function handleMcpRequest(req: Request, res: Response) {
+  try {
+    await handleMcpRequestInner(req, res)
+  } finally {
+    finishRequestWork(res)
+  }
+}
+
+async function handleMcpRequestInner(req: Request, res: Response) {
   if (req.method !== 'POST') {
     res.status(405).json({
       jsonrpc: '2.0',
@@ -2285,7 +2295,7 @@ export async function handleMcpRequest(req: Request, res: Response) {
   const clientName = async () =>
     (bearer ? clientNamesByCredential.get(credentialKey(bearer)) : undefined) ??
     (oauthClientId ? await oauthClientName(oauthClientId) : undefined)
-  const server = buildMcpServer(owner, session?.userId ?? undefined, clientName)
+  const server = buildMcpServer(owner, session?.userId ?? undefined, clientName, () => holdRequestWork(res))
   /* Stateless, and plain JSON rather than an SSE stream per response: no
      tool here sends notifications mid-call, so a stream carries nothing a
      JSON body does not, and JSON is what every client — including ChatGPT's

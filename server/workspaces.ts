@@ -3,7 +3,7 @@ import express from 'express'
 import { and, eq, inArray } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
-import { inOrder, swallow, waitedFor, WRITE_TURN_MS } from './db/writeLog.ts'
+import { inOrder, swallow, waitedFor, writeSlot, WRITE_TURN_MS } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
@@ -209,12 +209,19 @@ export function inAccountWorkspaceWriteOrder<T>(
 }
 
 /** `write` leaves the same rows however often it runs. */
-function save(workspaceId: string, write: () => Promise<unknown>) {
+function save(workspaceId: string, write: () => Promise<unknown>, keys: string | readonly string[]) {
   swallow(
     inWorkspaceWriteOrder([workspaceKey(workspaceId)], () => inOrder(workspaceId, write)),
     write,
+    keys,
+    workspaceId,
   )
 }
+
+const rowKey = (workspaceId: string, column: string) => writeSlot('workspaces', workspaceId, 'row', column)
+const memberSlot = (workspaceId: string, userId: string) => writeSlot('workspaces', workspaceId, 'member', userId)
+const memberRoleSlot = (workspaceId: string, userId: string) =>
+  writeSlot('workspaces', workspaceId, 'member', userId, 'role')
 
 export type WorkspaceTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
@@ -453,14 +460,17 @@ export function createWorkspace(name: string, ownerId: string): Promise<Workspac
     }
     records.set(ws.id, ws)
     membersOf(ws.id).set(ownerId, { role: 'owner', addedAt: now })
-    save(ws.id, () =>
-      db.transaction(async (tx) => {
-        await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
-        await tx
-          .insert(t.workspaceMembers)
-          .values({ workspaceId: ws.id, userId: ownerId, role: 'owner', addedBy: ownerId, addedAt: now })
-          .onConflictDoNothing()
-      }),
+    save(
+      ws.id,
+      () =>
+        db.transaction(async (tx) => {
+          await tx.insert(t.workspaces).values(ws).onConflictDoNothing()
+          await tx
+            .insert(t.workspaceMembers)
+            .values({ workspaceId: ws.id, userId: ownerId, role: 'owner', addedBy: ownerId, addedAt: now })
+            .onConflictDoNothing()
+        }),
+      [writeSlot('workspaces', ws.id, 'row'), memberSlot(ws.id, ownerId)],
     )
     return ws
   })
@@ -483,8 +493,11 @@ export function setFrameStatuses(id: string, statuses: FrameStatus[] | null): Wo
   ws.frameStatuses = statuses
   ws.updatedAt = Date.now()
   rememberFrameStatuses(id, statuses)
-  save(id, () =>
-    db.update(t.workspaces).set({ frameStatuses: statuses, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)),
+  save(
+    id,
+    () =>
+      db.update(t.workspaces).set({ frameStatuses: statuses, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)),
+    [rowKey(id, 'frameStatuses'), rowKey(id, 'updatedAt')],
   )
   canvasesChanged(id)
   statusesChanged(id)
@@ -496,7 +509,10 @@ export function renameWorkspace(id: string, name: string): WorkspaceRecord | und
   if (!ws) return undefined
   ws.name = name
   ws.updatedAt = Date.now()
-  save(id, () => db.update(t.workspaces).set({ name, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)))
+  save(id, () => db.update(t.workspaces).set({ name, updatedAt: ws.updatedAt }).where(eq(t.workspaces.id, id)), [
+    rowKey(id, 'name'),
+    rowKey(id, 'updatedAt'),
+  ])
   return ws
 }
 
@@ -506,12 +522,16 @@ async function deleteWorkspace(id: string): Promise<void> {
   const ws = records.get(id)
   if (!ws) return
   if (billing.billingEnabled()) await billing.cancelSubscription(ws)
-  await waitedFor(id, () =>
-    db.transaction(async (tx) => {
-      await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
-      await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
-      await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
-    }),
+  await waitedFor(
+    id,
+    () =>
+      db.transaction(async (tx) => {
+        await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
+        await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
+        await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
+      }),
+    undefined,
+    writeSlot('workspaces', id),
   )
   const detached = canvasIdsOfWorkspace(id)
   store.detachWorkspace(id)
@@ -592,7 +612,9 @@ export function setCustomer(id: string, stripeCustomerId: string): void {
       console.error(`[billing] customer not saved for workspace ${id}`, err),
     )
   } else {
-    save(id, () => db.update(t.workspaces).set({ stripeCustomerId }).where(eq(t.workspaces.id, id)))
+    save(id, () => db.update(t.workspaces).set({ stripeCustomerId }).where(eq(t.workspaces.id, id)), [
+      rowKey(id, 'customer'),
+    ])
   }
 }
 
@@ -641,11 +663,15 @@ export async function addMember(
       if (!ws || !hasRole(workspaceId, addedBy ?? ws.ownerId, 'admin') || !(await accountExists(userId))) return false
       const map = membersOf(workspaceId)
       if (map.has(userId)) return false
-      await waitedFor(workspaceId, () =>
-        db
-          .insert(t.workspaceMembers)
-          .values({ workspaceId, userId, role, addedBy: addedBy ?? ws.ownerId, addedAt })
-          .onConflictDoNothing(),
+      await waitedFor(
+        workspaceId,
+        () =>
+          db
+            .insert(t.workspaceMembers)
+            .values({ workspaceId, userId, role, addedBy: addedBy ?? ws.ownerId, addedAt })
+            .onConflictDoNothing(),
+        undefined,
+        memberSlot(workspaceId, userId),
       )
       map.set(userId, { role, addedAt })
       membersChanged(workspaceId)
@@ -683,11 +709,15 @@ export async function joinDefaultWorkspace(userId: string, workspaceId: string |
 async function setRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<boolean> {
   const entry = members.get(workspaceId)?.get(userId)
   if (!entry) return false
-  await waitedFor(workspaceId, () =>
-    db
-      .update(t.workspaceMembers)
-      .set({ role })
-      .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
+  await waitedFor(
+    workspaceId,
+    () =>
+      db
+        .update(t.workspaceMembers)
+        .set({ role })
+        .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
+    undefined,
+    memberRoleSlot(workspaceId, userId),
   )
   entry.role = role
   return true
@@ -724,17 +754,21 @@ async function removeMemberNow(workspaceId: string, userId: string): Promise<boo
       return true
     }
     const nextOwner = successor[0]
-    await waitedFor(workspaceId, () =>
-      db.transaction(async (tx) => {
-        await tx
-          .delete(t.workspaceMembers)
-          .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
-        await tx
-          .update(t.workspaceMembers)
-          .set({ role: 'owner' })
-          .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, nextOwner)))
-        await tx.update(t.workspaces).set({ ownerId: nextOwner }).where(eq(t.workspaces.id, workspaceId))
-      }),
+    await waitedFor(
+      workspaceId,
+      () =>
+        db.transaction(async (tx) => {
+          await tx
+            .delete(t.workspaceMembers)
+            .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
+          await tx
+            .update(t.workspaceMembers)
+            .set({ role: 'owner' })
+            .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, nextOwner)))
+          await tx.update(t.workspaces).set({ ownerId: nextOwner }).where(eq(t.workspaces.id, workspaceId))
+        }),
+      undefined,
+      [memberSlot(workspaceId, userId), memberRoleSlot(workspaceId, nextOwner), rowKey(workspaceId, 'ownerId')],
     )
     map.delete(userId)
     const promoted = map.get(nextOwner)
@@ -745,10 +779,14 @@ async function removeMemberNow(workspaceId: string, userId: string): Promise<boo
     notifyUsers([userId], { type: 'canvases' })
     return true
   }
-  await waitedFor(workspaceId, () =>
-    db
-      .delete(t.workspaceMembers)
-      .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
+  await waitedFor(
+    workspaceId,
+    () =>
+      db
+        .delete(t.workspaceMembers)
+        .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId))),
+    undefined,
+    memberSlot(workspaceId, userId),
   )
   return forgetMemberLocally(workspaceId, userId)
 }
@@ -827,14 +865,18 @@ async function acceptInvite(
     ws.id,
     async () => {
       if (!records.has(ws.id) || !(await accountExists(userId))) return
-      await waitedFor(ws.id, () =>
-        db.transaction(async (tx) => {
-          await tx
-            .insert(t.workspaceMembers)
-            .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
-            .onConflictDoNothing()
-          await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
-        }),
+      await waitedFor(
+        ws.id,
+        () =>
+          db.transaction(async (tx) => {
+            await tx
+              .insert(t.workspaceMembers)
+              .values({ workspaceId: ws.id, userId, role, addedBy: invite.invitedBy, addedAt })
+              .onConflictDoNothing()
+            await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.id, invite.id))
+          }),
+        undefined,
+        [memberSlot(ws.id, userId), writeSlot('workspaces', ws.id, 'invite', invite.id)],
       )
       const map = membersOf(ws.id)
       if (!map.has(userId)) {

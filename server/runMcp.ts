@@ -2,6 +2,7 @@ import type Anthropic from '@anthropic-ai/sdk'
 import type { Request, Response } from 'express'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { finishRequestWork, holdRequestWork } from './requestWork.ts'
 import { CallToolRequestSchema, ListToolsRequestSchema, type ContentBlock } from '@modelcontextprotocol/sdk/types.js'
 
 /**
@@ -54,12 +55,17 @@ export async function serveRunTools(
     })),
   }))
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    const { result, meta } = await call({
-      name: params.name,
-      input: params.arguments ?? {},
-      meta: params._meta ?? {},
-    })
-    return { content: mcpContent(result.content), isError: !!result.is_error, ...(meta ? { _meta: meta } : {}) }
+    const release = holdRequestWork(res)
+    try {
+      const { result, meta } = await call({
+        name: params.name,
+        input: params.arguments ?? {},
+        meta: params._meta ?? {},
+      })
+      return { content: mcpContent(result.content), isError: !!result.is_error, ...(meta ? { _meta: meta } : {}) }
+    } finally {
+      release()
+    }
   })
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -69,6 +75,10 @@ export async function serveRunTools(
     void transport.close()
     void server.close()
   })
-  await server.connect(transport)
-  await transport.handleRequest(req, res, req.body)
+  try {
+    await server.connect(transport)
+    await transport.handleRequest(req, res, req.body)
+  } finally {
+    finishRequestWork(res)
+  }
 }

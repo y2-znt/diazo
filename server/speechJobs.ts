@@ -2,7 +2,7 @@
 import { nanoid } from 'nanoid'
 import { and, eq, inArray } from 'drizzle-orm'
 import { db } from './db/index.ts'
-import { ordered, waitedFor } from './db/writeLog.ts'
+import { ordered, waitedFor, writeSlot } from './db/writeLog.ts'
 import * as t from './db/schema.ts'
 import * as speech from './speech.ts'
 import { getAsset, storeAsset } from './assets.ts'
@@ -216,7 +216,20 @@ export async function completeSpeechJob(job: SpeechJob, raw: unknown, outputAsse
       }
     })
   /* the job is over by then: only its media can be written again */
-  const finished = await waitedFor(canvasId, finish, () => saveMedia(db))
+  let pageId = request.page_id
+  if (job.kind === 'transcribe' && !pageId) {
+    const [media] = await db
+      .select({ pageId: t.sceneMedia.pageId })
+      .from(t.sceneMedia)
+      .where(and(eq(t.sceneMedia.id, job.mediaId ?? ''), eq(t.sceneMedia.canvasId, canvasId)))
+    pageId = media?.pageId
+  }
+  const mediaId = job.kind === 'transcribe' ? (job.mediaId ?? '') : added
+  const mediaSlot =
+    job.kind === 'transcribe'
+      ? writeSlot('scene_media', canvasId, 'page', pageId ?? '', 'row', mediaId, 'transcript')
+      : writeSlot('scene_media', canvasId, 'page', pageId ?? '', 'row', mediaId)
+  const finished = await waitedFor(canvasId, finish, () => saveMedia(db), mediaSlot)
   if (job.kind === 'speak') {
     const comp = store.getComposition(canvasId, request.page_id!)!
     const lane = comp?.tracks.find((track) => track.kind === 'audio')
@@ -288,12 +301,16 @@ export async function renameSpeakers(
     speakers: { ...media.transcript.speakers, ...names },
   }
   const updatedAt = Date.now()
-  await waitedFor(canvasId, () =>
-    db
-      .update(t.sceneMedia)
-      .set({ transcript, updatedAt })
-      .where(and(eq(t.sceneMedia.id, mediaId), eq(t.sceneMedia.canvasId, canvasId)))
-      .execute(),
+  await waitedFor(
+    canvasId,
+    () =>
+      db
+        .update(t.sceneMedia)
+        .set({ transcript, updatedAt })
+        .where(and(eq(t.sceneMedia.id, mediaId), eq(t.sceneMedia.canvasId, canvasId)))
+        .execute(),
+    undefined,
+    writeSlot('scene_media', canvasId, 'page', media.pageId, 'row', mediaId, 'transcript'),
   )
   mediaTranscribed(canvasId, mediaId, transcript)
   return transcript
