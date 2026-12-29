@@ -94,7 +94,14 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
 }
 
 /** Tables Rust writes only under a local trial setting, off by default. Node owns them otherwise. */
-export const RUST_TRIAL_TABLES: string[] = ['session']
+export const RUST_TRIAL_TABLES: string[] = [
+  'asset_refs',
+  'canvases',
+  'design_tokens',
+  'frame_versions',
+  'frames',
+  'session',
+]
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */
 export const NODE_WITHOUT_RUST: string[] = [

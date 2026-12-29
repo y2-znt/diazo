@@ -15,6 +15,7 @@ use diazo_server::{
     access::Access,
     agent_default::AgentDefault,
     agent_keys::AgentKeys,
+    canvas_edits::CanvasEdits,
     canvas_load::CanvasLoad,
     canvas_route::CanvasRoute,
     canvases::Canvases,
@@ -169,6 +170,9 @@ async fn serve_http() -> Result<(), Failure> {
                         session_preview,
                         session_writes,
                         canvas_load,
+                        canvas_edits: core.as_ref().map(|core| {
+                            CanvasEdits::new(Arc::clone(&core.database), versions.clone())
+                        }),
                         canvases: core
                             .as_ref()
                             .map(|core| canvas_route(Arc::clone(&node), core)),

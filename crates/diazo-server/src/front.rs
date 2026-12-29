@@ -35,6 +35,7 @@ use tokio::io::copy_bidirectional;
 use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
+    canvas_edits::CanvasEdits,
     canvas_load::CanvasLoad,
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
@@ -92,6 +93,7 @@ pub struct Parts {
     pub mcp_connections: Option<McpConnections>,
     pub canvases: Option<CanvasRoute>,
     pub canvas_load: Option<CanvasLoad>,
+    pub canvas_edits: Option<CanvasEdits>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
@@ -221,6 +223,9 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             get(canvas_comments),
         );
     }
+    if front.parts.canvas_edits.is_some() {
+        router = router.route("/internal/canvas-edits", post(canvas_edit));
+    }
     if front.parts.workspaces.is_some() {
         router = router
             .route("/internal/users/{user}/purge", delete(workspace_purge))
@@ -272,6 +277,21 @@ async fn session_write(
     tokio::spawn(async move { writes.write(&body).await })
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn canvas_edit(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(edits) = front.parts.canvas_edits.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !edits.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    edits.edit(&body).await
 }
 
 async fn canvas_comments(

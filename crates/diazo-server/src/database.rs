@@ -63,6 +63,16 @@ pub(crate) enum Value<'a> {
     Nullable(Option<&'a str>),
 }
 
+/// A value owned by the caller, for a write whose values are computed first.
+pub(crate) enum Param {
+    Text(String),
+    Bigint(i64),
+    Double(f64),
+    NullableText(Option<String>),
+    NullableDouble(Option<f64>),
+    NullableBool(Option<bool>),
+}
+
 pub struct Database(Pool);
 
 impl Database {
@@ -196,6 +206,41 @@ impl Database {
         self.transaction(Some(lock), query, parameters).await
     }
 
+    /// Several statements in one transaction, with values computed by the
+    /// caller. Each keeps the rows of its `returning`, in the order given.
+    pub(crate) async fn write_owned_steps(
+        &self,
+        statements: &[(&str, Vec<Param>)],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
+        let deadline = Instant::now() + OWNED_TIMEOUT;
+        let mut open = Open(Some(self.connection(deadline).await?));
+        let client = open.0.as_ref().ok_or("no connection")?;
+        let ran = timeout_at(deadline, async {
+            client.batch_execute(BEGIN).await?;
+            let mut results = Vec::with_capacity(statements.len());
+            for (query, parameters) in statements {
+                let typed = owned_typed(parameters);
+                results.push(client.query_typed(query, &typed).await?);
+            }
+            Ok::<_, tokio_postgres::Error>(results)
+        })
+        .await;
+        let failure: Failure = match ran {
+            Ok(Ok(rows)) => match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
+                Ok(Ok(())) => {
+                    drop(open.0.take());
+                    return Ok(rows);
+                }
+                Ok(Err(error)) if error.as_db_error().is_some() => error.into(),
+                Ok(Err(_)) => CommitUncertain.into(),
+                Err(_) => CommitUncertain.into(),
+            },
+            Ok(Err(error)) => error.into(),
+            Err(_) => "no answer in time".into(),
+        };
+        Err(failure)
+    }
+
     async fn transaction(
         &self,
         lock: Option<(&str, &str)>,
@@ -266,6 +311,20 @@ fn typed<'a>(parameters: &'a [Value<'_>]) -> Vec<(&'a (dyn ToSql + Sync), Type)>
             Value::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
             Value::Bool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
             Value::Nullable(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+        })
+        .collect()
+}
+
+fn owned_typed(parameters: &[Param]) -> Vec<(&(dyn ToSql + Sync), Type)> {
+    parameters
+        .iter()
+        .map(|value| match value {
+            Param::Text(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+            Param::Bigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
+            Param::Double(number) => (number as &(dyn ToSql + Sync), Type::FLOAT8),
+            Param::NullableText(text) => (text as &(dyn ToSql + Sync), Type::TEXT),
+            Param::NullableDouble(number) => (number as &(dyn ToSql + Sync), Type::FLOAT8),
+            Param::NullableBool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
         })
         .collect()
 }
