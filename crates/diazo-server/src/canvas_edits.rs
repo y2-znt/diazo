@@ -27,6 +27,7 @@ use crate::{
 
 type Failure = Box<dyn Error + Send + Sync>;
 
+const FRAME_INSERT: &str = include_str!("../queries/canvas_edit_frame_insert.sql");
 const FRAME_UPSERT: &str = include_str!("../queries/canvas_edit_frame_upsert.sql");
 const FRAME_DELETE: &str = include_str!("../queries/canvas_edit_frame_delete.sql");
 const ASSET_CLEAR: &str = include_str!("../queries/canvas_edit_asset_refs_clear.sql");
@@ -566,9 +567,14 @@ impl CanvasEdits {
             lint: None,
             checks: None,
         };
-        let mut steps = frame_steps(&frame)?;
+        let mut steps = frame_steps(&frame, FRAME_INSERT)?;
         steps.push((CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]));
-        self.write(steps).await
+        match self.write(steps).await {
+            Err(EditError::Database(error)) if frame_id_taken(&error) => {
+                Err(EditError::Invalid("frame already exists"))
+            }
+            result => result,
+        }
     }
 
     async fn update_frame(&self, edit: UpdateFrame) -> Result<(), EditError> {
@@ -672,7 +678,7 @@ impl CanvasEdits {
         }
         frame.updated_at = edit.now.max(frame.updated_at + 1);
         frame.updated_by = edit.by;
-        let mut steps = frame_steps(&frame)?;
+        let mut steps = frame_steps(&frame, FRAME_UPSERT)?;
         steps.push((
             CANVAS_TOUCH,
             vec![text(&frame.canvas_id), bigint(frame.updated_at)],
@@ -1257,9 +1263,22 @@ impl TokenRow {
     }
 }
 
-fn frame_steps(frame: &FrameRow) -> Result<Vec<(&'static str, Vec<Param>)>, EditError> {
+fn frame_id_taken(error: &Failure) -> bool {
+    error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::as_db_error)
+        .is_some_and(|error| {
+            error.code() == &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+                && error.constraint() == Some("frames_pkey")
+        })
+}
+
+fn frame_steps(
+    frame: &FrameRow,
+    write_frame: &'static str,
+) -> Result<Vec<(&'static str, Vec<Param>)>, EditError> {
     let mut steps = vec![(
-        FRAME_UPSERT,
+        write_frame,
         vec![
             text(&frame.id),
             text(&frame.canvas_id),

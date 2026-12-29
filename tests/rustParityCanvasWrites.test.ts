@@ -1022,4 +1022,99 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     expect(response.status).toBe(400)
     expect(await snapshot(rustDb.pg)).toEqual(before)
   })
+
+  it('refuses create_frame with an id taken on another canvas and overwrites nothing', async () => {
+    for (const db of [nodeDb, rustDb]) {
+      await db.pg.query(
+        `insert into canvases (id, name, pages, created_at, updated_at)
+         values ('taken-other', 'Other', '[{"id":"taken-other:p1","name":"P"}]'::jsonb, 1, 2)`,
+      )
+    }
+    const input = { name: 'Stolen', pageId: 'taken-other:p1', html: '<p>/a/stolen.png</p>' }
+    expect(store.createFrame(CANVAS, input as never, 'Vera', 'frame-2')).toBeUndefined()
+    const edit = {
+      op: 'create_frame',
+      id: 'frame-2',
+      canvasId: 'taken-other',
+      input,
+      by: 'Vera',
+      now: BASE_NOW + 40,
+    } as const
+    const before = await snapshot(rustDb.pg)
+    const answer = await postEdit(edit)
+    expect(answer.status).toBe(400)
+    expect(await answer.json()).toEqual({ error: 'frame already exists' })
+    expect(await snapshot(rustDb.pg)).toEqual(before)
+    expect(await rustDb.pg.query(`select id from frames where canvas_id = 'taken-other'`)).toEqual([])
+    expect(await rustDb.pg.query(`select asset_id from asset_refs where asset_id = 'stolen'`)).toEqual([])
+    expect(
+      await rustDb.pg.query(`select updated_at = 2::bigint as untouched from canvases where id = 'taken-other'`),
+    ).toEqual([{ untouched: true }])
+  })
+
+  it('lets only one canvas create a new frame id at once', async () => {
+    const canvases = ['race-a', 'race-b']
+    for (const id of canvases) {
+      await rustDb.pg.query(
+        `insert into canvases (id, name, pages, created_at, updated_at)
+         values ($1, $1, $2::jsonb, 1, 2)`,
+        [id, JSON.stringify([{ id: `${id}:p1`, name: 'P' }])],
+      )
+    }
+    const updatedAt = async (id: string) =>
+      (
+        await rustDb.pg.query<{ updated_at: string }>(
+          `select updated_at::text as updated_at from canvases where id = $1`,
+          [id],
+        )
+      )[0]!.updated_at
+    for (let round = 0; round < 20; round++) {
+      const id = `race-${round}`
+      const now = BASE_NOW + 5000 + round
+      const order = round % 2 === 0 ? canvases : [...canvases].reverse()
+      const before = new Map(
+        await Promise.all(canvases.map(async (canvas) => [canvas, await updatedAt(canvas)] as const)),
+      )
+      const answers = await Promise.all(
+        order.map((canvasId) =>
+          postEdit({
+            op: 'create_frame',
+            id,
+            canvasId,
+            input: { name: canvasId, html: `<p>/a/${id}-${canvasId}.png</p>` },
+            by: 'V',
+            now,
+          }),
+        ),
+      )
+      expect(answers.map((answer) => answer.status).sort()).toEqual([200, 400])
+      const refused = answers.find((answer) => answer.status === 400)!
+      expect(await refused.json()).toEqual({ error: 'frame already exists' })
+      const winner = order[answers.findIndex((answer) => answer.status === 200)]!
+      const loser = order.find((canvas) => canvas !== winner)!
+      expect(
+        await rustDb.pg.query(
+          `select canvas_id, page_id, name, html, created_at = $2::bigint as created_at_now,
+                  updated_at = $2::bigint as updated_at_now, updated_by
+           from frames where id = $1`,
+          [id, now],
+        ),
+      ).toEqual([
+        {
+          canvas_id: winner,
+          page_id: `${winner}:p1`,
+          name: winner,
+          html: `<p>/a/${id}-${winner}.png</p>`,
+          created_at_now: true,
+          updated_at_now: true,
+          updated_by: 'V',
+        },
+      ])
+      expect(await rustDb.pg.query(`select asset_id, frame_id from asset_refs where frame_id = $1`, [id])).toEqual([
+        { asset_id: `${id}-${winner}`, frame_id: id },
+      ])
+      expect(await updatedAt(winner)).toBe(String(now))
+      expect(await updatedAt(loser)).toBe(before.get(loser))
+    }
+  }, 60_000)
 })
