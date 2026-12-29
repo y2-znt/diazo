@@ -161,6 +161,7 @@ enum Command {
     },
     Frame {
         op: Box<FrameRouteOp>,
+        streaming: Option<Result<bool, Failure>>,
         headers: HeaderMap,
         queued_at: Instant,
         reply: oneshot::Sender<Response>,
@@ -454,9 +455,17 @@ impl CanvasOwner {
         headers: HeaderMap,
     ) -> Response {
         let fallback = headers.clone();
+        // Asked before the canvas queue, so a stalled Node only holds this answer.
+        let streaming = match (&op, &self.inner.node) {
+            (FrameRouteOp::ApprovalRequest { frame_id, .. }, Some(node)) => {
+                Some(node.frame_streaming(frame_id).await)
+            }
+            _ => None,
+        };
         let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
             Command::Frame {
                 op: Box::new(op),
+                streaming,
                 headers,
                 queued_at,
                 reply,
@@ -632,12 +641,10 @@ impl Inner {
         if messages.is_empty() {
             return;
         }
-        for batch in room_batches(messages) {
-            self.enqueue_room_batch(canvas, Arc::clone(node), batch);
-        }
+        self.enqueue_room_batches(canvas, Arc::clone(node), room_batches(messages));
     }
 
-    fn enqueue_room_batch(&self, canvas: &str, node: Arc<Node>, batch: Vec<String>) {
+    fn enqueue_room_batches(&self, canvas: &str, node: Arc<Node>, batches: Vec<Vec<String>>) {
         let queue = {
             let mut queues = self
                 .room_queues
@@ -659,18 +666,21 @@ impl Inner {
                 }
             }
         };
-        let bytes: usize = batch.iter().map(String::len).sum();
+        let bytes: usize = batches.iter().flatten().map(String::len).sum();
         let mut state = queue
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.items.len() >= ROOM_QUEUE_MAX_BATCHES
-            || state.bytes.saturating_add(bytes) > ROOM_QUEUE_MAX_BYTES
+        // One commit goes in whole or not at all, and an empty queue always
+        // takes it: a big stack must reach a healthy room entirely.
+        if !state.items.is_empty()
+            && (state.items.len() + batches.len() > ROOM_QUEUE_MAX_BATCHES
+                || state.bytes.saturating_add(bytes) > ROOM_QUEUE_MAX_BYTES)
         {
             eprintln!("canvas {canvas} room messages dropped: queue full");
             return;
         }
-        state.items.push_back(batch);
+        state.items.extend(batches);
         state.bytes += bytes;
         if !state.running {
             state.running = true;
@@ -884,13 +894,14 @@ impl CanvasActor {
                 }
                 Command::Frame {
                     op,
+                    streaming,
                     headers,
                     queued_at,
                     reply,
                     _busy: busy,
                 } => {
                     self.note_wait(queued_at);
-                    let answer = self.frame(*op, headers, queued_at).await;
+                    let answer = self.frame(*op, streaming, headers, queued_at).await;
                     self.settle(busy, reply, answer);
                 }
                 Command::FrameRead {
@@ -1044,6 +1055,7 @@ impl CanvasActor {
     async fn frame(
         &mut self,
         mut op: FrameRouteOp,
+        streaming: Option<Result<bool, Failure>>,
         headers: HeaderMap,
         queued_at: Instant,
     ) -> Response {
@@ -1161,9 +1173,9 @@ impl CanvasActor {
                 .await;
             };
             if is_sign_off(target.3)
-                && let Some(node) = &self.inner.node
+                && let Some(streaming) = streaming
             {
-                match node.frame_streaming(&frame_id).await {
+                match streaming {
                     Ok(true) => {
                         return error_response(
                             &headers,

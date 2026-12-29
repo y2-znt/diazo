@@ -42,6 +42,8 @@ const BIG_CANVAS = 'frames-big'
 const STREAM_CANVAS = 'frames-stream'
 const QUEUE_SLOW_CANVAS = 'frames-queue-slow'
 const MUTE_CANVAS = 'frames-mute'
+const HANG_CANVAS = 'frames-hang'
+const FAT_CANVAS = 'frames-fat'
 const ALL_CANVASES = [
   MAIN,
   PRIVATE_CANVAS,
@@ -66,6 +68,7 @@ const ALL_CANVASES = [
   STREAM_CANVAS,
   QUEUE_SLOW_CANVAS,
   MUTE_CANVAS,
+  HANG_CANVAS,
 ]
 
 const PALETTE = ['#2743EE', '#0E9F6E', '#8B5CF6', '#D0341F', '#C77800', '#D62A7E', '#6B7A0C', '#8E2E5C']
@@ -192,6 +195,28 @@ describe.skipIf(!binary)('Rust owner serves frame routes and design history as N
       req.on('error', reject)
       req.end(payload)
     })
+
+  const nap = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+  const room = async (port: number, canvas: string) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { Cookie: owner.header() },
+      maxPayload: 1e8,
+    })
+    const messages: RoomMessage[] = []
+    ws.on('message', (data) => messages.push(JSON.parse(String(data)) as RoomMessage))
+    ws.on('error', () => {})
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('room did not open')), 8000)
+      ws.on('open', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+    ws.send(JSON.stringify({ type: 'join', canvasId: canvas, clientId: 'test-room' }))
+    await until(() => messages.some((message) => message.type === 'init'), 'init')
+    return { ws, messages }
+  }
 
   const drain = async () => {
     const headers = { 'x-diazo-secret': secret }
@@ -727,7 +752,25 @@ describe.skipIf(!binary)('Rust owner serves frame routes and design history as N
       })
     }
 
+    await insertCanvas(HANG_CANVAS)
+    for (let i = 0; i < 6; i++) {
+      await insertFrame(`hang-${i}`, HANG_CANVAS, 'p1', {
+        html: '<p>h</p>',
+        updated_at: 6100 + i,
+        z: i,
+      })
+    }
+
     for (const id of ALL_CANVASES) snapshots.set(id, await snapshotCanvas(id))
+
+    await insertCanvas(FAT_CANVAS)
+    for (let i = 0; i < 60; i++) {
+      await insertFrame(`fat-${i}`, FAT_CANVAS, 'p1', {
+        html: 'z'.repeat(400_000),
+        updated_at: 6300 + i,
+        z: i,
+      })
+    }
   }
 
   beforeAll(async () => {
@@ -2186,6 +2229,211 @@ describe.skipIf(!binary)('Rust owner serves frame routes and design history as N
       expect(jsonOf(read)).toMatchObject({ name: 'Muted 79', z: 9 })
       expect((await q(`select name from frames where id = 'mute-1'`))[0]?.name).toBe('Muted 79')
       await until(() => hung.log().includes('queue full'), 'the bounded queue to drop')
+    } finally {
+      hung.child.kill()
+      mute.closeAllConnections()
+      mute.close()
+    }
+  })
+
+  it('routes write variants of the other Rust-owned routes to Rust too', async () => {
+    const expectRust = (answer: Answer, label: string, status = 200) => {
+      expect(writtenBy(answer), label).toBe('rust')
+      expect(answer.status, `${label}: ${answer.body.slice(0, 200)}`).toBe(status)
+      return answer
+    }
+
+    expectRust(
+      await call(rust.port, 'PUT', '/API/Agent-Preferences/Favorites/', owner.header(), {
+        favorites: [{ provider: 'chatgpt', model: 'gpt-5' }],
+      }),
+      'favorites',
+    )
+    const pick = expectRust(
+      await call(rust.port, 'PUT', '/api/AGENT-PREFERENCES/LAST-PICK/', owner.header(), {
+        pick: { provider: 'chatgpt', model: 'gpt-5' },
+      }),
+      'last-pick',
+    )
+    expect(jsonOf(pick)).toMatchObject({ lastPick: { provider: 'chatgpt', model: 'gpt-5' } })
+
+    const notif = expectRust(
+      await call(rust.port, 'PUT', '/API/Notifications/', owner.header(), { commentEmails: false }),
+      'notifications',
+    )
+    expect(jsonOf(notif)).toMatchObject({ commentEmails: false })
+
+    expectRust(
+      await call(rust.port, 'PUT', '/API/Local-Agent/', owner.header(), { enabled: true, model: 'sonnet' }),
+      'local-agent',
+    )
+    expectRust(
+      await call(rust.port, 'PUT', '/API/Local-Agent/ACP/Devin/', owner.header(), {
+        enabled: true,
+        model: 'swe-2-1',
+      }),
+      'devin',
+    )
+    const claudeRow = await q(`select enabled, model from local_agent_preferences where user_id = $1`, [ownerId])
+    expect(claudeRow[0]).toMatchObject({ enabled: true, model: 'sonnet' })
+    const devinRow = await q(
+      `select agent, enabled, model from acp_agent_preferences where user_id = $1 and agent = 'devin'`,
+      [ownerId],
+    )
+    expect(devinRow[0]).toMatchObject({ agent: 'devin', enabled: true, model: 'swe-2-1' })
+
+    await q(
+      `insert into model_accounts (user_id, kind, enabled, email, custom, connected_at, updated_at)
+       values ($1, 'openai-key', true, 'owner@frames.test', null, 1, 1)`,
+      [ownerId],
+    )
+    const chosen = expectRust(
+      await call(rust.port, 'PUT', '/API/Agent-Runners/Default/', owner.header(), { provider: 'openai-key' }),
+      'agent-default',
+    )
+    expect(jsonOf(chosen)).toMatchObject({ default: 'openai-key' })
+    expect((await q(`select provider from agent_defaults where user_id = $1`, [ownerId]))[0]).toMatchObject({
+      provider: 'openai-key',
+    })
+
+    const key = expectRust(
+      await call(rust.port, 'POST', '/API/Agent-Keys/', owner.header(), { name: 'Variant Key' }),
+      'agent-key-create',
+    )
+    const keyId = (jsonOf(key) as { id: string }).id
+    expectRust(await call(rust.port, 'DELETE', `/API/Agent-Keys/${keyId}/`, owner.header()), 'agent-key-delete')
+    expect(await q(`select id from agent_keys where id = $1`, [keyId])).toEqual([])
+
+    const created = expectRust(
+      await call(rust.port, 'POST', '/API/Workspaces/', owner.header(), { name: 'Variant Studio' }),
+      'workspace-create',
+    )
+    const workspaceId = (jsonOf(created) as { id: string }).id
+    const encodedWorkspace = `%${workspaceId.charCodeAt(0).toString(16).padStart(2, '0')}${workspaceId.slice(1)}`
+    expectRust(
+      await call(rust.port, 'PATCH', `/API/Workspaces/${encodedWorkspace}/`, owner.header(), {
+        name: 'Variant Studio 2',
+      }),
+      'workspace-rename',
+    )
+    expectRust(
+      await call(rust.port, 'PUT', `/API/Workspaces/${workspaceId}/Frame-Statuses/`, owner.header(), {
+        statuses: [
+          { id: 'todo', name: 'Todo', color: '#111111', category: 'draft' },
+          { id: 'check', name: 'Check', color: '#222222', category: 'review' },
+          { id: 'ship', name: 'Ship', color: '#333333', category: 'approved' },
+          { id: 'live', name: 'Live', color: '#444444', category: 'done' },
+        ],
+      }),
+      'workspace-statuses',
+    )
+    expectRust(
+      await call(rust.port, 'POST', `/api/Workspaces/${workspaceId}/Members/`, owner.header(), {
+        email: 'other@frames.test',
+      }),
+      'workspace-member-add',
+    )
+    expectRust(
+      await call(rust.port, 'PATCH', `/API/Workspaces/${workspaceId}/Members/${otherId}/`, owner.header(), {
+        role: 'admin',
+      }),
+      'workspace-member-role',
+    )
+    expectRust(
+      await call(rust.port, 'DELETE', `/API/Workspaces/${workspaceId}/Members/${otherId}/`, owner.header()),
+      'workspace-member-remove',
+    )
+    const invited = expectRust(
+      await call(rust.port, 'POST', `/api/Workspaces/${workspaceId}/members`, owner.header(), {
+        email: 'variant-invite@frames.test',
+      }),
+      'workspace-invite-create',
+    )
+    const inviteId = (jsonOf(invited) as { invite: { id: string } }).invite.id
+    expectRust(
+      await call(rust.port, 'DELETE', `/API/Workspaces/${workspaceId}/Invites/${inviteId}/`, owner.header()),
+      'workspace-invite-delete',
+    )
+    expectRust(await call(rust.port, 'DELETE', `/API/Workspaces/${workspaceId}/`, owner.header()), 'workspace-delete')
+    expect(await q(`select id from workspaces where id = $1`, [workspaceId])).toEqual([])
+  })
+
+  it('delivers every room message of a stack larger than the queue budget', async () => {
+    const { ws, messages } = await room(node.port, FAT_CANVAS)
+    const before = messages.length
+    const stack = await call(rust.port, 'PUT', `/api/canvases/${FAT_CANVAS}/stack`, owner.header(), {
+      frames: Array.from({ length: 60 }, (_, i) => ({ id: `fat-${i}`, z: 1000 - i })),
+    })
+    expect(stack.status).toBe(200)
+    const got = (await until(
+      () => {
+        const updated = messages.slice(before).filter((message) => message.type === 'frame:updated') as (RoomMessage & {
+          frame: { id: string }
+        })[]
+        return updated.length >= 60 ? updated : undefined
+      },
+      'all 60 stack room messages',
+      20_000,
+    )) as (RoomMessage & { frame: { id: string } })[]
+    await nap(300)
+    const all = messages.slice(before).filter((message) => message.type === 'frame:updated') as (RoomMessage & {
+      frame: { id: string }
+    })[]
+    expect(all).toHaveLength(60)
+    expect(new Set(all.map((message) => message.frame.id)).size).toBe(60)
+    expect(all.map((message) => message.frame.id)).toEqual(Array.from({ length: 60 }, (_, i) => `fat-${i}`))
+    expect(got.at(-1)?.frame.id).toBe('fat-59')
+    const z = await q(`select id, z from frames where id in ('fat-0', 'fat-59') order by id`)
+    expect(z).toEqual([
+      { id: 'fat-0', z: 1000 },
+      { id: 'fat-59', z: 941 },
+    ])
+    ws.close()
+  })
+
+  it('asks Node about streaming before the queue so a mute Node only delays sign-off', async () => {
+    const mute = createServer((req) => {
+      req.resume()
+    })
+    await new Promise<void>((resolve) => mute.listen(0, '127.0.0.1', resolve))
+    const muteUrl = `http://127.0.0.1:${(mute.address() as { port: number }).port}`
+    const hung = await startRust(binary!, { env: ownerEnv({ NODE_SERVER_URL: muteUrl }) })
+    try {
+      const loaded = await call(hung.port, 'GET', '/api/frames/hang-0', owner.header())
+      expect(loaded.status).toBe(200)
+      const at = (jsonOf(loaded) as { updatedAt: number }).updatedAt
+      const started = Date.now()
+      const signOffs = [0, 1, 2].map(() =>
+        call(hung.port, 'PUT', '/api/frames/hang-0/approval', owner.header(), {
+          expectedUpdatedAt: at,
+          statusId: 'approved',
+        }),
+      )
+      await nap(200)
+      const patchStart = Date.now()
+      const patched = await call(hung.port, 'PATCH', '/api/frames/hang-5', owner.header(), {
+        name: 'During sign-off',
+      })
+      expect(patched.status).toBe(200)
+      expect(Date.now() - patchStart).toBeLessThan(1500)
+      const readStart = Date.now()
+      const read = await call(hung.port, 'GET', '/api/frames/hang-5', owner.header())
+      expect(read.status).toBe(200)
+      expect(Date.now() - readStart).toBeLessThan(1500)
+      expect(jsonOf(read)).toMatchObject({ name: 'During sign-off' })
+      const answers = await Promise.all(signOffs)
+      const elapsed = Date.now() - started
+      for (const answer of answers) {
+        expect(writtenBy(answer)).toBe('rust')
+        expect(answer.status).toBe(503)
+        expect(jsonOf(answer)).toEqual({ error: 'the edit was not saved, try again' })
+      }
+      expect(elapsed).toBeGreaterThanOrEqual(4500)
+      expect(elapsed).toBeLessThan(9000)
+      const untouched = await q(`select name, approval::text as approval from frames where id = 'hang-0'`)
+      expect(untouched[0]?.name).toBe('hang-0')
+      expect(untouched[0]?.approval).toBeNull()
+      expect((await q(`select name from frames where id = 'hang-5'`))[0]?.name).toBe('During sign-off')
     } finally {
       hung.child.kill()
       mute.closeAllConnections()

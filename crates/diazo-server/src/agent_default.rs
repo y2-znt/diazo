@@ -140,7 +140,6 @@ mod tests {
             "/api/agent-runners",
             "/api/agent-runners/default//",
             "/api/agent-runners/default/x",
-            "/api/agent-runners/default//",
             "/api/%61gent-runners/default",
         ] {
             assert!(!asked(Method::PUT, uri), "{uri}");

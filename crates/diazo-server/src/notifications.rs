@@ -191,7 +191,6 @@ mod tests {
             (Method::GET, "/api/notifications/1"),
             (Method::PUT, "/api/notifications//"),
             (Method::GET, "/api/notification"),
-            (Method::PUT, "/api/notifications//"),
             (Method::PUT, "/api/%6eotifications"),
         ] {
             assert_eq!(asked(method.clone(), uri), None, "{method} {uri}");
