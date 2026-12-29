@@ -5582,6 +5582,7 @@ const listen = (ready: () => void) => {
     DIAZO_TEST_CANVAS_LOAD: env.DIAZO_TEST_CANVAS_LOAD ? '1' : '',
     DIAZO_TEST_CANVAS_EDITS: env.DIAZO_TEST_CANVAS_EDITS ? '1' : '',
     DIAZO_TEST_CANVAS_OWNER: env.DIAZO_TEST_CANVAS_OWNER ? '1' : '',
+    CANVAS_IDLE_MS: String(env.CANVAS_IDLE_MS),
     SECRETS_ENCRYPTION_KEYS: env.SECRETS_ENCRYPTION_KEYS.map(({ id, key }) => `${id}:${key.toString('base64')}`).join(
       ',',
     ),

@@ -214,7 +214,7 @@ const seedSql = (pg: Awaited<ReturnType<typeof startDatabase>>['pg']) => {
     )
     await query(
       `insert into comments (id, canvas_id, frame_id, element_id, selector, snippet, from_name, text, at)
-       values ('comment-1', $1, 'frame-1', null, '.old', 'snippet', 'Vera', 'old text', 10)`,
+       values ('comment-1', $1, 'frame-1', null, null, 'snippet', 'Vera', 'old text', 10)`,
       [CANVAS],
     )
   })()
@@ -605,6 +605,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     )
     return { frames, canvas, tokens, versions, refs, components, comments }
   }
+  let expectedAfterEdits: Awaited<ReturnType<typeof snapshot>> | undefined
 
   beforeAll(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'diazo-canvas-writes-'))
@@ -619,7 +620,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     })
     await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', resolve))
     stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`
-    rust = await startRust(binary!, { env: { ...baseEnv(), DIAZO_TEST_CANVAS_EDITS: '1' } })
+    rust = await startRust(binary!, { env: { ...baseEnv(), DIAZO_TEST_CANVAS_OWNER: '1' } })
     process.env.DATABASE_URL = nodeDb.pg.url
     process.env.EMBEDDED_POSTGRES_BIN = ''
     process.env.BETTER_AUTH_SECRET = 'canvas-writes-secret-canvas-writes'
@@ -666,6 +667,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     )
 
     const final = await snapshot(nodeDb.pg)
+    expectedAfterEdits = final
     const frame1 = final.frames.find((frame) => (frame as { id: string }).id === 'frame-1') as {
       approval: string
       name: string
@@ -714,6 +716,24 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       at: 400,
       for_agent: false,
     })
+  }, 120_000)
+
+  it('applies the same edit list through the direct CanvasEdits path', async () => {
+    const directDb = await startDatabase()
+    const direct = await startRust(binary!, {
+      env: { ...baseEnv(), DATABASE_URL: directDb.pg.url, DIAZO_TEST_CANVAS_EDITS: '1' },
+    })
+    try {
+      await seedSql(directDb.pg)
+      for (const [index, edit] of editList().entries()) {
+        const answer = await postEdit(edit, direct.port)
+        expect([index, edit.op, answer.status, await answer.text()]).toEqual([index, edit.op, 200, '{"ok":true}'])
+      }
+      expect(await snapshot(directDb.pg)).toEqual(expectedAfterEdits)
+    } finally {
+      direct.child.kill()
+      await directDb.remove()
+    }
   }, 120_000)
 
   it('reloads the same canvas from Node and Rust after the edits', async () => {
@@ -931,15 +951,21 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       const proxy = createTcp((client) => {
         const up = connect(Number(target.port), '127.0.0.1')
         let swallow = false
+        let readOnly = false
         client.on('error', () => {})
         up.on('error', () => {})
         client.on('close', () => up.destroy())
         up.on('close', () => client.destroy())
         client.on('data', (chunk) => {
-          if (armed && chunk.toString('latin1').includes('commit\0')) {
-            cuts++
-            if (mode === 'before') return void client.destroy()
-            swallow = true
+          const text = chunk.toString('latin1')
+          if (text.includes('repeatable read read only')) readOnly = true
+          if (armed && text.includes('commit\0')) {
+            if (readOnly) readOnly = false
+            else {
+              cuts++
+              if (mode === 'before') return void client.destroy()
+              swallow = true
+            }
           }
           up.write(chunk)
         })
@@ -954,7 +980,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       let cut: RustServer | undefined
       try {
         cut = await startRust(binary!, {
-          env: { ...baseEnv(), DATABASE_URL: url.href, DIAZO_TEST_CANVAS_EDITS: '1' },
+          env: { ...baseEnv(), DATABASE_URL: url.href, DIAZO_TEST_CANVAS_OWNER: '1' },
         })
         armed = true
         const answer = await postEdit(

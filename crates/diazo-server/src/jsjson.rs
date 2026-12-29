@@ -59,6 +59,45 @@ impl JsValue {
         }
     }
 
+    /// The same value with object keys in the order Postgres gives JSONB:
+    /// shorter keys first, then bytewise, and integer indices first as
+    /// JavaScript writes them.
+    pub fn canonical(&self) -> Self {
+        match self {
+            Self::Object(fields) => {
+                let mut fields: Vec<(String, Self)> = fields
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.canonical()))
+                    .collect();
+                fields.sort_by(|a, b| {
+                    a.0.len()
+                        .cmp(&b.0.len())
+                        .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+                });
+                Self::Object(js_key_order(fields))
+            }
+            Self::Array(items) => Self::Array(items.iter().map(Self::canonical).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// A close count of what this value holds on the heap, for the owner's
+    /// memory budget.
+    pub fn weight(&self) -> usize {
+        match self {
+            Self::Null | Self::Bool(_) => 8,
+            Self::Number(_) => 8,
+            Self::String(text) => 16 + text.len(),
+            Self::Array(items) => 24 + items.iter().map(Self::weight).sum::<usize>(),
+            Self::Object(fields) => {
+                24 + fields
+                    .iter()
+                    .map(|(key, value)| 24 + key.len() + value.weight())
+                    .sum::<usize>()
+            }
+        }
+    }
+
     /// Whether JavaScript would read this value as true (`Boolean(value)`).
     pub fn truthy(&self) -> bool {
         match self {
@@ -322,6 +361,18 @@ mod tests {
             JsValue::from_jsonb("[-1669.6823831726215,-1225.4965300672295]")
                 .map(|value| value.to_json()),
             Ok("[-1669.6823831726215,-1225.4965300672295]".to_owned())
+        );
+    }
+
+    #[test]
+    fn canonical_jsonb_order_matches_postgres() {
+        let value = serde_json::json!({
+            "b": 1, "a": 2, "aa": 3, "10": 4, "2": 5, "A": 6, "z": 7,
+            "lengthlong": 8, "n": 1.0, "p": {"b": 1, "a": 2}
+        });
+        assert_eq!(
+            JsValue::from_serde(&value).canonical().to_json(),
+            r#"{"2":5,"10":4,"A":6,"a":2,"b":1,"n":1,"p":{"a":2,"b":1},"z":7,"aa":3,"lengthlong":8}"#
         );
     }
 

@@ -30,3 +30,5 @@ on conflict (id) do update set
   targets = excluded.targets,
   refs = excluded.refs,
   review_id = excluded.review_id
+where comments.canvas_id = excluded.canvas_id
+returning id

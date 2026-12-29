@@ -1,0 +1,1117 @@
+//! One task owns each open canvas: its memory and one queue of operations
+//! (DIA-60-1). Edits are applied to a copy of the state, committed, and only
+//! then replace the state in memory. Any doubt drops the state and the next
+//! request reloads it from Postgres. Nothing here runs without its test setting.
+
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    canvas_edits::{
+        ApplyError, EditTarget, ParsedEdit, apply_on_state, edit_creates_frame, edit_target,
+        frame_id_taken, parse_edit,
+    },
+    canvas_state::{
+        self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FRAME_HTML, FRAMES,
+        GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
+        SKILLS, TOKENS, attach_history, column, parse_base, refusal_json_text,
+    },
+    database::{Database, pool_wait, reasons},
+    json::Json,
+    preferences::secret_matches,
+};
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+const VERSIONS: &str = include_str!("../queries/canvas_load_versions.sql");
+const LATEST_VERSIONS: &str = include_str!("../queries/canvas_load_latest_versions.sql");
+const PENDING_VERSIONS: &str = include_str!("../queries/canvas_load_pending_versions.sql");
+const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
+const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas.sql");
+const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
+const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
+
+/// Bytes of canvas states to keep, as for the proxy canvas cache. The least
+/// recently used canvases are evicted while more than one stays in memory; a
+/// single canvas larger than the budget is kept rather than reloaded for every
+/// request.
+const BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Operations one canvas may have queued or running at once. Past this the
+/// request is refused instead of letting a stalled database grow the queue.
+const MAX_PENDING: usize = 64;
+
+pub struct CanvasOwner {
+    inner: Arc<Inner>,
+    versions: PathBuf,
+}
+
+struct Inner {
+    database: Arc<Database>,
+    idle: Duration,
+    budget: usize,
+    canvases: Mutex<HashMap<String, Arc<CanvasEntry>>>,
+    pins: Mutex<HashMap<String, Pins>>,
+    uncertain: Mutex<HashMap<String, String>>,
+    depth: AtomicUsize,
+    max_depth: AtomicUsize,
+    wait_ms: AtomicU64,
+    max_wait_ms: AtomicU64,
+    queue_ops: AtomicU64,
+    loads: AtomicU64,
+    evictions: AtomicU64,
+    reloads_after_doubt: AtomicU64,
+}
+
+#[derive(Default)]
+struct Pins {
+    rooms: usize,
+    holds: usize,
+}
+
+struct CanvasEntry {
+    canvas: String,
+    sender: mpsc::UnboundedSender<Command>,
+    pending: AtomicUsize,
+    has_state: AtomicBool,
+    bytes: AtomicUsize,
+    last_used: Mutex<Instant>,
+}
+
+impl CanvasEntry {
+    fn new(canvas: String, sender: mpsc::UnboundedSender<Command>) -> Self {
+        Self {
+            canvas,
+            sender,
+            pending: AtomicUsize::new(0),
+            has_state: AtomicBool::new(false),
+            bytes: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+        }
+    }
+}
+
+enum Command {
+    Edit {
+        edit: Box<ParsedEdit>,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        _busy: Busy,
+    },
+    Read {
+        page: Option<String>,
+        role: &'static str,
+        queued_at: Instant,
+        reply: oneshot::Sender<OwnerCanvasRead>,
+        _busy: Busy,
+    },
+    Comments {
+        queued_at: Instant,
+        reply: oneshot::Sender<OwnerCommentsRead>,
+        _busy: Busy,
+    },
+    Stop,
+}
+
+/// One queued or running operation. Dropped when its command is handled, or
+/// when the queue is dropped, it always gives the counts back.
+struct Busy {
+    inner: Arc<Inner>,
+    entry: Arc<CanvasEntry>,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.entry.pending.fetch_sub(1, Ordering::AcqRel);
+        self.inner.depth.fetch_sub(1, Ordering::AcqRel);
+        *self
+            .entry
+            .last_used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+}
+
+pub(crate) enum OwnerCanvasRead {
+    Answer(String),
+    PageNotFound,
+    Refused(Repairs),
+    Missing,
+    Unavailable,
+}
+
+pub(crate) enum OwnerCommentsRead {
+    Answer(String),
+    Refused(Repairs),
+    Missing,
+    Unavailable,
+}
+
+enum LoadProblem {
+    Refused(Repairs),
+    Missing,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+struct Said {
+    error: &'static str,
+}
+
+#[derive(Serialize)]
+struct Done {
+    ok: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Health {
+    budget_bytes: usize,
+    bytes: usize,
+    canvases: usize,
+    loads: u64,
+    evictions: u64,
+    reloads_after_doubt: u64,
+    uncertain: usize,
+    queues: Queues,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Queues {
+    depth: usize,
+    max_depth: usize,
+    wait_ms: u64,
+    max_wait_ms: u64,
+    ops: u64,
+}
+
+impl CanvasOwner {
+    pub fn new(database: Arc<Database>, versions: PathBuf, idle: Duration) -> Self {
+        let inner = Arc::new(Inner {
+            database,
+            idle,
+            budget: BUDGET_BYTES,
+            canvases: Mutex::new(HashMap::new()),
+            pins: Mutex::new(HashMap::new()),
+            uncertain: Mutex::new(HashMap::new()),
+            depth: AtomicUsize::new(0),
+            max_depth: AtomicUsize::new(0),
+            wait_ms: AtomicU64::new(0),
+            max_wait_ms: AtomicU64::new(0),
+            queue_ops: AtomicU64::new(0),
+            loads: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            reloads_after_doubt: AtomicU64::new(0),
+        });
+        let weak = Arc::downgrade(&inner);
+        let every = (idle / 2)
+            .max(Duration::from_millis(10))
+            .min(Duration::from_secs(60));
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(every);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                inner.sweep();
+            }
+        });
+        Self { inner, versions }
+    }
+
+    pub(crate) fn permits(&self, headers: &HeaderMap) -> bool {
+        secret_matches(&self.versions, headers)
+    }
+
+    pub(crate) fn retain_room(&self, canvas: &str) {
+        self.inner.change_pin(canvas, |pins| pins.rooms += 1);
+    }
+
+    pub(crate) fn release_room(&self, canvas: &str) {
+        self.inner.change_pin(canvas, |pins| {
+            pins.rooms = pins.rooms.saturating_sub(1);
+        });
+    }
+
+    pub(crate) fn retain_hold(&self, canvas: &str) {
+        self.inner.change_pin(canvas, |pins| pins.holds += 1);
+    }
+
+    pub(crate) fn release_hold(&self, canvas: &str) {
+        self.inner.change_pin(canvas, |pins| {
+            pins.holds = pins.holds.saturating_sub(1);
+        });
+    }
+
+    pub(crate) fn health(&self) -> Health {
+        let (bytes, canvases) = {
+            let entries = self
+                .inner
+                .canvases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut bytes = 0;
+            let mut canvases = 0;
+            for entry in entries.values() {
+                if entry.has_state.load(Ordering::Acquire) {
+                    canvases += 1;
+                    bytes += entry.bytes.load(Ordering::Acquire);
+                }
+            }
+            (bytes, canvases)
+        };
+        Health {
+            budget_bytes: self.inner.budget,
+            bytes,
+            canvases,
+            loads: self.inner.loads.load(Ordering::Relaxed),
+            evictions: self.inner.evictions.load(Ordering::Relaxed),
+            reloads_after_doubt: self.inner.reloads_after_doubt.load(Ordering::Relaxed),
+            uncertain: self
+                .inner
+                .uncertain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            queues: Queues {
+                depth: self.inner.depth.load(Ordering::Acquire),
+                max_depth: self.inner.max_depth.load(Ordering::Relaxed),
+                wait_ms: self.inner.wait_ms.load(Ordering::Relaxed),
+                max_wait_ms: self.inner.max_wait_ms.load(Ordering::Relaxed),
+                ops: self.inner.queue_ops.load(Ordering::Relaxed),
+            },
+        }
+    }
+
+    pub(crate) async fn edit(&self, body: &[u8]) -> Response {
+        let edit = match parse_edit(body) {
+            Ok(edit) => edit,
+            Err(()) => return said(StatusCode::BAD_REQUEST, "invalid canvas edit").await,
+        };
+        let canvas = match edit_target(&edit) {
+            EditTarget::Canvas(canvas) => canvas,
+            EditTarget::Frame(frame) => match self.frame_canvas(&frame).await {
+                Ok(Some(canvas)) => canvas,
+                Ok(None) => return said(StatusCode::NOT_FOUND, "not found").await,
+                Err(error) => return self.lookup_failed(&error).await,
+            },
+            EditTarget::Comment(comment) => match self.comment_canvas(&comment).await {
+                Ok(Some(canvas)) => canvas,
+                Ok(None) => return done().await,
+                Err(error) => return self.lookup_failed(&error).await,
+            },
+        };
+        let receiver = match Inner::submit(&self.inner, &canvas, |busy, queued_at, reply| {
+            Command::Edit {
+                edit: Box::new(edit),
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => {
+                return said(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the edit was not saved, try again",
+                )
+                .await;
+            }
+        };
+        match receiver.await {
+            Ok(response) => response,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(&canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(&canvas);
+                said(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the edit was not saved, try again",
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn read_canvas(
+        &self,
+        canvas: &str,
+        page: Option<&str>,
+        role: &'static str,
+    ) -> OwnerCanvasRead {
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Read {
+                page: page.map(str::to_owned),
+                role,
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => return OwnerCanvasRead::Unavailable,
+        };
+        match receiver.await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                OwnerCanvasRead::Unavailable
+            }
+        }
+    }
+
+    pub(crate) async fn comments(&self, canvas: &str) -> OwnerCommentsRead {
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Comments {
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => return OwnerCommentsRead::Unavailable,
+        };
+        match receiver.await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                OwnerCommentsRead::Unavailable
+            }
+        }
+    }
+
+    async fn frame_canvas(&self, frame: &str) -> Result<Option<String>, Failure> {
+        let rows = self
+            .inner
+            .database
+            .owned_rows(FRAME_CANVAS, &[frame])
+            .await?;
+        rows.first().map(|row| column(row, "canvas_id")).transpose()
+    }
+
+    async fn comment_canvas(&self, comment: &str) -> Result<Option<String>, Failure> {
+        let rows = self
+            .inner
+            .database
+            .owned_rows(COMMENT_CANVAS, &[comment])
+            .await?;
+        rows.first().map(|row| column(row, "canvas_id")).transpose()
+    }
+
+    async fn lookup_failed(&self, error: &Failure) -> Response {
+        eprintln!("canvas edit lookup failed: {}", reasons(&**error));
+        said(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the edit was not saved, try again",
+        )
+        .await
+    }
+}
+
+impl Inner {
+    fn submit<T>(
+        self: &Arc<Self>,
+        canvas: &str,
+        make: impl FnOnce(Busy, Instant, oneshot::Sender<T>) -> Command,
+    ) -> Result<oneshot::Receiver<T>, ()> {
+        let (entry, sender) = {
+            let mut entries = self
+                .canvases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = if let Some(entry) = entries.get(canvas).cloned() {
+                if entry.pending.load(Ordering::Acquire) >= MAX_PENDING {
+                    return Err(());
+                }
+                entry
+            } else {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                let entry = Arc::new(CanvasEntry::new(canvas.to_owned(), sender));
+                entries.insert(canvas.to_owned(), Arc::clone(&entry));
+                let actor = CanvasActor {
+                    inner: Arc::clone(self),
+                    entry: Arc::clone(&entry),
+                    state: None,
+                    grew: false,
+                };
+                tokio::spawn(actor.run(receiver));
+                entry
+            };
+            entry.pending.fetch_add(1, Ordering::AcqRel);
+            self.depth.fetch_add(1, Ordering::AcqRel);
+            let depth = self.depth.load(Ordering::Relaxed);
+            self.max_depth.fetch_max(depth, Ordering::Relaxed);
+            let sender = entry.sender.clone();
+            (entry, sender)
+        };
+        let busy = Busy {
+            inner: Arc::clone(self),
+            entry: Arc::clone(&entry),
+        };
+        let (reply, receiver) = oneshot::channel();
+        let command = make(busy, Instant::now(), reply);
+        if sender.send(command).is_err() {
+            self.mark_uncertain(canvas, "the canvas owner stopped");
+            self.forget_if_idle(canvas);
+            return Err(());
+        }
+        Ok(receiver)
+    }
+
+    fn change_pin(&self, canvas: &str, change: impl FnOnce(&mut Pins)) {
+        let mut pins = self
+            .pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pin = pins.entry(canvas.to_owned()).or_default();
+        change(pin);
+        if pin.rooms == 0 && pin.holds == 0 {
+            pins.remove(canvas);
+        }
+    }
+
+    fn mark_uncertain(&self, canvas: &str, cause: &str) {
+        self.uncertain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(canvas.to_owned(), cause.to_owned());
+    }
+
+    fn forget_if_idle(&self, canvas: &str) {
+        let mut entries = self
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(canvas)
+            .is_some_and(|entry| entry.pending.load(Ordering::Acquire) == 0)
+            && let Some(entry) = entries.remove(canvas)
+        {
+            let _ = entry.sender.send(Command::Stop);
+        }
+    }
+
+    fn sweep(&self) {
+        let now = Instant::now();
+        let mut stops: Vec<(String, Arc<CanvasEntry>, bool)> = Vec::new();
+        {
+            let mut entries = self
+                .canvases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pins = self
+                .pins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut candidates: Vec<(String, Arc<CanvasEntry>, Instant)> = Vec::new();
+            for (canvas, entry) in entries.iter() {
+                if entry.pending.load(Ordering::Acquire) != 0 {
+                    continue;
+                }
+                if pins
+                    .get(canvas)
+                    .is_some_and(|pins| pins.rooms > 0 || pins.holds > 0)
+                {
+                    continue;
+                }
+                let last = *entry
+                    .last_used
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !entry.has_state.load(Ordering::Acquire) {
+                    stops.push((canvas.clone(), Arc::clone(entry), false));
+                } else if now.duration_since(last) >= self.idle {
+                    stops.push((canvas.clone(), Arc::clone(entry), true));
+                } else {
+                    candidates.push((canvas.clone(), Arc::clone(entry), last));
+                }
+            }
+            for (canvas, _, _) in &stops {
+                entries.remove(canvas);
+            }
+            let mut total: usize = entries
+                .values()
+                .map(|entry| entry.bytes.load(Ordering::Acquire))
+                .sum();
+            if total > self.budget {
+                let mut loaded = entries
+                    .values()
+                    .filter(|entry| entry.has_state.load(Ordering::Acquire))
+                    .count();
+                candidates.sort_by_key(|(_, _, last)| *last);
+                for (canvas, entry, _) in candidates {
+                    if total <= self.budget || loaded <= 1 {
+                        break;
+                    }
+                    if entries.remove(&canvas).is_some() {
+                        total = total.saturating_sub(entry.bytes.load(Ordering::Acquire));
+                        loaded = loaded.saturating_sub(1);
+                        stops.push((canvas, entry, true));
+                    }
+                }
+            }
+        }
+        let evicted = stops.iter().filter(|(_, _, counted)| *counted).count() as u64;
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
+        for (canvas, entry, counted) in stops {
+            if counted {
+                eprintln!("canvas {canvas} evicted");
+            }
+            let _ = entry.sender.send(Command::Stop);
+        }
+    }
+}
+
+struct CanvasActor {
+    inner: Arc<Inner>,
+    entry: Arc<CanvasEntry>,
+    state: Option<CanvasState>,
+    grew: bool,
+}
+
+impl CanvasActor {
+    async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                Command::Stop => break,
+                Command::Edit {
+                    edit,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let response = self.edit(*edit, queued_at).await;
+                    self.settle(busy, reply, response);
+                }
+                Command::Read {
+                    page,
+                    role,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.read(page.as_deref(), role, queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
+                Command::Comments {
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.comments(queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
+            }
+        }
+        self.clear_state();
+    }
+
+    /// Gives the operation's slot back, trims memory to the budget if this
+    /// operation loaded or grew a canvas, then answers the caller.
+    fn settle<T>(&mut self, busy: Busy, reply: oneshot::Sender<T>, value: T) {
+        drop(busy);
+        if std::mem::take(&mut self.grew) {
+            self.inner.sweep();
+        }
+        let _ = reply.send(value);
+    }
+
+    fn note_wait(&self, queued_at: Instant) {
+        let wait = queued_at.elapsed().as_millis() as u64;
+        self.inner.wait_ms.fetch_add(wait, Ordering::Relaxed);
+        self.inner.max_wait_ms.fetch_max(wait, Ordering::Relaxed);
+        self.inner.queue_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn clear_state(&mut self) {
+        self.state = None;
+        self.entry.has_state.store(false, Ordering::Release);
+        self.entry.bytes.store(0, Ordering::Release);
+    }
+
+    fn settle_uncertain(&self) {
+        let cause = self
+            .inner
+            .uncertain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.entry.canvas);
+        if let Some(cause) = cause {
+            self.inner
+                .reloads_after_doubt
+                .fetch_add(1, Ordering::Relaxed);
+            eprintln!("canvas {} reloaded after doubt: {cause}", self.entry.canvas);
+        }
+    }
+
+    fn install(&mut self, state: CanvasState) {
+        let bytes = state.bytes();
+        self.entry.bytes.store(bytes, Ordering::Release);
+        self.entry.has_state.store(true, Ordering::Release);
+        self.state = Some(state);
+        self.grew = true;
+        self.inner.loads.fetch_add(1, Ordering::Relaxed);
+        self.settle_uncertain();
+    }
+
+    async fn ensure_loaded(&mut self, queued_at: Instant) -> Result<(), LoadProblem> {
+        if self.state.is_some() {
+            return Ok(());
+        }
+        let doubted = self
+            .inner
+            .uncertain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&self.entry.canvas);
+        // A COMMIT whose answer was lost may still land: its transaction holds
+        // this lock, so the snapshot is only taken once it has ended.
+        if doubted
+            && let Err(error) = self
+                .inner
+                .database
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &[],
+                    queued_at.into(),
+                )
+                .await
+        {
+            eprintln!(
+                "canvas {} reload lock failed: {}",
+                self.entry.canvas,
+                reasons(&*error)
+            );
+            return Err(LoadProblem::Unavailable);
+        }
+        match load_canvas(&self.inner.database, &self.entry.canvas).await {
+            Ok(LoadedCanvas::State(state)) => {
+                self.install(*state);
+                Ok(())
+            }
+            Ok(LoadedCanvas::Refused(repairs)) => {
+                self.settle_uncertain();
+                Err(LoadProblem::Refused(repairs))
+            }
+            Ok(LoadedCanvas::Missing) => {
+                self.settle_uncertain();
+                Err(LoadProblem::Missing)
+            }
+            Err(error) => {
+                eprintln!(
+                    "canvas {} load failed: {}",
+                    self.entry.canvas,
+                    reasons(&*error)
+                );
+                Err(LoadProblem::Unavailable)
+            }
+        }
+    }
+
+    fn doubt(&mut self, error: &(dyn Error + 'static)) {
+        self.clear_state();
+        let cause = reasons(error);
+        self.inner.mark_uncertain(&self.entry.canvas, &cause);
+        eprintln!("canvas {} edit failed: {cause}", self.entry.canvas);
+    }
+
+    async fn edit(&mut self, edit: ParsedEdit, queued_at: Instant) -> Response {
+        if let Err(problem) = self.ensure_loaded(queued_at).await {
+            return match problem {
+                LoadProblem::Refused(repairs) => refusal(&repairs).await,
+                LoadProblem::Missing => said(StatusCode::NOT_FOUND, "not found").await,
+                LoadProblem::Unavailable => {
+                    said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the edit was not saved, try again",
+                    )
+                    .await
+                }
+            };
+        }
+        // Node writes run_frames: what is kept is read again at each save.
+        if let Some(frame) = edit.version_frame() {
+            match self
+                .inner
+                .database
+                .owned_rows(PENDING_OF_FRAME, &[frame])
+                .await
+            {
+                Ok(rows) => {
+                    let mut kept = HashSet::new();
+                    for row in &rows {
+                        let id: Option<String> = match row.try_get("before_version_id") {
+                            Ok(id) => id,
+                            Err(error) => {
+                                eprintln!(
+                                    "canvas {} edit failed: {}",
+                                    self.entry.canvas,
+                                    reasons(&error)
+                                );
+                                return said(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "the edit was not saved, try again",
+                                )
+                                .await;
+                            }
+                        };
+                        if let Some(id) = id {
+                            kept.insert(id);
+                        }
+                    }
+                    let state = self.state.as_mut().expect("loaded canvas");
+                    if kept.is_empty() {
+                        state.pending_versions.remove(frame);
+                    } else {
+                        state.pending_versions.insert(frame.to_owned(), kept);
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "canvas {} edit failed: {}",
+                        self.entry.canvas,
+                        reasons(&*error)
+                    );
+                    return said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the edit was not saved, try again",
+                    )
+                    .await;
+                }
+            }
+        }
+        let state = self.state.as_ref().expect("loaded canvas");
+        let (next, steps) = match apply_on_state(state, &edit) {
+            Ok(applied) => applied,
+            Err(ApplyError::Invalid(message)) => {
+                return said(StatusCode::BAD_REQUEST, message).await;
+            }
+            Err(ApplyError::NotFound) => {
+                return said(StatusCode::NOT_FOUND, "not found").await;
+            }
+        };
+        if !steps.is_empty() {
+            match self
+                .inner
+                .database
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &steps,
+                    queued_at.into(),
+                )
+                .await
+            {
+                Ok(rows) => {
+                    if edit.saves_comment() && rows.first().is_none_or(Vec::is_empty) {
+                        return said(StatusCode::CONFLICT, "comment belongs to another canvas")
+                            .await;
+                    }
+                }
+                Err(error) if edit_creates_frame(&edit) && frame_id_taken(&error) => {
+                    // The transaction rolled back on a taken id: a refusal, not a doubt.
+                    return said(StatusCode::BAD_REQUEST, "frame already exists").await;
+                }
+                Err(error) if pool_wait(&*error) => {
+                    // No connection was taken: nothing was sent, the state stays good.
+                    eprintln!(
+                        "canvas {} edit waited too long for a connection",
+                        self.entry.canvas
+                    );
+                    return said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the edit was not saved, try again",
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.doubt(&*error);
+                    return said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the edit was not saved, try again",
+                    )
+                    .await;
+                }
+            }
+        }
+        let bytes = next.bytes();
+        self.entry.bytes.store(bytes, Ordering::Release);
+        self.entry.has_state.store(true, Ordering::Release);
+        self.state = Some(next);
+        self.grew = true;
+        done().await
+    }
+
+    async fn read(
+        &mut self,
+        page: Option<&str>,
+        role: &'static str,
+        queued_at: Instant,
+    ) -> OwnerCanvasRead {
+        match self.ensure_loaded(queued_at).await {
+            Ok(()) => match self
+                .state
+                .as_ref()
+                .expect("loaded canvas")
+                .answer(page, role)
+            {
+                canvas_state::CanvasAnswer::Answer(text) => OwnerCanvasRead::Answer(text),
+                canvas_state::CanvasAnswer::PageNotFound => OwnerCanvasRead::PageNotFound,
+            },
+            Err(LoadProblem::Refused(repairs)) => OwnerCanvasRead::Refused(repairs),
+            Err(LoadProblem::Missing) => OwnerCanvasRead::Missing,
+            Err(LoadProblem::Unavailable) => OwnerCanvasRead::Unavailable,
+        }
+    }
+
+    async fn comments(&mut self, queued_at: Instant) -> OwnerCommentsRead {
+        match self.ensure_loaded(queued_at).await {
+            Ok(()) => OwnerCommentsRead::Answer(
+                self.state.as_ref().expect("loaded canvas").comments_json(),
+            ),
+            Err(LoadProblem::Refused(repairs)) => OwnerCommentsRead::Refused(repairs),
+            Err(LoadProblem::Missing) => OwnerCommentsRead::Missing,
+            Err(LoadProblem::Unavailable) => OwnerCommentsRead::Unavailable,
+        }
+    }
+}
+
+async fn load_canvas(database: &Database, canvas: &str) -> Result<LoadedCanvas, Failure> {
+    let statements: [(&str, &[&str]); 17] = [
+        (CANVAS, &[canvas]),
+        (FRAMES, &[canvas]),
+        (FRAME_HTML, &[canvas]),
+        (MEMBERS, &[canvas]),
+        (REFERENCES, &[canvas]),
+        (COMPONENTS, &[canvas]),
+        (GUIDELINES, &[canvas]),
+        (SKILLS, &[canvas]),
+        (COMPOSITIONS, &[canvas]),
+        (TOKENS, &[canvas]),
+        (REVIEWS, &[canvas]),
+        (COMMENTS, &[canvas]),
+        (LIBRARY, &[canvas]),
+        (LIBRARY_COUNTS, &[canvas]),
+        (VERSIONS, &[canvas]),
+        (LATEST_VERSIONS, &[canvas]),
+        (PENDING_VERSIONS, &[canvas]),
+    ];
+    let rows = database.owned_snapshot(&statements).await?;
+    match parse_base(&rows[..14], true)? {
+        LoadedCanvas::State(mut state) => {
+            attach_history(&mut state, &rows[14], &rows[15], &rows[16])?;
+            Ok(LoadedCanvas::State(state))
+        }
+        LoadedCanvas::Refused(repairs) => Ok(LoadedCanvas::Refused(repairs)),
+        LoadedCanvas::Missing => Ok(LoadedCanvas::Missing),
+    }
+}
+
+async fn said(status: StatusCode, message: &'static str) -> Response {
+    match Json::of(&Said { error: message }).await {
+        Ok(json) => json.answer_status(&HeaderMap::new(), status).await,
+        Err(_) => status.into_response(),
+    }
+}
+
+async fn refusal(repairs: &Repairs) -> Response {
+    match Json::from_text(refusal_json_text(repairs)) {
+        Ok(json) => {
+            json.answer_status(&HeaderMap::new(), StatusCode::CONFLICT)
+                .await
+        }
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+async fn done() -> Response {
+    match Json::of(&Done { ok: true }).await {
+        Ok(json) => json.answer_status(&HeaderMap::new(), StatusCode::OK).await,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn owner_with(idle: Duration) -> CanvasOwner {
+        let database = Database::new("postgres://u@127.0.0.1:1/db", None)
+            .map(Arc::new)
+            .expect("database");
+        CanvasOwner::new(database, PathBuf::from("versions"), idle)
+    }
+
+    fn add_entry(
+        owner: &CanvasOwner,
+        canvas: &str,
+        bytes: usize,
+    ) -> mpsc::UnboundedReceiver<Command> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let entry = Arc::new(CanvasEntry::new(canvas.to_owned(), sender));
+        entry.has_state.store(true, Ordering::Release);
+        entry.bytes.store(bytes, Ordering::Release);
+        owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(canvas.to_owned(), entry);
+        receiver
+    }
+
+    fn age(owner: &CanvasOwner, canvas: &str, by: Duration) {
+        let entries = owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get(canvas).expect("entry");
+        *entry
+            .last_used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now() - by;
+    }
+
+    #[tokio::test]
+    async fn an_idle_canvas_without_pins_or_operations_is_evicted() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "idle", 1024);
+        owner.inner.sweep();
+        assert_eq!(owner.health().canvases, 1);
+        age(&owner, "idle", Duration::from_secs(301));
+        owner.inner.sweep();
+        let health = owner.health();
+        assert_eq!((health.canvases, health.evictions, health.bytes), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_room_hold_or_pending_operation_keeps_a_canvas() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "pinned", 1024);
+        age(&owner, "pinned", Duration::from_secs(301));
+        owner.retain_room("pinned");
+        owner.inner.sweep();
+        assert_eq!(owner.health().canvases, 1);
+        owner.release_room("pinned");
+        owner.retain_hold("pinned");
+        owner.inner.sweep();
+        assert_eq!(owner.health().canvases, 1);
+        owner.release_hold("pinned");
+        let entry = owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("pinned")
+            .cloned()
+            .expect("pinned entry");
+        entry.pending.store(1, Ordering::Release);
+        owner.inner.sweep();
+        assert_eq!(owner.health().canvases, 1);
+        entry.pending.store(0, Ordering::Release);
+        owner.inner.sweep();
+        let health = owner.health();
+        assert_eq!((health.canvases, health.evictions), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_single_canvas_over_budget_is_kept() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "huge", BUDGET_BYTES + 1);
+        owner.inner.sweep();
+        let health = owner.health();
+        assert_eq!((health.canvases, health.evictions), (1, 0));
+        assert!(health.bytes > health.budget_bytes);
+    }
+
+    #[tokio::test]
+    async fn over_budget_evicts_the_least_recently_used_idle_canvas() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _old = add_entry(&owner, "old", BUDGET_BYTES);
+        let _new = add_entry(&owner, "new", 1024);
+        age(&owner, "old", Duration::from_secs(10));
+        owner.inner.sweep();
+        let health = owner.health();
+        assert_eq!((health.canvases, health.evictions), (1, 1));
+        assert!(health.bytes <= health.budget_bytes);
+        let entries = owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(entries.contains_key("new"));
+    }
+
+    #[tokio::test]
+    async fn operations_past_the_queue_bound_are_refused() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "busy", 1024);
+        let entry = owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("busy")
+            .cloned()
+            .expect("entry");
+        entry.pending.store(MAX_PENDING, Ordering::Release);
+        let refused = owner
+            .inner
+            .submit::<OwnerCommentsRead>("busy", |busy, queued_at, reply| Command::Comments {
+                queued_at,
+                reply,
+                _busy: busy,
+            });
+        assert!(refused.is_err());
+        assert_eq!(entry.pending.load(Ordering::Acquire), MAX_PENDING);
+        let health = owner.health();
+        assert_eq!((health.queues.depth, health.queues.ops), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_empty_entry_is_dropped_without_counting_an_eviction() {
+        let owner = owner_with(Duration::from_secs(300));
+        let _receiver = add_entry(&owner, "dropped", 1024);
+        owner
+            .inner
+            .canvases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("dropped")
+            .expect("entry")
+            .has_state
+            .store(false, Ordering::Release);
+        owner.inner.sweep();
+        let health = owner.health();
+        assert_eq!((health.canvases, health.evictions), (0, 0));
+    }
+}
