@@ -221,12 +221,9 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
-                    let canvases = if canvas_owner.is_none() {
-                        core.as_ref()
-                            .map(|core| canvas_route(&node, core, &canvas_access))
-                    } else {
-                        None
-                    };
+                    let canvases = core
+                        .as_ref()
+                        .map(|core| canvas_route(&node, core, &canvas_access));
                     Parts {
                         rooms: Some(rooms),
                         session_preview,

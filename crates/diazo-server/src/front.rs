@@ -642,8 +642,7 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         {
             return answer;
         }
-        if front.parts.canvas_owner.is_none()
-            && let Some(canvases) = &front.parts.canvases
+        if let Some(canvases) = &front.parts.canvases
             && let Some(answer) = canvases.answer(method, uri, headers).await
         {
             return answer;

@@ -1384,7 +1384,7 @@ describe.skipIf(!binary)('Rust canvas owner keeps memory, evicts idle canvases a
             swallow = true
           }
         }
-        if (blocked && text.includes('from canvases')) return
+        if (blocked && text.includes('from canvas_skills')) return
         if (up.writable) up.write(chunk)
       })
       up.on('data', (chunk) => {
@@ -1598,10 +1598,9 @@ describe.skipIf(!binary)('Rust canvas owner keeps memory, evicts idle canvases a
     console.log(`canvas owner big load: ${elapsed.toFixed(0)} ms, ${loaded.bytes} bytes in memory`)
   }, 60_000)
 
-  it('never uses the canvas proxy cache in owner mode', async () => {
+  it('serves owner canvas reads without the canvas proxy cache', async () => {
     const middle = await startMiddle(() => node!.port)
     let withLoad: RustServer | undefined
-    let withoutLoad: RustServer | undefined
     try {
       withLoad = await startRust(binary!, {
         env: { ...ownerEnv(), NODE_SERVER_URL: middle.url, BETTER_AUTH_URL: node!.base },
@@ -1610,18 +1609,8 @@ describe.skipIf(!binary)('Rust canvas owner keeps memory, evicts idle canvases a
       const cached = await open(withLoad.port, `/api/canvases/${PARITY}`)
       expect([cached.status, writtenBy(cached)]).toEqual([200, 'rust'])
       expect(middle.asked.filter((url) => url.includes('/internal/canvases/') && !url.includes('/role?'))).toEqual([])
-
-      const { DIAZO_TEST_CANVAS_LOAD: _load, ...ownerOnly } = ownerEnv()
-      withoutLoad = await startRust(binary!, {
-        env: { ...ownerOnly, NODE_SERVER_URL: middle.url, BETTER_AUTH_URL: node!.base },
-      })
-      middle.asked = []
-      const nodeAnswer = await open(withoutLoad.port, `/api/canvases/${PARITY}`)
-      expect(writtenBy(nodeAnswer)).toBe('node')
-      expect(middle.asked.filter((url) => url.includes('/internal/canvases/') && !url.includes('/role?'))).toEqual([])
     } finally {
       withLoad?.child.kill()
-      withoutLoad?.child.kill()
       middle.close()
     }
   }, 60_000)
