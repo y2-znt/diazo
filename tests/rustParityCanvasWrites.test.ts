@@ -214,7 +214,7 @@ const seedSql = (pg: Awaited<ReturnType<typeof startDatabase>>['pg']) => {
     )
     await query(
       `insert into comments (id, canvas_id, frame_id, element_id, selector, snippet, from_name, text, at)
-       values ('comment-1', $1, 'frame-1', null, '.old', 'snippet', 'Vera', 'old text', 10)`,
+       values ('comment-1', $1, 'frame-1', null, null, 'snippet', 'Vera', 'old text', 10)`,
       [CANVAS],
     )
   })()
@@ -619,7 +619,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     })
     await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', resolve))
     stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`
-    rust = await startRust(binary!, { env: { ...baseEnv(), DIAZO_TEST_CANVAS_EDITS: '1' } })
+    rust = await startRust(binary!, { env: { ...baseEnv(), DIAZO_TEST_CANVAS_OWNER: '1' } })
     process.env.DATABASE_URL = nodeDb.pg.url
     process.env.EMBEDDED_POSTGRES_BIN = ''
     process.env.BETTER_AUTH_SECRET = 'canvas-writes-secret-canvas-writes'
@@ -931,15 +931,21 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       const proxy = createTcp((client) => {
         const up = connect(Number(target.port), '127.0.0.1')
         let swallow = false
+        let readOnly = false
         client.on('error', () => {})
         up.on('error', () => {})
         client.on('close', () => up.destroy())
         up.on('close', () => client.destroy())
         client.on('data', (chunk) => {
-          if (armed && chunk.toString('latin1').includes('commit\0')) {
-            cuts++
-            if (mode === 'before') return void client.destroy()
-            swallow = true
+          const text = chunk.toString('latin1')
+          if (text.includes('repeatable read read only')) readOnly = true
+          if (armed && text.includes('commit\0')) {
+            if (readOnly) readOnly = false
+            else {
+              cuts++
+              if (mode === 'before') return void client.destroy()
+              swallow = true
+            }
           }
           up.write(chunk)
         })
@@ -954,7 +960,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       let cut: RustServer | undefined
       try {
         cut = await startRust(binary!, {
-          env: { ...baseEnv(), DATABASE_URL: url.href, DIAZO_TEST_CANVAS_EDITS: '1' },
+          env: { ...baseEnv(), DATABASE_URL: url.href, DIAZO_TEST_CANVAS_OWNER: '1' },
         })
         armed = true
         const answer = await postEdit(

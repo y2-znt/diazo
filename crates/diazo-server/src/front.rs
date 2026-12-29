@@ -39,6 +39,7 @@ use crate::{
     canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
     canvas_load::CanvasLoad,
+    canvas_owner::CanvasOwner,
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
     mcp_connections::McpConnections,
@@ -97,6 +98,7 @@ pub struct Parts {
     pub canvas_load: Option<CanvasLoad>,
     pub canvas_edits: Option<CanvasEdits>,
     pub canvas_access: Option<Arc<CanvasAccess>>,
+    pub canvas_owner: Option<Arc<CanvasOwner>>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
@@ -232,11 +234,19 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             get(canvas_access),
         );
     }
-    if front.parts.canvas_edits.is_some() {
+    if front.parts.canvas_edits.is_some() || front.parts.canvas_owner.is_some() {
         router = router.route(
             "/internal/canvas-edits",
             post(canvas_edit).layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
         );
+    }
+    if front.parts.canvas_owner.is_some() {
+        router = router
+            .route("/internal/canvas-owner/health", get(owner_health))
+            .route(
+                "/internal/canvas-owner/{canvas}/{pin}",
+                post(owner_pin_add).delete(owner_pin_remove),
+            );
     }
     if front.parts.workspaces.is_some() {
         router = router
@@ -297,6 +307,12 @@ async fn canvas_edit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(owner) = front.parts.canvas_owner.as_ref() {
+        if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return owner.edit(&body).await;
+    }
     let Some(edits) = front.parts.canvas_edits.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -304,6 +320,62 @@ async fn canvas_edit(
         return StatusCode::NOT_FOUND.into_response();
     }
     edits.edit(&body).await
+}
+
+async fn owner_health(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(owner.health()).into_response()
+}
+
+async fn owner_pin_add(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((canvas, pin)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    owner_pin(&front, peer, &canvas, &pin, &headers, true)
+}
+
+async fn owner_pin_remove(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((canvas, pin)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    owner_pin(&front, peer, &canvas, &pin, &headers, false)
+}
+
+fn owner_pin(
+    front: &Front,
+    peer: SocketAddr,
+    canvas: &str,
+    pin: &str,
+    headers: &HeaderMap,
+    add: bool,
+) -> Response {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match (pin, add) {
+        ("room", true) => owner.retain_room(canvas),
+        ("room", false) => owner.release_room(canvas),
+        ("hold", true) => owner.retain_hold(canvas),
+        ("hold", false) => owner.release_hold(canvas),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 async fn canvas_comments(
@@ -570,7 +642,8 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         {
             return answer;
         }
-        if let Some(canvases) = &front.parts.canvases
+        if front.parts.canvas_owner.is_none()
+            && let Some(canvases) = &front.parts.canvases
             && let Some(answer) = canvases.answer(method, uri, headers).await
         {
             return answer;

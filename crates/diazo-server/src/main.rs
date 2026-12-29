@@ -18,6 +18,7 @@ use diazo_server::{
     canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
     canvas_load::CanvasLoad,
+    canvas_owner::CanvasOwner,
     canvas_route::CanvasRoute,
     canvases::Canvases,
     database::Database,
@@ -56,6 +57,9 @@ const BACKLOG: u32 = 1024;
 
 /// Bytes of canvases to keep.
 const CANVASES: usize = 128 * 1024 * 1024;
+
+/// A canvas left unused this long leaves the owner's memory, as in Node.
+const CANVAS_IDLE_MS: u64 = 10 * 60_000;
 
 fn main() -> Result<(), Failure> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--password-worker")) {
@@ -172,6 +176,21 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
+                    let canvas_owner = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1")
+                    {
+                        let idle = Duration::from_millis(canvas_idle_ms()?);
+                        core.as_ref().map(|core| {
+                            Arc::new(CanvasOwner::new(
+                                Arc::clone(&core.database),
+                                versions.clone(),
+                                idle,
+                            ))
+                        })
+                    } else {
+                        None
+                    };
                     let canvas_load = if cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1")
@@ -185,12 +204,14 @@ async fn serve_http() -> Result<(), Failure> {
                                     canvas_access.clone(),
                                 ),
                                 versions.clone(),
+                                canvas_owner.clone(),
                             )
                         })
                     } else {
                         None
                     };
-                    let canvas_edits = if cfg!(debug_assertions)
+                    let canvas_edits = if canvas_owner.is_none()
+                        && cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_EDITS")?.as_deref() == Some("1")
                     {
@@ -200,16 +221,21 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
+                    let canvases = if canvas_owner.is_none() {
+                        core.as_ref()
+                            .map(|core| canvas_route(&node, core, &canvas_access))
+                    } else {
+                        None
+                    };
                     Parts {
                         rooms: Some(rooms),
                         session_preview,
                         session_writes,
                         canvas_load,
                         canvas_edits,
+                        canvas_owner,
                         canvas_access: canvas_access.clone(),
-                        canvases: core
-                            .as_ref()
-                            .map(|core| canvas_route(&node, core, &canvas_access)),
+                        canvases,
                         preferences: core.as_ref().map(|core| {
                             Preferences::new(
                                 Arc::clone(&core.database),
@@ -316,6 +342,15 @@ async fn serve_http() -> Result<(), Failure> {
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
     }
     Ok(())
+}
+
+fn canvas_idle_ms() -> Result<u64, Failure> {
+    match variable("CANVAS_IDLE_MS")? {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("CANVAS_IDLE_MS is not a number of milliseconds: {value}").into()),
+        None => Ok(CANVAS_IDLE_MS),
+    }
 }
 
 /// An empty variable is one that is not set, as for Node.

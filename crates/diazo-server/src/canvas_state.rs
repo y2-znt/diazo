@@ -1,0 +1,1461 @@
+//! The state of one canvas, read from Postgres once and kept by its owner task
+//! (DIA-60-1). The same assembler writes it for `CanvasLoad` and for the owner,
+//! byte for byte as Node's `persist.hydrate` and `sendCanvas` do (DIA-59-2).
+
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+};
+
+use tokio_postgres::Row;
+
+use crate::jsjson::{JsValue, JsonbError};
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+pub(crate) const CANVAS: &str = include_str!("../queries/canvas_load_canvas.sql");
+pub(crate) const FRAMES: &str = include_str!("../queries/canvas_load_frames.sql");
+pub(crate) const FRAME_HTML: &str = include_str!("../queries/canvas_load_frame_html.sql");
+pub(crate) const MEMBERS: &str = include_str!("../queries/canvas_load_members.sql");
+pub(crate) const REFERENCES: &str = include_str!("../queries/canvas_load_references.sql");
+pub(crate) const COMPONENTS: &str = include_str!("../queries/canvas_load_components.sql");
+pub(crate) const GUIDELINES: &str = include_str!("../queries/canvas_load_guidelines.sql");
+pub(crate) const SKILLS: &str = include_str!("../queries/canvas_load_skills.sql");
+pub(crate) const COMPOSITIONS: &str = include_str!("../queries/canvas_load_compositions.sql");
+pub(crate) const TOKENS: &str = include_str!("../queries/canvas_load_tokens.sql");
+pub(crate) const REVIEWS: &str = include_str!("../queries/canvas_load_reviews.sql");
+pub(crate) const COMMENTS: &str = include_str!("../queries/canvas_load_comments.sql");
+pub(crate) const LIBRARY: &str = include_str!("../queries/canvas_load_library.sql");
+pub(crate) const LIBRARY_COUNTS: &str = include_str!("../queries/canvas_load_library_counts.sql");
+pub(crate) const FRAME_VERSIONS_LIST: &str = include_str!("../queries/frame_versions_list.sql");
+
+pub(crate) const LOG_CAP: usize = 100;
+
+const COMMUNITY_CATEGORIES: [&str; 6] = [
+    "website",
+    "app",
+    "dashboard",
+    "mobile",
+    "marketing",
+    "other",
+];
+const FRAME_STATUS_CATEGORIES: [&str; 4] = ["draft", "review", "approved", "done"];
+const DEFAULT_FRAME_STATUSES: [(&str, &str, &str, &str); 5] = [
+    ("draft", "Draft", "#9298a2", "draft"),
+    ("changes", "Changes requested", "#e5322d", "draft"),
+    ("review", "Ready for review", "#d97706", "review"),
+    ("approved", "Approved", "#16a34a", "approved"),
+    ("done", "Implemented", "#1f5fff", "done"),
+];
+
+#[derive(Default)]
+pub(crate) struct Repairs {
+    legacy: bool,
+    interrupted: bool,
+    orphan: bool,
+    shape: bool,
+    text: bool,
+}
+
+impl Repairs {
+    pub(crate) fn any(&self) -> bool {
+        self.legacy || self.interrupted || self.orphan || self.shape || self.text
+    }
+
+    pub(crate) fn codes(&self) -> Vec<&'static str> {
+        let mut codes = Vec::new();
+        if self.legacy {
+            codes.push("legacy-comment-anchors");
+        }
+        if self.interrupted {
+            codes.push("interrupted-comment");
+        }
+        if self.orphan {
+            codes.push("orphan-frame");
+        }
+        if self.shape {
+            codes.push("unsupported-shape");
+        }
+        if self.text {
+            codes.push("unsupported-text");
+        }
+        codes
+    }
+}
+
+pub(crate) enum LoadedCanvas {
+    State(Box<CanvasState>),
+    Refused(Repairs),
+    Missing,
+}
+
+pub(crate) enum CanvasAnswer {
+    Answer(String),
+    PageNotFound,
+}
+
+pub(crate) enum CommentsRoute {
+    Text(String),
+    Refused(Repairs),
+}
+
+#[derive(Clone)]
+pub(crate) struct Pages {
+    pub value: JsValue,
+    pub ids: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasFrame {
+    pub id: String,
+    pub canvas_id: String,
+    pub page_id: Option<String>,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub html: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
+    pub demo: Option<bool>,
+    pub hidden: Option<bool>,
+    pub locked: Option<bool>,
+    pub z: Option<f64>,
+    pub rotation: Option<f64>,
+    pub approval: JsValue,
+    pub lint: Option<JsValue>,
+    pub checks: Option<JsValue>,
+}
+
+impl CanvasFrame {
+    pub(crate) fn page(&self, first: &str) -> String {
+        self.page_id.clone().unwrap_or_else(|| first.to_owned())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasComponent {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub template: String,
+    pub css: String,
+    pub raw_css: String,
+    pub head: JsValue,
+    pub props: JsValue,
+    pub slots: JsValue,
+    pub rev: i32,
+    pub main_frame_id: Option<String>,
+    pub code: Option<JsValue>,
+    pub source: Option<JsValue>,
+    pub history: JsValue,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasToken {
+    pub name: String,
+    pub token_type: String,
+    pub value: String,
+    pub themes: Option<JsValue>,
+    pub description: Option<String>,
+    pub order: f64,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasComment {
+    pub id: String,
+    pub canvas_id: String,
+    pub frame_id: Option<String>,
+    pub element_id: Option<String>,
+    pub element_origin: Option<JsValue>,
+    pub selector: Option<String>,
+    pub snippet: String,
+    pub page_id: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub from_name: String,
+    pub from_user_id: Option<String>,
+    pub text: String,
+    pub at: i64,
+    pub for_agent: bool,
+    pub target_agent: Option<String>,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<i64>,
+    pub failed_at: Option<i64>,
+    pub failure_reason: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<i64>,
+    pub parent_id: Option<String>,
+    pub time_start: Option<f64>,
+    pub time_end: Option<f64>,
+    pub ink: Option<JsValue>,
+    pub intent: Option<String>,
+    pub targets: Option<JsValue>,
+    pub refs: Option<JsValue>,
+    pub review_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasReview {
+    pub id: String,
+    pub status: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct VersionRow {
+    pub id: String,
+    pub frame_id: String,
+    pub canvas_id: String,
+    pub saved_at: i64,
+    pub saved_by: String,
+    pub saved_by_kind: Option<String>,
+    pub run_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LatestVersion {
+    pub id: String,
+    pub saved_at: i64,
+    pub html: String,
+    pub width: f64,
+    pub height: f64,
+    pub run_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasState {
+    pub id: String,
+    pub name: String,
+    pub pages: Pages,
+    pub guides: Option<JsValue>,
+    pub token_themes: Option<JsValue>,
+    pub owner_id: Option<String>,
+    pub link_access: Option<String>,
+    pub published_at: Option<i64>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub copy_count: i32,
+    pub workspace_id: Option<String>,
+    pub thumbnail_frame_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub frame_statuses: JsValue,
+    pub frames: Vec<CanvasFrame>,
+    pub members: Vec<String>,
+    pub references: Vec<JsValue>,
+    pub components: Vec<CanvasComponent>,
+    pub guidelines: Vec<JsValue>,
+    pub skills: Vec<JsValue>,
+    pub compositions: Vec<JsValue>,
+    pub tokens: Vec<CanvasToken>,
+    pub comments: Vec<CanvasComment>,
+    pub reviews: Vec<CanvasReview>,
+    pub library: Option<JsValue>,
+    pub versions: Vec<VersionRow>,
+    pub latest_versions: HashMap<String, LatestVersion>,
+    pub pending_versions: HashMap<String, HashSet<String>>,
+}
+
+impl CanvasState {
+    pub(crate) fn answer(&self, page: Option<&str>, role: &'static str) -> CanvasAnswer {
+        if let Some(wanted) = page
+            && !self.pages.ids.iter().any(|id| id == wanted)
+        {
+            return CanvasAnswer::PageNotFound;
+        }
+        let first_page = self.pages.ids.first().cloned().unwrap_or_default();
+        let mut frames = Vec::with_capacity(self.frames.len());
+        for frame in &self.frames {
+            frames.push(frame_json(frame, page, &first_page));
+        }
+        let mut fields = vec![
+            ("id", JsValue::from(self.id.clone())),
+            ("name", JsValue::from(self.name.clone())),
+            ("pages", self.pages.value.clone()),
+        ];
+        if let Some(guides) = self.guides.clone().filter(JsValue::has_length) {
+            fields.push(("guides", guides));
+        }
+        if let Some(token_themes) = self.token_themes.clone().filter(JsValue::has_length) {
+            fields.push(("tokenThemes", token_themes));
+        }
+        if let Some(owner_id) = &self.owner_id {
+            fields.push(("ownerId", JsValue::from(owner_id.clone())));
+        }
+        if let Some(link_access) = self
+            .link_access
+            .as_deref()
+            .filter(|value| matches!(*value, "view" | "comment" | "edit"))
+        {
+            fields.push(("linkAccess", JsValue::from(link_access)));
+        }
+        if let Some(published_at) = self.published_at {
+            fields.push(("publishedAt", JsValue::from(published_at)));
+        }
+        if let Some(description) = self
+            .description
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            fields.push(("description", JsValue::from(description)));
+        }
+        if let Some(category) = self
+            .category
+            .as_deref()
+            .filter(|value| COMMUNITY_CATEGORIES.contains(value))
+        {
+            fields.push(("category", JsValue::from(category)));
+        }
+        if self.copy_count != 0 {
+            fields.push(("copyCount", JsValue::from(self.copy_count)));
+        }
+        if let Some(workspace_id) = self
+            .workspace_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            fields.push(("workspaceId", JsValue::from(workspace_id)));
+        }
+        if let Some(thumbnail) = self
+            .thumbnail_frame_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            fields.push(("thumbnailFrameId", JsValue::from(thumbnail)));
+        }
+        fields.push(("createdAt", JsValue::from(self.created_at)));
+        fields.push(("updatedAt", JsValue::from(self.updated_at)));
+        fields.push(("frames", JsValue::Array(frames)));
+        if !self.members.is_empty() {
+            fields.push((
+                "memberIds",
+                JsValue::Array(self.members.iter().cloned().map(JsValue::from).collect()),
+            ));
+        }
+        if !self.references.is_empty() {
+            fields.push(("references", JsValue::Array(self.references.clone())));
+        }
+        if !self.components.is_empty() {
+            fields.push((
+                "components",
+                JsValue::Array(self.components.iter().map(component_json).collect()),
+            ));
+        }
+        if !self.guidelines.is_empty() {
+            fields.push(("guidelines", JsValue::Array(self.guidelines.clone())));
+        }
+        if !self.skills.is_empty() {
+            fields.push(("skills", JsValue::Array(self.skills.clone())));
+        }
+        if !self.compositions.is_empty() {
+            fields.push(("compositions", JsValue::Array(self.compositions.clone())));
+        }
+        if !self.tokens.is_empty() {
+            fields.push((
+                "tokens",
+                JsValue::Array(self.tokens.iter().map(token_json).collect()),
+            ));
+        }
+        if let Some(library) = &self.library {
+            fields.push(("library", library.clone()));
+        }
+        fields.push(("role", JsValue::from(role)));
+        fields.push(("frameStatuses", self.frame_statuses.clone()));
+        CanvasAnswer::Answer(JsValue::object(fields).to_json())
+    }
+
+    pub(crate) fn comments_json(&self) -> String {
+        comments_json(&self.comments)
+    }
+
+    pub(crate) fn sort_frames(&mut self) {
+        self.frames
+            .sort_by(|a, b| compare_stack(a, b).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    pub(crate) fn sort_tokens(&mut self) {
+        self.tokens.sort_by(|a, b| {
+            a.order
+                .total_cmp(&b.order)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
+    pub(crate) fn remove_versions_for_frame(&mut self, frame_id: &str) {
+        self.versions.retain(|version| version.frame_id != frame_id);
+        self.latest_versions.remove(frame_id);
+    }
+
+    /// A close count of the bytes this state holds, for the owner's memory
+    /// budget and its health route.
+    pub(crate) fn bytes(&self) -> usize {
+        let text = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+        let mut bytes = 256
+            + self.id.len()
+            + self.name.len()
+            + self.pages.value.weight()
+            + self.guides.as_ref().map_or(0, JsValue::weight)
+            + self.token_themes.as_ref().map_or(0, JsValue::weight)
+            + text(&self.owner_id)
+            + text(&self.link_access)
+            + text(&self.description)
+            + text(&self.category)
+            + text(&self.workspace_id)
+            + text(&self.thumbnail_frame_id)
+            + self.frame_statuses.weight();
+        bytes += self
+            .frames
+            .iter()
+            .map(|frame| {
+                192 + frame.id.len()
+                    + frame.canvas_id.len()
+                    + text(&frame.page_id)
+                    + frame.name.len()
+                    + frame.html.len()
+                    + frame.updated_by.len()
+                    + frame.approval.weight()
+                    + frame.lint.as_ref().map_or(0, JsValue::weight)
+                    + frame.checks.as_ref().map_or(0, JsValue::weight)
+            })
+            .sum::<usize>();
+        bytes += self
+            .members
+            .iter()
+            .map(|member| 24 + member.len())
+            .sum::<usize>();
+        bytes += self
+            .references
+            .iter()
+            .chain(&self.guidelines)
+            .chain(&self.skills)
+            .chain(&self.compositions)
+            .map(|value| 24 + value.weight())
+            .sum::<usize>();
+        bytes += self
+            .components
+            .iter()
+            .map(|component| {
+                160 + component.id.len()
+                    + component.name.len()
+                    + component.description.len()
+                    + component.template.len()
+                    + component.css.len()
+                    + component.raw_css.len()
+                    + component.head.weight()
+                    + component.props.weight()
+                    + component.slots.weight()
+                    + component.history.weight()
+                    + text(&component.main_frame_id)
+                    + component.code.as_ref().map_or(0, JsValue::weight)
+                    + component.source.as_ref().map_or(0, JsValue::weight)
+                    + component.updated_by.len()
+            })
+            .sum::<usize>();
+        bytes += self
+            .tokens
+            .iter()
+            .map(|token| {
+                96 + token.name.len()
+                    + token.token_type.len()
+                    + token.value.len()
+                    + token.themes.as_ref().map_or(0, JsValue::weight)
+                    + text(&token.description)
+                    + token.updated_by.len()
+            })
+            .sum::<usize>();
+        bytes += self
+            .comments
+            .iter()
+            .map(|comment| {
+                let optional = |value: &Option<JsValue>| value.as_ref().map_or(0, JsValue::weight);
+                224 + comment.id.len()
+                    + comment.canvas_id.len()
+                    + text(&comment.frame_id)
+                    + text(&comment.element_id)
+                    + optional(&comment.element_origin)
+                    + text(&comment.selector)
+                    + comment.snippet.len()
+                    + text(&comment.page_id)
+                    + comment.from_name.len()
+                    + text(&comment.from_user_id)
+                    + comment.text.len()
+                    + text(&comment.target_agent)
+                    + text(&comment.claimed_by)
+                    + text(&comment.failure_reason)
+                    + text(&comment.resolved_by)
+                    + text(&comment.parent_id)
+                    + optional(&comment.ink)
+                    + text(&comment.intent)
+                    + optional(&comment.targets)
+                    + optional(&comment.refs)
+                    + text(&comment.review_id)
+            })
+            .sum::<usize>();
+        bytes += self
+            .reviews
+            .iter()
+            .map(|review| 32 + review.id.len() + review.status.len())
+            .sum::<usize>();
+        bytes += self.library.as_ref().map_or(0, JsValue::weight);
+        bytes += self
+            .versions
+            .iter()
+            .map(|version| {
+                96 + version.id.len()
+                    + version.frame_id.len()
+                    + version.canvas_id.len()
+                    + version.saved_by.len()
+                    + text(&version.saved_by_kind)
+                    + text(&version.run_id)
+            })
+            .sum::<usize>();
+        bytes += self
+            .latest_versions
+            .iter()
+            .map(|(frame, latest)| {
+                48 + frame.len() + latest.id.len() + latest.html.len() + text(&latest.run_id)
+            })
+            .sum::<usize>();
+        bytes += self
+            .pending_versions
+            .iter()
+            .map(|(frame, ids)| {
+                32 + frame.len() + ids.iter().map(|id| 24 + id.len()).sum::<usize>()
+            })
+            .sum::<usize>();
+        bytes
+    }
+}
+
+fn frame_json(frame: &CanvasFrame, page: Option<&str>, first_page: &str) -> JsValue {
+    let mut fields = vec![
+        ("id", JsValue::from(frame.id.clone())),
+        ("canvasId", JsValue::from(frame.canvas_id.clone())),
+    ];
+    if let Some(page_id) = &frame.page_id {
+        fields.push(("pageId", JsValue::from(page_id.clone())));
+    }
+    fields.push(("name", JsValue::from(frame.name.clone())));
+    fields.push(("x", JsValue::from(frame.x)));
+    fields.push(("y", JsValue::from(frame.y)));
+    fields.push(("width", JsValue::from(frame.width)));
+    fields.push(("height", JsValue::from(frame.height)));
+    fields.push(("createdAt", JsValue::from(frame.created_at)));
+    fields.push(("updatedAt", JsValue::from(frame.updated_at)));
+    fields.push(("updatedBy", JsValue::from(frame.updated_by.clone())));
+    if let Some(demo) = frame.demo {
+        fields.push(("demo", JsValue::Bool(demo)));
+    }
+    if let Some(hidden) = frame.hidden {
+        fields.push(("hidden", JsValue::Bool(hidden)));
+    }
+    if let Some(locked) = frame.locked {
+        fields.push(("locked", JsValue::Bool(locked)));
+    }
+    if let Some(z) = frame.z {
+        fields.push(("z", JsValue::from(z)));
+    }
+    if let Some(rotation) = frame.rotation {
+        fields.push(("rotation", JsValue::from(rotation)));
+    }
+    fields.push(("approval", frame.approval.clone()));
+    if let Some(lint) = &frame.lint {
+        fields.push(("lint", lint.clone()));
+    }
+    if let Some(checks) = &frame.checks {
+        fields.push(("checks", checks.clone()));
+    }
+    if page.is_some_and(|wanted| frame.page(first_page) == wanted) {
+        fields.push(("html", JsValue::from(frame.html.clone())));
+    } else if page.is_some() {
+        fields.push(("html", JsValue::from("")));
+        fields.push(("htmlDeferred", JsValue::Bool(true)));
+    } else {
+        fields.push(("html", JsValue::from(frame.html.clone())));
+    }
+    JsValue::object(fields)
+}
+
+fn component_json(component: &CanvasComponent) -> JsValue {
+    let mut fields = vec![
+        ("id", JsValue::from(component.id.clone())),
+        ("name", JsValue::from(component.name.clone())),
+        ("description", JsValue::from(component.description.clone())),
+        ("template", JsValue::from(component.template.clone())),
+        ("css", JsValue::from(component.css.clone())),
+        ("rawCss", JsValue::from(component.raw_css.clone())),
+        ("head", component.head.clone()),
+        ("props", component.props.clone()),
+        ("slots", component.slots.clone()),
+        ("rev", JsValue::from(component.rev)),
+        (
+            "mainFrameId",
+            component
+                .main_frame_id
+                .clone()
+                .map(JsValue::from)
+                .unwrap_or(JsValue::Null),
+        ),
+        ("history", component.history.clone()),
+        ("createdAt", JsValue::from(component.created_at)),
+        ("updatedAt", JsValue::from(component.updated_at)),
+        ("updatedBy", JsValue::from(component.updated_by.clone())),
+    ];
+    if let Some(code) = component.code.clone().filter(JsValue::truthy) {
+        fields.push(("code", code));
+    }
+    if let Some(source) = component.source.clone().filter(JsValue::truthy) {
+        fields.push(("source", source));
+    }
+    JsValue::object(fields)
+}
+
+fn token_json(token: &CanvasToken) -> JsValue {
+    let mut fields = vec![
+        ("name", JsValue::from(token.name.clone())),
+        ("type", JsValue::from(token.token_type.clone())),
+        ("value", JsValue::from(token.value.clone())),
+    ];
+    if let Some(themes) = token.themes.clone().filter(JsValue::has_keys) {
+        fields.push(("themes", themes));
+    }
+    if let Some(description) = &token.description {
+        fields.push(("description", JsValue::from(description.clone())));
+    }
+    fields.push(("order", JsValue::from(token.order)));
+    fields.push(("updatedAt", JsValue::from(token.updated_at)));
+    fields.push(("updatedBy", JsValue::from(token.updated_by.clone())));
+    JsValue::object(fields)
+}
+
+fn comment_json(comment: &CanvasComment) -> JsValue {
+    let mut fields: Vec<(&str, JsValue)> = Vec::new();
+    fields.push(("id", JsValue::from(comment.id.clone())));
+    fields.push(("canvasId", JsValue::from(comment.canvas_id.clone())));
+    if let Some(frame_id) = &comment.frame_id {
+        fields.push(("frameId", JsValue::from(frame_id.clone())));
+    }
+    if let Some(element_id) = &comment.element_id {
+        fields.push(("elementId", JsValue::from(element_id.clone())));
+    }
+    if let Some(element_origin) = &comment.element_origin {
+        fields.push(("elementOrigin", element_origin.clone()));
+    }
+    fields.push(("snippet", JsValue::from(comment.snippet.clone())));
+    if let Some(page_id) = &comment.page_id {
+        fields.push(("pageId", JsValue::from(page_id.clone())));
+    }
+    if let Some(x) = comment.x {
+        fields.push(("x", JsValue::from(x)));
+    }
+    if let Some(y) = comment.y {
+        fields.push(("y", JsValue::from(y)));
+    }
+    fields.push(("from", JsValue::from(comment.from_name.clone())));
+    if let Some(from_user_id) = &comment.from_user_id {
+        fields.push(("fromUserId", JsValue::from(from_user_id.clone())));
+    }
+    fields.push(("text", JsValue::from(comment.text.clone())));
+    fields.push(("at", JsValue::from(comment.at)));
+    if comment.for_agent {
+        fields.push(("forAgent", JsValue::Bool(true)));
+    }
+    if let Some(target_agent) = &comment.target_agent {
+        fields.push((
+            "targetAgent",
+            JsValue::from(canonical_agent_name(target_agent)),
+        ));
+    }
+    if let Some(claimed_by) = &comment.claimed_by {
+        fields.push(("claimedBy", JsValue::from(canonical_agent_name(claimed_by))));
+    }
+    if let Some(claimed_at) = comment.claimed_at {
+        fields.push(("claimedAt", JsValue::from(claimed_at)));
+    }
+    if let Some(failed_at) = comment.failed_at {
+        fields.push(("failedAt", JsValue::from(failed_at)));
+    }
+    if let Some(failure_reason) = &comment.failure_reason {
+        fields.push(("failureReason", JsValue::from(failure_reason.clone())));
+    }
+    if let Some(resolved_by) = &comment.resolved_by {
+        fields.push(("resolvedBy", JsValue::from(resolved_by.clone())));
+    }
+    if let Some(resolved_at) = comment.resolved_at {
+        fields.push(("resolvedAt", JsValue::from(resolved_at)));
+    }
+    if let Some(parent_id) = &comment.parent_id {
+        fields.push(("parentId", JsValue::from(parent_id.clone())));
+    }
+    if let Some(time_start) = comment.time_start {
+        fields.push(("timeStart", JsValue::from(time_start)));
+    }
+    if let Some(time_end) = comment.time_end {
+        fields.push(("timeEnd", JsValue::from(time_end)));
+    }
+    if let Some(ink) = &comment.ink {
+        fields.push(("ink", ink.clone()));
+    }
+    if let Some(intent) = comment
+        .intent
+        .as_deref()
+        .filter(|value| matches!(*value, "fix" | "keep" | "idea"))
+    {
+        fields.push(("intent", JsValue::from(intent)));
+    }
+    if let Some(targets) = &comment.targets {
+        fields.push(("targets", targets.clone()));
+    }
+    if let Some(refs) = &comment.refs {
+        fields.push(("refs", refs.clone()));
+    }
+    if let Some(review_id) = &comment.review_id {
+        fields.push(("reviewId", JsValue::from(review_id.clone())));
+    }
+    JsValue::object(fields)
+}
+
+pub(crate) fn comments_json(comments: &[CanvasComment]) -> String {
+    JsValue::Array(comments.iter().map(comment_json).collect()).to_json()
+}
+
+pub(crate) fn refusal_json_text(repairs: &Repairs) -> String {
+    let codes = repairs.codes().into_iter().map(JsValue::from).collect();
+    let value = JsValue::object(vec![
+        (
+            "error",
+            JsValue::from("canvas needs repair before Rust can load it"),
+        ),
+        ("repairs", JsValue::Array(codes)),
+    ]);
+    value.to_json()
+}
+
+pub(crate) fn parse_base(rows: &[Vec<Row>]) -> Result<LoadedCanvas, Failure> {
+    if rows.len() < 14 {
+        return Err("canvas load rows missing".into());
+    }
+    let Some(canvas) = rows[0].first() else {
+        return Ok(LoadedCanvas::Missing);
+    };
+    let mut repairs = Repairs::default();
+
+    let id = text(canvas, "id")?;
+    let name = text(canvas, "name")?;
+    let raw_pages = opt_text(canvas, "pages")?;
+    let pages = pages_of(&id, raw_pages, &mut repairs);
+    let guides = optional_jsonb(canvas, "guides", &mut repairs)?;
+    let token_themes = optional_jsonb(canvas, "token_themes", &mut repairs)?;
+    let owner_id = opt_text(canvas, "owner_id")?;
+    let link_access = opt_text(canvas, "link_access")?;
+    let published_at = opt_column::<i64>(canvas, "published_at")?;
+    let description = opt_text(canvas, "description")?;
+    let category = opt_text(canvas, "category")?;
+    let copy_count = column::<i32>(canvas, "copy_count")?;
+    let workspace_id = opt_text(canvas, "workspace_id")?;
+    let thumbnail_frame_id = opt_text(canvas, "thumbnail_frame_id")?;
+    let created_at = column::<i64>(canvas, "created_at")?;
+    let updated_at = column::<i64>(canvas, "updated_at")?;
+    let raw_statuses = opt_text(canvas, "workspace_frame_statuses")?;
+    let frame_statuses = statuses_json(&statuses_of(raw_statuses, &mut repairs));
+
+    let mut frames = Vec::with_capacity(rows[1].len());
+    for row in &rows[1] {
+        let approval = parse_jsonb(opt_text(row, "approval")?.as_deref(), &mut repairs);
+        let lint = optional_text_jsonb(opt_text(row, "lint")?.as_deref(), &mut repairs);
+        let checks = optional_text_jsonb(opt_text(row, "checks")?.as_deref(), &mut repairs);
+        frames.push(CanvasFrame {
+            id: text(row, "id")?,
+            canvas_id: text(row, "canvas_id")?,
+            page_id: opt_text(row, "page_id")?,
+            name: text(row, "name")?,
+            x: column::<f64>(row, "x")?,
+            y: column::<f64>(row, "y")?,
+            width: column::<f64>(row, "width")?,
+            height: column::<f64>(row, "height")?,
+            html: String::new(),
+            created_at: column::<i64>(row, "created_at")?,
+            updated_at: column::<i64>(row, "updated_at")?,
+            updated_by: text(row, "updated_by")?,
+            demo: opt_column::<bool>(row, "demo")?,
+            hidden: opt_column::<bool>(row, "hidden")?,
+            locked: opt_column::<bool>(row, "locked")?,
+            z: opt_column::<f64>(row, "z")?,
+            rotation: opt_column::<f64>(row, "rotation")?,
+            approval,
+            lint,
+            checks,
+        });
+    }
+    for frame in &frames {
+        if frame
+            .page_id
+            .as_deref()
+            .is_none_or(|page| !pages.ids.iter().any(|id| id == page))
+        {
+            repairs.orphan = true;
+        }
+    }
+    if frames
+        .iter()
+        .any(|frame| frame.z.is_some_and(|z| !z.is_finite()))
+    {
+        repairs.shape = true;
+    } else {
+        frames.sort_by(compare_stack);
+    }
+
+    let mut html = HashMap::with_capacity(rows[2].len());
+    for row in &rows[2] {
+        html.insert(text(row, "id")?, text(row, "html")?);
+    }
+    for frame in &mut frames {
+        if let Some(body) = html.get(&frame.id) {
+            frame.html = body.clone();
+        }
+    }
+
+    let members: Vec<String> = rows[3]
+        .iter()
+        .map(|row| text(row, "user_id"))
+        .collect::<Result<_, _>>()?;
+
+    let mut references = Vec::with_capacity(rows[4].len());
+    for row in &rows[4] {
+        references.push(JsValue::object(vec![
+            ("id", JsValue::from(text(row, "id")?)),
+            ("frameId", JsValue::from(text(row, "frame_id")?)),
+            ("title", JsValue::from(text(row, "title")?)),
+            ("html", JsValue::from(text(row, "html")?)),
+            ("width", JsValue::from(column::<f64>(row, "width")?)),
+            ("height", JsValue::from(column::<f64>(row, "height")?)),
+            ("pinnedBy", JsValue::from(text(row, "pinned_by")?)),
+            ("pinnedAt", JsValue::from(column::<i64>(row, "pinned_at")?)),
+        ]));
+    }
+
+    let mut components = Vec::with_capacity(rows[5].len());
+    for row in &rows[5] {
+        let head = parse_jsonb(Some(&text(row, "head")?), &mut repairs);
+        let props = parse_jsonb(Some(&text(row, "props")?), &mut repairs);
+        let slots = parse_jsonb(Some(&text(row, "slots")?), &mut repairs);
+        let history = parse_jsonb(Some(&text(row, "history")?), &mut repairs);
+        let code = optional_jsonb(row, "code", &mut repairs)?;
+        let source = optional_jsonb(row, "source", &mut repairs)?;
+        components.push(CanvasComponent {
+            id: text(row, "id")?,
+            name: text(row, "name")?,
+            description: text(row, "description")?,
+            template: text(row, "template")?,
+            css: text(row, "css")?,
+            raw_css: text(row, "raw_css")?,
+            head,
+            props,
+            slots,
+            rev: column::<i32>(row, "rev")?,
+            main_frame_id: opt_text(row, "main_frame_id")?,
+            code,
+            source,
+            history,
+            created_at: column::<i64>(row, "created_at")?,
+            updated_at: column::<i64>(row, "updated_at")?,
+            updated_by: text(row, "updated_by")?,
+        });
+    }
+
+    let mut guidelines = Vec::with_capacity(rows[6].len());
+    for row in &rows[6] {
+        let title = opt_text(row, "title")?;
+        let x = opt_column::<f64>(row, "x")?;
+        let y = opt_column::<f64>(row, "y")?;
+        let mut fields = vec![
+            ("name", JsValue::from(text(row, "name")?)),
+            ("markdown", JsValue::from(text(row, "markdown")?)),
+        ];
+        if let Some(title) = title {
+            fields.push(("title", JsValue::from(title)));
+        }
+        fields.push((
+            "updatedAt",
+            JsValue::from(column::<i64>(row, "updated_at")?),
+        ));
+        fields.push(("updatedBy", JsValue::from(text(row, "updated_by")?)));
+        if let Some(x) = x {
+            fields.push(("x", JsValue::from(x)));
+        }
+        if let Some(y) = y {
+            fields.push(("y", JsValue::from(y)));
+        }
+        guidelines.push(JsValue::object(fields));
+    }
+
+    let mut skills = Vec::with_capacity(rows[7].len());
+    for row in &rows[7] {
+        skills.push(JsValue::object(vec![
+            ("name", JsValue::from(text(row, "name")?)),
+            ("description", JsValue::from(text(row, "description")?)),
+            ("markdown", JsValue::from(text(row, "markdown")?)),
+            (
+                "updatedAt",
+                JsValue::from(column::<i64>(row, "updated_at")?),
+            ),
+            ("updatedBy", JsValue::from(text(row, "updated_by")?)),
+        ]));
+    }
+
+    let mut compositions = Vec::with_capacity(rows[8].len());
+    for row in &rows[8] {
+        let poster_time = opt_column::<f64>(row, "poster_time")?;
+        let tracks = parse_jsonb(Some(&text(row, "tracks")?), &mut repairs);
+        let direction = optional_jsonb(row, "direction", &mut repairs)?;
+        let motion_blur = optional_jsonb(row, "motion_blur", &mut repairs)?;
+        let mut fields = vec![
+            ("id", JsValue::from(text(row, "id")?)),
+            ("canvasId", JsValue::from(text(row, "canvas_id")?)),
+            ("pageId", JsValue::from(text(row, "page_id")?)),
+            ("duration", JsValue::from(column::<f64>(row, "duration")?)),
+            ("fps", JsValue::from(column::<i32>(row, "fps")?)),
+            ("width", JsValue::from(column::<i32>(row, "width")?)),
+            ("height", JsValue::from(column::<i32>(row, "height")?)),
+        ];
+        if let Some(poster_time) = poster_time {
+            fields.push(("posterTime", JsValue::from(poster_time)));
+        }
+        fields.push(("tracks", tracks));
+        if let Some(direction) = direction {
+            fields.push(("direction", direction));
+        }
+        if let Some(motion_blur) = motion_blur {
+            fields.push(("motionBlur", motion_blur));
+        }
+        fields.push(("revision", JsValue::from(column::<i32>(row, "revision")?)));
+        fields.push((
+            "createdAt",
+            JsValue::from(column::<i64>(row, "created_at")?),
+        ));
+        fields.push((
+            "updatedAt",
+            JsValue::from(column::<i64>(row, "updated_at")?),
+        ));
+        fields.push(("updatedBy", JsValue::from(text(row, "updated_by")?)));
+        compositions.push(JsValue::object(fields));
+    }
+
+    let mut tokens = Vec::with_capacity(rows[9].len());
+    for row in &rows[9] {
+        let themes = optional_jsonb(row, "themes", &mut repairs)?;
+        tokens.push(CanvasToken {
+            name: text(row, "name")?,
+            token_type: text(row, "type")?,
+            value: text(row, "value")?,
+            themes,
+            description: opt_text(row, "description")?,
+            order: column::<f64>(row, "order")?,
+            updated_at: column::<i64>(row, "updated_at")?,
+            updated_by: text(row, "updated_by")?,
+        });
+    }
+
+    let reviews = parse_reviews(&rows[10])?;
+    let comments = parse_comments_window(&reviews, &rows[11], &mut repairs)?;
+    let library = library_of(&rows[12], &rows[13], &mut repairs)?;
+
+    if repairs.any() {
+        return Ok(LoadedCanvas::Refused(repairs));
+    }
+    Ok(LoadedCanvas::State(Box::new(CanvasState {
+        id,
+        name,
+        pages,
+        guides,
+        token_themes,
+        owner_id,
+        link_access,
+        published_at,
+        description,
+        category,
+        copy_count,
+        workspace_id,
+        thumbnail_frame_id,
+        created_at,
+        updated_at,
+        frame_statuses,
+        frames,
+        members,
+        references,
+        components,
+        guidelines,
+        skills,
+        compositions,
+        tokens,
+        comments,
+        reviews,
+        library,
+        versions: Vec::new(),
+        latest_versions: HashMap::new(),
+        pending_versions: HashMap::new(),
+    })))
+}
+
+pub(crate) fn attach_history(
+    state: &mut CanvasState,
+    version_rows: &[Row],
+    latest_rows: &[Row],
+    pending_rows: &[Row],
+) -> Result<(), Failure> {
+    let mut versions = Vec::with_capacity(version_rows.len());
+    for row in version_rows {
+        versions.push(VersionRow {
+            id: text(row, "id")?,
+            frame_id: text(row, "frame_id")?,
+            canvas_id: text(row, "canvas_id")?,
+            saved_at: column::<i64>(row, "saved_at")?,
+            saved_by: text(row, "saved_by")?,
+            saved_by_kind: opt_text(row, "saved_by_kind")?,
+            run_id: opt_text(row, "run_id")?,
+        });
+    }
+    state.versions = versions;
+
+    let mut latest = HashMap::with_capacity(latest_rows.len());
+    for row in latest_rows {
+        latest.insert(
+            text(row, "frame_id")?,
+            LatestVersion {
+                id: text(row, "id")?,
+                saved_at: column::<i64>(row, "saved_at")?,
+                html: text(row, "html")?,
+                width: column::<f64>(row, "width")?,
+                height: column::<f64>(row, "height")?,
+                run_id: opt_text(row, "run_id")?,
+            },
+        );
+    }
+    state.latest_versions = latest;
+
+    let mut pending: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in pending_rows {
+        let Some(before) = opt_text(row, "before_version_id")? else {
+            continue;
+        };
+        pending
+            .entry(text(row, "frame_id")?)
+            .or_default()
+            .insert(before);
+    }
+    state.pending_versions = pending;
+    Ok(())
+}
+
+pub(crate) fn comments_route(
+    review_rows: &[Row],
+    comment_rows: &[Row],
+) -> Result<CommentsRoute, Failure> {
+    let mut repairs = Repairs::default();
+    let reviews = parse_reviews(review_rows)?;
+    let comments = parse_comments_window(&reviews, comment_rows, &mut repairs)?;
+    if repairs.any() {
+        return Ok(CommentsRoute::Refused(repairs));
+    }
+    Ok(CommentsRoute::Text(comments_json(&comments)))
+}
+
+fn parse_reviews(rows: &[Row]) -> Result<Vec<CanvasReview>, Failure> {
+    rows.iter()
+        .map(|row| {
+            let status = opt_text(row, "status")?.unwrap_or_default();
+            let status = if matches!(status.as_str(), "draft" | "sent" | "done") {
+                status
+            } else {
+                "draft".to_owned()
+            };
+            Ok(CanvasReview {
+                id: text(row, "id")?,
+                status,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn live_reviews(reviews: &[CanvasReview]) -> HashSet<String> {
+    reviews
+        .iter()
+        .filter(|review| review.status != "done")
+        .map(|review| review.id.clone())
+        .collect()
+}
+
+fn parse_comments_window(
+    reviews: &[CanvasReview],
+    comment_rows: &[Row],
+    repairs: &mut Repairs,
+) -> Result<Vec<CanvasComment>, Failure> {
+    let live = live_reviews(reviews);
+    let mut out: Vec<CanvasComment> = Vec::new();
+    for row in comment_rows {
+        let review_id = opt_text(row, "review_id")?;
+        if out.len() >= LOG_CAP && !review_id.as_ref().is_some_and(|id| live.contains(id)) {
+            continue;
+        }
+        let frame_id = opt_text(row, "frame_id")?;
+        let element_id = opt_text(row, "element_id")?;
+        let selector = opt_text(row, "selector")?;
+        if element_id.is_none()
+            && frame_id.is_some()
+            && selector
+                .as_deref()
+                .is_some_and(|value| !value.is_empty() && value != "body")
+        {
+            repairs.legacy = true;
+        }
+        let claimed_by = opt_text(row, "claimed_by")?;
+        let resolved_at = opt_column::<i64>(row, "resolved_at")?;
+        let failed_at = opt_column::<i64>(row, "failed_at")?;
+        if claimed_by.is_some() && resolved_at.is_none() && failed_at.is_none() {
+            repairs.interrupted = true;
+        }
+        out.push(CanvasComment {
+            id: text(row, "id")?,
+            canvas_id: text(row, "canvas_id")?,
+            frame_id,
+            element_id,
+            element_origin: optional_jsonb(row, "element_origin", repairs)?,
+            selector,
+            snippet: text(row, "snippet")?,
+            page_id: opt_text(row, "page_id")?,
+            x: opt_column::<f64>(row, "x")?,
+            y: opt_column::<f64>(row, "y")?,
+            from_name: text(row, "from_name")?,
+            from_user_id: opt_text(row, "from_user_id")?,
+            text: text(row, "text")?,
+            at: column::<i64>(row, "at")?,
+            for_agent: opt_column::<bool>(row, "for_agent")?.unwrap_or(false),
+            target_agent: opt_text(row, "target_agent")?,
+            claimed_by,
+            claimed_at: opt_column::<i64>(row, "claimed_at")?,
+            failed_at,
+            failure_reason: opt_text(row, "failure_reason")?,
+            resolved_by: opt_text(row, "resolved_by")?,
+            resolved_at,
+            parent_id: opt_text(row, "parent_id")?,
+            time_start: opt_column::<f64>(row, "time_start")?,
+            time_end: opt_column::<f64>(row, "time_end")?,
+            ink: optional_jsonb(row, "ink", repairs)?,
+            intent: opt_text(row, "intent")?,
+            targets: optional_jsonb(row, "targets", repairs)?,
+            refs: optional_jsonb(row, "refs", repairs)?,
+            review_id,
+        });
+    }
+    Ok(out)
+}
+
+fn pages_of(canvas: &str, raw: Option<String>, repairs: &mut Repairs) -> Pages {
+    let fallback_id = format!("{canvas}:page1");
+    let fallback = || Pages {
+        value: JsValue::Array(vec![JsValue::object(vec![
+            ("id", JsValue::from(fallback_id.clone())),
+            ("name", JsValue::from("Page 1")),
+        ])]),
+        ids: vec![fallback_id.clone()],
+    };
+    let Some(raw) = raw else {
+        return fallback();
+    };
+    let value = parse_jsonb(Some(&raw), repairs);
+    let JsValue::Array(items) = &value else {
+        if value != JsValue::Null {
+            repairs.shape = true;
+        }
+        return fallback();
+    };
+    if items.is_empty() {
+        return fallback();
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(_) = item.as_object() else {
+            repairs.shape = true;
+            continue;
+        };
+        let Some(page_id) = item.get("id").and_then(JsValue::as_str) else {
+            repairs.shape = true;
+            continue;
+        };
+        ids.push(page_id.to_owned());
+    }
+    Pages { value, ids }
+}
+
+type Status = (String, String, String, &'static str);
+
+fn default_statuses() -> Vec<Status> {
+    DEFAULT_FRAME_STATUSES
+        .iter()
+        .map(|(id, name, color, category)| {
+            (
+                (*id).to_owned(),
+                (*name).to_owned(),
+                (*color).to_owned(),
+                *category,
+            )
+        })
+        .collect()
+}
+
+fn statuses_of(raw: Option<String>, repairs: &mut Repairs) -> Vec<Status> {
+    let Some(raw) = raw else {
+        return default_statuses();
+    };
+    let value = match JsValue::from_jsonb(&raw) {
+        Ok(value) => value,
+        Err(JsonbError::Text) => {
+            repairs.text = true;
+            return default_statuses();
+        }
+        Err(JsonbError::Shape) => return default_statuses(),
+    };
+    parse_frame_statuses(&value).unwrap_or_else(default_statuses)
+}
+
+fn parse_frame_statuses(value: &JsValue) -> Option<Vec<Status>> {
+    let items = value.as_array()?;
+    if items.len() > 20 {
+        return None;
+    }
+    let mut out: Vec<Status> = Vec::new();
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for item in items {
+        let id = match item.get("id") {
+            Some(JsValue::String(id)) => js_trim(id).to_owned(),
+            _ => String::new(),
+        };
+        let name_raw = match item.get("name") {
+            Some(JsValue::String(name)) => js_trim(name).to_owned(),
+            _ => String::new(),
+        };
+        let name = collapse_spaces(&name_raw);
+        let color_raw = match item.get("color") {
+            Some(JsValue::String(color)) => js_trim(color).to_owned(),
+            _ => String::new(),
+        };
+        let color = color_raw.to_lowercase();
+        let category = match item.get("category") {
+            Some(JsValue::String(category))
+                if FRAME_STATUS_CATEGORIES.contains(&category.as_str()) =>
+            {
+                FRAME_STATUS_CATEGORIES
+                    .into_iter()
+                    .find(|known| *known == category.as_str())?
+            }
+            _ => return None,
+        };
+        if !valid_status_id(&id)
+            || name.is_empty()
+            || js_len(&name) > 40
+            || !valid_hex_color(&color)
+        {
+            return None;
+        }
+        if !ids.insert(id.clone()) || !names.insert(name.to_lowercase()) {
+            return None;
+        }
+        out.push((id, name, color, category));
+    }
+    let mut ordered = Vec::with_capacity(out.len());
+    for category in FRAME_STATUS_CATEGORIES {
+        if !out.iter().any(|(_, _, _, own)| *own == category) {
+            return None;
+        }
+        for item in &out {
+            if item.3 == category {
+                ordered.push(item.clone());
+            }
+        }
+    }
+    Some(ordered)
+}
+
+fn statuses_json(statuses: &[Status]) -> JsValue {
+    JsValue::Array(
+        statuses
+            .iter()
+            .map(|(id, name, color, category)| {
+                JsValue::object(vec![
+                    ("id", JsValue::from(id.clone())),
+                    ("name", JsValue::from(name.clone())),
+                    ("color", JsValue::from(color.clone())),
+                    ("category", JsValue::from(*category)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn valid_status_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn valid_hex_color(color: &str) -> bool {
+    color.len() == 7
+        && color.starts_with('#')
+        && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn js_space(letter: char) -> bool {
+    letter == '\u{feff}' || (letter.is_whitespace() && letter != '\u{85}')
+}
+
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(js_space)
+}
+
+fn collapse_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_space = false;
+    for letter in text.chars() {
+        if js_space(letter) {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            in_space = false;
+            out.push(letter);
+        }
+    }
+    out
+}
+
+fn js_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+pub(crate) fn canonical_agent_name(name: &str) -> String {
+    match name.to_lowercase().as_str() {
+        "diazo" | "doop" => "Diazo".to_owned(),
+        "ux lead" => "UX Lead".to_owned(),
+        "copywriter" => "Copywriter".to_owned(),
+        "brand compliance" => "Brand Compliance".to_owned(),
+        "accessibility" => "Accessibility".to_owned(),
+        "visual polish" => "Visual Polish".to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+fn library_of(
+    library_rows: &[Row],
+    count_rows: &[Row],
+    repairs: &mut Repairs,
+) -> Result<Option<JsValue>, Failure> {
+    let Some(row) = library_rows.first() else {
+        return Ok(None);
+    };
+    if opt_column::<i64>(row, "disabled_at")?.is_some() {
+        return Ok(None);
+    }
+    let index = optional_jsonb(row, "index_state", repairs)?;
+    let items = count_rows
+        .first()
+        .map(|row| column::<i64>(row, "items"))
+        .transpose()?
+        .unwrap_or(0);
+    let variants = count_rows
+        .first()
+        .map(|row| column::<i64>(row, "variants"))
+        .transpose()?
+        .unwrap_or(0);
+    Ok(Some(JsValue::object(vec![
+        ("description", JsValue::from(text(row, "description")?)),
+        ("visibility", JsValue::from(text(row, "visibility")?)),
+        ("items", JsValue::from(items)),
+        ("variants", JsValue::from(variants)),
+        ("index", index.unwrap_or(JsValue::Null)),
+        (
+            "rulesVersion",
+            JsValue::from(column::<i32>(row, "rules_version")?),
+        ),
+        (
+            "describeItems",
+            JsValue::Bool(column::<bool>(row, "describe_items")?),
+        ),
+    ])))
+}
+
+pub(crate) fn compare_stack(a: &CanvasFrame, b: &CanvasFrame) -> std::cmp::Ordering {
+    let left = a.z.unwrap_or(a.created_at as f64);
+    let right = b.z.unwrap_or(b.created_at as f64);
+    let delta = left - right;
+    if delta.is_nan() || delta == 0.0 {
+        a.created_at.cmp(&b.created_at)
+    } else if delta < 0.0 {
+        std::cmp::Ordering::Less
+    } else {
+        std::cmp::Ordering::Greater
+    }
+}
+
+fn parse_jsonb(raw: Option<&str>, repairs: &mut Repairs) -> JsValue {
+    let Some(raw) = raw else {
+        return JsValue::Null;
+    };
+    match JsValue::from_jsonb(raw) {
+        Ok(value) => value,
+        Err(JsonbError::Shape) => {
+            repairs.shape = true;
+            JsValue::Null
+        }
+        Err(JsonbError::Text) => {
+            repairs.text = true;
+            JsValue::Null
+        }
+    }
+}
+
+fn optional_text_jsonb(raw: Option<&str>, repairs: &mut Repairs) -> Option<JsValue> {
+    let value = parse_jsonb(raw, repairs);
+    (value != JsValue::Null).then_some(value)
+}
+
+fn optional_jsonb(
+    row: &Row,
+    column_name: &str,
+    repairs: &mut Repairs,
+) -> Result<Option<JsValue>, Failure> {
+    let raw = opt_text(row, column_name)?;
+    Ok(optional_text_jsonb(raw.as_deref(), repairs))
+}
+
+pub(crate) fn column<T>(row: &Row, name: &str) -> Result<T, Failure>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    Ok(row.try_get(name)?)
+}
+
+pub(crate) fn opt_column<T>(row: &Row, name: &str) -> Result<Option<T>, Failure>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    Ok(row.try_get(name)?)
+}
+
+pub(crate) fn text(row: &Row, name: &str) -> Result<String, Failure> {
+    column(row, name)
+}
+
+pub(crate) fn opt_text(row: &Row, name: &str) -> Result<Option<String>, Failure> {
+    opt_column(row, name)
+}

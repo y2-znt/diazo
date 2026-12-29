@@ -20,7 +20,12 @@ use tokio::sync::Mutex as Turn;
 use tokio_postgres::Row;
 
 use crate::{
+    canvas_state::{
+        CanvasComment, CanvasComponent, CanvasFrame, CanvasReview, CanvasState, CanvasToken,
+        LOG_CAP, LatestVersion, Pages, VersionRow, live_reviews,
+    },
     database::{Database, Param, reasons},
+    jsjson::JsValue,
     json::Json,
     preferences::secret_matches,
 };
@@ -1263,7 +1268,7 @@ impl TokenRow {
     }
 }
 
-fn frame_id_taken(error: &Failure) -> bool {
+pub(crate) fn frame_id_taken(error: &Failure) -> bool {
     error
         .downcast_ref::<tokio_postgres::Error>()
         .and_then(tokio_postgres::Error::as_db_error)
@@ -1495,6 +1500,970 @@ where
 {
     row.try_get(name)
         .map_err(|error| EditError::Database(error.into()))
+}
+
+pub(crate) struct ParsedEdit(Edit);
+
+pub(crate) enum EditTarget {
+    Canvas(String),
+    Frame(String),
+    Comment(String),
+}
+
+pub(crate) enum ApplyError {
+    Invalid(&'static str),
+    NotFound,
+}
+
+pub(crate) type Step = (&'static str, Vec<Param>);
+
+pub(crate) fn parse_edit(body: &[u8]) -> Result<ParsedEdit, ()> {
+    serde_json::from_slice(body).map(ParsedEdit).map_err(|_| ())
+}
+
+pub(crate) fn edit_creates_frame(edit: &ParsedEdit) -> bool {
+    matches!(edit.0, Edit::CreateFrame(_))
+}
+
+pub(crate) fn edit_target(edit: &ParsedEdit) -> EditTarget {
+    match &edit.0 {
+        Edit::CreateFrame(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::UpdateFrame(edit) => EditTarget::Frame(edit.frame_id.clone()),
+        Edit::DeleteFrame(edit) => EditTarget::Frame(edit.frame_id.clone()),
+        Edit::SetPages(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::SetTokens(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::RenameToken(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::DeleteToken(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::SetTokenThemes(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::RenameTokenTheme(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::SaveFrameVersion(edit) => EditTarget::Canvas(edit.version.canvas_id.clone()),
+        Edit::SaveComponent(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::DeleteComponent(edit) => EditTarget::Canvas(edit.canvas_id.clone()),
+        Edit::SaveComment(edit) => EditTarget::Canvas(edit.comment.canvas_id.clone()),
+        Edit::DeleteComment(edit) => EditTarget::Comment(edit.id.clone()),
+    }
+}
+
+/// Applies one edit to a copy of the canvas state and returns the SQL steps
+/// that commit it. Memory takes the copy only after those steps commit.
+pub(crate) fn apply_on_state(
+    state: &CanvasState,
+    edit: &ParsedEdit,
+) -> Result<(CanvasState, Vec<Step>), ApplyError> {
+    let mut next = state.clone();
+    let steps = match &edit.0 {
+        Edit::CreateFrame(edit) => owner_create_frame(&mut next, edit)?,
+        Edit::UpdateFrame(edit) => owner_update_frame(&mut next, edit)?,
+        Edit::DeleteFrame(edit) => owner_delete_frame(&mut next, edit)?,
+        Edit::SetPages(edit) => owner_set_pages(&mut next, edit)?,
+        Edit::SetTokens(edit) => owner_set_tokens(&mut next, edit)?,
+        Edit::RenameToken(edit) => owner_rename_token(&mut next, edit)?,
+        Edit::DeleteToken(edit) => owner_delete_token(&mut next, edit)?,
+        Edit::SetTokenThemes(edit) => owner_set_token_themes(&mut next, edit)?,
+        Edit::RenameTokenTheme(edit) => owner_rename_token_theme(&mut next, edit)?,
+        Edit::SaveFrameVersion(edit) => owner_save_frame_version(&mut next, edit)?,
+        Edit::SaveComponent(edit) => owner_save_component(&mut next, edit)?,
+        Edit::DeleteComponent(edit) => owner_delete_component(&mut next, edit)?,
+        Edit::SaveComment(edit) => owner_save_comment(&mut next, edit)?,
+        Edit::DeleteComment(edit) => owner_delete_comment(&mut next, edit)?,
+    };
+    Ok((next, steps))
+}
+
+fn owner_create_frame(next: &mut CanvasState, edit: &CreateFrame) -> Result<Vec<Step>, ApplyError> {
+    if next.frames.iter().any(|frame| frame.id == edit.id) {
+        return Err(ApplyError::Invalid("frame already exists"));
+    }
+    let first = next
+        .pages
+        .ids
+        .first()
+        .cloned()
+        .ok_or(ApplyError::Invalid("canvas has no page"))?;
+    let page_id = edit.input.page_id.clone().unwrap_or_else(|| first.clone());
+    if !next.pages.ids.contains(&page_id) {
+        return Err(ApplyError::Invalid("page not found"));
+    }
+    let on_page: Vec<&CanvasFrame> = next
+        .frames
+        .iter()
+        .filter(|frame| frame.page(&first) == page_id)
+        .collect();
+    let (mut x, mut y) = (edit.input.x, edit.input.y);
+    if x.is_none() || y.is_none() {
+        let rightmost = on_page
+            .iter()
+            .fold(0.0_f64, |most, frame| most.max(frame.x + frame.width));
+        x = Some(x.unwrap_or(if on_page.is_empty() {
+            120.0
+        } else {
+            rightmost + 80.0
+        }));
+        y = Some(y.unwrap_or(120.0));
+    }
+    let front = on_page
+        .iter()
+        .map(|frame| frame.z.unwrap_or(frame.created_at as f64))
+        .fold(None, |most: Option<f64>, value| {
+            Some(most.map_or(value, |old| old.max(value)))
+        })
+        .map(|most| most + 1.0);
+    let frame = CanvasFrame {
+        id: edit.id.clone(),
+        canvas_id: edit.canvas_id.clone(),
+        page_id: Some(page_id),
+        name: edit.input.name.clone(),
+        x: x.unwrap_or(120.0),
+        y: y.unwrap_or(120.0),
+        width: edit.input.width.unwrap_or(640.0),
+        height: edit.input.height.unwrap_or(480.0),
+        html: edit.input.html.clone().unwrap_or_default(),
+        created_at: edit.now,
+        updated_at: edit.now,
+        updated_by: edit.by.clone(),
+        demo: edit.input.demo.filter(|value| *value),
+        hidden: edit.input.hidden.filter(|value| *value),
+        locked: edit.input.locked.filter(|value| *value),
+        z: edit.input.z.or(front).or(Some(edit.now as f64)),
+        rotation: edit
+            .input
+            .rotation
+            .filter(|value| *value != 0.0 && !value.is_nan()),
+        approval: JsValue::Null,
+        lint: None,
+        checks: None,
+    };
+    let mut steps = owner_frame_steps(&frame, FRAME_INSERT);
+    steps.push((CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]));
+    next.frames.push(frame);
+    next.sort_frames();
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_update_frame(next: &mut CanvasState, edit: &UpdateFrame) -> Result<Vec<Step>, ApplyError> {
+    let index = next
+        .frames
+        .iter()
+        .position(|frame| frame.id == edit.frame_id)
+        .ok_or(ApplyError::NotFound)?;
+    let first = next
+        .pages
+        .ids
+        .first()
+        .cloned()
+        .ok_or(ApplyError::Invalid("canvas has no page"))?;
+    let mut frame = next.frames[index].clone();
+    let patch = &edit.patch;
+    let design_changed = !edit.annotation
+        && ((patch
+            .html
+            .as_ref()
+            .is_some_and(|value| *value != frame.html))
+            || patch.width.is_some_and(|value| value != frame.width)
+            || patch.height.is_some_and(|value| value != frame.height));
+    let previous_approval = (frame.approval != JsValue::Null).then(|| frame.approval.clone());
+    if let Some(page_id) = &patch.page_id {
+        if !next.pages.ids.iter().any(|page| page == page_id) {
+            return Err(ApplyError::Invalid("page not found"));
+        }
+        if frame.page_id.as_deref() != Some(page_id.as_str()) && patch.z.is_none() {
+            let front = next
+                .frames
+                .iter()
+                .filter(|other| other.id != frame.id && other.page(&first) == *page_id)
+                .map(|other| other.z.unwrap_or(other.created_at as f64))
+                .fold(None, |most: Option<f64>, value| {
+                    Some(most.map_or(value, |old| old.max(value)))
+                })
+                .map(|most| most + 1.0);
+            if let Some(front) = front {
+                frame.z = Some(front);
+            }
+        }
+        frame.page_id = Some(page_id.clone());
+    }
+    if let Some(name) = &patch.name {
+        frame.name = name.clone();
+    }
+    if let Some(x) = patch.x {
+        frame.x = x;
+    }
+    if let Some(y) = patch.y {
+        frame.y = y;
+    }
+    if let Some(width) = patch.width {
+        frame.width = width;
+    }
+    if let Some(height) = patch.height {
+        frame.height = height;
+    }
+    if let Some(html) = &patch.html {
+        frame.html = html.clone();
+    }
+    if let Some(hidden) = patch.hidden {
+        frame.hidden = Some(hidden);
+    }
+    if let Some(locked) = patch.locked {
+        frame.locked = Some(locked);
+    }
+    if let Some(z) = patch.z {
+        frame.z = Some(z);
+    }
+    if let Some(rotation) = patch.rotation {
+        frame.rotation = Some(rotation);
+    }
+    if let Some(approval) = &patch.approval {
+        frame.approval = if approval.is_null() {
+            JsValue::Null
+        } else {
+            JsValue::from_serde(approval).canonical()
+        };
+    }
+    if design_changed
+        && let Some(approval) = &previous_approval
+        && is_approved_js(approval)
+    {
+        let mut fields: Vec<(String, JsValue)> = match approval {
+            JsValue::Object(fields) => fields
+                .iter()
+                .filter(|(key, _)| key != "statusId")
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        upsert_field(&mut fields, "status", JsValue::from("needs_review"));
+        upsert_field(&mut fields, "category", JsValue::from("review"));
+        upsert_field(&mut fields, "reopened", JsValue::Bool(true));
+        frame.approval = JsValue::Object(fields).canonical();
+    }
+    frame.updated_at = edit.now.max(frame.updated_at + 1);
+    frame.updated_by = edit.by.clone();
+    let mut steps = owner_frame_steps(&frame, FRAME_UPSERT);
+    steps.push((
+        CANVAS_TOUCH,
+        vec![text(&frame.canvas_id), bigint(frame.updated_at)],
+    ));
+    next.updated_at = frame.updated_at;
+    next.frames[index] = frame;
+    next.sort_frames();
+    Ok(steps)
+}
+
+fn owner_delete_frame(next: &mut CanvasState, edit: &DeleteFrame) -> Result<Vec<Step>, ApplyError> {
+    let index = next
+        .frames
+        .iter()
+        .position(|frame| frame.id == edit.frame_id)
+        .ok_or(ApplyError::NotFound)?;
+    let frame = next.frames.remove(index);
+    let mut steps = vec![
+        (ASSET_CLEAR, vec![text(&frame.id)]),
+        (FRAME_DELETE, vec![text(&frame.id)]),
+    ];
+    if !edit.keep_history {
+        steps.push((VERSIONS_FRAME_DELETE, vec![text(&frame.id)]));
+        next.remove_versions_for_frame(&frame.id);
+    }
+    steps.push((CANVAS_TOUCH, vec![text(&frame.canvas_id), bigint(edit.now)]));
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_set_pages(next: &mut CanvasState, edit: &SetPages) -> Result<Vec<Step>, ApplyError> {
+    let current = next
+        .pages
+        .value
+        .as_array()
+        .map(<[JsValue]>::to_vec)
+        .unwrap_or_default();
+    let first = current
+        .first()
+        .and_then(|page| page.get("id"))
+        .and_then(JsValue::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut merged = Vec::with_capacity(edit.pages.len());
+    for page in &edit.pages {
+        let Value::Object(source) = page else {
+            return Err(ApplyError::Invalid("pages must be objects"));
+        };
+        let mut next_page = JsValue::from_serde(&Value::Object(source.clone())).canonical();
+        if let JsValue::Object(fields) = &mut next_page {
+            fields.retain(|(key, _)| key != "startFrameId" && key != "background");
+        }
+        let id = next_page
+            .get("id")
+            .and_then(JsValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(kept) = current
+            .iter()
+            .find(|old| old.get("id").and_then(JsValue::as_str) == Some(id.as_str()))
+        {
+            let mut fields = match next_page {
+                JsValue::Object(fields) => fields,
+                _ => Vec::new(),
+            };
+            if let Some(value) = kept.get("startFrameId").filter(|value| value.truthy()) {
+                upsert_field(&mut fields, "startFrameId", value.clone());
+            }
+            if let Some(value) = kept.get("background").filter(|value| value.truthy()) {
+                upsert_field(&mut fields, "background", value.clone());
+            }
+            next_page = JsValue::Object(fields);
+        }
+        merged.push(next_page.canonical());
+    }
+    let ids: Vec<String> = merged
+        .iter()
+        .filter_map(|page| page.get("id").and_then(JsValue::as_str).map(str::to_owned))
+        .collect();
+    let guides = {
+        let present: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        guides_kept_js(next.guides.as_ref(), &present)
+    };
+    let merged_value = JsValue::Array(merged);
+    let mut steps = Vec::new();
+    if !first.is_empty() {
+        steps.push((FRAMES_FIRST_PAGE, vec![text(&edit.canvas_id), text(&first)]));
+    }
+    steps.push((
+        CANVAS_PAGES,
+        vec![
+            text(&edit.canvas_id),
+            jsonb_js(Some(&merged_value)),
+            jsonb_js(guides.as_ref()),
+            bigint(edit.now),
+        ],
+    ));
+    if !first.is_empty() {
+        for frame in &mut next.frames {
+            if frame.page_id.is_none() {
+                frame.page_id = Some(first.clone());
+            }
+        }
+    }
+    next.pages = Pages {
+        value: merged_value,
+        ids,
+    };
+    next.guides = guides;
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_set_tokens(next: &mut CanvasState, edit: &SetTokens) -> Result<Vec<Step>, ApplyError> {
+    let mut rows = next.tokens.clone();
+    let mut steps = Vec::new();
+    for input in &edit.inputs {
+        let themes = input
+            .themes
+            .as_ref()
+            .map(js_canonical)
+            .filter(JsValue::has_keys);
+        if let Some(token) = rows.iter_mut().find(|token| token.name == input.name) {
+            token.token_type = input.token_type.clone();
+            token.value = input.value.clone();
+            token.themes = themes;
+            token.description = input.description.clone().filter(|text| !text.is_empty());
+            if let Some(order) = input.order {
+                token.order = order;
+            }
+            token.updated_at = edit.now;
+            token.updated_by = edit.by.clone();
+            steps.push(owner_token_upsert(&edit.canvas_id, token));
+        } else {
+            let last = rows.iter().map(|token| token.order).fold(0.0_f64, f64::max);
+            let token = CanvasToken {
+                name: input.name.clone(),
+                token_type: input.token_type.clone(),
+                value: input.value.clone(),
+                themes,
+                description: input.description.clone().filter(|text| !text.is_empty()),
+                order: input.order.unwrap_or(last + 1.0),
+                updated_at: edit.now,
+                updated_by: edit.by.clone(),
+            };
+            steps.push(owner_token_upsert(&edit.canvas_id, &token));
+            rows.push(token);
+        }
+    }
+    steps.push((CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]));
+    next.tokens = rows;
+    next.sort_tokens();
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_rename_token(next: &mut CanvasState, edit: &RenameToken) -> Result<Vec<Step>, ApplyError> {
+    let token = next
+        .tokens
+        .iter()
+        .find(|token| token.name == edit.name)
+        .cloned()
+        .ok_or(ApplyError::NotFound)?;
+    let renamed = CanvasToken {
+        name: edit.new_name.clone(),
+        updated_at: edit.now,
+        updated_by: edit.by.clone(),
+        ..token
+    };
+    let steps = vec![
+        (TOKEN_DELETE, vec![text(&edit.canvas_id), text(&edit.name)]),
+        owner_token_upsert(&edit.canvas_id, &renamed),
+        (CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]),
+    ];
+    next.tokens
+        .retain(|token| token.name != edit.name && token.name != edit.new_name);
+    next.tokens.push(renamed);
+    next.sort_tokens();
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_delete_token(next: &mut CanvasState, edit: &DeleteToken) -> Result<Vec<Step>, ApplyError> {
+    if !next.tokens.iter().any(|token| token.name == edit.name) {
+        return Err(ApplyError::NotFound);
+    }
+    let steps = vec![
+        (TOKEN_DELETE, vec![text(&edit.canvas_id), text(&edit.name)]),
+        (CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]),
+    ];
+    next.tokens.retain(|token| token.name != edit.name);
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_set_token_themes(
+    next: &mut CanvasState,
+    edit: &SetTokenThemes,
+) -> Result<Vec<Step>, ApplyError> {
+    let mut steps = Vec::new();
+    for token in &mut next.tokens {
+        let Some(JsValue::Object(fields)) = &token.themes else {
+            continue;
+        };
+        let kept: Vec<(String, JsValue)> = fields
+            .iter()
+            .filter(|(key, _)| edit.themes.contains(key))
+            .cloned()
+            .collect();
+        if kept.len() == fields.len() {
+            continue;
+        }
+        token.themes = (!kept.is_empty()).then_some(JsValue::Object(kept));
+        token.updated_at = edit.now;
+        token.updated_by = edit.by.clone();
+        steps.push(owner_token_upsert(&edit.canvas_id, token));
+    }
+    let themes = (!edit.themes.is_empty())
+        .then(|| JsValue::Array(edit.themes.iter().cloned().map(JsValue::from).collect()));
+    steps.push((
+        CANVAS_THEMES,
+        vec![
+            text(&edit.canvas_id),
+            jsonb_js(themes.as_ref()),
+            bigint(edit.now),
+        ],
+    ));
+    next.token_themes = themes;
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_rename_token_theme(
+    next: &mut CanvasState,
+    edit: &RenameTokenTheme,
+) -> Result<Vec<Step>, ApplyError> {
+    let current = theme_list(next.token_themes.as_ref());
+    if !current.contains(&edit.from) {
+        return Ok(Vec::new());
+    }
+    let renamed: Vec<String> = current
+        .iter()
+        .map(|theme| {
+            if *theme == edit.from {
+                edit.to.clone()
+            } else {
+                theme.clone()
+            }
+        })
+        .collect();
+    let mut steps = Vec::new();
+    for token in &mut next.tokens {
+        let Some(JsValue::Object(fields)) = &token.themes else {
+            continue;
+        };
+        let moved = fields
+            .iter()
+            .find(|(key, _)| key == &edit.from)
+            .map(|(_, value)| value.clone());
+        let Some(moved) = moved else {
+            continue;
+        };
+        let mut next_fields: Vec<(String, JsValue)> = fields
+            .iter()
+            .filter(|(key, _)| key != &edit.from)
+            .cloned()
+            .collect();
+        upsert_field(&mut next_fields, &edit.to, moved);
+        token.themes = Some(JsValue::Object(next_fields).canonical());
+        token.updated_at = edit.now;
+        token.updated_by = edit.by.clone();
+        steps.push(owner_token_upsert(&edit.canvas_id, token));
+    }
+    let themes = JsValue::Array(renamed.into_iter().map(JsValue::from).collect());
+    steps.push((
+        CANVAS_THEMES,
+        vec![
+            text(&edit.canvas_id),
+            jsonb_js(Some(&themes)),
+            bigint(edit.now),
+        ],
+    ));
+    next.token_themes = Some(themes);
+    next.updated_at = edit.now;
+    Ok(steps)
+}
+
+fn owner_save_frame_version(
+    next: &mut CanvasState,
+    edit: &SaveFrameVersion,
+) -> Result<Vec<Step>, ApplyError> {
+    let version = &edit.version;
+    if let Some(latest) = next.latest_versions.get(&version.frame_id)
+        && !edit.always
+        && latest.html == version.html
+        && latest.width == version.width
+        && latest.height == version.height
+        && latest.run_id == version.run_id
+    {
+        return Ok(Vec::new());
+    }
+    let mut steps = vec![(
+        VERSION_INSERT,
+        vec![
+            text(&version.id),
+            text(&version.frame_id),
+            text(&version.canvas_id),
+            text(&version.html),
+            double(version.width),
+            double(version.height),
+            bigint(version.saved_at),
+            text(&version.saved_by),
+            nullable_text(version.saved_by_kind.clone()),
+            nullable_text(version.run_id.clone()),
+        ],
+    )];
+    let mut histories: Vec<(String, i64)> = next
+        .versions
+        .iter()
+        .filter(|row| row.frame_id == version.frame_id)
+        .map(|row| (row.id.clone(), row.saved_at))
+        .collect();
+    if !histories.iter().any(|(id, _)| *id == version.id) {
+        histories.push((version.id.clone(), version.saved_at));
+    }
+    histories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let excess: Vec<String> = histories.into_iter().skip(50).map(|(id, _)| id).collect();
+    let pending = next.pending_versions.get(&version.frame_id);
+    let mut deleted = Vec::new();
+    for id in excess {
+        if pending.is_some_and(|kept| kept.contains(&id)) {
+            continue;
+        }
+        steps.push((VERSION_DELETE, vec![text(&id)]));
+        deleted.push(id);
+    }
+    let inserted = !next.versions.iter().any(|row| row.id == version.id);
+    if inserted {
+        next.versions.push(VersionRow {
+            id: version.id.clone(),
+            frame_id: version.frame_id.clone(),
+            canvas_id: version.canvas_id.clone(),
+            saved_at: version.saved_at,
+            saved_by: version.saved_by.clone(),
+            saved_by_kind: version.saved_by_kind.clone(),
+            run_id: version.run_id.clone(),
+        });
+        let replace_latest = match next.latest_versions.get(&version.frame_id) {
+            None => true,
+            Some(latest) => {
+                version.saved_at > latest.saved_at
+                    || (version.saved_at == latest.saved_at && version.id < latest.id)
+            }
+        };
+        if replace_latest {
+            next.latest_versions.insert(
+                version.frame_id.clone(),
+                LatestVersion {
+                    id: version.id.clone(),
+                    saved_at: version.saved_at,
+                    html: version.html.clone(),
+                    width: version.width,
+                    height: version.height,
+                    run_id: version.run_id.clone(),
+                },
+            );
+        }
+    }
+    for id in &deleted {
+        next.versions.retain(|row| &row.id != id);
+        next.latest_versions.retain(|_, latest| &latest.id != id);
+    }
+    next.versions.sort_by(|a, b| {
+        a.frame_id
+            .cmp(&b.frame_id)
+            .then_with(|| b.saved_at.cmp(&a.saved_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(steps)
+}
+
+fn owner_save_component(
+    next: &mut CanvasState,
+    edit: &SaveComponent,
+) -> Result<Vec<Step>, ApplyError> {
+    let component = &edit.component;
+    let existing_created = next
+        .components
+        .iter()
+        .find(|stored| stored.id == component.id)
+        .map(|stored| stored.created_at);
+    let stored = CanvasComponent {
+        id: component.id.clone(),
+        name: component.name.clone(),
+        description: component.description.clone(),
+        template: component.template.clone(),
+        css: component.css.clone(),
+        raw_css: component.raw_css.clone(),
+        head: js_canonical(&component.head),
+        props: js_canonical(&component.props),
+        slots: js_canonical(&component.slots),
+        rev: component.rev,
+        main_frame_id: component.main_frame_id.clone(),
+        code: component
+            .code
+            .as_ref()
+            .filter(|value| !value.is_null())
+            .map(js_canonical),
+        source: component
+            .source
+            .as_ref()
+            .filter(|value| !value.is_null())
+            .map(js_canonical),
+        history: js_canonical(&component.history),
+        created_at: existing_created.unwrap_or(component.created_at),
+        updated_at: component.updated_at,
+        updated_by: component.updated_by.clone(),
+    };
+    let steps = vec![(
+        COMPONENT_UPSERT,
+        vec![
+            text(&edit.canvas_id),
+            text(&component.id),
+            text(&component.name),
+            text(&component.description),
+            text(&component.template),
+            text(&component.css),
+            text(&component.raw_css),
+            jsonb(Some(&component.head)),
+            jsonb(Some(&component.props)),
+            jsonb(Some(&component.slots)),
+            Param::Integer(component.rev),
+            nullable_text(component.main_frame_id.clone()),
+            jsonb(component.code.as_ref()),
+            jsonb(component.source.as_ref()),
+            jsonb(Some(&component.history)),
+            bigint(component.created_at),
+            bigint(component.updated_at),
+            text(&component.updated_by),
+        ],
+    )];
+    next.components.retain(|stored| stored.id != component.id);
+    next.components.push(stored);
+    next.components
+        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    Ok(steps)
+}
+
+fn owner_delete_component(
+    next: &mut CanvasState,
+    edit: &DeleteComponent,
+) -> Result<Vec<Step>, ApplyError> {
+    let steps = vec![(
+        COMPONENT_DELETE,
+        vec![text(&edit.canvas_id), text(&edit.id)],
+    )];
+    next.components.retain(|component| component.id != edit.id);
+    Ok(steps)
+}
+
+fn owner_save_comment(next: &mut CanvasState, edit: &SaveComment) -> Result<Vec<Step>, ApplyError> {
+    let input = &edit.comment;
+    let element_origin = input
+        .element_origin
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .map(js_canonical);
+    let ink = input
+        .ink
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .map(js_canonical);
+    let targets = input
+        .targets
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .map(js_canonical);
+    let refs = input
+        .refs
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .map(js_canonical);
+    let steps = vec![(
+        COMMENT_UPSERT,
+        vec![
+            text(&input.id),
+            text(&input.canvas_id),
+            nullable_text(input.frame_id.clone()),
+            nullable_text(input.element_id.clone()),
+            jsonb(input.element_origin.as_ref()),
+            nullable_text(None),
+            text(&input.snippet),
+            nullable_text(input.page_id.clone()),
+            nullable_double(input.x),
+            nullable_double(input.y),
+            text(&input.from),
+            nullable_text(input.from_user_id.clone()),
+            text(&input.text),
+            bigint(input.at),
+            Param::Bool(input.for_agent.unwrap_or(false)),
+            nullable_text(input.target_agent.clone()),
+            nullable_text(input.claimed_by.clone()),
+            nullable_bigint(input.claimed_at),
+            nullable_bigint(input.failed_at),
+            nullable_text(input.failure_reason.clone()),
+            nullable_text(input.resolved_by.clone()),
+            nullable_bigint(input.resolved_at),
+            nullable_text(input.parent_id.clone()),
+            nullable_double(input.time_start),
+            nullable_double(input.time_end),
+            jsonb(input.ink.as_ref()),
+            nullable_text(input.intent.clone()),
+            jsonb(input.targets.as_ref()),
+            jsonb(input.refs.as_ref()),
+            nullable_text(input.review_id.clone()),
+        ],
+    )];
+    if let Some(existing) = next.comments.iter_mut().find(|row| row.id == input.id) {
+        existing.frame_id = input.frame_id.clone();
+        existing.element_id = input.element_id.clone();
+        existing.element_origin = element_origin;
+        existing.selector = None;
+        existing.snippet = input.snippet.clone();
+        existing.page_id = input.page_id.clone();
+        existing.x = input.x;
+        existing.y = input.y;
+        existing.for_agent = input.for_agent.unwrap_or(false);
+        existing.claimed_by = input.claimed_by.clone();
+        existing.claimed_at = input.claimed_at;
+        existing.failed_at = input.failed_at;
+        existing.failure_reason = input.failure_reason.clone();
+        existing.resolved_by = input.resolved_by.clone();
+        existing.resolved_at = input.resolved_at;
+        existing.time_start = input.time_start;
+        existing.time_end = input.time_end;
+        existing.text = input.text.clone();
+        existing.ink = ink;
+        existing.intent = input.intent.clone();
+        existing.targets = targets;
+        existing.refs = refs;
+        existing.review_id = input.review_id.clone();
+    } else {
+        next.comments.push(CanvasComment {
+            id: input.id.clone(),
+            canvas_id: input.canvas_id.clone(),
+            frame_id: input.frame_id.clone(),
+            element_id: input.element_id.clone(),
+            element_origin,
+            selector: None,
+            snippet: input.snippet.clone(),
+            page_id: input.page_id.clone(),
+            x: input.x,
+            y: input.y,
+            from_name: input.from.clone(),
+            from_user_id: input.from_user_id.clone(),
+            text: input.text.clone(),
+            at: input.at,
+            for_agent: input.for_agent.unwrap_or(false),
+            target_agent: input.target_agent.clone(),
+            claimed_by: input.claimed_by.clone(),
+            claimed_at: input.claimed_at,
+            failed_at: input.failed_at,
+            failure_reason: input.failure_reason.clone(),
+            resolved_by: input.resolved_by.clone(),
+            resolved_at: input.resolved_at,
+            parent_id: input.parent_id.clone(),
+            time_start: input.time_start,
+            time_end: input.time_end,
+            ink,
+            intent: input.intent.clone(),
+            targets,
+            refs,
+            review_id: input.review_id.clone(),
+        });
+        next.comments
+            .sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
+    }
+    trim_comments(&mut next.comments, &next.reviews);
+    Ok(steps)
+}
+
+fn owner_delete_comment(
+    next: &mut CanvasState,
+    edit: &DeleteComment,
+) -> Result<Vec<Step>, ApplyError> {
+    let steps = vec![(COMMENT_DELETE, vec![text(&edit.id)])];
+    next.comments.retain(|comment| comment.id != edit.id);
+    Ok(steps)
+}
+
+fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step> {
+    let mut steps = vec![(
+        write_frame,
+        vec![
+            text(&frame.id),
+            text(&frame.canvas_id),
+            nullable_text(frame.page_id.clone()),
+            text(&frame.name),
+            double(frame.x),
+            double(frame.y),
+            double(frame.width),
+            double(frame.height),
+            text(&frame.html),
+            bigint(frame.created_at),
+            bigint(frame.updated_at),
+            text(&frame.updated_by),
+            nullable_bool(frame.demo),
+            nullable_bool(frame.hidden),
+            nullable_bool(frame.locked),
+            nullable_double(frame.z),
+            nullable_double(frame.rotation),
+            jsonb_js(Some(&frame.approval)),
+            jsonb_js(frame.lint.as_ref()),
+            jsonb_js(frame.checks.as_ref()),
+        ],
+    )];
+    steps.push((ASSET_CLEAR, vec![text(&frame.id)]));
+    for asset in asset_ids(&frame.html) {
+        steps.push((ASSET_INSERT, vec![text(&asset), text(&frame.id)]));
+    }
+    steps
+}
+
+fn owner_token_upsert(canvas_id: &str, token: &CanvasToken) -> Step {
+    (
+        TOKEN_UPSERT,
+        vec![
+            text(canvas_id),
+            text(&token.name),
+            text(&token.token_type),
+            text(&token.value),
+            jsonb_js(token.themes.as_ref()),
+            nullable_text(token.description.clone()),
+            double(token.order),
+            bigint(token.updated_at),
+            text(&token.updated_by),
+        ],
+    )
+}
+
+fn js_canonical(value: &Value) -> JsValue {
+    JsValue::from_serde(value).canonical()
+}
+
+fn jsonb_js(value: Option<&JsValue>) -> Param {
+    nullable_text(
+        value
+            .filter(|value| **value != JsValue::Null)
+            .map(JsValue::to_json),
+    )
+}
+
+fn upsert_field(fields: &mut Vec<(String, JsValue)>, key: &str, value: JsValue) {
+    if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| name == key) {
+        *existing = value;
+    } else {
+        fields.push((key.to_owned(), value));
+    }
+}
+
+fn guides_kept_js(raw: Option<&JsValue>, pages: &HashSet<&str>) -> Option<JsValue> {
+    let JsValue::Array(items) = raw? else {
+        return None;
+    };
+    let kept: Vec<JsValue> = items
+        .iter()
+        .filter(|guide| {
+            guide
+                .get("pageId")
+                .and_then(JsValue::as_str)
+                .is_some_and(|page| pages.contains(page))
+        })
+        .cloned()
+        .collect();
+    (!kept.is_empty()).then_some(JsValue::Array(kept))
+}
+
+fn theme_list(value: Option<&JsValue>) -> Vec<String> {
+    let Some(JsValue::Array(items)) = value else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let JsValue::String(theme) = item else {
+            return Vec::new();
+        };
+        out.push(theme.clone());
+    }
+    out
+}
+
+fn is_approved_js(approval: &JsValue) -> bool {
+    if approval.as_object().is_none() {
+        return false;
+    }
+    let category = match approval.get("category").and_then(JsValue::as_str) {
+        Some(category) => category,
+        None => match approval.get("status").and_then(JsValue::as_str) {
+            Some("ready_for_dev") => "approved",
+            Some("needs_review") => "review",
+            _ => "draft",
+        },
+    };
+    matches!(category, "approved" | "done")
+}
+
+fn trim_comments(comments: &mut Vec<CanvasComment>, reviews: &[CanvasReview]) {
+    if comments.len() <= LOG_CAP {
+        return;
+    }
+    let live = live_reviews(reviews);
+    let mut kept = Vec::with_capacity(comments.len());
+    for comment in comments.drain(..) {
+        if kept.len() >= LOG_CAP
+            && !comment
+                .review_id
+                .as_ref()
+                .is_some_and(|id| live.contains(id))
+        {
+            continue;
+        }
+        kept.push(comment);
+    }
+    *comments = kept;
 }
 
 async fn said(status: StatusCode, message: &'static str) -> Response {
