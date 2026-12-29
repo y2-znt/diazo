@@ -212,33 +212,11 @@ impl Database {
         &self,
         statements: &[(&str, Vec<Param>)],
     ) -> Result<Vec<Vec<Row>>, Failure> {
-        let deadline = Instant::now() + OWNED_TIMEOUT;
-        let mut open = Open(Some(self.connection(deadline).await?));
-        let client = open.0.as_ref().ok_or("no connection")?;
-        let ran = timeout_at(deadline, async {
-            client.batch_execute(BEGIN).await?;
-            let mut results = Vec::with_capacity(statements.len());
-            for (query, parameters) in statements {
-                let typed = owned_typed(parameters);
-                results.push(client.query_typed(query, &typed).await?);
-            }
-            Ok::<_, tokio_postgres::Error>(results)
-        })
-        .await;
-        let failure: Failure = match ran {
-            Ok(Ok(rows)) => match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
-                Ok(Ok(())) => {
-                    drop(open.0.take());
-                    return Ok(rows);
-                }
-                Ok(Err(error)) if error.as_db_error().is_some() => error.into(),
-                Ok(Err(_)) => CommitUncertain.into(),
-                Err(_) => CommitUncertain.into(),
-            },
-            Ok(Err(error)) => error.into(),
-            Err(_) => "no answer in time".into(),
-        };
-        Err(failure)
+        let typed: Vec<_> = statements
+            .iter()
+            .map(|(query, parameters)| (*query, owned_typed(parameters)))
+            .collect();
+        self.write_typed_steps(None, &typed).await
     }
 
     async fn transaction(
@@ -258,6 +236,20 @@ impl Database {
         lock: Option<(&str, &str)>,
         statements: &[(&str, &[Value<'_>])],
     ) -> Result<Vec<Vec<Row>>, Failure> {
+        let typed: Vec<_> = statements
+            .iter()
+            .map(|(query, parameters)| (*query, typed(parameters)))
+            .collect();
+        self.write_typed_steps(lock, &typed).await
+    }
+
+    /// Runs typed statements in one transaction: the one place that decides
+    /// when `COMMIT` is sent and what an uncertain answer means.
+    async fn write_typed_steps(
+        &self,
+        lock: Option<(&str, &str)>,
+        statements: &[TypedStatement<'_>],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
         let deadline = Instant::now() + OWNED_TIMEOUT;
         let mut open = Open(Some(self.connection(deadline).await?));
         let client = open.0.as_ref().ok_or("no connection")?;
@@ -268,8 +260,7 @@ impl Database {
             }
             let mut results = Vec::with_capacity(statements.len());
             for (query, parameters) in statements {
-                let typed = typed(parameters);
-                results.push(client.query_typed(query, &typed).await?);
+                results.push(client.query_typed(query, parameters).await?);
             }
             Ok::<_, tokio_postgres::Error>(results)
         })
@@ -302,6 +293,9 @@ impl Drop for Open {
         }
     }
 }
+
+type TypedParameter<'a> = &'a (dyn ToSql + Sync);
+type TypedStatement<'a> = (&'a str, Vec<(TypedParameter<'a>, Type)>);
 
 fn typed<'a>(parameters: &'a [Value<'_>]) -> Vec<(&'a (dyn ToSql + Sync), Type)> {
     parameters

@@ -224,7 +224,10 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
         );
     }
     if front.parts.canvas_edits.is_some() {
-        router = router.route("/internal/canvas-edits", post(canvas_edit));
+        router = router.route(
+            "/internal/canvas-edits",
+            post(canvas_edit).layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+        );
     }
     if front.parts.workspaces.is_some() {
         router = router

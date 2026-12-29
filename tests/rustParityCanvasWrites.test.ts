@@ -7,9 +7,10 @@ import { createServer } from 'node:http'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import type { AddressInfo } from 'node:net'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { rustBinary, startRust, type RustServer } from './rustParityRig.ts'
+import { connect, createServer as createTcp, type AddressInfo } from 'node:net'
+import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
+import { boot, Client } from './harness.ts'
+import { differences, rustBinary, send, startRust, writtenBy, type RustServer } from './rustParityRig.ts'
 import { startDatabase } from './workerRig.ts'
 
 const binary = rustBinary()
@@ -368,9 +369,24 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
   let rustDb: Awaited<ReturnType<typeof startDatabase>>
   let rust: RustServer
   let stub: ReturnType<typeof createServer>
+  let stubUrl: string
   let persist: typeof import('../server/db/persist.ts')
   let store: typeof import('../server/store.ts').store
   const realNow = Date.now
+  const secretHeaders = { 'x-diazo-secret': SECRET.toString('latin1'), 'content-type': 'application/json' }
+  const baseEnv = () => ({
+    DATABASE_URL: rustDb.pg.url,
+    BETTER_AUTH_SECRET: 'canvas-writes-secret-canvas-writes',
+    BETTER_AUTH_URL: 'http://127.0.0.1:4400',
+    CANVAS_VERSIONS_FILE: versionsFile,
+    NODE_SERVER_URL: stubUrl,
+  })
+  const postEdit = (body: unknown, port = rust.port) =>
+    fetch(`http://127.0.0.1:${port}/internal/canvas-edits`, {
+      method: 'POST',
+      headers: secretHeaders,
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    })
 
   const withNow = <T>(now: number, work: () => T): T => {
     Date.now = () => now
@@ -423,11 +439,7 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
   }
 
   const applyRust = async (edit: Edit) => {
-    const response = await fetch(`http://127.0.0.1:${rust.port}/internal/canvas-edits`, {
-      method: 'POST',
-      headers: { 'x-diazo-secret': SECRET.toString('latin1'), 'content-type': 'application/json' },
-      body: JSON.stringify(edit),
-    })
+    const response = await postEdit(edit)
     const text = await response.text()
     if (!response.ok) throw new Error(`rust answered ${response.status}: ${text}`)
   }
@@ -477,16 +489,8 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       response.writeHead(204).end()
     })
     await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', resolve))
-    const stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`
-    rust = await startRust(binary!, {
-      env: {
-        DATABASE_URL: rustDb.pg.url,
-        BETTER_AUTH_SECRET: 'canvas-writes-secret-canvas-writes',
-        BETTER_AUTH_URL: 'http://127.0.0.1:4400',
-        CANVAS_VERSIONS_FILE: versionsFile,
-        NODE_SERVER_URL: stubUrl,
-      },
-    })
+    stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`
+    rust = await startRust(binary!, { env: { ...baseEnv(), DIAZO_TEST_CANVAS_EDITS: '1' } })
     process.env.DATABASE_URL = nodeDb.pg.url
     process.env.EMBEDDED_POSTGRES_BIN = ''
     process.env.BETTER_AUTH_SECRET = 'canvas-writes-secret-canvas-writes'
@@ -513,17 +517,23 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
   })
 
   it('applies the same list of edits and keeps every row equal', async () => {
-    const durations: number[] = []
+    const nodeDurations: number[] = []
+    const rustDurations: number[] = []
     for (const [index, edit] of editList().entries()) {
+      let started = performance.now()
       await applyNode(edit)
-      const started = performance.now()
+      nodeDurations.push(performance.now() - started)
+      started = performance.now()
       await applyRust(edit)
-      durations.push(performance.now() - started)
+      rustDurations.push(performance.now() - started)
       expect(await snapshot(rustDb.pg), `after edit ${index} ${edit.op}`).toEqual(await snapshot(nodeDb.pg))
     }
-    const average = durations.reduce((sum, value) => sum + value, 0) / durations.length
+    const added = rustDurations.map((value, index) => value - nodeDurations[index]!)
+    const average = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length
     console.log(
-      `canvas edits: ${durations.length}, average ${average.toFixed(1)} ms, max ${Math.max(...durations).toFixed(1)} ms`,
+      `canvas edits: ${rustDurations.length}, Node average ${average(nodeDurations).toFixed(1)} ms, ` +
+        `Rust average ${average(rustDurations).toFixed(1)} ms, ` +
+        `added average ${average(added).toFixed(1)} ms, added max ${Math.max(...added).toFixed(1)} ms`,
     )
 
     const final = await snapshot(nodeDb.pg)
@@ -566,37 +576,293 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
     expect(JSON.parse((final.tokens[0] as { themes: string }).themes)).toEqual({ day: '#222' })
   }, 120_000)
 
+  it('reloads the same canvas from Node and Rust after the edits', async () => {
+    const reloadVersions = path.join(dir, 'versions-reload')
+    writeFileSync(reloadVersions, '')
+    const readerEnv = {
+      DATABASE_URL: nodeDb.pg.url,
+      BETTER_AUTH_SECRET: 'canvas-writes-secret-canvas-writes',
+      CANVAS_VERSIONS_FILE: reloadVersions,
+    }
+    const reader = await boot(readerEnv, undefined, inject('templateDir'))
+    let loader: RustServer | undefined
+    try {
+      const person = new Client(reader)
+      await person.signUp('reader@test.dev', 'Reader')
+      loader = await startRust(binary!, {
+        env: {
+          ...readerEnv,
+          BETTER_AUTH_URL: reader.base,
+          NODE_SERVER_URL: reader.base,
+          DIAZO_TEST_CANVAS_LOAD: '1',
+        },
+      })
+      const cookie = person.header()
+      const url = `/api/canvases/${CANVAS}`
+      const [fromNode, fromRust] = [
+        await send(reader.port, 'GET', url, { cookie }),
+        await send(loader.port, 'GET', url, { cookie }),
+      ]
+      expect(writtenBy(fromRust)).toBe('rust')
+      expect(differences(fromNode, fromRust)).toEqual(['header:x-powered-by'])
+    } finally {
+      loader?.child.kill()
+      reader.stop()
+      await reader.stopped
+    }
+  }, 60_000)
+
+  it('clears approval when the patch sends null', async () => {
+    const set = {
+      op: 'update_frame',
+      frameId: 'frame-2',
+      patch: { approval: { status: 'ready_for_dev', at: 1 } },
+      by: 'Vera',
+      now: BASE_NOW + 20,
+    } as const
+    const clear = {
+      op: 'update_frame',
+      frameId: 'frame-2',
+      patch: { approval: null },
+      by: 'Vera',
+      now: BASE_NOW + 21,
+    } as const
+    await applyNode(set)
+    await applyRust(set)
+    const [stored] = await rustDb.pg.query<{ approval: string | null }>(
+      `select approval::text as approval from frames where id = 'frame-2'`,
+    )
+    expect(stored?.approval).not.toBeNull()
+    await applyNode(clear)
+    await applyRust(clear)
+    const [node] = await nodeDb.pg.query<{ approval: string | null }>(
+      `select approval::text as approval from frames where id = 'frame-2'`,
+    )
+    const [other] = await rustDb.pg.query<{ approval: string | null }>(
+      `select approval::text as approval from frames where id = 'frame-2'`,
+    )
+    expect(other).toEqual({ approval: null })
+    expect(other).toEqual(node)
+    expect(await snapshot(rustDb.pg)).toEqual(await snapshot(nodeDb.pg))
+  })
+
+  it('refuses create_frame when the id already exists', async () => {
+    const before = await snapshot(rustDb.pg)
+    const edit = {
+      op: 'create_frame',
+      id: 'frame-2',
+      canvasId: CANVAS,
+      input: { name: 'Stolen', html: '<p>/a/stolen.png</p>' },
+      by: 'Vera',
+      now: BASE_NOW + 30,
+    } as const
+    expect(store.createFrame(CANVAS, edit.input as never, edit.by, edit.id)).toBeUndefined()
+    const answer = await postEdit(edit)
+    expect(answer.status).toBe(400)
+    expect(await answer.json()).toEqual({ error: 'frame already exists' })
+    expect(await snapshot(rustDb.pg)).toEqual(before)
+  })
+
+  it('keeps fractional coordinates exactly', async () => {
+    let seed = 59
+    const random = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      return seed / 2147483648
+    }
+    let changed = 0
+    for (let i = 0; i < 300; i++) {
+      const x = (random() - 0.5) * 5000 + random() / 1e6
+      const edit = {
+        op: 'update_frame',
+        frameId: 'frame-3',
+        patch: { x },
+        by: 'Vera',
+        now: BASE_NOW + 100 + i,
+      } as const
+      await applyNode(edit)
+      await applyRust(edit)
+      const [row] = await rustDb.pg.query<{ x: number }>(`select x from frames where id = 'frame-3'`)
+      if (row!.x !== x) changed++
+    }
+    expect(changed).toBe(0)
+    expect(await snapshot(rustDb.pg)).toEqual(await snapshot(nodeDb.pg))
+  }, 120_000)
+
+  it('accepts a body over 2 MB like Node does', async () => {
+    await rustDb.pg.query(
+      `insert into canvases (id, name, pages, created_at, updated_at)
+       values ('big-body', 'Big body', '[{"id":"big-body:p1","name":"P1"}]'::jsonb, 1, 2)`,
+    )
+    await rustDb.pg.query(
+      `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+       values ('big-body-f', 'big-body', 'big-body:p1', 'Big', 0, 0, 10, 10, '', 1, 2, 'Owner')`,
+    )
+    const html = 'a'.repeat(3 * 1024 * 1024)
+    const answer = await postEdit({
+      op: 'update_frame',
+      frameId: 'big-body-f',
+      patch: { html },
+      by: 'Vera',
+      now: BASE_NOW + 2000,
+    })
+    expect(answer.status).toBe(200)
+    const [row] = await rustDb.pg.query<{ n: number }>(
+      `select length(html)::int as n from frames where id = 'big-body-f'`,
+    )
+    expect(row?.n).toBe(html.length)
+  }, 30_000)
+
+  it('refuses a lone surrogate and writes nothing', async () => {
+    const before = await snapshot(rustDb.pg)
+    const answer = await postEdit(
+      `{"op":"update_frame","frameId":"frame-3","patch":{"html":"<p>\\ud83d</p>"},"by":"x","now":${BASE_NOW + 1001}}`,
+    )
+    expect(answer.status).toBe(400)
+    expect(await answer.json()).toEqual({ error: 'invalid canvas edit' })
+    expect(await snapshot(rustDb.pg)).toEqual(before)
+  })
+
+  it('keeps 50 versions when the same version id is saved again', async () => {
+    await rustDb.pg.query(
+      `insert into canvases (id, name, pages, created_at, updated_at)
+       values ('retry-canvas', 'Retry', '[{"id":"retry-canvas:p1","name":"P1"}]'::jsonb, 1, 2)`,
+    )
+    await rustDb.pg.query(
+      `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+       values ('retry-frame', 'retry-canvas', 'retry-canvas:p1', 'R', 0, 0, 10, 10, '', 1, 2, 'Owner')`,
+    )
+    await rustDb.pg.query(
+      `insert into frame_versions (id, frame_id, canvas_id, html, width, height, saved_at, saved_by, saved_by_kind)
+       select 'retry-' || lpad(g::text, 2, '0'), 'retry-frame', 'retry-canvas', 'v' || g, 1440, 900, g, 'owner-1', 'user'
+       from generate_series(1, 50) g`,
+    )
+    const answer = await postEdit({
+      op: 'save_frame_version',
+      always: true,
+      version: {
+        id: 'retry-01',
+        frameId: 'retry-frame',
+        canvasId: 'retry-canvas',
+        html: 'v1',
+        width: 1440,
+        height: 900,
+        savedAt: 1,
+        savedBy: 'owner-1',
+        savedByKind: 'user',
+      },
+    })
+    expect(answer.status).toBe(200)
+    const [counts] = await rustDb.pg.query<{ n: number; oldest: string }>(
+      `select count(*)::int as n, min(id) as oldest from frame_versions where frame_id = 'retry-frame'`,
+    )
+    expect(counts).toEqual({ n: 50, oldest: 'retry-01' })
+  })
+
+  it('never answers success when the connection is cut at COMMIT', async () => {
+    await rustDb.pg.query(
+      `insert into canvases (id, name, pages, created_at, updated_at)
+       values ('cut-canvas', 'Cut', '[{"id":"cut-canvas:p1","name":"P1"}]'::jsonb, 1, 2)`,
+    )
+    await rustDb.pg.query(
+      `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+       values ('cut-frame', 'cut-canvas', 'cut-canvas:p1', 'Cut', 0, 0, 10, 10, '', 1, 2, 'Owner')`,
+    )
+    const target = new URL(rustDb.pg.url)
+    for (const mode of ['before', 'after'] as const) {
+      let armed = false
+      let cuts = 0
+      const proxy = createTcp((client) => {
+        const up = connect(Number(target.port), '127.0.0.1')
+        let swallow = false
+        client.on('error', () => {})
+        up.on('error', () => {})
+        client.on('close', () => up.destroy())
+        up.on('close', () => client.destroy())
+        client.on('data', (chunk) => {
+          if (armed && chunk.toString('latin1').includes('commit\0')) {
+            cuts++
+            if (mode === 'before') return void client.destroy()
+            swallow = true
+          }
+          up.write(chunk)
+        })
+        up.on('data', (chunk) => {
+          if (swallow) client.destroy()
+          else client.write(chunk)
+        })
+      })
+      await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+      const url = new URL(rustDb.pg.url)
+      url.port = String((proxy.address() as AddressInfo).port)
+      let cut: RustServer | undefined
+      try {
+        cut = await startRust(binary!, {
+          env: { ...baseEnv(), DATABASE_URL: url.href, DIAZO_TEST_CANVAS_EDITS: '1' },
+        })
+        armed = true
+        const answer = await postEdit(
+          {
+            op: 'update_frame',
+            frameId: 'cut-frame',
+            patch: { name: `cut ${mode}`, html: `/a/cut-${mode}.png` },
+            by: 'cut',
+            now: BASE_NOW + 2000,
+          },
+          cut.port,
+        )
+        expect(answer.status).toBe(503)
+        expect(await answer.json()).toEqual({ error: 'the edit was not saved, try again' })
+        expect(cuts).toBe(1)
+        const rows = await rustDb.pg.query(
+          `select f.name, f.html, r.asset_id from frames f left join asset_refs r on r.frame_id = f.id where f.id = 'cut-frame'`,
+        )
+        if (mode === 'before') {
+          expect(rows).toEqual([{ name: 'Cut', html: '', asset_id: null }])
+        } else {
+          expect(rows).toEqual([{ name: 'cut after', html: '/a/cut-after.png', asset_id: 'cut-after' }])
+        }
+      } finally {
+        armed = false
+        cut?.child.kill()
+        proxy.close()
+      }
+    }
+  }, 60_000)
+
+  it('does not mount the edit route without its test setting', async () => {
+    const before = await snapshot(rustDb.pg)
+    const cases: Record<string, string>[] = [{}, { NODE_ENV: 'production' }]
+    for (const extra of cases) {
+      const gated = await startRust(binary!, { env: { ...baseEnv(), ...extra } })
+      try {
+        const answer = await postEdit(
+          {
+            op: 'update_frame',
+            frameId: 'frame-3',
+            patch: { name: 'written without setting' },
+            by: 'x',
+            now: BASE_NOW,
+          },
+          gated.port,
+        )
+        expect(answer.status).not.toBe(200)
+        expect(await snapshot(rustDb.pg)).toEqual(before)
+      } finally {
+        gated.child.kill()
+      }
+    }
+  })
+
   it('refuses an edit that does not fit and writes nothing', async () => {
     const before = await snapshot(rustDb.pg)
-    const response = await fetch(`http://127.0.0.1:${rust.port}/internal/canvas-edits`, {
-      method: 'POST',
-      headers: { 'x-diazo-secret': SECRET.toString('latin1'), 'content-type': 'application/json' },
-      body: JSON.stringify({
-        op: 'update_frame',
-        frameId: 'frame-1',
-        patch: { pageId: 'missing-page', html: '<p>/a/nope.png</p>' },
-        by: 'Vera',
-        now: BASE_NOW + 99,
-      }),
+    const response = await postEdit({
+      op: 'update_frame',
+      frameId: 'frame-1',
+      patch: { pageId: 'missing-page', html: '<p>/a/nope.png</p>' },
+      by: 'Vera',
+      now: BASE_NOW + 99,
     })
     expect(response.status).toBe(400)
     expect(await snapshot(rustDb.pg)).toEqual(before)
   })
-
-  it('never answers success when the database connection is cut during a write', async () => {
-    const before = await snapshot(rustDb.pg)
-    rustDb.pg.silence()
-    const response = await fetch(`http://127.0.0.1:${rust.port}/internal/canvas-edits`, {
-      method: 'POST',
-      headers: { 'x-diazo-secret': SECRET.toString('latin1'), 'content-type': 'application/json' },
-      body: JSON.stringify({
-        op: 'delete_token',
-        canvasId: CANVAS,
-        name: '--ink',
-        now: BASE_NOW + 100,
-      }),
-    })
-    expect(response.ok).toBe(false)
-    expect(await snapshot(rustDb.pg)).toEqual(before)
-  }, 15_000)
 })

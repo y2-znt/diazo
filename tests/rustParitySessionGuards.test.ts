@@ -9,6 +9,7 @@ const keys = [
   'DIAZO_TEST_SESSION_WRITES',
   'DIAZO_TEST_PASSWORD_BIN',
   'DIAZO_TEST_CANVAS_LOAD',
+  'DIAZO_TEST_CANVAS_EDITS',
   'BETTER_AUTH_SECRET',
   'BETTER_AUTH_URL',
 ]
@@ -36,6 +37,9 @@ describe('local trial settings', () => {
     delete process.env.DIAZO_TEST_PASSWORD_BIN
     process.env.DIAZO_TEST_CANVAS_LOAD = '1'
     expect(() => reloadEnv()).toThrow(/DIAZO_TEST_CANVAS_LOAD/)
+    delete process.env.DIAZO_TEST_CANVAS_LOAD
+    process.env.DIAZO_TEST_CANVAS_EDITS = '1'
+    expect(() => reloadEnv()).toThrow(/DIAZO_TEST_CANVAS_EDITS/)
   })
 })
 
@@ -44,7 +48,12 @@ const release = binary?.replace(`${path.sep}debug${path.sep}`, `${path.sep}relea
 
 describe.skipIf(!release || !existsSync(release))('release build', () => {
   it('refuses the trial settings at startup', () => {
-    for (const name of ['DIAZO_TEST_SESSION_WRITES', 'DIAZO_TEST_SESSION_PREVIEW', 'DIAZO_TEST_CANVAS_LOAD']) {
+    for (const name of [
+      'DIAZO_TEST_SESSION_WRITES',
+      'DIAZO_TEST_SESSION_PREVIEW',
+      'DIAZO_TEST_CANVAS_LOAD',
+      'DIAZO_TEST_CANVAS_EDITS',
+    ]) {
       const run = spawnSync(release!, [], {
         env: { PATH: process.env.PATH, [name]: '1' },
         encoding: 'utf8',
@@ -57,13 +66,15 @@ describe.skipIf(!release || !existsSync(release))('release build', () => {
 })
 
 describe.skipIf(!binary || !existsSync(binary))('production build', () => {
-  it('refuses the canvas load setting in production at startup', () => {
-    const run = spawnSync(binary!, [], {
-      env: { PATH: process.env.PATH, NODE_ENV: 'production', DIAZO_TEST_CANVAS_LOAD: '1' },
-      encoding: 'utf8',
-      timeout: 10_000,
-    })
-    expect(run.status).not.toBe(0)
-    expect(`${run.stdout}${run.stderr}`).toContain('DIAZO_TEST_CANVAS_LOAD')
+  it('refuses the canvas trial settings in production at startup', () => {
+    for (const name of ['DIAZO_TEST_CANVAS_LOAD', 'DIAZO_TEST_CANVAS_EDITS']) {
+      const run = spawnSync(binary!, [], {
+        env: { PATH: process.env.PATH, NODE_ENV: 'production', [name]: '1' },
+        encoding: 'utf8',
+        timeout: 10_000,
+      })
+      expect(run.status).not.toBe(0)
+      expect(`${run.stdout}${run.stderr}`).toContain(name)
+    }
   })
 })

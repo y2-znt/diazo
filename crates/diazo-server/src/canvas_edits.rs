@@ -111,7 +111,13 @@ struct FramePatch {
     locked: Option<bool>,
     z: Option<f64>,
     rotation: Option<f64>,
+    /// Absent leaves the record alone, `null` clears it.
+    #[serde(default, deserialize_with = "present")]
     approval: Option<Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -298,6 +304,9 @@ impl CanvasEdits {
     }
 
     async fn create_frame(&self, edit: CreateFrame) -> Result<(), EditError> {
+        if self.frame(&edit.id).await?.is_some() {
+            return Err(EditError::Invalid("frame already exists"));
+        }
         let canvas = self
             .canvas(&edit.canvas_id)
             .await?
@@ -792,7 +801,9 @@ impl CanvasEdits {
                 ))
             })
             .collect::<Result<Vec<_>, EditError>>()?;
-        histories.push((version.id.clone(), version.saved_at));
+        if !histories.iter().any(|(id, _)| *id == version.id) {
+            histories.push((version.id.clone(), version.saved_at));
+        }
         histories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let excess: Vec<String> = histories.into_iter().skip(50).map(|(id, _)| id).collect();
         if !excess.is_empty() {
