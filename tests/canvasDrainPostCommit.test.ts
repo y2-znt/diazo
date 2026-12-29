@@ -108,7 +108,94 @@ describe('post-commit faults', () => {
     expect(await log.drainWrites()).toEqual([])
     expect(db.r).toEqual({ x: 2, y: 2 })
   })
+
+  for (const settledFirst of [true, false])
+    it(`an ambiguous failure replays a covering newer write that may have started (${settledFirst ? 'settled' : 'in flight'})`, async () => {
+      const log: typeof import('../server/db/writeLog.ts') = await import('../server/db/writeLog.ts')
+      let row = 0
+      let oldCalls = 0
+      let newCalls = 0
+      let commitOld = () => {}
+      let answerNew = () => {}
+      const oldWrite = async () => {
+        if (++oldCalls === 1) {
+          await new Promise<void>((resolve) => (commitOld = resolve))
+          row = 1
+          throw new Error('lost after commit')
+        }
+        row = 1
+      }
+      const newWrite = async () => {
+        row = 2
+        if (++newCalls === 1 && !settledFirst) await new Promise<void>((resolve) => (answerNew = resolve))
+      }
+      const keys = log.writeSlot('t', 'c', 'r')
+      log.swallow(log.inOrder('c', oldWrite), oldWrite, keys, 'c')
+      log.swallow(log.inOrder('c', newWrite), newWrite, keys, 'c')
+      await vi.advanceTimersByTimeAsync(10_001)
+      expect(row).toBe(2)
+
+      commitOld()
+      await vi.advanceTimersByTimeAsync(20)
+      if (!settledFirst) answerNew()
+      await vi.advanceTimersByTimeAsync(20)
+      expect(row).toBe(2)
+      await vi.advanceTimersByTimeAsync(300_000)
+      expect(row).toBe(2)
+
+      expect(await log.drainWrites()).toEqual([])
+      expect(row).toBe(2)
+      expect(oldCalls).toBe(1)
+    })
 })
+
+describe('healthy path', () => {
+  for (const url of ['postgres://x', ''])
+    for (const kind of ['swallow', 'waitedFor'] as const)
+      it(`20 overlapping writes cost 20 queries with ${kind} ${url ? 'with' : 'without'} DATABASE_URL`, async () => {
+        vi.stubEnv('DATABASE_URL', url)
+        const log: typeof import('../server/db/writeLog.ts') = await import('../server/db/writeLog.ts')
+        let calls = 0
+        let row = 0
+        const seen: number[] = []
+        for (let i = 1; i <= 20; i++) {
+          const w = async () => {
+            calls++
+            await new Promise<void>((resolve) => setTimeout(resolve, 5))
+            row = i
+            seen.push(i)
+          }
+          if (kind === 'swallow') log.swallow(log.inOrder('c', w), w, 'frames:c:r', 'c')
+          else void log.waitedFor('c', w, w, 'frames:c:r')
+          await vi.advanceTimersByTimeAsync(2)
+        }
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(calls).toBe(20)
+        expect(row).toBe(20)
+        expect(seen).toEqual(Array.from({ length: 20 }, (_, i) => i + 1))
+        expect(await log.drainWrites()).toEqual([])
+        expect(calls).toBe(20)
+      })
+
+  it('a write outside the log keeps the last word over a burst', async () => {
+    const log: typeof import('../server/db/writeLog.ts') = await import('../server/db/writeLog.ts')
+    let row = ''
+    const w = (value: string) => async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 5))
+      row = value
+    }
+    log.swallow(log.inOrder('h', w('delivery1')), w('delivery1'), 'webhooks:h', 'h')
+    log.swallow(log.inOrder('h', w('delivery2')), w('delivery2'), 'webhooks:h', 'h')
+    void log.inOrder('h', w('user edit'))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(row).toBe('user edit')
+  })
+})
+
+interface AskedWrite {
+  apply: Apply
+  on: boolean
+}
 
 async function simulate(seed: number, mode: Mode) {
   vi.resetModules()
@@ -121,6 +208,25 @@ async function simulate(seed: number, mode: Mode) {
   let healthy = false
   let commits = 0
   let askedCount = 0
+  let okWhileFaulty = 0
+  let staleWhileFaulty = 0
+  const snapshot = (rows: Db) => JSON.stringify(rows, Object.keys(rows).sort().concat('x', 'y'))
+  /* An ok drain promises every write accepted before it started is in the
+     database. A cycle drain may finish after unseal while newer writes are
+     asked; those are left to the log, so only check when none arrived. */
+  const checkDrain = (failures: UnlandedWrite[], accepted: number) => {
+    if (failures.length !== 0) return
+    okWhileFaulty++
+    if (asked.length !== accepted) return
+    const expected: Db = {}
+    for (const entry of asked) if (entry.on) entry.apply(expected)
+    const want = snapshot(expected)
+    const got = snapshot(db)
+    if (got !== want) {
+      staleWhileFaulty++
+      trace.push(`-- drain ok during faults: want ${want} got ${got}`)
+    }
+  }
   const exec =
     (label: string, apply: Apply, ghostFirst = true, first = { v: true }) =>
     async () => {
@@ -152,15 +258,16 @@ async function simulate(seed: number, mode: Mode) {
   const jobs = ['a', 'b']
   jobs.forEach((job) => log.follow(job))
   const landings: Promise<unknown>[] = []
-  const asked: { apply: Apply; on: boolean }[] = []
+  const asked: AskedWrite[] = []
 
   const drainCycle = async () => {
     trace.push('-- drain cycle')
     log.sealWrites()
     log.followAll()
+    const accepted = asked.length
     landings.push(
       log.drainWrites().then(
-        () => {},
+        (failures) => checkDrain(failures, accepted),
         () => {},
       ),
     )
@@ -171,9 +278,10 @@ async function simulate(seed: number, mode: Mode) {
       const apply: Apply = (to) => {
         to[row] = { x: n, y: n }
       }
+      const entry: AskedWrite = { apply, on: true }
       const redo = exec(`#${n} blocked ${row}`, apply)
       trace.push(`#${n} blocked ${row}`)
-      asked.push({ apply, on: true })
+      asked.push(entry)
       faults.blocked++
       log.blockWrite('t', redo, log.writeSlot('t', 'c', row), 'c')
     }
@@ -228,12 +336,12 @@ async function simulate(seed: number, mode: Mode) {
     }
     const label = `#${n} ${keys[0]}${kind >= 0.8 ? ' delete' : ''}`
     const waited = r() < 0.3
+    const entry: AskedWrite = { apply, on: true }
     const work = exec(label, apply, !waited)
     trace.push(`${label} asked`)
     if (kind < 0.35 && r() < 0.5) {
       keys = [log.writeSlot(...base, 'x'), log.writeSlot(...base, 'y'), log.writeSlot(...base, 'row')]
     }
-    const entry = { apply, on: true }
     asked.push(entry)
     const queue = r() < 0.25 ? 'd' : 'c'
     if (waited) {
@@ -258,9 +366,14 @@ async function simulate(seed: number, mode: Mode) {
     await vi.advanceTimersByTimeAsync(r() < 0.3 ? 12_000 * r() : r() * 60)
   }
 
-  healthy = true
+  /* a drain while faults are still active: if it answers ok, the row must match */
   log.sealWrites()
   log.followAll()
+  const accepted = asked.length
+  const faulty = log.drainWrites().then((failures) => checkDrain(failures, accepted))
+  await vi.advanceTimersByTimeAsync(200_000)
+  await faulty
+  healthy = true
   let result: UnlandedWrite[] = []
   const draining = log.drainWrites().then((failures) => {
     result = failures
@@ -279,6 +392,8 @@ async function simulate(seed: number, mode: Mode) {
     staleAtOk: atOk !== want,
     wrong: got !== want,
     late: commits - commitsAtOk,
+    okWhileFaulty,
+    staleWhileFaulty,
     faults,
     trace,
     want,
@@ -297,6 +412,8 @@ for (const [name, mode] of Object.entries({
     let staleAtOk = 0
     let late = 0
     let notOk = 0
+    let okWhileFaulty = 0
+    let staleWhileFaulty = 0
     const faults = { lateAnswers: 0, errorsAfterCommit: 0, blocked: 0 }
     let first: { seed: number; want: string; got: string; trace: string[] } | undefined
     for (let seed = 1; seed <= SEEDS; seed++) {
@@ -304,6 +421,8 @@ for (const [name, mode] of Object.entries({
       faults.lateAnswers += outcome.faults.lateAnswers
       faults.errorsAfterCommit += outcome.faults.errorsAfterCommit
       faults.blocked += outcome.faults.blocked
+      okWhileFaulty += outcome.okWhileFaulty
+      staleWhileFaulty += outcome.staleWhileFaulty
       if (!outcome.ok) notOk++
       if (outcome.ok && outcome.staleAtOk) staleAtOk++
       if (outcome.ok && (outcome.wrong || outcome.staleAtOk)) {
@@ -320,5 +439,12 @@ for (const [name, mode] of Object.entries({
     expect(faults.lateAnswers).toBeGreaterThan(0)
     expect(faults.errorsAfterCommit).toBeGreaterThan(0)
     if (mode.blocked) expect(faults.blocked).toBeGreaterThan(0)
-    expect.soft({ bad, staleAtOk, late, notOk }).toEqual({ bad: 0, staleAtOk: 0, late: 0, notOk: 0 })
+    expect(okWhileFaulty).toBeGreaterThan(0)
+    expect.soft({ bad, staleAtOk, late, notOk, staleWhileFaulty }).toEqual({
+      bad: 0,
+      staleAtOk: 0,
+      late: 0,
+      notOk: 0,
+      staleWhileFaulty: 0,
+    })
   }, 180_000)

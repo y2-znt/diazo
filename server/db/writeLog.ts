@@ -25,8 +25,9 @@ import { loggable, refusal, writeTable, WriteLost } from './failure.ts'
  * replayed in order. While an older write is still in flight, newer overlapping
  * writes are kept so a late completion cannot win over them. If an older write
  * lands late, or fails with an error that leaves it possibly in the database,
- * the newer overlapping writes are marked dirty and made again after it. A
- * replay that a newer clean success already covers is dropped before it runs.
+ * the newer overlapping writes that may already have reached the database are
+ * marked dirty and made again after it. A replay that a newer clean success
+ * already covers is dropped before it runs.
  * Replays go through the same `inOrder` queue as new writes and re-check their
  * place inside it.
  *
@@ -39,6 +40,8 @@ type WriteKeys = string | readonly string[]
 
 interface Write {
   id: number
+  /** when it was asked for */
+  askedAt: number
   /** the complete scopes this write covers, when known */
   keys?: string[]
   /** the queue its real writes and replays go through */
@@ -264,6 +267,15 @@ function hasOlderActive(write: Write): boolean {
   return legacyPendingBefore(write.id)
 }
 
+/** Whether `newer`, not settled yet, may already be in the database when `older`
+ *  ends. In one queue a newer write only starts once the older one is over or
+ *  has used up its turn; writes without a group are assumed to share one queue
+ *  per slot (library, curation and versions do). */
+function mayHaveCrossed(older: Write, newer: Write): boolean {
+  if (older.group !== newer.group) return true
+  return Date.now() - older.askedAt >= WRITE_TURN_MS / 2
+}
+
 /** Drop a superseded entry that will never be replayed. */
 function abandonWrite(write: Write): void {
   if (write.unlanded !== undefined && write.dropped) {
@@ -359,7 +371,7 @@ function handleKeyedLanded(write: Write, schedule = true): void {
   for (const entry of overlaps) {
     if (entry === write || entry.id <= write.id) continue
     if (!entry.settled) {
-      if (entry.keys) entry.dirty = true
+      if (entry.keys && mayHaveCrossed(write, entry)) entry.dirty = true
       continue
     }
     if (!journalSet.has(entry) || entry.unlanded !== undefined) continue
@@ -373,7 +385,7 @@ function handleKeyedLanded(write: Write, schedule = true): void {
   if ((markedDirty || write.dirty) && !sealed && (schedule || write.dirty)) scheduleDirtyReplay()
 }
 
-function handleKeyedFailed(write: Write, reason: unknown): void {
+function handleKeyedFailed(write: Write, reason: unknown, schedule = true): void {
   write.settled = true
   delete write.dirty
   write.unlanded = { error: reason }
@@ -397,15 +409,22 @@ function handleKeyedFailed(write: Write, reason: unknown): void {
       return
     }
   } else {
-    /* The write may be in the database: a newer write it overlapped may have
-     * to be made again after this one, once settled or when it lands. */
+    /* The write may be in the database: a newer write it overlapped and may
+     * have started before must be made again after this one, once settled or
+     * when it lands. A settled one is repaired without waiting for a drain. */
+    let markedDirty = false
     for (const entry of overlappingActive(write.keys)) {
       if (entry === write || entry.id <= write.id || !entry.keys) continue
       if (entry.settled) {
         if (!journalSet.has(entry) || entry.unlanded !== undefined) continue
+        entry.dirty = true
+        markedDirty = true
+      } else {
+        if (!mayHaveCrossed(write, entry)) continue
+        entry.dirty = true
       }
-      entry.dirty = true
     }
+    if (schedule && markedDirty && !sealed) scheduleDirtyReplay()
   }
   if (stopping || write.job) write.refused = { error: reason }
   journalSet.add(write)
@@ -434,6 +453,7 @@ function handleLegacyFailed(write: Write, reason: unknown): void {
 function blockedLanded(entry: BlockedWrite): void {
   const write: Write = {
     id: entry.id,
+    askedAt: Date.now(),
     ...(entry.keys ? { keys: entry.keys } : {}),
     ...(entry.group ? { group: entry.group } : {}),
     ...(entry.redo ? { again: entry.redo } : {}),
@@ -530,8 +550,10 @@ const queues = new Map<string, Promise<void>>()
 
 /** A write that takes longer lets the next ones go: its connection may be dead,
  *  and they must not wait for it for ever. If its answer comes later, it may
- *  have landed after them: the newer writes still active are marked dirty and
- *  made again after it. */
+ *  have landed after the newer writes that started meanwhile: those still active
+ *  are marked dirty and made again after it. Within one queue a newer write only
+ *  starts after the older one has used up its turn, so an older write that ended
+ *  well within half a turn never dirties it. */
 export const WRITE_TURN_MS = 10_000
 
 const turn = (write: Promise<unknown>) =>
@@ -579,6 +601,7 @@ function remember<T>(
   const keys = normalizeKeys(keysInput)
   const write: Write = {
     id: nextId++,
+    askedAt: Date.now(),
     ...(keys ? { keys } : {}),
     ...(group ? { group } : {}),
     ...(job ? { job } : {}),
@@ -647,6 +670,7 @@ export function waitedFor<T>(
   const keys = normalizeKeys(keysInput)
   const kept: Write = {
     id: nextId++,
+    askedAt: Date.now(),
     ...(keys ? { keys } : {}),
     group: name,
     again,
@@ -802,7 +826,7 @@ async function replayJournalEntry(write: Write): Promise<ReplayOutcome> {
       return {}
     } catch (err) {
       const error = refusal(err)
-      handleKeyedFailed(write, error)
+      handleKeyedFailed(write, error, false)
       return { error: err }
     }
   }
