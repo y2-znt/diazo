@@ -14,6 +14,7 @@ use std::{
 };
 
 use axum::http::{HeaderMap, header::COOKIE};
+use tokio_postgres::Row;
 
 use crate::database::{Database, reasons};
 use cookies::{Cookies, Secret};
@@ -48,6 +49,14 @@ struct Session {
     impersonated: bool,
 }
 
+/// Who a valid session belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Viewer {
+    pub user_id: String,
+    /// An admin viewing as this person: reads are theirs, changes are not.
+    pub impersonated: bool,
+}
+
 const QUERY: &str = include_str!("../queries/session.sql");
 
 impl Sessions {
@@ -67,10 +76,38 @@ impl Sessions {
         }
     }
 
+    /// Who a request comes from, when it carries a valid session.
+    pub async fn viewer(&self, headers: &HeaderMap) -> Option<Viewer> {
+        let (session, _) = self.checked(headers).await?;
+        Some(Viewer {
+            user_id: session.user_id,
+            impersonated: session.impersonated,
+        })
+    }
+
+    /// Who a request comes from now, for a decision Rust makes alone. A session
+    /// Node would only extend still holds, and no answer from the database is an
+    /// error, not a signed-out visitor. Extending such a session is left to the
+    /// native room and session work in 60-6.
+    pub(crate) async fn current(&self, headers: &HeaderMap) -> Result<Option<Viewer>, Failure> {
+        let Some(token) = Cookies::read(headers.get_all(COOKIE))
+            .and_then(|cookies| cookies.signed(&self.session_cookie, &self.secret))
+        else {
+            return Ok(None);
+        };
+        let rows = self.database.owned_rows(QUERY, &[&token]).await?;
+        let session = rows.first().map(session_of).transpose()?;
+        Ok(session
+            .filter(|session| session.expires_at_ms >= now_ms())
+            .map(|session| Viewer {
+                user_id: session.user_id,
+                impersonated: session.impersonated,
+            }))
+    }
+
     /// The id of the user a GET request comes from.
     pub async fn user(&self, headers: &HeaderMap) -> Option<String> {
-        let (session, _) = self.checked(headers).await?;
-        Some(session.user_id)
+        self.viewer(headers).await.map(|viewer| viewer.user_id)
     }
 
     /// The id of the user a request that changes their own rows comes from,
@@ -108,15 +145,16 @@ impl Sessions {
 
     async fn look_up(&self, token: &str) -> Result<Option<Session>, Failure> {
         let rows = self.database.rows(QUERY, &[token]).await?;
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        Ok(Some(Session {
-            user_id: row.try_get("user_id")?,
-            expires_at_ms: row.try_get("expires_at_ms")?,
-            impersonated: row.try_get("impersonated")?,
-        }))
+        rows.first().map(session_of).transpose()
     }
+}
+
+fn session_of(row: &Row) -> Result<Session, Failure> {
+    Ok(Session {
+        user_id: row.try_get("user_id")?,
+        expires_at_ms: row.try_get("expires_at_ms")?,
+        impersonated: row.try_get("impersonated")?,
+    })
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -145,5 +183,26 @@ mod tests {
         assert!(!node_would_write(fresh - 1, now, false), "not remembered");
         assert!(!node_would_write(now, now, false), "its last millisecond");
         assert!(node_would_write(now - 1, now, false), "expired");
+    }
+
+    #[tokio::test]
+    async fn a_session_the_database_cannot_read_is_not_a_signed_out_visitor() -> Result<(), Failure>
+    {
+        let settings = Settings {
+            secret: "secret",
+            origin: "http://127.0.0.1",
+        };
+        let database = Arc::new(Database::new("postgres://127.0.0.1:9/none", None)?);
+        let sessions = Sessions::new(database, &settings);
+        let mut headers = HeaderMap::new();
+        assert!(sessions.current(&headers).await?.is_none(), "no cookie");
+        // Signed by better-call 1's `signCookieValue('token', 'secret')`.
+        headers.insert(
+            COOKIE,
+            "better-auth.session_token=token.6UERDj0r%2FoJiHw4%2BFDRzDXMF0QbF9oyHFl0LJ6RhGko%3D"
+                .parse()?,
+        );
+        assert!(sessions.current(&headers).await.is_err());
+        Ok(())
     }
 }

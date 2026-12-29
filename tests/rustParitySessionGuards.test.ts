@@ -10,6 +10,7 @@ const keys = [
   'DIAZO_TEST_PASSWORD_BIN',
   'DIAZO_TEST_CANVAS_LOAD',
   'DIAZO_TEST_CANVAS_EDITS',
+  'DIAZO_TEST_CANVAS_OWNER',
   'BETTER_AUTH_SECRET',
   'BETTER_AUTH_URL',
 ]
@@ -40,6 +41,9 @@ describe('local trial settings', () => {
     delete process.env.DIAZO_TEST_CANVAS_LOAD
     process.env.DIAZO_TEST_CANVAS_EDITS = '1'
     expect(() => reloadEnv()).toThrow(/DIAZO_TEST_CANVAS_EDITS/)
+    delete process.env.DIAZO_TEST_CANVAS_EDITS
+    process.env.DIAZO_TEST_CANVAS_OWNER = '1'
+    expect(() => reloadEnv()).toThrow(/DIAZO_TEST_CANVAS_OWNER/)
   })
 })
 
@@ -53,6 +57,7 @@ describe.skipIf(!release || !existsSync(release))('release build', () => {
       'DIAZO_TEST_SESSION_PREVIEW',
       'DIAZO_TEST_CANVAS_LOAD',
       'DIAZO_TEST_CANVAS_EDITS',
+      'DIAZO_TEST_CANVAS_OWNER',
     ]) {
       const run = spawnSync(release!, [], {
         env: { PATH: process.env.PATH, [name]: '1' },
@@ -67,7 +72,7 @@ describe.skipIf(!release || !existsSync(release))('release build', () => {
 
 describe.skipIf(!binary || !existsSync(binary))('production build', () => {
   it('refuses the canvas trial settings in production at startup', () => {
-    for (const name of ['DIAZO_TEST_CANVAS_LOAD', 'DIAZO_TEST_CANVAS_EDITS']) {
+    for (const name of ['DIAZO_TEST_CANVAS_LOAD', 'DIAZO_TEST_CANVAS_EDITS', 'DIAZO_TEST_CANVAS_OWNER']) {
       const run = spawnSync(binary!, [], {
         env: { PATH: process.env.PATH, NODE_ENV: 'production', [name]: '1' },
         encoding: 'utf8',

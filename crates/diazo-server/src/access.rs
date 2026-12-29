@@ -6,7 +6,8 @@
 //! and that is not looked at here.
 //!
 //! The rights come from Node and are kept until the canvas changes: they move
-//! its number on like any other change.
+//! its number on like any other change. Under `DIAZO_TEST_CANVAS_OWNER=1` they
+//! come from Postgres instead (`canvas_access`), fresh on every check.
 
 use std::{
     collections::HashMap,
@@ -17,6 +18,7 @@ use std::{
 use axum::http::{HeaderMap, HeaderName};
 
 use crate::{
+    canvas_access::{CanvasAccess, Role},
     canvases::lock,
     node::{Node, encoded},
     session::Sessions,
@@ -52,6 +54,8 @@ struct Right {
 pub struct Access {
     sessions: Sessions,
     node: Arc<Node>,
+    /// Set under `DIAZO_TEST_CANVAS_OWNER=1`: roles come from Postgres, never Node.
+    canvas_access: Option<Arc<CanvasAccess>>,
     /// By what is asked for, as `Node` is asked, and user. Only of those who may open it.
     rights: Mutex<HashMap<(String, String), Right>>,
 }
@@ -61,12 +65,26 @@ impl Access {
         Self {
             sessions,
             node,
+            canvas_access: None,
+            rights: Mutex::default(),
+        }
+    }
+
+    /// Decides from Postgres instead of asking Node's `/role` route.
+    pub fn deciding(sessions: Sessions, node: Arc<Node>, canvas_access: Arc<CanvasAccess>) -> Self {
+        Self {
+            sessions,
+            node,
+            canvas_access: Some(canvas_access),
             rights: Mutex::default(),
         }
     }
 
     /// What the sender of a GET request may do there.
     pub async fn role(&self, headers: &HeaderMap, on: On<'_>) -> Option<&'static str> {
+        if let Some(access) = &self.canvas_access {
+            return access.read_role(headers, on).await.map(Role::as_str);
+        }
         let user = self.sessions.user(headers).await?;
         self.role_of(on, &user)
             .await
