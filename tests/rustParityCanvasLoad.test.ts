@@ -5,6 +5,7 @@
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import type { OutgoingHttpHeaders } from 'node:http'
+import { connect, createServer as createTcp, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -851,6 +852,112 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
     expect(JSON.parse(Buffer.from(comments.body, 'latin1').toString())).toHaveLength(100)
     console.log(`canvas load big: ${elapsed.toFixed(0)} ms`)
   }, 60_000)
+
+  it('gives up on a silent database after 5 s and lets Node answer the canvas', async () => {
+    const silentProxy = async () => {
+      const target = new URL(database.pg.url)
+      let silent = false
+      const sockets = new Set<Socket>()
+      const proxy = createTcp((client) => {
+        const up = connect(Number(target.port), '127.0.0.1')
+        sockets.add(client)
+        sockets.add(up)
+        const close = () => {
+          client.destroy()
+          up.destroy()
+          sockets.delete(client)
+          sockets.delete(up)
+        }
+        client.on('error', close)
+        up.on('error', close)
+        client.on('close', close)
+        up.on('close', close)
+        client.on('data', (chunk) => {
+          if (up.writable) up.write(chunk)
+        })
+        up.on('data', (chunk) => {
+          if (!silent && client.writable) client.write(chunk)
+        })
+      })
+      await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+      const url = new URL(database.pg.url)
+      url.port = String((proxy.address() as AddressInfo).port)
+      return {
+        url,
+        silence: () => {
+          silent = true
+        },
+        close: () => {
+          for (const socket of sockets) socket.destroy()
+          proxy.close()
+        },
+      }
+    }
+    const proxiedEnv = (url: URL) => ({
+      ...env,
+      DATABASE_URL: url.href,
+      BETTER_AUTH_URL: node.base,
+      NODE_SERVER_URL: middle.url,
+      DIAZO_TEST_CANVAS_LOAD: '1',
+    })
+    const canvasProxy = await silentProxy()
+    const commentsProxy = await silentProxy()
+    let slowCanvas: RustServer | undefined
+    let slowComments: RustServer | undefined
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    try {
+      slowCanvas = await startRust(binary as string, { env: proxiedEnv(canvasProxy.url) })
+      slowComments = await startRust(binary as string, { env: proxiedEnv(commentsProxy.url) })
+      // One open connection in the pool, so the next read starts a transaction instead of waiting for a new one.
+      const warm = await send(slowComments.port, 'GET', `/internal/test/canvases/${BIG}/comments`, {
+        'x-diazo-secret': secret,
+      })
+      expect([writtenBy(warm), warm.status]).toEqual(['rust', 200])
+      middle.holds = [{ match: /\/role\?/, release: gate }]
+      const askedBefore = middle.asked.length
+      const timed = async (server: RustServer, path: string, headers: Record<string, string>) => {
+        const started = performance.now()
+        const guard = setTimeout(() => server.child.kill('SIGKILL'), 9000)
+        try {
+          const answer = await send(server.port, 'GET', path, headers)
+          return { status: answer.status, by: writtenBy(answer), ms: performance.now() - started, answer }
+        } finally {
+          clearTimeout(guard)
+        }
+      }
+      const canvasAnswer = timed(slowCanvas, `/api/canvases/${BIG}`, { cookie: owner.header() })
+      await until(
+        () => middle.asked.slice(askedBefore).some((url) => /\/role\?/.test(url)),
+        'the canvas load to ask Node for its role',
+      )
+      canvasProxy.silence()
+      commentsProxy.silence()
+      const commentsAnswer = timed(slowComments, `/internal/test/canvases/${BIG}/comments`, {
+        'x-diazo-secret': secret,
+      })
+      release()
+      const [canvas, comments] = await Promise.all([canvasAnswer, commentsAnswer])
+      expect([canvas.by, canvas.status]).toEqual(['node', 200])
+      expect([comments.by, comments.status]).toEqual(['rust', 503])
+      expect(JSON.parse(Buffer.from(comments.answer.body, 'latin1').toString())).toEqual({
+        error: 'the canvas load is not available, try again',
+      })
+      for (const ms of [canvas.ms, comments.ms]) {
+        expect(ms).toBeGreaterThanOrEqual(4500)
+        expect(ms).toBeLessThan(7500)
+      }
+    } finally {
+      release()
+      middle.holds = []
+      canvasProxy.close()
+      commentsProxy.close()
+      slowCanvas?.child.kill()
+      slowComments?.child.kill()
+    }
+  }, 20_000)
 
   it('serves a library with its counts and index from the database', async () => {
     const loaded = await both(`/api/canvases/${LIBRARY}`, link)
