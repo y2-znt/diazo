@@ -177,6 +177,31 @@ describe('healthy path', () => {
         expect(calls).toBe(20)
       })
 
+  for (const [writes, ms, gap] of [
+    [20, 400, 0],
+    [300, 50, 0],
+    [40, 400, 300],
+  ] as const)
+    it(`a long healthy queue of ${writes} writes of ${ms} ms every ${gap} ms costs ${writes} queries with no replay`, async () => {
+      const log: typeof import('../server/db/writeLog.ts') = await import('../server/db/writeLog.ts')
+      let calls = 0
+      const seen: number[] = []
+      for (let i = 1; i <= writes; i++) {
+        const w = async () => {
+          calls++
+          await new Promise<void>((resolve) => setTimeout(resolve, ms))
+          seen.push(i)
+        }
+        log.swallow(log.inOrder('c', w), w, 'frames:c:r', 'c')
+        if (gap) await vi.advanceTimersByTimeAsync(gap)
+      }
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(calls).toBe(writes)
+      expect(seen).toEqual(Array.from({ length: writes }, (_, i) => i + 1))
+      expect(await log.drainWrites()).toEqual([])
+      expect(calls).toBe(writes)
+    })
+
   it('a write outside the log keeps the last word over a burst', async () => {
     const log: typeof import('../server/db/writeLog.ts') = await import('../server/db/writeLog.ts')
     let row = ''

@@ -268,12 +268,13 @@ function hasOlderActive(write: Write): boolean {
 }
 
 /** Whether `newer`, not settled yet, may already be in the database when `older`
- *  ends. In one queue a newer write only starts once the older one is over or
- *  has used up its turn; writes without a group are assumed to share one queue
- *  per slot (library, curation and versions do). */
+ *  ends. A newer write in another queue can start at any time. In one queue it
+ *  only starts after `older` ends or once a turn timer has fired since `older`
+ *  was asked; writes without a group are assumed to share one queue per slot
+ *  (library, curation and versions do). */
 function mayHaveCrossed(older: Write, newer: Write): boolean {
   if (older.group !== newer.group) return true
-  return Date.now() - older.askedAt >= WRITE_TURN_MS / 2
+  return lastOverrun >= older.askedAt
 }
 
 /** Drop a superseded entry that will never be replayed. */
@@ -551,14 +552,20 @@ const queues = new Map<string, Promise<void>>()
 /** A write that takes longer lets the next ones go: its connection may be dead,
  *  and they must not wait for it for ever. If its answer comes later, it may
  *  have landed after the newer writes that started meanwhile: those still active
- *  are marked dirty and made again after it. Within one queue a newer write only
- *  starts after the older one has used up its turn, so an older write that ended
- *  well within half a turn never dirties it. */
+ *  are marked dirty and made again after it. A newer write in one queue only
+ *  starts once this write is over or its turn timer has fired, so a long healthy
+ *  queue never dirties a write whose turn never expired. */
 export const WRITE_TURN_MS = 10_000
+
+/** when a queue last let the next write go before the current one had ended */
+let lastOverrun = -Infinity
 
 const turn = (write: Promise<unknown>) =>
   new Promise<void>((over) => {
-    const timer = setTimeout(over, WRITE_TURN_MS)
+    const timer = setTimeout(() => {
+      lastOverrun = Date.now()
+      over()
+    }, WRITE_TURN_MS)
     const end = () => {
       clearTimeout(timer)
       over()
