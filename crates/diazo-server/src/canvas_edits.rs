@@ -1,0 +1,1201 @@
+//! Canvas writes moved to Rust under a local trial (DIA-59-3): frames, pages,
+//! design tokens and frame versions, each edit in one transaction, with the
+//! asset references of a frame rewritten in the same transaction. Called by
+//! Node's internal route while Node still owns the canvas memory.
+
+use std::{collections::HashSet, error::Error, path::PathBuf, sync::Arc};
+
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use tokio_postgres::Row;
+
+use crate::{
+    database::{Database, Param, reasons},
+    json::Json,
+    preferences::secret_matches,
+};
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+const FRAME_UPSERT: &str = include_str!("../queries/canvas_edit_frame_upsert.sql");
+const FRAME_DELETE: &str = include_str!("../queries/canvas_edit_frame_delete.sql");
+const ASSET_CLEAR: &str = include_str!("../queries/canvas_edit_asset_refs_clear.sql");
+const ASSET_INSERT: &str = include_str!("../queries/canvas_edit_asset_ref_insert.sql");
+const CANVAS_TOUCH: &str = include_str!("../queries/canvas_edit_canvas_touch.sql");
+const CANVAS_PAGES: &str = include_str!("../queries/canvas_edit_canvas_pages.sql");
+const CANVAS_THEMES: &str = include_str!("../queries/canvas_edit_canvas_token_themes.sql");
+const TOKEN_UPSERT: &str = include_str!("../queries/canvas_edit_token_upsert.sql");
+const TOKEN_DELETE: &str = include_str!("../queries/canvas_edit_token_delete.sql");
+const VERSION_INSERT: &str = include_str!("../queries/canvas_edit_version_insert.sql");
+const VERSION_DELETE: &str = include_str!("../queries/canvas_edit_version_delete.sql");
+const VERSIONS_FRAME_DELETE: &str =
+    include_str!("../queries/canvas_edit_versions_frame_delete.sql");
+const FRAME_ROW: &str = include_str!("../queries/canvas_edit_frame_row.sql");
+const CANVAS_ROW: &str = include_str!("../queries/canvas_edit_canvas_row.sql");
+const FRAMES_STACK: &str = include_str!("../queries/canvas_edit_frames_stack.sql");
+const TOKEN_ROW: &str = include_str!("../queries/canvas_edit_token_row.sql");
+const TOKENS_LIST: &str = include_str!("../queries/canvas_edit_tokens_list.sql");
+const VERSION_LATEST: &str = include_str!("../queries/canvas_edit_version_latest.sql");
+const VERSION_EXCESS: &str = include_str!("../queries/canvas_edit_version_excess.sql");
+const PENDING_VERSIONS: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
+const FRAMES_FIRST_PAGE: &str = include_str!("../queries/canvas_edit_frames_first_page.sql");
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Edit {
+    CreateFrame(CreateFrame),
+    UpdateFrame(UpdateFrame),
+    DeleteFrame(DeleteFrame),
+    SetPages(SetPages),
+    SetTokens(SetTokens),
+    RenameToken(RenameToken),
+    DeleteToken(DeleteToken),
+    SetTokenThemes(SetTokenThemes),
+    RenameTokenTheme(RenameTokenTheme),
+    SaveFrameVersion(SaveFrameVersion),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateFrame {
+    id: String,
+    canvas_id: String,
+    input: FrameInput,
+    by: String,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FrameInput {
+    name: String,
+    page_id: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    html: Option<String>,
+    demo: Option<bool>,
+    hidden: Option<bool>,
+    locked: Option<bool>,
+    z: Option<f64>,
+    rotation: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateFrame {
+    frame_id: String,
+    patch: FramePatch,
+    by: String,
+    now: i64,
+    #[serde(default)]
+    annotation: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FramePatch {
+    name: Option<String>,
+    page_id: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    html: Option<String>,
+    hidden: Option<bool>,
+    locked: Option<bool>,
+    z: Option<f64>,
+    rotation: Option<f64>,
+    /// Absent leaves the record alone, `null` clears it.
+    #[serde(default, deserialize_with = "present")]
+    approval: Option<Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteFrame {
+    frame_id: String,
+    #[serde(default)]
+    keep_history: bool,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetPages {
+    canvas_id: String,
+    pages: Vec<Value>,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetTokens {
+    canvas_id: String,
+    inputs: Vec<TokenInput>,
+    by: String,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TokenInput {
+    name: String,
+    #[serde(rename = "type")]
+    token_type: String,
+    value: String,
+    themes: Option<Value>,
+    description: Option<String>,
+    order: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenameToken {
+    canvas_id: String,
+    name: String,
+    new_name: String,
+    by: String,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteToken {
+    canvas_id: String,
+    name: String,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetTokenThemes {
+    canvas_id: String,
+    themes: Vec<String>,
+    by: String,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenameTokenTheme {
+    canvas_id: String,
+    from: String,
+    to: String,
+    by: String,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveFrameVersion {
+    version: VersionInput,
+    #[serde(default)]
+    always: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VersionInput {
+    id: String,
+    frame_id: String,
+    canvas_id: String,
+    html: String,
+    width: f64,
+    height: f64,
+    saved_at: i64,
+    saved_by: String,
+    saved_by_kind: Option<String>,
+    run_id: Option<String>,
+}
+
+pub struct CanvasEdits {
+    database: Arc<Database>,
+    versions: PathBuf,
+}
+
+enum EditError {
+    Invalid(&'static str),
+    NotFound,
+    Database(Failure),
+}
+
+impl From<Failure> for EditError {
+    fn from(error: Failure) -> Self {
+        Self::Database(error)
+    }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Said {
+    error: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct Done {
+    ok: bool,
+}
+
+impl CanvasEdits {
+    pub fn new(database: Arc<Database>, versions: PathBuf) -> Self {
+        Self { database, versions }
+    }
+
+    pub(crate) fn permits(&self, headers: &HeaderMap) -> bool {
+        secret_matches(&self.versions, headers)
+    }
+
+    /// Applies one edit, all in one transaction. Success is said only once
+    /// the transaction is committed.
+    pub async fn edit(&self, body: &[u8]) -> Response {
+        let edit: Edit = match serde_json::from_slice(body) {
+            Ok(edit) => edit,
+            Err(_) => return said(StatusCode::BAD_REQUEST, "invalid canvas edit").await,
+        };
+        match self.apply(edit).await {
+            Ok(()) => match Json::of(&Done { ok: true }).await {
+                Ok(json) => json.answer_status(&HeaderMap::new(), StatusCode::OK).await,
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            },
+            Err(EditError::Invalid(message)) => said(StatusCode::BAD_REQUEST, message).await,
+            Err(EditError::NotFound) => said(StatusCode::NOT_FOUND, "not found").await,
+            Err(EditError::Database(error)) => {
+                eprintln!("canvas edit failed: {}", reasons(&*error));
+                said(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the edit was not saved, try again",
+                )
+                .await
+            }
+        }
+    }
+
+    async fn apply(&self, edit: Edit) -> Result<(), EditError> {
+        match edit {
+            Edit::CreateFrame(edit) => self.create_frame(edit).await,
+            Edit::UpdateFrame(edit) => self.update_frame(edit).await,
+            Edit::DeleteFrame(edit) => self.delete_frame(edit).await,
+            Edit::SetPages(edit) => self.set_pages(edit).await,
+            Edit::SetTokens(edit) => self.set_tokens(edit).await,
+            Edit::RenameToken(edit) => self.rename_token(edit).await,
+            Edit::DeleteToken(edit) => self.delete_token(edit).await,
+            Edit::SetTokenThemes(edit) => self.set_token_themes(edit).await,
+            Edit::RenameTokenTheme(edit) => self.rename_token_theme(edit).await,
+            Edit::SaveFrameVersion(edit) => self.save_frame_version(edit).await,
+        }
+    }
+
+    async fn rows(&self, query: &str, parameters: &[&str]) -> Result<Vec<Row>, EditError> {
+        Ok(self.database.owned_rows(query, parameters).await?)
+    }
+
+    async fn write(&self, steps: Vec<(&str, Vec<Param>)>) -> Result<(), EditError> {
+        self.database.write_owned_steps(&steps).await?;
+        Ok(())
+    }
+
+    async fn create_frame(&self, edit: CreateFrame) -> Result<(), EditError> {
+        if self.frame(&edit.id).await?.is_some() {
+            return Err(EditError::Invalid("frame already exists"));
+        }
+        let canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let pages = pages_of(&edit.canvas_id, canvas.pages.as_deref());
+        let first = pages
+            .first()
+            .cloned()
+            .ok_or(EditError::Invalid("canvas has no page"))?;
+        let page_id = edit.input.page_id.clone().unwrap_or_else(|| first.clone());
+        if !pages.contains(&page_id) {
+            return Err(EditError::Invalid("page not found"));
+        }
+        let frames = self.frames(&edit.canvas_id).await?;
+        let on_page: Vec<&StackFrame> = frames
+            .iter()
+            .filter(|frame| frame.page(&first) == page_id)
+            .collect();
+        let (mut x, mut y) = (edit.input.x, edit.input.y);
+        if x.is_none() || y.is_none() {
+            let rightmost = on_page
+                .iter()
+                .fold(0.0_f64, |most, frame| most.max(frame.x + frame.width));
+            x = Some(x.unwrap_or(if on_page.is_empty() {
+                120.0
+            } else {
+                rightmost + 80.0
+            }));
+            y = Some(y.unwrap_or(120.0));
+        }
+        let front = on_page
+            .iter()
+            .map(|frame| frame.z.unwrap_or(frame.created_at as f64))
+            .fold(None, |most: Option<f64>, value| {
+                Some(most.map_or(value, |old| old.max(value)))
+            })
+            .map(|most| most + 1.0);
+        let frame = FrameRow {
+            id: edit.id.clone(),
+            canvas_id: edit.canvas_id.clone(),
+            page_id: Some(page_id),
+            name: edit.input.name,
+            x: x.unwrap_or(120.0),
+            y: y.unwrap_or(120.0),
+            width: edit.input.width.unwrap_or(640.0),
+            height: edit.input.height.unwrap_or(480.0),
+            html: edit.input.html.unwrap_or_default(),
+            created_at: edit.now,
+            updated_at: edit.now,
+            updated_by: edit.by,
+            demo: edit.input.demo.filter(|value| *value),
+            hidden: edit.input.hidden.filter(|value| *value),
+            locked: edit.input.locked.filter(|value| *value),
+            z: edit.input.z.or(front).or(Some(edit.now as f64)),
+            rotation: edit
+                .input
+                .rotation
+                .filter(|value| *value != 0.0 && !value.is_nan()),
+            approval: None,
+            lint: None,
+            checks: None,
+        };
+        let mut steps = frame_steps(&frame)?;
+        steps.push((CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]));
+        self.write(steps).await
+    }
+
+    async fn update_frame(&self, edit: UpdateFrame) -> Result<(), EditError> {
+        let mut frame = self
+            .frame(&edit.frame_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let canvas = self
+            .canvas(&frame.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let pages = pages_of(&frame.canvas_id, canvas.pages.as_deref());
+        let first = pages
+            .first()
+            .cloned()
+            .ok_or(EditError::Invalid("canvas has no page"))?;
+        let patch = edit.patch;
+        let design_changed = !edit.annotation
+            && ((patch
+                .html
+                .as_ref()
+                .is_some_and(|value| *value != frame.html))
+                || patch.width.is_some_and(|value| value != frame.width)
+                || patch.height.is_some_and(|value| value != frame.height));
+        let previous_approval = frame
+            .approval
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        if let Some(page_id) = &patch.page_id {
+            if !pages.iter().any(|page| page == page_id) {
+                return Err(EditError::Invalid("page not found"));
+            }
+            if frame.page_id.as_deref() != Some(page_id) && patch.z.is_none() {
+                let frames = self.frames(&frame.canvas_id).await?;
+                let front = frames
+                    .iter()
+                    .filter(|other| other.id != frame.id && other.page(&first) == *page_id)
+                    .map(|other| other.z.unwrap_or(other.created_at as f64))
+                    .fold(None, |most: Option<f64>, value| {
+                        Some(most.map_or(value, |old| old.max(value)))
+                    })
+                    .map(|most| most + 1.0);
+                if let Some(front) = front {
+                    frame.z = Some(front);
+                }
+            }
+            frame.page_id = Some(page_id.clone());
+        }
+        if let Some(name) = patch.name {
+            frame.name = name;
+        }
+        if let Some(x) = patch.x {
+            frame.x = x;
+        }
+        if let Some(y) = patch.y {
+            frame.y = y;
+        }
+        if let Some(width) = patch.width {
+            frame.width = width;
+        }
+        if let Some(height) = patch.height {
+            frame.height = height;
+        }
+        if let Some(html) = patch.html {
+            frame.html = html;
+        }
+        if let Some(hidden) = patch.hidden {
+            frame.hidden = Some(hidden);
+        }
+        if let Some(locked) = patch.locked {
+            frame.locked = Some(locked);
+        }
+        if let Some(z) = patch.z {
+            frame.z = Some(z);
+        }
+        if let Some(rotation) = patch.rotation {
+            frame.rotation = Some(rotation);
+        }
+        if let Some(approval) = patch.approval {
+            frame.approval = match approval {
+                Value::Null => None,
+                value => Some(value.to_string()),
+            };
+        }
+        if design_changed
+            && let Some(approval) = previous_approval
+            && is_approved(&approval)
+        {
+            let mut reopened = match approval {
+                Value::Object(map) => {
+                    let mut map = map;
+                    map.remove("statusId");
+                    map
+                }
+                _ => Map::new(),
+            };
+            reopened.insert("status".into(), Value::String("needs_review".into()));
+            reopened.insert("category".into(), Value::String("review".into()));
+            reopened.insert("reopened".into(), Value::Bool(true));
+            frame.approval = Some(Value::Object(reopened).to_string());
+        }
+        frame.updated_at = edit.now.max(frame.updated_at + 1);
+        frame.updated_by = edit.by;
+        let mut steps = frame_steps(&frame)?;
+        steps.push((
+            CANVAS_TOUCH,
+            vec![text(&frame.canvas_id), bigint(frame.updated_at)],
+        ));
+        self.write(steps).await
+    }
+
+    async fn delete_frame(&self, edit: DeleteFrame) -> Result<(), EditError> {
+        let frame = self
+            .frame(&edit.frame_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let mut steps = vec![
+            (ASSET_CLEAR, vec![text(&edit.frame_id)]),
+            (FRAME_DELETE, vec![text(&edit.frame_id)]),
+        ];
+        if !edit.keep_history {
+            steps.push((VERSIONS_FRAME_DELETE, vec![text(&edit.frame_id)]));
+        }
+        steps.push((CANVAS_TOUCH, vec![text(&frame.canvas_id), bigint(edit.now)]));
+        self.write(steps).await
+    }
+
+    async fn set_pages(&self, edit: SetPages) -> Result<(), EditError> {
+        let canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let current = page_values(&edit.canvas_id, canvas.pages.as_deref());
+        let first = current
+            .first()
+            .and_then(|page| page.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut merged = Vec::with_capacity(edit.pages.len());
+        for page in &edit.pages {
+            let Value::Object(source) = page else {
+                return Err(EditError::Invalid("pages must be objects"));
+            };
+            let mut next = source.clone();
+            next.remove("startFrameId");
+            next.remove("background");
+            let id = next
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(kept) = current
+                .iter()
+                .find(|old| old.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                if let Some(value) = kept.get("startFrameId").filter(|value| truthy(value)) {
+                    next.insert("startFrameId".into(), value.clone());
+                }
+                if let Some(value) = kept.get("background").filter(|value| truthy(value)) {
+                    next.insert("background".into(), value.clone());
+                }
+            }
+            merged.push(Value::Object(next));
+        }
+        let ids: HashSet<&str> = merged
+            .iter()
+            .filter_map(|page| page.get("id").and_then(Value::as_str))
+            .collect();
+        let guides = guides_kept(canvas.guides.as_deref(), &ids);
+        let mut steps = Vec::new();
+        if !first.is_empty() {
+            steps.push((FRAMES_FIRST_PAGE, vec![text(&edit.canvas_id), text(&first)]));
+        }
+        steps.push((
+            CANVAS_PAGES,
+            vec![
+                text(&edit.canvas_id),
+                jsonb(Some(&Value::Array(merged))),
+                jsonb(guides.as_ref()),
+                bigint(edit.now),
+            ],
+        ));
+        self.write(steps).await
+    }
+
+    async fn set_tokens(&self, edit: SetTokens) -> Result<(), EditError> {
+        let canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let _ = canvas;
+        let mut rows: Vec<TokenRow> = self.tokens(&edit.canvas_id).await?;
+        let mut steps = Vec::new();
+        for input in edit.inputs {
+            let themes = input.themes.filter(json_truthy_keys);
+            if let Some(token) = rows.iter_mut().find(|token| token.name == input.name) {
+                token.token_type = input.token_type;
+                token.value = input.value;
+                token.themes = themes;
+                token.description = input.description.filter(|text| !text.is_empty());
+                if let Some(order) = input.order {
+                    token.order = order;
+                }
+                token.updated_at = edit.now;
+                token.updated_by = edit.by.clone();
+                steps.push(token_upsert(token));
+            } else {
+                let last = rows.iter().map(|token| token.order).fold(0.0_f64, f64::max);
+                let token = TokenRow {
+                    canvas_id: edit.canvas_id.clone(),
+                    name: input.name,
+                    token_type: input.token_type,
+                    value: input.value,
+                    themes,
+                    description: input.description.filter(|text| !text.is_empty()),
+                    order: input.order.unwrap_or(last + 1.0),
+                    updated_at: edit.now,
+                    updated_by: edit.by.clone(),
+                };
+                steps.push(token_upsert(&token));
+                rows.push(token);
+            }
+        }
+        steps.push((CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]));
+        self.write(steps).await
+    }
+
+    async fn rename_token(&self, edit: RenameToken) -> Result<(), EditError> {
+        let _canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let token = self
+            .token(&edit.canvas_id, &edit.name)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let renamed = TokenRow {
+            canvas_id: token.canvas_id.clone(),
+            name: edit.new_name,
+            token_type: token.token_type,
+            value: token.value,
+            themes: token.themes,
+            description: token.description,
+            order: token.order,
+            updated_at: edit.now,
+            updated_by: edit.by,
+        };
+        self.write(vec![
+            (TOKEN_DELETE, vec![text(&edit.canvas_id), text(&edit.name)]),
+            token_upsert(&renamed),
+            (CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]),
+        ])
+        .await
+    }
+
+    async fn delete_token(&self, edit: DeleteToken) -> Result<(), EditError> {
+        let _canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let _token = self
+            .token(&edit.canvas_id, &edit.name)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        self.write(vec![
+            (TOKEN_DELETE, vec![text(&edit.canvas_id), text(&edit.name)]),
+            (CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]),
+        ])
+        .await
+    }
+
+    async fn set_token_themes(&self, edit: SetTokenThemes) -> Result<(), EditError> {
+        let _canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let tokens = self.tokens(&edit.canvas_id).await?;
+        let mut steps = Vec::new();
+        for token in tokens {
+            let Some(Value::Object(themes)) = token.themes.clone() else {
+                continue;
+            };
+            let kept: Map<String, Value> = themes
+                .into_iter()
+                .filter(|(key, _)| edit.themes.contains(key))
+                .collect();
+            if kept.len()
+                == token
+                    .themes
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .map_or(0, Map::len)
+            {
+                continue;
+            }
+            let updated = TokenRow {
+                themes: (!kept.is_empty()).then_some(Value::Object(kept)),
+                updated_at: edit.now,
+                updated_by: edit.by.clone(),
+                ..token
+            };
+            steps.push(token_upsert(&updated));
+        }
+        let themes = (!edit.themes.is_empty())
+            .then(|| Value::Array(edit.themes.into_iter().map(Value::String).collect()));
+        steps.push((
+            CANVAS_THEMES,
+            vec![
+                text(&edit.canvas_id),
+                jsonb(themes.as_ref()),
+                bigint(edit.now),
+            ],
+        ));
+        self.write(steps).await
+    }
+
+    async fn rename_token_theme(&self, edit: RenameTokenTheme) -> Result<(), EditError> {
+        let canvas = self
+            .canvas(&edit.canvas_id)
+            .await?
+            .ok_or(EditError::NotFound)?;
+        let current: Vec<String> = canvas
+            .token_themes
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        if !current.contains(&edit.from) {
+            return Ok(());
+        }
+        let next: Vec<Value> = current
+            .iter()
+            .map(|theme| {
+                Value::String(if *theme == edit.from {
+                    edit.to.clone()
+                } else {
+                    theme.clone()
+                })
+            })
+            .collect();
+        let tokens = self.tokens(&edit.canvas_id).await?;
+        let mut steps = Vec::new();
+        for token in tokens {
+            let Some(Value::Object(themes)) = token.themes.clone() else {
+                continue;
+            };
+            if !themes.contains_key(&edit.from) {
+                continue;
+            }
+            let mut next_themes = themes;
+            let moved = next_themes.remove(&edit.from);
+            if let Some(moved) = moved {
+                next_themes.insert(edit.to.clone(), moved);
+            }
+            let updated = TokenRow {
+                themes: Some(Value::Object(next_themes)),
+                updated_at: edit.now,
+                updated_by: edit.by.clone(),
+                ..token
+            };
+            steps.push(token_upsert(&updated));
+        }
+        steps.push((
+            CANVAS_THEMES,
+            vec![
+                text(&edit.canvas_id),
+                jsonb(Some(&Value::Array(next))),
+                bigint(edit.now),
+            ],
+        ));
+        self.write(steps).await
+    }
+
+    async fn save_frame_version(&self, edit: SaveFrameVersion) -> Result<(), EditError> {
+        let version = edit.version;
+        let latest = self
+            .rows(VERSION_LATEST, &[&version.frame_id])
+            .await?
+            .into_iter()
+            .next();
+        if let Some(latest) = latest
+            && !edit.always
+        {
+            let latest_html: String = latest
+                .try_get("html")
+                .map_err(|e| EditError::Database(e.into()))?;
+            let latest_width: f64 = latest
+                .try_get("width")
+                .map_err(|e| EditError::Database(e.into()))?;
+            let latest_height: f64 = latest
+                .try_get("height")
+                .map_err(|e| EditError::Database(e.into()))?;
+            let latest_run: Option<String> = latest
+                .try_get("run_id")
+                .map_err(|e| EditError::Database(e.into()))?;
+            if latest_html == version.html
+                && latest_width == version.width
+                && latest_height == version.height
+                && latest_run == version.run_id
+            {
+                return Ok(());
+            }
+        }
+        let mut steps = vec![(
+            VERSION_INSERT,
+            vec![
+                text(&version.id),
+                text(&version.frame_id),
+                text(&version.canvas_id),
+                text(&version.html),
+                double(version.width),
+                double(version.height),
+                bigint(version.saved_at),
+                text(&version.saved_by),
+                nullable_text(version.saved_by_kind),
+                nullable_text(version.run_id),
+            ],
+        )];
+        let mut histories = self
+            .rows(VERSION_EXCESS, &[&version.frame_id])
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    column::<String>(row, "id")?,
+                    column::<i64>(row, "saved_at")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, EditError>>()?;
+        if !histories.iter().any(|(id, _)| *id == version.id) {
+            histories.push((version.id.clone(), version.saved_at));
+        }
+        histories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let excess: Vec<String> = histories.into_iter().skip(50).map(|(id, _)| id).collect();
+        if !excess.is_empty() {
+            let pending = self.rows(PENDING_VERSIONS, &[&version.frame_id]).await?;
+            let kept: HashSet<String> = pending
+                .iter()
+                .filter_map(|row| {
+                    row.try_get::<_, Option<String>>("before_version_id")
+                        .ok()
+                        .flatten()
+                })
+                .collect();
+            for id in excess {
+                if !kept.contains(&id) {
+                    steps.push((VERSION_DELETE, vec![text(&id)]));
+                }
+            }
+        }
+        self.write(steps).await
+    }
+
+    async fn canvas(&self, id: &str) -> Result<Option<CanvasRow>, EditError> {
+        let rows = self.rows(CANVAS_ROW, &[id]).await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(CanvasRow {
+            pages: opt_column(row, "pages")?,
+            guides: opt_column(row, "guides")?,
+            token_themes: opt_column(row, "token_themes")?,
+        }))
+    }
+
+    async fn frame(&self, id: &str) -> Result<Option<FrameRow>, EditError> {
+        let rows = self.rows(FRAME_ROW, &[id]).await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(FrameRow::from_row(row)?))
+    }
+
+    async fn frames(&self, canvas_id: &str) -> Result<Vec<StackFrame>, EditError> {
+        let rows = self.rows(FRAMES_STACK, &[canvas_id]).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(StackFrame {
+                    id: column(row, "id")?,
+                    page_id: opt_column(row, "page_id")?,
+                    z: opt_column(row, "z")?,
+                    created_at: column(row, "created_at")?,
+                    x: column(row, "x")?,
+                    width: column(row, "width")?,
+                })
+            })
+            .collect::<Result<Vec<_>, EditError>>()
+    }
+
+    async fn tokens(&self, canvas_id: &str) -> Result<Vec<TokenRow>, EditError> {
+        let rows = self.rows(TOKENS_LIST, &[canvas_id]).await?;
+        rows.iter().map(TokenRow::from_row).collect()
+    }
+
+    async fn token(&self, canvas_id: &str, name: &str) -> Result<Option<TokenRow>, EditError> {
+        let rows = self.rows(TOKEN_ROW, &[canvas_id, name]).await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(TokenRow::from_row(row)?))
+    }
+}
+
+struct CanvasRow {
+    pages: Option<String>,
+    guides: Option<String>,
+    token_themes: Option<String>,
+}
+
+struct StackFrame {
+    id: String,
+    page_id: Option<String>,
+    z: Option<f64>,
+    created_at: i64,
+    x: f64,
+    width: f64,
+}
+
+impl StackFrame {
+    fn page(&self, first: &str) -> String {
+        self.page_id.clone().unwrap_or_else(|| first.to_owned())
+    }
+}
+
+struct FrameRow {
+    id: String,
+    canvas_id: String,
+    page_id: Option<String>,
+    name: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    html: String,
+    created_at: i64,
+    updated_at: i64,
+    updated_by: String,
+    demo: Option<bool>,
+    hidden: Option<bool>,
+    locked: Option<bool>,
+    z: Option<f64>,
+    rotation: Option<f64>,
+    approval: Option<String>,
+    lint: Option<String>,
+    checks: Option<String>,
+}
+
+impl FrameRow {
+    fn from_row(row: &Row) -> Result<Self, EditError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            canvas_id: column(row, "canvas_id")?,
+            page_id: opt_column(row, "page_id")?,
+            name: column(row, "name")?,
+            x: column(row, "x")?,
+            y: column(row, "y")?,
+            width: column(row, "width")?,
+            height: column(row, "height")?,
+            html: column(row, "html")?,
+            created_at: column(row, "created_at")?,
+            updated_at: column(row, "updated_at")?,
+            updated_by: column(row, "updated_by")?,
+            demo: opt_column(row, "demo")?,
+            hidden: opt_column(row, "hidden")?,
+            locked: opt_column(row, "locked")?,
+            z: opt_column(row, "z")?,
+            rotation: opt_column(row, "rotation")?,
+            approval: opt_column(row, "approval")?,
+            lint: opt_column(row, "lint")?,
+            checks: opt_column(row, "checks")?,
+        })
+    }
+}
+
+struct TokenRow {
+    canvas_id: String,
+    name: String,
+    token_type: String,
+    value: String,
+    themes: Option<Value>,
+    description: Option<String>,
+    order: f64,
+    updated_at: i64,
+    updated_by: String,
+}
+
+impl TokenRow {
+    fn from_row(row: &Row) -> Result<Self, EditError> {
+        let themes = opt_column::<String>(row, "themes")?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        Ok(Self {
+            canvas_id: column(row, "canvas_id")?,
+            name: column(row, "name")?,
+            token_type: column(row, "type")?,
+            value: column(row, "value")?,
+            themes,
+            description: opt_column(row, "description")?,
+            order: column(row, "order")?,
+            updated_at: column(row, "updated_at")?,
+            updated_by: column(row, "updated_by")?,
+        })
+    }
+}
+
+fn frame_steps(frame: &FrameRow) -> Result<Vec<(&'static str, Vec<Param>)>, EditError> {
+    let mut steps = vec![(
+        FRAME_UPSERT,
+        vec![
+            text(&frame.id),
+            text(&frame.canvas_id),
+            nullable_text(frame.page_id.clone()),
+            text(&frame.name),
+            double(frame.x),
+            double(frame.y),
+            double(frame.width),
+            double(frame.height),
+            text(&frame.html),
+            bigint(frame.created_at),
+            bigint(frame.updated_at),
+            text(&frame.updated_by),
+            nullable_bool(frame.demo),
+            nullable_bool(frame.hidden),
+            nullable_bool(frame.locked),
+            nullable_double(frame.z),
+            nullable_double(frame.rotation),
+            raw_jsonb(frame.approval.as_deref()),
+            raw_jsonb(frame.lint.as_deref()),
+            raw_jsonb(frame.checks.as_deref()),
+        ],
+    )];
+    steps.push((ASSET_CLEAR, vec![text(&frame.id)]));
+    for asset in asset_ids(&frame.html) {
+        steps.push((ASSET_INSERT, vec![text(&asset), text(&frame.id)]));
+    }
+    Ok(steps)
+}
+
+fn token_upsert(token: &TokenRow) -> (&'static str, Vec<Param>) {
+    (
+        TOKEN_UPSERT,
+        vec![
+            text(&token.canvas_id),
+            text(&token.name),
+            text(&token.token_type),
+            text(&token.value),
+            jsonb(token.themes.as_ref()),
+            nullable_text(token.description.clone()),
+            double(token.order),
+            bigint(token.updated_at),
+            text(&token.updated_by),
+        ],
+    )
+}
+
+fn asset_ids(html: &str) -> Vec<String> {
+    let bytes = html.as_bytes();
+    let mut ids = Vec::new();
+    let mut at = 0;
+    while at + 3 <= bytes.len() {
+        if &bytes[at..at + 3] == b"/a/" {
+            let start = at + 3;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end > start && end < bytes.len() && bytes[end] == b'.' {
+                let mut ext = end + 1;
+                while ext < bytes.len()
+                    && (bytes[ext].is_ascii_lowercase() || bytes[ext].is_ascii_digit())
+                {
+                    ext += 1;
+                }
+                if ext > end + 1 {
+                    let id = &html[start..end];
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_owned());
+                    }
+                    at = ext;
+                    continue;
+                }
+            }
+        }
+        at += 1;
+    }
+    ids
+}
+
+fn pages_of(canvas: &str, raw: Option<&str>) -> Vec<String> {
+    let fallback = format!("{canvas}:page1");
+    let Some(raw) = raw else {
+        return vec![fallback];
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return vec![fallback];
+    };
+    let Some(items) = value.as_array() else {
+        return vec![fallback];
+    };
+    if items.is_empty() {
+        return vec![fallback];
+    }
+    items
+        .iter()
+        .filter_map(|page| page.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+fn page_values(canvas: &str, raw: Option<&str>) -> Vec<Value> {
+    if let Some(raw) = raw
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw)
+        && !items.is_empty()
+    {
+        return items;
+    }
+    vec![serde_json::json!({
+        "id": format!("{canvas}:page1"),
+        "name": "Page 1"
+    })]
+}
+
+fn guides_kept(raw: Option<&str>, pages: &HashSet<&str>) -> Option<Value> {
+    let value: Value = serde_json::from_str(raw?).ok()?;
+    let Value::Array(items) = value else {
+        return None;
+    };
+    let kept: Vec<Value> = items
+        .into_iter()
+        .filter(|guide| {
+            guide
+                .get("pageId")
+                .and_then(Value::as_str)
+                .is_some_and(|page| pages.contains(page))
+        })
+        .collect();
+    (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+fn json_truthy_keys(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => !text.is_empty(),
+        _ => false,
+    }
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn is_approved(approval: &Value) -> bool {
+    let Some(object) = approval.as_object() else {
+        return false;
+    };
+    let category = match object.get("category").and_then(Value::as_str) {
+        Some(category) => category,
+        None => match object.get("status").and_then(Value::as_str) {
+            Some("ready_for_dev") => "approved",
+            Some("needs_review") => "review",
+            _ => "draft",
+        },
+    };
+    matches!(category, "approved" | "done")
+}
+
+fn text(value: &str) -> Param {
+    Param::Text(value.to_owned())
+}
+
+fn bigint(value: i64) -> Param {
+    Param::Bigint(value)
+}
+
+fn double(value: f64) -> Param {
+    Param::Double(value)
+}
+
+fn nullable_text(value: Option<String>) -> Param {
+    Param::NullableText(value)
+}
+
+fn nullable_bool(value: Option<bool>) -> Param {
+    Param::NullableBool(value)
+}
+
+fn nullable_double(value: Option<f64>) -> Param {
+    Param::NullableDouble(value)
+}
+
+fn jsonb(value: Option<&Value>) -> Param {
+    nullable_text(value.filter(|value| !value.is_null()).map(Value::to_string))
+}
+
+fn raw_jsonb(raw: Option<&str>) -> Param {
+    nullable_text(raw.filter(|raw| *raw != "null").map(str::to_owned))
+}
+
+fn column<T>(row: &Row, name: &str) -> Result<T, EditError>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get(name)
+        .map_err(|error| EditError::Database(error.into()))
+}
+
+fn opt_column<T>(row: &Row, name: &str) -> Result<Option<T>, EditError>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get(name)
+        .map_err(|error| EditError::Database(error.into()))
+}
+
+async fn said(status: StatusCode, message: &'static str) -> Response {
+    match Json::of(&Said { error: message }).await {
+        Ok(json) => json.answer_status(&HeaderMap::new(), status).await,
+        Err(_) => status.into_response(),
+    }
+}
