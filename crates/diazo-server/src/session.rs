@@ -48,6 +48,14 @@ struct Session {
     impersonated: bool,
 }
 
+/// Who a valid session belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Viewer {
+    pub user_id: String,
+    /// An admin viewing as this person: reads are theirs, changes are not.
+    pub impersonated: bool,
+}
+
 const QUERY: &str = include_str!("../queries/session.sql");
 
 impl Sessions {
@@ -67,10 +75,18 @@ impl Sessions {
         }
     }
 
+    /// Who a request comes from, when it carries a valid session.
+    pub async fn viewer(&self, headers: &HeaderMap) -> Option<Viewer> {
+        let (session, _) = self.checked(headers).await?;
+        Some(Viewer {
+            user_id: session.user_id,
+            impersonated: session.impersonated,
+        })
+    }
+
     /// The id of the user a GET request comes from.
     pub async fn user(&self, headers: &HeaderMap) -> Option<String> {
-        let (session, _) = self.checked(headers).await?;
-        Some(session.user_id)
+        self.viewer(headers).await.map(|viewer| viewer.user_id)
     }
 
     /// The id of the user a request that changes their own rows comes from,

@@ -317,7 +317,11 @@ Status: current, updated 2026-12-26
 - A GET route of the Rust server checks who asks with one line, `access.role(headers, On::Canvas(id)).await?`
   or `On::Frame(id)` (`crates/diazo-server/src/access.rs`): the session from Postgres, the role from
   Node, kept until the canvas changes. A refusal or a failure is `None`, and Node answers, so its status and words are
-  the only ones. It does not see "view as", which may not write. Tests: `rustParityAccess.test.ts`.
+  the only ones. It does not see "view as", which may not write. Under the local trial
+  `DIAZO_TEST_CANVAS_OWNER=1` the role comes from Postgres instead, fresh on every check, with
+  the rules of `shared/canvasRole.ts` and `server/access.ts` (`canvas_access.rs`: reads, writes,
+  durable access, room join, room messages and role changes; a view-as session only views). Tests:
+  `rustParityAccess.test.ts`, `rustParityCanvasAccess.test.ts`.
 - The Rust server reads a version of a frame and the past of a design doc in Postgres itself
   (`crates/diazo-server/src/history.rs`). The list of a frame's versions stays on Node, which waits
   for the ones it has yet to write. Tests: `rustParityHistory.test.ts`.

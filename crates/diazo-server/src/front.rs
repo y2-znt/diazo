@@ -3,6 +3,7 @@
 //! the rooms, when they are there, take what they can before that.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Once},
     time::Duration,
@@ -11,7 +12,7 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, Bytes, HttpBody, to_bytes},
-    extract::{ConnectInfo, Path, Request, State},
+    extract::{ConnectInfo, Path, Query, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
         header::{
@@ -35,6 +36,7 @@ use tokio::io::copy_bidirectional;
 use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
+    canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
     canvas_load::CanvasLoad,
     canvas_route::CanvasRoute,
@@ -94,6 +96,7 @@ pub struct Parts {
     pub canvases: Option<CanvasRoute>,
     pub canvas_load: Option<CanvasLoad>,
     pub canvas_edits: Option<CanvasEdits>,
+    pub canvas_access: Option<Arc<CanvasAccess>>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
@@ -223,6 +226,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             get(canvas_comments),
         );
     }
+    if front.parts.canvas_access.is_some() {
+        router = router.route(
+            "/internal/test/canvases/{canvas}/access",
+            get(canvas_access),
+        );
+    }
     if front.parts.canvas_edits.is_some() {
         router = router.route(
             "/internal/canvas-edits",
@@ -310,6 +319,26 @@ async fn canvas_comments(
         return StatusCode::NOT_FOUND.into_response();
     }
     load.comments(&canvas, &headers).await
+}
+
+async fn canvas_access(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(canvas): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(access) = front.parts.canvas_access.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !access.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let message = query.get("message").map_or("cursor", String::as_str);
+    let editing = query.get("editing").is_some_and(|value| value == "1");
+    access
+        .snapshot_answer(&canvas, &headers, message, editing)
+        .await
 }
 
 async fn model_account_change(

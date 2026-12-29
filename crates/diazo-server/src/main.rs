@@ -15,6 +15,7 @@ use diazo_server::{
     access::Access,
     agent_default::AgentDefault,
     agent_keys::AgentKeys,
+    canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
     canvas_load::CanvasLoad,
     canvas_route::CanvasRoute,
@@ -71,12 +72,14 @@ fn check_trial_settings(
     preview: Option<&str>,
     load: Option<&str>,
     edits: Option<&str>,
+    owner: Option<&str>,
 ) -> Result<(), Failure> {
     for (name, value) in [
         ("DIAZO_TEST_SESSION_WRITES", writes),
         ("DIAZO_TEST_SESSION_PREVIEW", preview),
         ("DIAZO_TEST_CANVAS_LOAD", load),
         ("DIAZO_TEST_CANVAS_EDITS", edits),
+        ("DIAZO_TEST_CANVAS_OWNER", owner),
     ] {
         if value == Some("1") && (!debug || production) {
             return Err(
@@ -97,6 +100,7 @@ async fn serve_http() -> Result<(), Failure> {
         variable("DIAZO_TEST_SESSION_PREVIEW")?.as_deref(),
         variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref(),
         variable("DIAZO_TEST_CANVAS_EDITS")?.as_deref(),
+        variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref(),
     )?;
     let port = match env::var("PORT") {
         Ok(value) => value
@@ -154,6 +158,20 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
+                    let canvas_access = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| {
+                            Arc::new(CanvasAccess::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                versions.clone(),
+                            ))
+                        })
+                    } else {
+                        None
+                    };
                     let canvas_load = if cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1")
@@ -161,7 +179,11 @@ async fn serve_http() -> Result<(), Failure> {
                         core.as_ref().map(|core| {
                             CanvasLoad::new(
                                 Arc::clone(&core.database),
-                                Access::new(core.sessions.clone(), Arc::clone(&node)),
+                                access(
+                                    core.sessions.clone(),
+                                    Arc::clone(&node),
+                                    canvas_access.clone(),
+                                ),
                                 versions.clone(),
                             )
                         })
@@ -184,9 +206,10 @@ async fn serve_http() -> Result<(), Failure> {
                         session_writes,
                         canvas_load,
                         canvas_edits,
+                        canvas_access: canvas_access.clone(),
                         canvases: core
                             .as_ref()
-                            .map(|core| canvas_route(Arc::clone(&node), core)),
+                            .map(|core| canvas_route(&node, core, &canvas_access)),
                         preferences: core.as_ref().map(|core| {
                             Preferences::new(
                                 Arc::clone(&core.database),
@@ -333,11 +356,27 @@ fn core() -> Result<Core, Failure> {
     Ok(Core { database, sessions })
 }
 
-fn canvas_route(node: Arc<Node>, core: &Core) -> CanvasRoute {
+fn canvas_route(
+    node: &Arc<Node>,
+    core: &Core,
+    canvas_access: &Option<Arc<CanvasAccess>>,
+) -> CanvasRoute {
     CanvasRoute {
-        access: Access::new(core.sessions.clone(), Arc::clone(&node)),
-        canvases: Canvases::new(node, CANVASES),
+        access: access(
+            core.sessions.clone(),
+            Arc::clone(node),
+            canvas_access.clone(),
+        ),
+        canvases: Canvases::new(Arc::clone(node), CANVASES),
         history: History(Arc::clone(&core.database)),
+    }
+}
+
+/// Roles from Postgres when the trial decides them, otherwise from Node.
+fn access(sessions: Sessions, node: Arc<Node>, canvas_access: Option<Arc<CanvasAccess>>) -> Access {
+    match canvas_access {
+        Some(canvas_access) => Access::deciding(sessions, node, canvas_access),
+        None => Access::new(sessions, node),
     }
 }
 
@@ -417,16 +456,28 @@ mod tests {
     #[test]
     fn trial_settings_need_a_debug_build_outside_production() {
         assert!(
-            check_trial_settings(true, false, Some("1"), Some("1"), Some("1"), Some("1")).is_ok()
+            check_trial_settings(
+                true,
+                false,
+                Some("1"),
+                Some("1"),
+                Some("1"),
+                Some("1"),
+                Some("1")
+            )
+            .is_ok()
         );
-        assert!(check_trial_settings(true, false, Some(""), None, None, None).is_ok());
-        assert!(check_trial_settings(false, false, Some("1"), None, None, None).is_err());
-        assert!(check_trial_settings(true, true, Some("1"), None, None, None).is_err());
-        assert!(check_trial_settings(false, false, None, Some("1"), None, None).is_err());
-        assert!(check_trial_settings(false, false, None, None, Some("1"), None).is_err());
-        assert!(check_trial_settings(true, true, None, None, Some("1"), None).is_err());
-        assert!(check_trial_settings(true, false, None, None, None, Some("1")).is_ok());
-        assert!(check_trial_settings(false, false, None, None, None, Some("1")).is_err());
-        assert!(check_trial_settings(true, true, None, None, None, Some("1")).is_err());
+        assert!(check_trial_settings(true, false, Some(""), None, None, None, None).is_ok());
+        assert!(check_trial_settings(false, false, Some("1"), None, None, None, None).is_err());
+        assert!(check_trial_settings(true, true, Some("1"), None, None, None, None).is_err());
+        assert!(check_trial_settings(false, false, None, Some("1"), None, None, None).is_err());
+        assert!(check_trial_settings(false, false, None, None, Some("1"), None, None).is_err());
+        assert!(check_trial_settings(true, true, None, None, Some("1"), None, None).is_err());
+        assert!(check_trial_settings(true, false, None, None, None, Some("1"), None).is_ok());
+        assert!(check_trial_settings(false, false, None, None, None, Some("1"), None).is_err());
+        assert!(check_trial_settings(true, true, None, None, None, Some("1"), None).is_err());
+        assert!(check_trial_settings(true, false, None, None, None, None, Some("1")).is_ok());
+        assert!(check_trial_settings(false, false, None, None, None, None, Some("1")).is_err());
+        assert!(check_trial_settings(true, true, None, None, None, None, Some("1")).is_err());
     }
 }
