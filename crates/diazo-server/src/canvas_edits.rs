@@ -27,6 +27,7 @@ use crate::{
 
 type Failure = Box<dyn Error + Send + Sync>;
 
+const FRAME_INSERT: &str = include_str!("../queries/canvas_edit_frame_insert.sql");
 const FRAME_UPSERT: &str = include_str!("../queries/canvas_edit_frame_upsert.sql");
 const FRAME_DELETE: &str = include_str!("../queries/canvas_edit_frame_delete.sql");
 const ASSET_CLEAR: &str = include_str!("../queries/canvas_edit_asset_refs_clear.sql");
@@ -322,6 +323,19 @@ pub struct CanvasEdits {
     turns: Mutex<HashMap<String, Arc<Turn<()>>>>,
 }
 
+/// A place in a canvas's queue. Left on drop, also when the caller hangs up.
+struct Place<'a> {
+    edits: &'a CanvasEdits,
+    canvas: &'a str,
+    turn: Arc<Turn<()>>,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.edits.release(self.canvas, &self.turn);
+    }
+}
+
 enum EditError {
     Invalid(&'static str),
     NotFound,
@@ -370,12 +384,13 @@ impl CanvasEdits {
         };
         let result = match key {
             Some(canvas) => {
-                let turn = self.turn(&canvas);
-                let held = turn.lock().await;
-                let result = self.apply(edit).await;
-                drop(held);
-                self.release(&canvas, &turn);
-                result
+                let place = Place {
+                    edits: self,
+                    canvas: &canvas,
+                    turn: self.turn(&canvas),
+                };
+                let _held = place.turn.lock().await;
+                self.apply(edit).await
             }
             None => self.apply(edit).await,
         };
@@ -552,9 +567,14 @@ impl CanvasEdits {
             lint: None,
             checks: None,
         };
-        let mut steps = frame_steps(&frame)?;
+        let mut steps = frame_steps(&frame, FRAME_INSERT)?;
         steps.push((CANVAS_TOUCH, vec![text(&edit.canvas_id), bigint(edit.now)]));
-        self.write(steps).await
+        match self.write(steps).await {
+            Err(EditError::Database(error)) if frame_id_taken(&error) => {
+                Err(EditError::Invalid("frame already exists"))
+            }
+            result => result,
+        }
     }
 
     async fn update_frame(&self, edit: UpdateFrame) -> Result<(), EditError> {
@@ -658,7 +678,7 @@ impl CanvasEdits {
         }
         frame.updated_at = edit.now.max(frame.updated_at + 1);
         frame.updated_by = edit.by;
-        let mut steps = frame_steps(&frame)?;
+        let mut steps = frame_steps(&frame, FRAME_UPSERT)?;
         steps.push((
             CANVAS_TOUCH,
             vec![text(&frame.canvas_id), bigint(frame.updated_at)],
@@ -1243,9 +1263,22 @@ impl TokenRow {
     }
 }
 
-fn frame_steps(frame: &FrameRow) -> Result<Vec<(&'static str, Vec<Param>)>, EditError> {
+fn frame_id_taken(error: &Failure) -> bool {
+    error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::as_db_error)
+        .is_some_and(|error| {
+            error.code() == &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+                && error.constraint() == Some("frames_pkey")
+        })
+}
+
+fn frame_steps(
+    frame: &FrameRow,
+    write_frame: &'static str,
+) -> Result<Vec<(&'static str, Vec<Param>)>, EditError> {
     let mut steps = vec![(
-        FRAME_UPSERT,
+        write_frame,
         vec![
             text(&frame.id),
             text(&frame.canvas_id),
@@ -1512,6 +1545,26 @@ mod tests {
         assert_eq!(kept(&edits), 1);
         drop(first);
         edits.release("canvas", &second);
+        assert_eq!(kept(&edits), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_leaves_its_turn() {
+        // A database that accepts and never answers; the caller then hangs up.
+        let deaf = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = deaf.local_addr().expect("address").port();
+        let database = Database::new(&format!("postgres://u@127.0.0.1:{port}/db"), None)
+            .map(Arc::new)
+            .expect("database");
+        let edits = CanvasEdits::new(database, PathBuf::from("versions"));
+        for n in 0..5 {
+            let body = format!(r#"{{"op":"delete_component","canvasId":"c{n}","id":"x"}}"#);
+            let wait = std::time::Duration::from_millis(50);
+            let gave_up = tokio::time::timeout(wait, edits.edit(body.as_bytes())).await;
+            assert!(gave_up.is_err());
+        }
         assert_eq!(kept(&edits), 0);
     }
 }
