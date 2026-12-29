@@ -4,7 +4,7 @@
  * tokens, frame versions and asset references must end identical.
  */
 import { createServer } from 'node:http'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { connect, createServer as createTcp, type AddressInfo } from 'node:net'
@@ -745,6 +745,23 @@ describe.skipIf(!binary)('Rust saves the same canvas edits as Node', () => {
       ]
       expect(writtenBy(fromRust)).toBe('rust')
       expect(differences(fromNode, fromRust)).toEqual(['header:x-powered-by'])
+      const canvas = JSON.parse(Buffer.from(fromRust.body, 'latin1').toString()) as {
+        components?: { id: string; name: string }[]
+      }
+      expect(canvas.components?.map((component) => component.id)).toEqual(['comp-2'])
+
+      const room = await person.room(CANVAS)
+      const init = room.messages.find((message) => message.type === 'init') as unknown as {
+        comments: { id: string; text: string }[]
+      }
+      room.close()
+      const secret = readFileSync(reloadVersions).subarray(8, 72).toString('latin1')
+      const comments = await send(loader.port, 'GET', `/internal/test/canvases/${CANVAS}/comments`, {
+        'x-diazo-secret': secret,
+      })
+      expect(comments.status).toBe(200)
+      expect(Buffer.from(comments.body, 'latin1').toString()).toBe(JSON.stringify(init.comments))
+      expect(init.comments.map((comment) => [comment.id, comment.text])).toEqual([['comment-2', 'second']])
     } finally {
       loader?.child.kill()
       reader.stop()
