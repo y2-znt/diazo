@@ -117,6 +117,7 @@ import {
 } from '../shared/chat.ts'
 import type {
   Actor,
+  Canvas,
   CanvasGuide,
   ActorKind,
   ActivityItem,
@@ -3914,10 +3915,7 @@ export function deleteFrame(
   return frame
 }
 
-/** Remove a canvas with everything attached to it; viewers are told to leave. */
-export function deleteCanvas(canvasId: string): boolean {
-  const c = store.deleteCanvas(canvasId)
-  if (!c) return false
+function forgetCanvas(canvasId: string, c: Canvas) {
   for (const f of c.frames) {
     thumbs.purge(f.id)
     bursts.delete(f.id)
@@ -3931,6 +3929,22 @@ export function deleteCanvas(canvasId: string): boolean {
   activityLog.delete(canvasId)
   decisionLog.delete(canvasId)
   proposalLog.delete(canvasId)
+}
+
+/** Remove a canvas with everything attached to it; viewers are told to leave. */
+export function deleteCanvas(canvasId: string): boolean {
+  const c = store.deleteCanvas(canvasId)
+  if (!c) return false
+  forgetCanvas(canvasId, c)
+  return true
+}
+
+/** Rust deleted the rows (canvas owner trial, DIA-60-7): memory, room and
+ *  logs follow here, nothing is written. */
+export function forgetRustDeletedCanvas(canvasId: string): boolean {
+  const c = store.deleteCanvas(canvasId, false)
+  if (!c) return false
+  forgetCanvas(canvasId, c)
   return true
 }
 
@@ -3960,6 +3974,29 @@ export function renameCanvas(canvasId: string, name: string, actor: Actor) {
   broadcast(canvasId, { type: 'canvas:renamed', name, actor })
   logActivity(canvasId, actor, `renamed the canvas to “${name}”`)
   return canvas
+}
+
+/** Rust renamed the canvas and its memory already has the new name: the
+ *  room and the log follow (canvas owner trial, DIA-60-7). */
+export function rustRenamedCanvas(canvasId: string, name: string, actor: Actor) {
+  broadcast(canvasId, { type: 'canvas:renamed', name, actor })
+  logActivity(canvasId, actor, `renamed the canvas to “${name}”`)
+}
+
+/** Rust set or reset the thumbnail (canvas owner trial, DIA-60-7). */
+export function rustSetCanvasThumbnail(
+  canvasId: string,
+  frameId: string | null,
+  frameName: string | undefined,
+  actor: Actor,
+) {
+  broadcast(canvasId, { type: 'canvas:thumbnail', frameId, actor })
+  logActivity(
+    canvasId,
+    actor,
+    frameName ? `set “${frameName}” as the canvas thumbnail` : 'reset the canvas thumbnail',
+    frameName ? (frameId ?? undefined) : undefined,
+  )
 }
 
 /* ------------------------------------------------------------------ */

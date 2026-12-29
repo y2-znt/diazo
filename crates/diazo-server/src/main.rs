@@ -18,6 +18,7 @@ use diazo_server::{
     canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
     canvas_frames::FrameRoutes,
+    canvas_lifecycle::CanvasLifecycle,
     canvas_load::CanvasLoad,
     canvas_owner::CanvasOwner,
     canvas_route::CanvasRoute,
@@ -198,6 +199,25 @@ async fn serve_http() -> Result<(), Failure> {
                         }
                         _ => None,
                     };
+                    let canvas_lifecycle = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1")
+                    {
+                        core.as_ref()
+                            .zip(canvas_owner.as_ref())
+                            .map(|(core, owner)| {
+                                Arc::new(CanvasLifecycle::new(
+                                    Arc::clone(&core.database),
+                                    Arc::clone(&node),
+                                    Arc::clone(owner),
+                                    core.sessions.clone(),
+                                    versions.clone(),
+                                    billing_enabled,
+                                ))
+                            })
+                    } else {
+                        None
+                    };
                     let canvas_load = if cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1")
@@ -237,6 +257,7 @@ async fn serve_http() -> Result<(), Failure> {
                         session_writes,
                         canvas_load,
                         canvas_edits,
+                        canvas_lifecycle,
                         canvas_owner,
                         frame_routes,
                         canvas_access: canvas_access.clone(),

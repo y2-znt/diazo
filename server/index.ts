@@ -154,6 +154,7 @@ import { adminRouter } from './admin.ts'
 import { buildInfo } from './buildInfo.ts'
 import { maySeeUpdates, updateStatus } from './updateCheck.ts'
 import { communityRouter, parseListing, publishableFrames } from './community.ts'
+import { canvasOwnerInternalRouter } from './canvasOwner.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
 import { startMcpTokenPrune } from './mcpTokens.ts'
 import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
@@ -750,6 +751,7 @@ if (versionsFile) {
   }
   app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
   app.use('/internal/workspaces', workspaces.workspaceInternalRouter)
+  app.use('/internal/canvas-owner', canvasOwnerInternalRouter({ refreshRoomRoles }))
   app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
   app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
   app.get('/internal/canvases/:id', async (req, res, next) => {

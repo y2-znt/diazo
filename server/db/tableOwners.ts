@@ -96,12 +96,19 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
 /** Tables Rust writes only under a local trial setting, off by default. Node owns them otherwise. */
 export const RUST_TRIAL_TABLES: string[] = [
   'asset_refs',
+  'canvas_members',
+  'canvas_skills',
   'canvases',
   'comments',
   'components',
+  'compositions',
   'design_tokens',
   'frame_versions',
   'frames',
+  'guideline_versions',
+  'guidelines',
+  'memory_references',
+  'scene_media',
   'session',
 ]
 

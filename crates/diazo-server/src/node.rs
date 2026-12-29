@@ -188,6 +188,34 @@ impl Node {
         Ok(())
     }
 
+    /// Node learns of a canvas lifecycle change from Rust before the write answers:
+    /// its memory, open rooms and broadcasts follow (DIA-60-7).
+    pub(crate) async fn canvas_event(&self, event: &Value) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, "canvas-owner/events", event),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Node deletes the rows it still owns for a canvas, before Rust deletes its own.
+    pub(crate) async fn purge_canvas(&self, canvas: &str) -> Result<(), Failure> {
+        let path = format!("canvas-owner/canvases/{}/purge", encoded(canvas));
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, &path, &serde_json::json!({})),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// Node cancels the Stripe subscription of a workspace before an account purge deletes it.
     pub(crate) async fn cancel_workspace_subscription(
         &self,

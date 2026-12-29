@@ -526,7 +526,7 @@ impl CanvasAccess {
     }
 }
 
-fn facts_of(row: &Row) -> Result<Facts, Failure> {
+pub(crate) fn facts_of(row: &Row) -> Result<Facts, Failure> {
     Ok(Facts {
         owner_id: row.try_get("owner_id")?,
         link_access: row.try_get("link_access")?,

@@ -85,6 +85,7 @@ pub(crate) enum Value<'a> {
 }
 
 /// A value owned by the caller, for a write whose values are computed first.
+#[derive(Clone)]
 pub(crate) enum Param {
     Text(String),
     Bigint(i64),
