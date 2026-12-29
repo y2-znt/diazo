@@ -382,7 +382,7 @@ describe.skipIf(!bin).concurrent('a Diazo on its own Postgres', () => {
     stop()
     await slow.end().catch(() => {})
     expect(await server.exit).toBe(0)
-    expect(server.log()).toContain('flush on shutdown failed')
+    expect(server.log()).toContain('[db] write did not land on stop (frames)')
     expect(server.log()).not.toContain('<p>Hi</p>')
   })
 
