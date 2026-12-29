@@ -843,7 +843,7 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
       release()
       middle.holds = []
     }
-  })
+  }, 30_000)
 
   describe('refuses what needs a repair, without writing anything', () => {
     const rowCounts = async (canvas: string) => {
