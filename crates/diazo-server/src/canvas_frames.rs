@@ -19,9 +19,10 @@ use crate::{
         CanvasOwner, EDIT_UNAVAILABLE, LOAD_UNAVAILABLE, error_response, error_with_role,
     },
     database::reasons,
+    express_route,
     jsjson::JsValue,
     node::AWAY,
-    preferences::{BODY_LIMIT, too_large},
+    preferences::{BODY_LIMIT, fail, parsed_body, too_large},
     session::Viewer,
 };
 
@@ -35,6 +36,7 @@ pub struct FrameRoutes {
     access: Arc<CanvasAccess>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FrameAsked {
     GetFrame { frame: String },
     CreateFrame { canvas: String },
@@ -62,20 +64,9 @@ impl FrameRoutes {
                 Ok(bytes) => bytes,
                 Err(_) => return too_large(&headers).await,
             };
-            if bytes.is_empty() {
-                Value::Null
-            } else {
-                match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return error_response(
-                            &headers,
-                            StatusCode::BAD_REQUEST,
-                            "invalid request body",
-                        )
-                        .await;
-                    }
-                }
+            match parsed_body(&headers, &bytes) {
+                Ok(value) => value,
+                Err((status, message)) => return fail(&headers, status, message).await,
             }
         };
         let viewer = match self.access.signed_in(&headers).await {
@@ -585,52 +576,70 @@ fn lint_payload(value: Option<&Value>) -> Option<JsValue> {
 }
 
 pub(crate) fn asked(method: &Method, uri: &Uri) -> Option<FrameAsked> {
-    let path: Vec<_> = uri.path().strip_prefix("/api/")?.split('/').collect();
-    match (method, path.as_slice()) {
-        (&Method::GET, &["frames", frame]) if plain(frame) => Some(FrameAsked::GetFrame {
-            frame: frame.to_owned(),
-        }),
-        (&Method::POST, &["canvases", canvas, "frames"]) if plain(canvas) => {
+    let parts = express_route::segments(uri)?;
+    let [api, ..] = parts.as_slice() else {
+        return None;
+    };
+    if !express_route::literal(api, "api") {
+        return None;
+    }
+    let literal = express_route::literal;
+    match (method, parts.as_slice()) {
+        (&Method::GET, [_, frames, frame]) if literal(frames, "frames") => {
+            Some(FrameAsked::GetFrame {
+                frame: express_route::param(frame)?,
+            })
+        }
+        (&Method::POST, [_, canvases, canvas, frames])
+            if literal(canvases, "canvases") && literal(frames, "frames") =>
+        {
             Some(FrameAsked::CreateFrame {
-                canvas: canvas.to_owned(),
+                canvas: express_route::param(canvas)?,
             })
         }
-        (&Method::PATCH, &["frames", frame]) if plain(frame) => Some(FrameAsked::PatchFrame {
-            frame: frame.to_owned(),
-        }),
-        (&Method::DELETE, &["frames", frame]) if plain(frame) => Some(FrameAsked::DeleteFrame {
-            frame: frame.to_owned(),
-        }),
-        (&Method::PUT, &["canvases", canvas, "stack"]) if plain(canvas) => {
+        (&Method::PATCH, [_, frames, frame]) if literal(frames, "frames") => {
+            Some(FrameAsked::PatchFrame {
+                frame: express_route::param(frame)?,
+            })
+        }
+        (&Method::DELETE, [_, frames, frame]) if literal(frames, "frames") => {
+            Some(FrameAsked::DeleteFrame {
+                frame: express_route::param(frame)?,
+            })
+        }
+        (&Method::PUT, [_, canvases, canvas, stack])
+            if literal(canvases, "canvases") && literal(stack, "stack") =>
+        {
             Some(FrameAsked::Stack {
-                canvas: canvas.to_owned(),
+                canvas: express_route::param(canvas)?,
             })
         }
-        (&Method::PUT, &["frames", frame, "approval"]) if plain(frame) => {
+        (&Method::PUT, [_, frames, frame, approval])
+            if literal(frames, "frames") && literal(approval, "approval") =>
+        {
             Some(FrameAsked::Approval {
-                frame: frame.to_owned(),
+                frame: express_route::param(frame)?,
             })
         }
-        (&Method::PUT, &["frames", frame, "lint"]) if plain(frame) => Some(FrameAsked::Lint {
-            frame: frame.to_owned(),
-        }),
-        (&Method::POST, &["frames", frame, "versions", version, "restore"])
-            if plain(frame) && plain(version) =>
+        (&Method::PUT, [_, frames, frame, lint])
+            if literal(frames, "frames") && literal(lint, "lint") =>
+        {
+            Some(FrameAsked::Lint {
+                frame: express_route::param(frame)?,
+            })
+        }
+        (&Method::POST, [_, frames, frame, versions, version, restore])
+            if literal(frames, "frames")
+                && literal(versions, "versions")
+                && literal(restore, "restore") =>
         {
             Some(FrameAsked::Restore {
-                frame: frame.to_owned(),
-                version: version.to_owned(),
+                frame: express_route::param(frame)?,
+                version: express_route::param(version)?,
             })
         }
         _ => None,
     }
-}
-
-fn plain(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
 #[cfg(test)]
@@ -661,8 +670,97 @@ mod tests {
             (Method::POST, "/api/frames/f1/comments"),
             (Method::GET, "/api/canvases/c1"),
             (Method::POST, "/api/canvases/c1/stack"),
-            (Method::GET, "/api/frames/f%20"),
             (Method::PUT, "/api/frames/f1/checks"),
+        ] {
+            assert!(
+                asked(&method, &Uri::from_static(uri)).is_none(),
+                "{method} {uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn expresses_other_spellings_reach_us_too() {
+        let patched = |frame: &str| FrameAsked::PatchFrame {
+            frame: frame.to_owned(),
+        };
+        assert_eq!(
+            asked(&Method::GET, &Uri::from_static("/API/Frames/f-1/")),
+            Some(FrameAsked::GetFrame {
+                frame: "f-1".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(&Method::GET, &Uri::from_static("/api/frames/f%20")),
+            Some(FrameAsked::GetFrame {
+                frame: "f ".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(
+                &Method::POST,
+                &Uri::from_static("/api/canvases/%63-1/frames/")
+            ),
+            Some(FrameAsked::CreateFrame {
+                canvas: "c-1".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(&Method::PATCH, &Uri::from_static("/api/frames/%66-1")),
+            Some(patched("f-1"))
+        );
+        assert_eq!(
+            asked(&Method::PATCH, &Uri::from_static("/api/frames/f-1/")),
+            Some(patched("f-1"))
+        );
+        assert_eq!(
+            asked(&Method::PATCH, &Uri::from_static("/API/FRAMES/f-1")),
+            Some(patched("f-1"))
+        );
+        assert_eq!(
+            asked(&Method::DELETE, &Uri::from_static("/API/Frames/f-1/")),
+            Some(FrameAsked::DeleteFrame {
+                frame: "f-1".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(
+                &Method::PUT,
+                &Uri::from_static("/api/canvases/%63-1/STACK/")
+            ),
+            Some(FrameAsked::Stack {
+                canvas: "c-1".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(&Method::PUT, &Uri::from_static("/api/frames/f-1/Approval/")),
+            Some(FrameAsked::Approval {
+                frame: "f-1".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(&Method::PUT, &Uri::from_static("/API/frames/%66-1/lint")),
+            Some(FrameAsked::Lint {
+                frame: "f-1".to_owned()
+            })
+        );
+        assert_eq!(
+            asked(
+                &Method::POST,
+                &Uri::from_static("/api/frames/%66-1/versions/%76-1/RESTORE/")
+            ),
+            Some(FrameAsked::Restore {
+                frame: "f-1".to_owned(),
+                version: "v-1".to_owned()
+            })
+        );
+        for (method, uri) in [
+            (Method::PATCH, "/api/frames/f-1//"),
+            (Method::PATCH, "/api/frames//f-1"),
+            (Method::PATCH, "/api/%66rames/f-1"),
+            (Method::PATCH, "/api/frames/%"),
+            (Method::PATCH, "/api/frames/%ZZ"),
+            (Method::PUT, "/api/frames/f-1/approval//"),
         ] {
             assert!(
                 asked(&method, &Uri::from_static(uri)).is_none(),

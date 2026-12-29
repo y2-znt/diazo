@@ -24,6 +24,7 @@ use tokio_postgres::Row;
 
 use crate::{
     database::{Database, Value as Param},
+    express_route,
     json::Json,
     node::{SECRET, secret_in},
     session::{Sessions, now_ms},
@@ -76,16 +77,29 @@ pub enum Asked {
 
 /// What is asked for, when it is written as the app writes it.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
-    let path = uri.path();
-    let named = |wanted: &str| path == wanted || path.strip_suffix('/') == Some(wanted);
-    if *method == Method::GET && named("/api/agent-preferences") {
-        Some(Asked::Read)
-    } else if *method == Method::PUT && named("/api/agent-preferences/favorites") {
-        Some(Asked::Favorites)
-    } else if *method == Method::PUT && named("/api/agent-preferences/last-pick") {
-        Some(Asked::LastPick)
-    } else {
-        None
+    let parts = express_route::segments(uri)?;
+    let literal = express_route::literal;
+    match (method, parts.as_slice()) {
+        (&Method::GET, [api, preferences])
+            if literal(api, "api") && literal(preferences, "agent-preferences") =>
+        {
+            Some(Asked::Read)
+        }
+        (&Method::PUT, [api, preferences, leaf])
+            if literal(api, "api")
+                && literal(preferences, "agent-preferences")
+                && literal(leaf, "favorites") =>
+        {
+            Some(Asked::Favorites)
+        }
+        (&Method::PUT, [api, preferences, leaf])
+            if literal(api, "api")
+                && literal(preferences, "agent-preferences")
+                && literal(leaf, "last-pick") =>
+        {
+            Some(Asked::LastPick)
+        }
+        _ => None,
     }
 }
 
@@ -618,6 +632,21 @@ mod tests {
             asked(Method::PUT, "/api/agent-preferences/last-pick/"),
             Some(Asked::LastPick)
         );
+        for (method, uri, expected) in [
+            (
+                Method::PUT,
+                "/API/Agent-Preferences/Favorites/",
+                Asked::Favorites,
+            ),
+            (
+                Method::PUT,
+                "/api/AGENT-PREFERENCES/last-pick",
+                Asked::LastPick,
+            ),
+            (Method::GET, "/Api/Agent-Preferences/", Asked::Read),
+        ] {
+            assert_eq!(asked(method, uri), Some(expected), "{uri}");
+        }
         for (method, uri) in [
             (Method::PUT, "/api/agent-preferences"),
             (Method::GET, "/api/agent-preferences/favorites"),
@@ -625,6 +654,8 @@ mod tests {
             (Method::PUT, "/api/agent-preferences/favorites/1"),
             (Method::PUT, "/api/agent-preferences//favorites"),
             (Method::DELETE, "/api/agent-preferences"),
+            (Method::GET, "/api/agent-preferences//"),
+            (Method::PUT, "/api/%61gent-preferences/favorites"),
         ] {
             assert_eq!(asked(method.clone(), uri), None, "{method} {uri}");
         }

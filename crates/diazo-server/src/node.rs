@@ -112,25 +112,50 @@ impl Node {
         Ok(self.client.request(request).await?)
     }
 
-    /// Node's room for a canvas hears a message Rust committed, while the room
-    /// still lives on Node (DIA-60-3).
-    pub(crate) async fn emit_room_message(
+    /// Node's room for a canvas hears the messages Rust committed, in order,
+    /// while the room still lives on Node (DIA-60-3). A stack's frames travel
+    /// together in one request.
+    pub(crate) async fn emit_room_messages(
         &self,
         canvas: &str,
-        message: &str,
+        messages: &[String],
     ) -> Result<(), Failure> {
         let path = format!("rooms/{}/emit", encoded(canvas));
+        let mut body = String::from("{\"messages\":[");
+        for (at, message) in messages.iter().enumerate() {
+            if at > 0 {
+                body.push(',');
+            }
+            body.push_str(message);
+        }
+        body.push_str("]}");
         let request = Request::builder()
             .method(Method::POST)
             .uri(format!("{}/internal/{path}", self.origin))
             .header(SECRET, secret_in(&self.versions)?)
             .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(message.to_owned()))?;
+            .body(Body::from(body))?;
         let response = timeout(EVENT_TIMEOUT, self.client.request(request)).await??;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(format!("node answered {}", response.status()).into());
         }
         Ok(())
+    }
+
+    /// Whether Node holds a live stream or playback for a frame, which blocks
+    /// a sign-off in Rust as it does in Node.
+    pub(crate) async fn frame_streaming(&self, frame: &str) -> Result<bool, Failure> {
+        let path = format!("frames/{}/streaming", encoded(frame));
+        let response = timeout(EVENT_TIMEOUT, self.send(Method::GET, &path)).await??;
+        if response.status() != StatusCode::OK {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        let bytes = to_bytes(Body::new(response.into_body()), SHORT_ANSWER).await?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        value
+            .get("streaming")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "node answered without streaming".into())
     }
 
     /// Node learns of a workspace change from Rust before the write answers.

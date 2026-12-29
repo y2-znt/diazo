@@ -18,6 +18,7 @@ use tokio::time::timeout;
 
 use crate::{
     database::{Database, Value as Param, reasons},
+    express_route,
     json::Json,
     node::{AWAY, Node},
     preferences::{fail, parsed_body},
@@ -74,11 +75,18 @@ struct View {
 
 /// What is asked for, when it is written as the app writes it.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
-    let path = uri.path();
-    let agent = match path.strip_suffix('/').unwrap_or(path) {
-        "/api/local-agent" => Agent::Claude,
-        "/api/local-agent/acp/devin" => Agent::Devin,
-        "/api/local-agent/acp/grok" => Agent::Grok,
+    let parts = express_route::segments(uri)?;
+    let literal = express_route::literal;
+    let [api, base, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    if !literal(api, "api") || !literal(base, "local-agent") {
+        return None;
+    }
+    let agent = match rest {
+        [] => Agent::Claude,
+        [acp, name] if literal(acp, "acp") && literal(name, "devin") => Agent::Devin,
+        [acp, name] if literal(acp, "acp") && literal(name, "grok") => Agent::Grok,
         _ => return None,
     };
     match *method {
@@ -346,6 +354,8 @@ mod tests {
             ("/api/local-agent?x=1", Agent::Claude),
             ("/api/local-agent/acp/devin", Agent::Devin),
             ("/api/local-agent/acp/grok/", Agent::Grok),
+            ("/API/Local-Agent/", Agent::Claude),
+            ("/api/local-agent/ACP/Devin/", Agent::Devin),
         ] {
             assert_eq!(asked(Method::GET, uri), Some(Asked::Read(agent)), "{uri}");
             assert_eq!(asked(Method::PUT, uri), Some(Asked::Write(agent)), "{uri}");
@@ -359,6 +369,8 @@ mod tests {
             "/api/local-agent/acp/devin/poll",
             "/api/local-agent//",
             "/api/local-agents",
+            "/api/local-agent/acp//devin",
+            "/api/%6cocal-agent",
         ] {
             assert_eq!(asked(Method::GET, uri), None, "{uri}");
         }

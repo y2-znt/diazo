@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::{
     database::{Database, Value as Param},
+    express_route,
     json::Json,
     preferences::{fail, parsed_body},
     session::{Sessions, now_ms},
@@ -47,17 +48,16 @@ struct Settings {
 
 /// What is asked for, when it is written as the app writes it.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
-    let path = uri.path();
-    let named = |wanted: &str| path == wanted || path.strip_suffix('/') == Some(wanted);
-    if !named("/api/notifications") {
+    let parts = express_route::segments(uri)?;
+    if !matches!(parts.as_slice(), [api, notifications]
+        if express_route::literal(api, "api") && express_route::literal(notifications, "notifications"))
+    {
         return None;
     }
-    if *method == Method::GET {
-        Some(Asked::Read)
-    } else if *method == Method::PUT {
-        Some(Asked::Write)
-    } else {
-        None
+    match *method {
+        Method::GET => Some(Asked::Read),
+        Method::PUT => Some(Asked::Write),
+        _ => None,
     }
 }
 
@@ -181,12 +181,18 @@ mod tests {
             Some(Asked::Read)
         );
         assert_eq!(asked(Method::PUT, "/api/notifications"), Some(Asked::Write));
+        assert_eq!(
+            asked(Method::PUT, "/API/Notifications/"),
+            Some(Asked::Write)
+        );
         for (method, uri) in [
             (Method::POST, "/api/notifications"),
             (Method::DELETE, "/api/notifications"),
             (Method::GET, "/api/notifications/1"),
             (Method::PUT, "/api/notifications//"),
             (Method::GET, "/api/notification"),
+            (Method::PUT, "/api/notifications//"),
+            (Method::PUT, "/api/%6eotifications"),
         ] {
             assert_eq!(asked(method.clone(), uri), None, "{method} {uri}");
         }

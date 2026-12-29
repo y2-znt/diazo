@@ -2,7 +2,7 @@
  * DIA-60-3: frame routes and the version burst rule served by the Rust owner
  * behind DIAZO_TEST_CANVAS_OWNER=1, with the answers and rows of Node.
  */
-import { request as httpRequest } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -36,6 +36,12 @@ const BURST_CAP2 = 'frames-burst-cap2'
 const READBACK_CANVAS = 'frames-readback'
 const LIVE_CANVAS = 'frames-live'
 const CONC_CANVAS = 'frames-conc'
+const BODY_CANVAS = 'frames-body'
+const VARIANT_CANVAS = 'frames-variants'
+const BIG_CANVAS = 'frames-big'
+const STREAM_CANVAS = 'frames-stream'
+const QUEUE_SLOW_CANVAS = 'frames-queue-slow'
+const MUTE_CANVAS = 'frames-mute'
 const ALL_CANVASES = [
   MAIN,
   PRIVATE_CANVAS,
@@ -54,6 +60,12 @@ const ALL_CANVASES = [
   READBACK_CANVAS,
   LIVE_CANVAS,
   CONC_CANVAS,
+  BODY_CANVAS,
+  VARIANT_CANVAS,
+  BIG_CANVAS,
+  STREAM_CANVAS,
+  QUEUE_SLOW_CANVAS,
+  MUTE_CANVAS,
 ]
 
 const PALETTE = ['#2743EE', '#0E9F6E', '#8B5CF6', '#D0341F', '#C77800', '#D62A7E', '#6B7A0C', '#8E2E5C']
@@ -151,6 +163,31 @@ describe.skipIf(!binary)('Rust owner serves frame routes and design history as N
         res.on('data', (chunk: string) => (text += chunk))
         res.on('error', reject)
         res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }))
+      })
+      req.on('error', reject)
+      req.end(payload)
+    })
+
+  const rawCall = (
+    port: number,
+    method: string,
+    url: string,
+    cookie: string | undefined,
+    payload: string,
+    type?: string,
+  ): Promise<Answer> =>
+    new Promise((resolve, reject) => {
+      const headers: Record<string, string> = {
+        'content-length': String(Buffer.byteLength(payload)),
+      }
+      if (cookie) headers.cookie = cookie
+      if (type) headers['content-type'] = type
+      const req = httpRequest({ host: '127.0.0.1', port, method, path: url, headers }, (res) => {
+        let body = ''
+        res.setEncoding('latin1')
+        res.on('data', (chunk: string) => (body += chunk))
+        res.on('error', reject)
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }))
       })
       req.on('error', reject)
       req.end(payload)
@@ -626,6 +663,69 @@ describe.skipIf(!binary)('Rust owner serves frame routes and design history as N
       html: '<p>conc</p>',
       updated_at: 4000,
     })
+
+    await insertCanvas(BODY_CANVAS)
+    await insertFrame('body-1', BODY_CANVAS, 'p1', {
+      name: 'Body',
+      html: '<p>body</p>',
+      updated_at: 2300,
+    })
+
+    await insertCanvas(VARIANT_CANVAS)
+    await insertFrame('var-1', VARIANT_CANVAS, 'p1', {
+      name: 'Variant One',
+      html: '<p>variant</p>',
+      updated_at: 2400,
+      z: 1,
+    })
+    await insertFrame('var-2', VARIANT_CANVAS, 'p1', {
+      name: 'Variant Two',
+      html: '<p>before restore</p>',
+      updated_at: 2401,
+      z: 2,
+    })
+    await insertFrame('var-3', VARIANT_CANVAS, 'p1', {
+      name: 'Variant Three',
+      html: '<p>three</p>',
+      updated_at: 2402,
+      z: 3,
+    })
+    await q(
+      `insert into frame_versions (id, frame_id, canvas_id, html, width, height, saved_at, saved_by, saved_by_kind)
+       values ('var-v', 'var-2', $1, '<p>restored variant</p>', 800, 600, 900, 'Vera', 'user')`,
+      [VARIANT_CANVAS],
+    )
+
+    await insertCanvas(BIG_CANVAS)
+    await insertFrame('big-1', BIG_CANVAS, 'p1', {
+      html: '<p>big</p>',
+      updated_at: 2500,
+    })
+
+    await insertCanvas(STREAM_CANVAS)
+    for (let i = 1; i <= 4; i++) {
+      await insertFrame(`stream-${i}`, STREAM_CANVAS, 'p1', {
+        html: '<p>stream</p>',
+        updated_at: 2600 + i,
+      })
+    }
+
+    await insertCanvas(QUEUE_SLOW_CANVAS)
+    for (let i = 1; i <= 40; i++) {
+      await insertFrame(`qs-${i}`, QUEUE_SLOW_CANVAS, 'p1', {
+        html: '<p>q</p>',
+        updated_at: 2700 + i,
+        z: i,
+      })
+    }
+
+    await insertCanvas(MUTE_CANVAS)
+    for (let i = 1; i <= 4; i++) {
+      await insertFrame(`mute-${i}`, MUTE_CANVAS, 'p1', {
+        html: '<p>mute</p>',
+        updated_at: 2800 + i,
+      })
+    }
 
     for (const id of ALL_CANVASES) snapshots.set(id, await snapshotCanvas(id))
   }
@@ -1769,5 +1869,327 @@ describe.skipIf(!binary)('Rust owner serves frame routes and design history as N
     expect(rows[0]).toMatchObject({ name: 'Both', x: 77, html: '<p>both</p>' })
     const versions = await q(`select html from frame_versions where frame_id = 'conc-1' order by saved_at asc, id`)
     expect(versions).toEqual([{ html: '<p>conc</p>' }])
+  })
+
+  it('serves every URL variant Express accepts through Rust, with no stale owner state', async () => {
+    const loaded = await call(rust.port, 'GET', '/api/frames/var-1', owner.header())
+    expect(loaded.status).toBe(200)
+    expect((jsonOf(loaded) as { name: string }).name).toBe('Variant One')
+
+    for (const [label, method, url, body] of [
+      ['get', 'GET', '/API/Frames/var-1/?x=1', undefined],
+      ['patch-case-slash', 'PATCH', '/API/Frames/var-1/', { name: 'Slash', html: '<b>slash</b>' }],
+      ['patch-percent', 'PATCH', '/api/frames/%76ar-2', { name: 'Percent' }],
+      ['patch-upper', 'PATCH', '/API/FRAMES/var-3', { name: 'Case' }],
+      ['lint', 'PUT', '/API/Frames/%76ar-1/Lint/', { lint: { score: 95, errors: 0, warnings: 0, issues: [] } }],
+    ] as const) {
+      const answer = await call(rust.port, method, url, owner.header(), body)
+      expect(writtenBy(answer), label).toBe('rust')
+      expect(answer.status, label).toBe(200)
+    }
+    const create = await call(rust.port, 'POST', '/API/Canvases/frames-variants/Frames/', owner.header(), {
+      name: 'Via Variant',
+      html: '<p>v</p>',
+    })
+    expect(writtenBy(create)).toBe('rust')
+    expect(create.status).toBe(200)
+    const createdId = (jsonOf(create) as { id: string }).id
+    const patched = await call(rust.port, 'GET', '/api/frames/var-1', owner.header())
+    expect(jsonOf(patched)).toMatchObject({ name: 'Slash', html: '<b>slash</b>' })
+    const again = await call(rust.port, 'PATCH', '/api/frames/var-1', owner.header(), { x: 9 })
+    expect(again.status).toBe(200)
+    const afterPlain = await call(rust.port, 'GET', '/api/frames/var-1', owner.header())
+    expect(jsonOf(afterPlain)).toMatchObject({ name: 'Slash', html: '<b>slash</b>', x: 9 })
+    const latest = (jsonOf(afterPlain) as { updatedAt: number }).updatedAt
+
+    const stack = await call(rust.port, 'PUT', '/api/Canvases/frames-variants/STACK/', owner.header(), {
+      frames: [{ id: 'var-1', z: 5 }],
+    })
+    expect(writtenBy(stack)).toBe('rust')
+    expect(stack.status).toBe(200)
+    const afterStack = await call(rust.port, 'GET', '/api/frames/var-1', owner.header())
+    const stackAt = (jsonOf(afterStack) as { updatedAt: number }).updatedAt
+    expect(stackAt).toBeGreaterThanOrEqual(latest)
+
+    const approval = await call(rust.port, 'PUT', '/API/Frames/var-1/Approval/', owner.header(), {
+      expectedUpdatedAt: stackAt,
+      statusId: 'review',
+    })
+    expect(writtenBy(approval)).toBe('rust')
+    expect(approval.status).toBe(200)
+
+    const restore = await call(rust.port, 'POST', '/API/Frames/var-2/Versions/var-v/RESTORE/', owner.header(), {})
+    expect(writtenBy(restore)).toBe('rust')
+    expect(restore.status).toBe(200)
+    const restored = await q(`select name, html from frames where id = 'var-2'`)
+    expect(restored[0]).toMatchObject({ name: 'Percent', html: '<p>restored variant</p>' })
+
+    const deleted = await call(rust.port, 'DELETE', '/API/Frames/var-3/', owner.header(), {})
+    expect(writtenBy(deleted)).toBe('rust')
+    expect(deleted.status).toBe(200)
+
+    const rows = await q(
+      `select id, name, html, x, z, approval::text as approval, lint::text as lint
+       from frames where canvas_id = $1 order by id`,
+      [VARIANT_CANVAS],
+    )
+    expect(rows.map((row) => row.id).sort()).toEqual(['var-1', 'var-2', createdId].sort())
+    const varied = rows.find((row) => row.id === 'var-1')!
+    expect(varied).toMatchObject({ name: 'Slash', html: '<b>slash</b>', x: 9, z: 5 })
+    expect(JSON.parse(String(varied.approval))).toMatchObject({ statusId: 'review', category: 'review' })
+    expect(JSON.parse(String(varied.lint))).toMatchObject({ score: 95 })
+    const created = rows.find((row) => row.id === createdId)!
+    expect(created).toMatchObject({ name: 'Via Variant', html: '<p>v</p>' })
+    expect((await q(`select name, html from frames where id = 'var-2'`))[0]).toMatchObject({
+      name: 'Percent',
+      html: '<p>restored variant</p>',
+    })
+
+    for (const url of ['/API/Agent-Preferences/', '/API/Notifications/', '/API/Agent-Keys/']) {
+      const answer = await send(rust.port, 'GET', url, { cookie: owner.header() })
+      expect(writtenBy(answer), url).toBe('rust')
+      expect(answer.status, url).toBe(200)
+    }
+  })
+
+  it('reads request bodies with Express json rules', async () => {
+    const script = async (port: number) => {
+      const answers: Answer[] = []
+      answers.push(await rawCall(port, 'PATCH', '/api/frames/body-1', owner.header(), '{"name":"plain"}', 'text/plain'))
+      answers.push(await rawCall(port, 'PATCH', '/api/frames/body-1', owner.header(), '{"name":"untyped"}'))
+      answers.push(await rawCall(port, 'PATCH', '/api/frames/body-1', owner.header(), '3', 'application/json'))
+      answers.push(await rawCall(port, 'PATCH', '/api/frames/body-1', owner.header(), '{"x":', 'application/json'))
+      const typed = await call(port, 'PATCH', '/api/frames/body-1', owner.header(), { name: 'Typed' })
+      answers.push(typed)
+      return answers
+    }
+    const nodeAnswers = await script(node.port)
+    await drain()
+    const nodeRead = await readCanvas(BODY_CANVAS)
+    const nodeDb = normalizedCanvas(nodeRead, {
+      versionIds: new Set(nodeRead.versions.map((row) => String(row.id))),
+    })
+    await resetCanvas(BODY_CANVAS)
+    const rustAnswers = await script(rust.port)
+    const rustDb = normalizedCanvas(await readCanvas(BODY_CANVAS))
+    for (let i = 0; i < nodeAnswers.length; i++) {
+      expect(writtenBy(rustAnswers[i]!), `answer ${i}`).toBe('rust')
+      expect(rustAnswers[i]!.status, `answer ${i}`).toBe(nodeAnswers[i]!.status)
+      if (nodeAnswers[i]!.status === 200) {
+        expect(mask(jsonOf(rustAnswers[i]!)), `answer ${i}`).toEqual(mask(jsonOf(nodeAnswers[i]!)))
+      }
+    }
+    expect(nodeAnswers.map((a) => a.status)).toEqual([200, 200, 400, 400, 200])
+    expect(jsonOf(rustAnswers[0]!)).toMatchObject({ name: 'Body' })
+    expect(jsonOf(rustAnswers[1]!)).toMatchObject({ name: 'Body' })
+    expect(jsonOf(rustAnswers[2]!)).toEqual({ error: 'invalid JSON' })
+    expect(jsonOf(rustAnswers[3]!)).toEqual({ error: 'invalid JSON' })
+    expect(jsonOf(rustAnswers[4]!)).toMatchObject({ name: 'Typed' })
+    expect(rustDb.frames[0]).toMatchObject({ name: 'Typed' })
+    expect(mask(rustDb)).toEqual(mask(nodeDb))
+  })
+
+  it('delivers room messages for HTML above the old 2 MB emit limit', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${rust.port}/ws`, {
+      headers: { Cookie: owner.header() },
+      maxPayload: 64 * 1024 * 1024,
+    })
+    const messages: RoomMessage[] = []
+    ws.on('message', (data) => messages.push(JSON.parse(String(data)) as RoomMessage))
+    ws.on('error', () => {})
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('room did not open')), 8000)
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'join', canvasId: BIG_CANVAS, clientId: 'big-client' }))
+      })
+      const check = setInterval(() => {
+        if (messages.some((message) => message.type === 'init')) {
+          clearInterval(check)
+          clearTimeout(timer)
+          resolve()
+        }
+      }, 10)
+    })
+    for (const mb of [2.2, 5]) {
+      const before = messages.length
+      const html = 'y'.repeat(Math.round(mb * 1024 * 1024))
+      const answer = await call(rust.port, 'PATCH', '/api/frames/big-1', owner.header(), { html })
+      expect(answer.status, `${mb} MB`).toBe(200)
+      const found = await until(
+        () =>
+          messages.slice(before).find((message) => message.type === 'frame:updated') as
+            (RoomMessage & { frame: { html: string } }) | undefined,
+        `frame:updated for ${mb} MB`,
+        15_000,
+      )
+      expect(found.frame.html.length, `${mb} MB`).toBe(html.length)
+    }
+    ws.close()
+  })
+
+  it('refuses a sign-off while the frame is streaming, and accepts a review step', async () => {
+    for (let i = 1; i <= 4; i++) {
+      const appended = await call(node.port, 'POST', `/api/frames/stream-${i}/append`, owner.header(), {
+        html_chunk: '<div>part',
+        start: true,
+      })
+      expect(appended.status, `append stream-${i}`).toBe(200)
+    }
+    await drain()
+    const current = async (id: string) => {
+      const row = await q(`select updated_at from frames where id = $1`, [id])
+      return Number(row[0]!.updated_at)
+    }
+    const message = 'Wait for the design to finish before approving it.'
+    const nodeBlocked = await call(node.port, 'PUT', '/api/frames/stream-1/approval', owner.header(), {
+      expectedUpdatedAt: await current('stream-1'),
+      statusId: 'approved',
+    })
+    expect(nodeBlocked.status).toBe(409)
+    expect(jsonOf(nodeBlocked)).toEqual({ error: message })
+    const rustBlocked = await call(rust.port, 'PUT', '/api/frames/stream-2/approval', owner.header(), {
+      expectedUpdatedAt: await current('stream-2'),
+      statusId: 'approved',
+    })
+    expect(writtenBy(rustBlocked)).toBe('rust')
+    expect(rustBlocked.status).toBe(409)
+    expect(jsonOf(rustBlocked)).toEqual({ error: message })
+    expect((await q(`select approval::text as approval from frames where id = 'stream-2'`))[0]?.approval).toBeNull()
+
+    const nodeReview = await call(node.port, 'PUT', '/api/frames/stream-3/approval', owner.header(), {
+      expectedUpdatedAt: await current('stream-3'),
+      statusId: 'review',
+    })
+    expect(nodeReview.status).toBe(200)
+    const rustReview = await call(rust.port, 'PUT', '/api/frames/stream-4/approval', owner.header(), {
+      expectedUpdatedAt: await current('stream-4'),
+      statusId: 'review',
+    })
+    expect(writtenBy(rustReview)).toBe('rust')
+    expect(rustReview.status).toBe(200)
+    expect(mask({ ...(jsonOf(rustReview) as Record<string, unknown>), id: 'stream-3', name: 'stream-3' })).toEqual(
+      mask(jsonOf(nodeReview)),
+    )
+  })
+
+  it('keeps broadcasts ordered outside the canvas queue when Node is slow', async () => {
+    const received: { url: string; body: string }[] = []
+    let releaseFirst: (() => void) | undefined
+    const fake = createServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        if (req.method === 'POST' && req.url?.startsWith('/internal/rooms/')) {
+          received.push({ url: req.url, body })
+          if (received.length === 1) {
+            releaseFirst = () => {
+              res.statusCode = 204
+              res.end()
+            }
+          } else {
+            res.statusCode = 204
+            res.end()
+          }
+          return
+        }
+        res.statusCode = 204
+        res.end()
+      })
+    })
+    await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve))
+    const fakeUrl = `http://127.0.0.1:${(fake.address() as { port: number }).port}`
+    const slow = await startRust(binary!, { env: ownerEnv({ NODE_SERVER_URL: fakeUrl }) })
+    try {
+      const timed = async (work: () => Promise<Answer>) => {
+        const started = Date.now()
+        const answer = await work()
+        return { answer, ms: Date.now() - started }
+      }
+      expect((await call(slow.port, 'GET', '/api/frames/qs-1', owner.header())).status).toBe(200)
+      const first = await timed(() => call(slow.port, 'PATCH', '/api/frames/qs-1', owner.header(), { name: 'First' }))
+      expect(first.answer.status).toBe(200)
+      expect(first.ms).toBeLessThan(1000)
+      const second = await timed(() => call(slow.port, 'PATCH', '/api/frames/qs-2', owner.header(), { name: 'Second' }))
+      expect(second.answer.status).toBe(200)
+      expect(second.ms).toBeLessThan(1000)
+      const read = await timed(() => call(slow.port, 'GET', '/api/frames/qs-2', owner.header()))
+      expect(read.answer.status).toBe(200)
+      expect(read.ms).toBeLessThan(1000)
+      expect(jsonOf(read.answer)).toMatchObject({ name: 'Second' })
+      const stack = await timed(() =>
+        call(slow.port, 'PUT', `/api/canvases/${QUEUE_SLOW_CANVAS}/stack`, owner.header(), {
+          frames: Array.from({ length: 40 }, (_, i) => ({ id: `qs-${i + 1}`, z: 100 + i })),
+        }),
+      )
+      expect(stack.answer.status).toBe(200)
+      expect(stack.ms).toBeLessThan(1000)
+      await until(() => received.length === 1, 'the first held emit')
+      expect(releaseFirst).toBeDefined()
+      releaseFirst!()
+      await until(() => received.length >= 3, 'the queued emits', 5000)
+      const bodies = received.map((entry) => JSON.parse(entry.body) as { messages: Record<string, unknown>[] })
+      expect(
+        received.every(
+          (entry) =>
+            entry.url.startsWith('/internal/rooms/') &&
+            decodeURIComponent(entry.url) === `/internal/rooms/${QUEUE_SLOW_CANVAS}/emit`,
+        ),
+      ).toBe(true)
+      expect(bodies[0]!.messages).toHaveLength(1)
+      expect(bodies[0]!.messages[0]).toMatchObject({
+        type: 'frame:updated',
+        frame: { id: 'qs-1', name: 'First' },
+      })
+      expect(bodies[1]!.messages[0]).toMatchObject({
+        type: 'frame:updated',
+        frame: { id: 'qs-2', name: 'Second' },
+      })
+      expect(bodies[2]!.messages).toHaveLength(40)
+      expect(bodies[2]!.messages.map((message) => (message.frame as { id: string }).id)).toEqual(
+        Array.from({ length: 40 }, (_, i) => `qs-${i + 1}`),
+      )
+    } finally {
+      slow.child.kill()
+      fake.closeAllConnections()
+      fake.close()
+    }
+  })
+
+  it('never lets a mute Node block writes or reads, and bounds its room queue', async () => {
+    const mute = createServer((req) => {
+      req.resume()
+    })
+    await new Promise<void>((resolve) => mute.listen(0, '127.0.0.1', resolve))
+    const muteUrl = `http://127.0.0.1:${(mute.address() as { port: number }).port}`
+    const hung = await startRust(binary!, { env: ownerEnv({ NODE_SERVER_URL: muteUrl }) })
+    try {
+      expect((await call(hung.port, 'GET', '/api/frames/mute-1', owner.header())).status).toBe(200)
+      const started = Date.now()
+      for (let i = 0; i < 80; i++) {
+        const answer = await call(hung.port, 'PATCH', '/api/frames/mute-1', owner.header(), {
+          name: `Muted ${i}`,
+        })
+        expect(answer.status, `muted ${i}`).toBe(200)
+      }
+      expect(Date.now() - started).toBeLessThan(5000)
+      const stack = await call(hung.port, 'PUT', `/api/canvases/${MUTE_CANVAS}/stack`, owner.header(), {
+        frames: [
+          { id: 'mute-1', z: 9 },
+          { id: 'mute-2', z: 10 },
+        ],
+      })
+      expect(stack.status).toBe(200)
+      const readStarted = Date.now()
+      const read = await call(hung.port, 'GET', '/api/frames/mute-1', owner.header())
+      expect(read.status).toBe(200)
+      expect(Date.now() - readStarted).toBeLessThan(1000)
+      expect(jsonOf(read)).toMatchObject({ name: 'Muted 79', z: 9 })
+      expect((await q(`select name from frames where id = 'mute-1'`))[0]?.name).toBe('Muted 79')
+      await until(() => hung.log().includes('queue full'), 'the bounded queue to drop')
+    } finally {
+      hung.child.kill()
+      mute.closeAllConnections()
+      mute.close()
+    }
   })
 })

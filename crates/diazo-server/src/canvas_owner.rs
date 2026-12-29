@@ -4,11 +4,11 @@
 //! request reloads it from Postgres. Nothing here runs without its test setting.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -30,8 +30,8 @@ use crate::{
     canvas_state::{
         self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FRAME_HTML, FRAMES,
         GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
-        SKILLS, TOKENS, attach_history, column, frame_json, parse_base, refusal_json_text,
-        requested_status, statuses_from_db,
+        SKILLS, TOKENS, attach_history, column, frame_json, is_sign_off, parse_base,
+        refusal_json_text, requested_status, statuses_from_db,
     },
     database::{Database, pool_wait, reasons},
     jsjson::JsValue,
@@ -67,6 +67,13 @@ const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// request is refused instead of letting a stalled database grow the queue.
 const MAX_PENDING: usize = 64;
 
+/// A room message batch stays well under Node's 12 MB JSON limit, and a
+/// stalled room holds at most this much per canvas.
+const ROOM_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const ROOM_BATCH_MAX: usize = 512;
+const ROOM_QUEUE_MAX_BATCHES: usize = 64;
+const ROOM_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct CanvasOwner {
     inner: Arc<Inner>,
     versions: PathBuf,
@@ -79,6 +86,7 @@ struct Inner {
     burst_idle_ms: i64,
     budget: usize,
     canvases: Mutex<HashMap<String, Arc<CanvasEntry>>>,
+    room_queues: Mutex<HashMap<String, Weak<RoomQueue>>>,
     pins: Mutex<HashMap<String, Pins>>,
     uncertain: Mutex<HashMap<String, String>>,
     depth: AtomicUsize,
@@ -117,6 +125,19 @@ impl CanvasEntry {
             last_used: Mutex::new(Instant::now()),
         }
     }
+}
+
+struct RoomQueue {
+    canvas: String,
+    node: Arc<Node>,
+    state: Mutex<RoomQueueState>,
+}
+
+#[derive(Default)]
+struct RoomQueueState {
+    items: VecDeque<Vec<String>>,
+    bytes: usize,
+    running: bool,
 }
 
 enum Command {
@@ -253,6 +274,7 @@ impl CanvasOwner {
             burst_idle_ms: i64::try_from(burst_idle.as_millis()).unwrap_or(BURST_IDLE_MS),
             budget: BUDGET_BYTES,
             canvases: Mutex::new(HashMap::new()),
+            room_queues: Mutex::new(HashMap::new()),
             pins: Mutex::new(HashMap::new()),
             uncertain: Mutex::new(HashMap::new()),
             depth: AtomicUsize::new(0),
@@ -600,6 +622,63 @@ impl Inner {
         Ok(receiver)
     }
 
+    /// Queues committed room messages for their canvas and returns at once.
+    /// One task per canvas sends them in order; the queue is bounded, so a
+    /// stalled Node loses room messages instead of holding the actor or memory.
+    fn emit_room_messages(&self, canvas: &str, messages: &[String]) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        if messages.is_empty() {
+            return;
+        }
+        for batch in room_batches(messages) {
+            self.enqueue_room_batch(canvas, Arc::clone(node), batch);
+        }
+    }
+
+    fn enqueue_room_batch(&self, canvas: &str, node: Arc<Node>, batch: Vec<String>) {
+        let queue = {
+            let mut queues = self
+                .room_queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queues.len() > 64 {
+                queues.retain(|_, weak| weak.strong_count() > 0);
+            }
+            match queues.get(canvas).and_then(Weak::upgrade) {
+                Some(queue) => queue,
+                None => {
+                    let queue = Arc::new(RoomQueue {
+                        canvas: canvas.to_owned(),
+                        node,
+                        state: Mutex::new(RoomQueueState::default()),
+                    });
+                    queues.insert(canvas.to_owned(), Arc::downgrade(&queue));
+                    queue
+                }
+            }
+        };
+        let bytes: usize = batch.iter().map(String::len).sum();
+        let mut state = queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.items.len() >= ROOM_QUEUE_MAX_BATCHES
+            || state.bytes.saturating_add(bytes) > ROOM_QUEUE_MAX_BYTES
+        {
+            eprintln!("canvas {canvas} room messages dropped: queue full");
+            return;
+        }
+        state.items.push_back(batch);
+        state.bytes += bytes;
+        if !state.running {
+            state.running = true;
+            drop(state);
+            tokio::spawn(run_room_queue(Arc::clone(&queue)));
+        }
+    }
+
     fn change_pin(&self, canvas: &str, change: impl FnOnce(&mut Pins)) {
         let mut pins = self
             .pins
@@ -702,6 +781,60 @@ impl Inner {
                 eprintln!("canvas {canvas} evicted");
             }
             let _ = entry.sender.send(Command::Stop);
+        }
+    }
+}
+
+fn room_batches(messages: &[String]) -> Vec<Vec<String>> {
+    let mut batches = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut bytes = 0_usize;
+    for message in messages {
+        let size = message.len();
+        if !current.is_empty()
+            && (current.len() >= ROOM_BATCH_MAX
+                || bytes.saturating_add(size).saturating_add(1) > ROOM_BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size).saturating_add(1);
+        current.push(message.clone());
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+async fn run_room_queue(queue: Arc<RoomQueue>) {
+    loop {
+        let next = {
+            let mut state = queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.items.pop_front() {
+                Some(batch) => {
+                    let bytes: usize = batch.iter().map(String::len).sum();
+                    state.bytes = state.bytes.saturating_sub(bytes);
+                    Some(batch)
+                }
+                None => {
+                    state.running = false;
+                    None
+                }
+            }
+        };
+        let Some(batch) = next else {
+            break;
+        };
+        if let Err(error) = queue.node.emit_room_messages(&queue.canvas, &batch).await {
+            eprintln!(
+                "canvas {} room messages not sent: {}",
+                queue.canvas,
+                reasons(&*error)
+            );
         }
     }
 }
@@ -1027,6 +1160,34 @@ impl CanvasActor {
                 )
                 .await;
             };
+            if is_sign_off(target.3)
+                && let Some(node) = &self.inner.node
+            {
+                match node.frame_streaming(&frame_id).await {
+                    Ok(true) => {
+                        return error_response(
+                            &headers,
+                            StatusCode::CONFLICT,
+                            "Wait for the design to finish before approving it.",
+                        )
+                        .await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "canvas {} edit failed, streaming state unknown: {}",
+                            self.entry.canvas,
+                            reasons(&*error)
+                        );
+                        return error_response(
+                            &headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            EDIT_UNAVAILABLE,
+                        )
+                        .await;
+                    }
+                }
+            }
             op = FrameRouteOp::Approval {
                 frame_id,
                 statuses,
@@ -1153,19 +1314,7 @@ impl CanvasActor {
                     self.state = Some(next_state);
                     self.bursts = next_bursts;
                     self.grew = true;
-                    if let Some(node) = &self.inner.node {
-                        for message in &messages {
-                            if let Err(error) =
-                                node.emit_room_message(&self.entry.canvas, message).await
-                            {
-                                eprintln!(
-                                    "canvas {} room message not sent: {}",
-                                    self.entry.canvas,
-                                    reasons(&*error)
-                                );
-                            }
-                        }
-                    }
+                    self.inner.emit_room_messages(&self.entry.canvas, &messages);
                 }
                 Err(error) if pool_wait(&*error) => {
                     eprintln!(
@@ -1639,6 +1788,26 @@ mod tests {
         assert_eq!(entry.pending.load(Ordering::Acquire), MAX_PENDING);
         let health = owner.health();
         assert_eq!((health.queues.depth, health.queues.ops), (0, 0));
+    }
+
+    #[test]
+    fn room_batches_stay_under_the_http_limit_and_keep_order() {
+        let small: Vec<String> = (0..600).map(|at| format!("m{at}")).collect();
+        let batches = room_batches(&small);
+        assert_eq!(batches.len(), 2);
+        assert_eq!((batches[0].len(), batches[1].len()), (512, 88));
+        assert_eq!(batches[0][0], "m0");
+        assert_eq!(batches[1][87], "m599");
+        let big = vec!["x".repeat(5 * 1024 * 1024); 3];
+        let batches = room_batches(&big);
+        assert_eq!(batches.len(), 3);
+        assert!(batches.iter().all(|batch| batch.len() == 1));
+        let mixed = vec![
+            "y".repeat(4 * 1024 * 1024),
+            "z".repeat(4 * 1024 * 1024),
+            "tiny".to_owned(),
+        ];
+        assert_eq!(room_batches(&mixed).len(), 2);
     }
 
     #[tokio::test]

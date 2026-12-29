@@ -13,6 +13,7 @@ pub mod canvas_route;
 mod canvas_state;
 pub mod canvases;
 pub mod database;
+mod express_route;
 pub mod fresh;
 pub mod front;
 pub mod history;

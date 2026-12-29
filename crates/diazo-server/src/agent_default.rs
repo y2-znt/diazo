@@ -15,6 +15,7 @@ use tokio::time::timeout;
 
 use crate::{
     database::{Database, Value as Param, reasons},
+    express_route,
     fresh::express_etag,
     json::Json,
     node::{AWAY, Node},
@@ -37,8 +38,16 @@ pub struct AgentDefault {
 
 /// Whether this is the request answered here, written as the app writes it.
 pub fn asked(method: &Method, uri: &Uri) -> bool {
-    let path = uri.path();
-    *method == Method::PUT && path.strip_suffix('/').unwrap_or(path) == "/api/agent-runners/default"
+    if *method != Method::PUT {
+        return false;
+    }
+    let Some(parts) = express_route::segments(uri) else {
+        return false;
+    };
+    matches!(parts.as_slice(), [api, runners, default]
+        if express_route::literal(api, "api")
+            && express_route::literal(runners, "agent-runners")
+            && express_route::literal(default, "default"))
 }
 
 impl AgentDefault {
@@ -122,6 +131,7 @@ mod tests {
             "/api/agent-runners/default",
             "/api/agent-runners/default/",
             "/api/agent-runners/default?x=1",
+            "/API/Agent-Runners/Default/",
         ] {
             assert!(asked(Method::PUT, uri), "{uri}");
             assert!(!asked(Method::GET, uri), "{uri}");
@@ -130,7 +140,8 @@ mod tests {
             "/api/agent-runners",
             "/api/agent-runners/default//",
             "/api/agent-runners/default/x",
-            "/api/agent-runners/Default",
+            "/api/agent-runners/default//",
+            "/api/%61gent-runners/default",
         ] {
             assert!(!asked(Method::PUT, uri), "{uri}");
         }
