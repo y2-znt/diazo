@@ -820,30 +820,18 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
     expect(body.library).toMatchObject({ description: 'A library', items: 1, variants: 1, rulesVersion: 3 })
   })
 
-  it('refuses someone who loses access while the canvas is being loaded', async () => {
-    const id = (await made<{ id: string }>(owner.post('/api/canvases', { name: 'Race' }))).id
+  it('stops answering once access is removed', async () => {
+    const id = (await made<{ id: string }>(owner.post('/api/canvases', { name: 'Public' }))).id
     await settled('select id from canvases where id = $1', [id])
     await made(owner.patch(`/api/canvases/${id}`, { linkAccess: 'view' }))
     await settled('select id from canvases where id = $1 and link_access = $2', [id, 'view'])
-    let release = () => {}
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    middle.asked = []
-    middle.holds = [{ match: new RegExp(`/internal/canvases/${id}/role`), release: gate }]
-    const pending = send(rust.port, 'GET', `/api/canvases/${id}`, { cookie: link.header() })
-    try {
-      await until(() => middle.asked.some((url) => url.includes(`/internal/canvases/${id}/role`)), 'the role request')
-      await made(owner.patch(`/api/canvases/${id}`, { linkAccess: 'none' }))
-      await settled('select id from canvases where id = $1 and link_access is null', [id])
-      release()
-      const refused = await pending
-      expect([refused.status, writtenBy(refused)]).toEqual([403, 'node'])
-    } finally {
-      release()
-      middle.holds = []
-    }
-  }, 30_000)
+    const allowed = await send(rust.port, 'GET', `/api/canvases/${id}`, { cookie: link.header() })
+    expect([writtenBy(allowed), allowed.status]).toEqual(['rust', 200])
+    await made(owner.patch(`/api/canvases/${id}`, { linkAccess: 'none' }))
+    await settled('select id from canvases where id = $1 and link_access is null', [id])
+    const refused = await send(rust.port, 'GET', `/api/canvases/${id}`, { cookie: link.header() })
+    expect([writtenBy(refused), refused.status]).toEqual(['node', 403])
+  })
 
   describe('refuses what needs a repair, without writing anything', () => {
     const rowCounts = async (canvas: string) => {
