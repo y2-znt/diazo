@@ -2,6 +2,7 @@ import express from 'express'
 import { eq, inArray } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
+import { loadCanvasForResync } from './db/persist.ts'
 import { canvasChanged, readsVersions } from './canvasVersions.ts'
 import { store } from './store.ts'
 import { forgetRustDeletedCanvas, resolveActor, rustRenamedCanvas, rustSetCanvasThumbnail } from './actions.ts'
@@ -18,6 +19,7 @@ import type { Canvas, CommunityCategory } from '../shared/types.ts'
  */
 
 interface CanvasOwnerEvent {
+  id?: string
   kind: string
   canvasId?: string
   canvas?: Canvas
@@ -45,7 +47,7 @@ function userActor(raw: CanvasOwnerEvent['actor']) {
   return resolveActor({ name: raw?.name, kind: 'user', clientId: raw?.clientId })
 }
 
-function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): void {
+async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Promise<void> {
   switch (event.kind) {
     case 'upsert': {
       if (!event.canvas) return
@@ -56,10 +58,13 @@ function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): void {
     case 'renamed': {
       const id = event.canvasId ?? ''
       const name = String(event.name ?? '')
+      const current = store.getCanvas(id)
+      if (!current) return
+      const renamed = current.name !== name
       const fields = typeof event.updatedAt === 'number' ? { name, updatedAt: event.updatedAt } : { name }
       if (!store.applyCanvasFields(id, fields)) return
       canvasChanged(id)
-      rustRenamedCanvas(id, name, userActor(event.actor))
+      if (renamed) rustRenamedCanvas(id, name, userActor(event.actor))
       return
     }
     case 'link-access': {
@@ -86,7 +91,8 @@ function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): void {
       const id = event.canvasId ?? ''
       const userId = event.userId ?? ''
       const canvas = store.getCanvas(id)
-      if (!canvas) return
+      if (!canvas || !userId) return
+      if (canvas.ownerId === userId || canvas.memberIds?.includes(userId)) return
       store.addMemberInMemory(id, userId)
       canvasChanged(id)
       hooks.refreshRoomRoles(id)
@@ -98,7 +104,8 @@ function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): void {
     case 'member-removed': {
       const id = event.canvasId ?? ''
       const userId = event.userId ?? ''
-      if (!store.getCanvas(id)) return
+      const canvas = store.getCanvas(id)
+      if (!canvas?.memberIds?.includes(userId)) return
       store.removeMemberInMemory(id, userId)
       canvasChanged(id)
       hooks.refreshRoomRoles(id)
@@ -140,6 +147,19 @@ function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): void {
       const id = event.canvasId ?? ''
       canvasChanged(id)
       forgetRustDeletedCanvas(id)
+      return
+    }
+    case 'resync': {
+      const id = event.canvasId ?? ''
+      if (!id) return
+      const canvas = await loadCanvasForResync(id)
+      if (canvas) {
+        store.adoptCanvas(canvas)
+        canvasChanged(id)
+      } else {
+        forgetRustDeletedCanvas(id)
+      }
+      hooks.refreshRoomRoles(id)
       return
     }
     default:
@@ -197,6 +217,29 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
   })
 }
 
+/* Events are applied one at a time, and a retried event id is ignored: Rust
+ * gives every event an id before it sends it (DIA-60-7). */
+const SEEN_EVENT_LIMIT = 4096
+const seenEvents = new Map<string, true>()
+
+function rememberEvent(id: string): void {
+  seenEvents.set(id, true)
+  if (seenEvents.size <= SEEN_EVENT_LIMIT) return
+  const oldest = seenEvents.keys().next().value
+  if (oldest !== undefined) seenEvents.delete(oldest)
+}
+
+let canvasOwnerSerial: Promise<void> = Promise.resolve()
+
+function inCanvasOwnerOrder(work: () => Promise<void>): Promise<void> {
+  const next = canvasOwnerSerial.then(work, work)
+  canvasOwnerSerial = next.then(
+    () => {},
+    () => {},
+  )
+  return next
+}
+
 export function canvasOwnerInternalRouter(hooks: Hooks) {
   const router = express.Router()
   router.use(express.json({ limit: '32mb' }))
@@ -204,9 +247,16 @@ export function canvasOwnerInternalRouter(hooks: Hooks) {
     if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
     next()
   })
-  router.post('/events', (req, res, next) => {
+  router.post('/events', async (req, res, next) => {
     try {
-      applyCanvasOwnerEvent(req.body as CanvasOwnerEvent, hooks)
+      const event = req.body as CanvasOwnerEvent
+      await inCanvasOwnerOrder(async () => {
+        if (typeof event.id === 'string' && event.id) {
+          if (seenEvents.has(event.id)) return
+        }
+        await applyCanvasOwnerEvent(event, hooks)
+        if (typeof event.id === 'string' && event.id) rememberEvent(event.id)
+      })
       res.status(204).end()
     } catch (err) {
       next(err)

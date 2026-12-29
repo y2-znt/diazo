@@ -51,7 +51,12 @@ function ask(
 const json = <T = Record<string, unknown>>(answer: Answer) =>
   JSON.parse(Buffer.from(answer.body, 'latin1').toString()) as T
 
-const TS_KEYS = new Set([
+/**
+ * Fields holding epoch milliseconds, plus `z` (a frame's stack value, copied
+ * from its source createdAt). Never masked: compared with a clock tolerance
+ * between the Node and Rust runs, with direct timestamp checks in the flows.
+ */
+const TIME_KEYS = new Set([
   'createdAt',
   'updatedAt',
   'publishedAt',
@@ -67,6 +72,7 @@ const TS_KEYS = new Set([
   'added_at',
   'z',
 ])
+const TIME_TOLERANCE_MS = 60_000
 
 function normalize(value: unknown, ids: Map<string, string>): unknown {
   if (typeof value === 'string') {
@@ -78,11 +84,36 @@ function normalize(value: unknown, ids: Map<string, string>): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = TS_KEYS.has(key) && typeof item === 'number' ? 0 : normalize(item, ids)
+      out[key] = normalize(item, ids)
     }
     return out
   }
   return value
+}
+
+function parityDiffs(actual: unknown, expected: unknown, at: string, key: string): string[] {
+  if (TIME_KEYS.has(key) && typeof actual === 'number' && typeof expected === 'number') {
+    return Math.abs(actual - expected) <= TIME_TOLERANCE_MS ? [] : [`${at}: ${actual} vs ${expected} (clock)`]
+  }
+  if (Array.isArray(actual) && Array.isArray(expected)) {
+    if (actual.length !== expected.length) return [`${at}: length ${actual.length} vs ${expected.length}`]
+    return actual.flatMap((item, index) => parityDiffs(item, expected[index], `${at}[${index}]`, ''))
+  }
+  if (actual && expected && typeof actual === 'object' && typeof expected === 'object') {
+    const a = actual as Record<string, unknown>
+    const b = expected as Record<string, unknown>
+    const keysA = Object.keys(a).sort()
+    const keysB = Object.keys(b).sort()
+    const diffs: string[] = []
+    if (JSON.stringify(keysA) !== JSON.stringify(keysB)) diffs.push(`${at}: keys ${keysA.join()} vs ${keysB.join()}`)
+    for (const name of keysA) if (name in b) diffs.push(...parityDiffs(a[name], b[name], `${at}.${name}`, name))
+    return diffs
+  }
+  return Object.is(actual, expected) ? [] : [`${at}: ${JSON.stringify(actual)} vs ${JSON.stringify(expected)}`]
+}
+
+function expectParity(actual: unknown, expected: unknown): void {
+  expect(parityDiffs(actual, expected, '$', '')).toEqual([])
 }
 
 const normalizedText = (text: string, ids: Map<string, string>) => normalize(JSON.parse(text) as unknown, ids)
@@ -259,6 +290,9 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     const pause = () => new Promise((resolve) => setTimeout(resolve, 4))
     const empty = await call('create default canvas', 'owner', 'POST', '/api/canvases', {}, 200)
     expect(Object.keys(json(empty))).toEqual(['id', 'name', 'ownerId', 'createdAt', 'updatedAt', 'frames', 'pages'])
+    const createdBody = json<{ createdAt: number; updatedAt: number }>(empty)
+    expect(createdBody.createdAt).toBeGreaterThan(Date.now() - TIME_TOLERANCE_MS)
+    expect(createdBody.updatedAt).toBe(createdBody.createdAt)
     const c0 = await mark(empty, 'c0')
     await pause()
     const named = await call('create named canvas', 'owner', 'POST', '/api/canvases', { name: '  Board  ' }, 200)
@@ -427,6 +461,14 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
 
     /* rename cases */
     await call('rename trims', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: '  Renamed  ' }, 200)
+    await waitFor('the rename timestamp to move', async () => {
+      const rows = await query<{ created_at: number; updated_at: number }>(
+        'select created_at, updated_at from canvases where id = $1',
+        [c1],
+      )
+      const row = rows[0]
+      return row !== undefined && row.updated_at > row.created_at && row.updated_at <= Date.now() + 1000
+    })
     await call('blank rename changes nothing', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: '   ' }, 200)
     await call('number rename is ignored', 'owner', 'PATCH', `/api/canvases/${c1}`, { name: 12 }, 200)
     await call(
@@ -693,7 +735,9 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     )
     expect(Object.keys(json(published))).toEqual(['publishedAt', 'description', 'category'])
     expect(json(published)).toMatchObject({ description: 'Hello', category: 'website' })
-    await call(
+    const publishedAt = json<{ publishedAt: number }>(published).publishedAt
+    expect(publishedAt).toBeGreaterThan(Date.now() - TIME_TOLERANCE_MS)
+    const republished = await call(
       'publishing again keeps the date, drops the blurb',
       'owner',
       'PUT',
@@ -704,6 +748,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       },
       200,
     )
+    expect(json<{ publishedAt: number }>(republished).publishedAt).toBe(publishedAt)
     await call(
       'republish only changes the shelf',
       'owner',
@@ -770,14 +815,15 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
   it('gives every lifecycle route the same answer and rows as Node, and writes them with Rust', async () => {
     const byNode = await lifecycleFlow(node, node.port, 'node')
     const byRust = await lifecycleFlow(rustBase, rust.port, 'rust')
-    expect(byRust.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step)).toEqual(
+    expectParity(
+      byRust.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
       byNode.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
     )
     const ours = byRust.steps.filter((step) => step.ours)
     expect(ours.length).toBeGreaterThan(40)
     expect(ours.every((step) => step.by === 'rust')).toBe(true)
     expect(byNode.steps.filter((step) => step.ours).every((step) => step.by === 'node')).toBe(true)
-    expect(byRust.rows).toEqual(byNode.rows)
+    expectParity(byRust.rows, byNode.rows)
   })
 
   it('answers the same bytes and headers on reads as Node, 304 included', async () => {
@@ -1076,7 +1122,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       'f2',
     )
     await call('first frame links to the second', owner, 'PATCH', `/api/frames/${f1}`, {
-      html: `<a data-doop-action="navigate:${f2}">go</a><img src="/a/pic1.png"><img src="/a/shared.png">`,
+      html: `<p>Café — déjà vu</p><a data-doop-action="é navigate:${f2}">go</a><img src="/a/pic1.png"><img src="/a/shared.png">`,
     })
     await call('second frame links back, overlays, hidden and locked', owner, 'PATCH', `/api/frames/${f2}`, {
       html: `<button data-doop-interactions='navigate:${f1} overlay:${f1}'>back</button><img src="/a/pic2.webp">`,
@@ -1389,14 +1435,23 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
   it('duplicates a canvas in Rust with remapped targets and no collaboration rows', { timeout: 30_000 }, async () => {
     const byNode = await duplicateFlow(node, node.port, 'node')
     const byRust = await duplicateFlow(rustBase, rust.port, 'rust')
-    expect(byRust.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step)).toEqual(
+    expectParity(
+      byRust.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
       byNode.steps.map(({ by: _by, raw: _raw, ours: _ours, ...step }) => step),
     )
     expect(byRust.steps.filter((step) => step.ours).every((step) => step.by === 'rust')).toBe(true)
-    expect(byRust.copies).toEqual(byNode.copies)
+    expectParity(byRust.copies, byNode.copies)
     const one = byRust.copies.one as {
-      canvas: { workspace_id: string | null; name: string }[]
-      frames: { id: string; html: string; canvas_id: string; z: number; updated_by: string; approval: string | null }[]
+      canvas: { workspace_id: string | null; name: string; created_at: number; updated_at: number }[]
+      frames: {
+        id: string
+        html: string
+        canvas_id: string
+        z: number
+        updated_by: string
+        approval: string | null
+        created_at: number
+      }[]
       counts: Record<string, number>[]
       assetRefs: { asset_id: string; frame_name: string }[]
       compositions: { tracks: string; id: string; canvas_id: string }[]
@@ -1404,11 +1459,14 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       guidelineVersions: { n: number }[]
     }
     expect(one.canvas[0]).toMatchObject({ name: 'Source copy', workspace_id: '<ws>' })
+    expect(one.canvas[0]?.created_at).toBeGreaterThan(Date.now() - TIME_TOLERANCE_MS)
+    expect(one.canvas[0]?.created_at).toBe(one.canvas[0]?.updated_at)
+    expect(one.frames.every((frame) => frame.created_at > Date.now() - TIME_TOLERANCE_MS)).toBe(true)
     expect(one.frames).toHaveLength(3)
     expect(one.frames.map((frame) => frame.id)).toEqual(['<copy1-frame-1>', '<copy1-frame-2>', '<copy1-frame-0>'])
     expect(one.frames.every((frame) => frame.canvas_id === '<copy1>')).toBe(true)
     expect(one.frames.find((frame) => frame.id === '<copy1-frame-0>')?.html).toBe(
-      '<a data-doop-action="navigate:<copy1-frame-1>">go</a><img src="/a/pic1.png"><img src="/a/shared.png">',
+      '<p>Café — déjà vu</p><a data-doop-action="é navigate:<copy1-frame-1>">go</a><img src="/a/pic1.png"><img src="/a/shared.png">',
     )
     expect(one.frames.find((frame) => frame.id === '<copy1-frame-1>')?.html).toBe(
       '<button data-doop-interactions=\'navigate:<copy1-frame-0> overlay:<copy1-frame-0>\'>back</button><img src="/a/pic2.webp">',
@@ -1455,6 +1513,129 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     expect((byRust.copies.two as { canvas: { thumbnail_frame_id: string }[] }).canvas[0]?.thumbnail_frame_id).toBe(
       '<copy2-frame-1>',
     )
+  })
+
+  it('duplicates a canvas whose page starts on a deleted frame like Node', { timeout: 30_000 }, async () => {
+    const flow = async (port: number, tag: string) => {
+      const owner = new Client({ ...node, port, base: `http://127.0.0.1:${port}` })
+      await owner.signUp(`stale-start-${tag}@test.dev`, `Stale ${tag}`)
+      const created = await owner.post('/api/canvases', { name: 'Stale start' })
+      expect(created.status).toBe(200)
+      const canvas = (await created.json()) as { id: string; pages: { id: string; name: string }[] }
+      const pages = await owner.put(`/api/canvases/${canvas.id}/pages`, {
+        pages: [{ id: 'p1', name: 'Home' }],
+        expectedPages: canvas.pages,
+      })
+      expect(pages.status).toBe(200)
+      const frame = await owner.post(`/api/canvases/${canvas.id}/frames`, {
+        name: 'Gone',
+        pageId: 'p1',
+        html: '<p>x</p>',
+      })
+      expect(frame.status).toBe(200)
+      const frameId = ((await frame.json()) as { id: string }).id
+      await waitFor('the start frame row', async () => {
+        const rows = await query('select 1 from frames where id = $1', [frameId])
+        return rows.length === 1
+      })
+      const started = await ask(port, 'PUT', `/api/canvases/${canvas.id}/pages/p1/flow-start`, owner.header(), {
+        frameId,
+      })
+      expect(started.status).toBe(200)
+      await waitFor('the flow start row', async () => {
+        const rows = await query<{ pages: string }>('select pages::text as pages from canvases where id = $1', [
+          canvas.id,
+        ])
+        return rows[0]?.pages.includes(frameId) === true
+      })
+      expect((await ask(port, 'DELETE', `/api/frames/${frameId}`, owner.header())).status).toBe(200)
+      await waitFor('the start frame to be deleted', async () => {
+        const rows = await query('select 1 from frames where id = $1', [frameId])
+        return rows.length === 0
+      })
+      const copied = await ask(port, 'POST', `/api/canvases/${canvas.id}/duplicate`, owner.header())
+      expect(copied.status).toBe(200)
+      return {
+        by: writtenBy(copied),
+        pages: json<{ pages: Record<string, unknown>[] }>(copied).pages,
+      }
+    }
+    const byNode = await flow(node.port, 'node')
+    const byRust = await flow(rust.port, 'rust')
+    expect(byNode.by).toBe('node')
+    expect(byRust.by).toBe('rust')
+    expect(byNode.pages).toEqual([{ id: 'p1', name: 'Home' }])
+    expect(byRust.pages).toEqual(byNode.pages)
+  })
+
+  it('applies a canvas event once, and a resynced replay does not log its activity twice', async () => {
+    const secret = readFileSync(versionsFile).subarray(8, 72).toString('latin1')
+    const headers = { 'x-diazo-secret': secret }
+    const owner = new Client(rustBase)
+    await owner.signUp('event-once@test.dev', 'Event Once')
+    const created = await owner.post('/api/canvases', { name: 'Event once' })
+    expect(created.status).toBe(200)
+    const canvas = (await created.json()) as { id: string }
+    const frame = await owner.post(`/api/canvases/${canvas.id}/frames`, {
+      name: 'Resynced frame',
+      html: '<p>reloaded</p>',
+    })
+    expect(frame.status).toBe(200)
+    const frameId = ((await frame.json()) as { id: string }).id
+    await waitFor('the frame row before resync', async () => {
+      const rows = await query('select 1 from frames where id = $1', [frameId])
+      return rows.length === 1
+    })
+    const post = (event: Record<string, unknown>) =>
+      ask(node.port, 'POST', '/internal/canvas-owner/events', '', event, headers)
+    const renamed = {
+      id: 'replay-rename-1',
+      kind: 'renamed',
+      canvasId: canvas.id,
+      name: 'Renamed by event',
+      updatedAt: Date.now(),
+      actor: { name: 'Event Once' },
+    }
+    expect([(await post(renamed)).status, (await post(renamed)).status]).toEqual([204, 204])
+    const count = async (message: string) => {
+      const rows = await query<{ n: number }>(
+        'select count(*)::int as n from activity where canvas_id = $1 and message = $2',
+        [canvas.id, message],
+      )
+      return rows[0]?.n ?? 0
+    }
+    const firstMessage = 'renamed the canvas to “Renamed by event”'
+    await waitFor('the first rename activity', async () => (await count(firstMessage)) === 1)
+    expect(await count(firstMessage)).toBe(1)
+    expect(
+      json<{ id: string; name: string }[]>(await ask(node.port, 'GET', '/api/canvases', owner.header())).find(
+        (item) => item.id === canvas.id,
+      )?.name,
+    ).toBe('Renamed by event')
+    expect((await owner.patch(`/api/canvases/${canvas.id}`, { name: 'Rust renamed' })).status).toBe(200)
+    const rustMessage = 'renamed the canvas to “Rust renamed”'
+    await waitFor('the Rust rename activity', async () => (await count(rustMessage)) === 1)
+    /* resync adopts the committed canvas, then a replay with a fresh id has
+       the same name and must not log the change twice */
+    expect((await post({ id: 'replay-resync-1', kind: 'resync', canvasId: canvas.id })).status).toBe(204)
+    const loaded = json<{ name: string; frames: { id: string; html: string }[] }>(
+      await ask(node.port, 'GET', `/api/canvases/${canvas.id}`, owner.header()),
+    )
+    expect(loaded.name).toBe('Rust renamed')
+    expect(loaded.frames.find((item) => item.id === frameId)?.html).toBe('<p>reloaded</p>')
+    expect(
+      (
+        await post({
+          ...renamed,
+          id: 'replay-rename-2',
+          name: 'Rust renamed',
+          updatedAt: Date.now(),
+        })
+      ).status,
+    ).toBe(204)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(await count(rustMessage)).toBe(1)
+    expect(await count(firstMessage)).toBe(1)
   })
 
   it('deletes a canvas in Rust after Node empties its own tables, and retries cleanly', async () => {
@@ -1638,7 +1819,8 @@ describe.skipIf(!binary)('canvas lifecycle with billing on: a workspace that can
   it('refuses with 402 and leaves no canvas behind', async () => {
     const byNode = await flow(node.port, 'node')
     const byRust = await flow(rust.port, 'rust')
-    expect(byRust.results.map(({ by: _by, raw: _raw, ...rest }) => rest)).toEqual(
+    expectParity(
+      byRust.results.map(({ by: _by, raw: _raw, ...rest }) => rest),
       byNode.results.map(({ by: _by, raw: _raw, ...rest }) => rest),
     )
     expect(byRust.results[0]).toMatchObject({

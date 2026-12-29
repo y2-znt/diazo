@@ -2024,6 +2024,153 @@ export interface Hydrated {
 
 const LOG_CAP = 100
 
+/** One canvas as boot hydrate holds it, frame HTML left to `store.load`.
+ *  Node's resync after a refused canvas lifecycle event (DIA-60-7). */
+export async function loadCanvasForResync(canvasId: string): Promise<Canvas | undefined> {
+  const [
+    canvasRows,
+    frameRows,
+    memberRows,
+    referenceRows,
+    componentRows,
+    guidelineRows,
+    skillRows,
+    compositionRows,
+    tokenRows,
+  ] = await Promise.all([
+    db.select().from(t.canvases).where(eq(t.canvases.id, canvasId)),
+    db
+      .select(frameMetaColumns)
+      .from(t.frames)
+      .where(eq(t.frames.canvasId, canvasId))
+      .orderBy(t.frames.createdAt, t.frames.id),
+    db
+      .select()
+      .from(t.canvasMembers)
+      .where(eq(t.canvasMembers.canvasId, canvasId))
+      .orderBy(t.canvasMembers.addedAt, t.canvasMembers.userId),
+    db
+      .select()
+      .from(t.memoryReferences)
+      .where(eq(t.memoryReferences.canvasId, canvasId))
+      .orderBy(desc(t.memoryReferences.pinnedAt), t.memoryReferences.id),
+    db
+      .select()
+      .from(t.components)
+      .where(eq(t.components.canvasId, canvasId))
+      .orderBy(t.components.name, t.components.id),
+    db.select().from(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)).orderBy(t.guidelines.name),
+    db.select().from(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId)).orderBy(t.canvasSkills.name),
+    db.select().from(t.compositions).where(eq(t.compositions.canvasId, canvasId)).orderBy(t.compositions.id),
+    db
+      .select()
+      .from(t.designTokens)
+      .where(eq(t.designTokens.canvasId, canvasId))
+      .orderBy(t.designTokens.order, t.designTokens.name),
+  ])
+  const c = canvasRows[0]
+  if (!c) return undefined
+  const canvas: Canvas = {
+    id: c.id,
+    name: c.name,
+    pages: c.pages ?? undefined,
+    ...(c.guides?.length ? { guides: c.guides } : {}),
+    ...(c.tokenThemes?.length ? { tokenThemes: c.tokenThemes } : {}),
+    ownerId: c.ownerId ?? undefined,
+    linkAccess: storedLinkAccess(c.linkAccess),
+    ...(c.publishedAt != null ? { publishedAt: c.publishedAt } : {}),
+    ...(c.description ? { description: c.description } : {}),
+    ...(isCommunityCategory(c.category) ? { category: c.category } : {}),
+    ...(c.copyCount ? { copyCount: c.copyCount } : {}),
+    ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+    ...(c.thumbnailFrameId ? { thumbnailFrameId: c.thumbnailFrameId } : {}),
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    frames: [],
+  }
+  if (memberRows.length) canvas.memberIds = memberRows.map((member) => member.userId)
+  for (const f of frameRows) {
+    const frame = {
+      ...f,
+      pageId: f.pageId ?? undefined,
+      demo: f.demo ?? undefined,
+      hidden: f.hidden ?? undefined,
+      locked: f.locked ?? undefined,
+      z: f.z ?? undefined,
+      rotation: f.rotation ?? undefined,
+      lint: f.lint ?? undefined,
+      checks: f.checks ?? undefined,
+    } as Frame
+    unloadHtml(frame)
+    canvas.frames.push(frame)
+  }
+  canvas.frames.sort(byStack)
+  if (referenceRows.length) {
+    canvas.references = referenceRows.map((r) => ({
+      id: r.id,
+      frameId: r.frameId,
+      title: r.title,
+      html: r.html,
+      width: r.width,
+      height: r.height,
+      pinnedBy: r.pinnedBy,
+      pinnedAt: r.pinnedAt,
+    }))
+  }
+  if (componentRows.length) {
+    canvas.components = componentRows.map((row) => {
+      const { canvasId: _canvasId, code, source, ...def } = row
+      return { ...def, ...(code ? { code } : {}), ...(source ? { source } : {}) }
+    })
+  }
+  if (guidelineRows.length) {
+    canvas.guidelines = guidelineRows.map((g) => ({
+      name: g.name,
+      markdown: g.markdown,
+      ...(g.title != null ? { title: g.title } : {}),
+      updatedAt: g.updatedAt,
+      updatedBy: g.updatedBy,
+      ...(g.x != null ? { x: g.x } : {}),
+      ...(g.y != null ? { y: g.y } : {}),
+    }))
+  }
+  if (skillRows.length) {
+    canvas.skills = skillRows.map(({ canvasId: _canvasId, ...skill }) => skill)
+  }
+  if (compositionRows.length) {
+    canvas.compositions = compositionRows.map((row) => ({
+      id: row.id,
+      canvasId: row.canvasId,
+      pageId: row.pageId,
+      duration: row.duration,
+      fps: row.fps,
+      width: row.width,
+      height: row.height,
+      ...(row.posterTime != null ? { posterTime: row.posterTime } : {}),
+      tracks: row.tracks,
+      ...(row.direction != null ? { direction: row.direction } : {}),
+      ...(row.motionBlur != null ? { motionBlur: row.motionBlur } : {}),
+      revision: row.revision,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      updatedBy: row.updatedBy,
+    }))
+  }
+  if (tokenRows.length) {
+    canvas.tokens = tokenRows.map((row) => ({
+      name: row.name,
+      type: row.type as TokenType,
+      value: row.value,
+      ...(row.themes && Object.keys(row.themes).length ? { themes: row.themes } : {}),
+      ...(row.description != null ? { description: row.description } : {}),
+      order: row.order,
+      updatedAt: row.updatedAt,
+      updatedBy: row.updatedBy,
+    }))
+  }
+  return canvas
+}
+
 export async function hydrate(): Promise<Hydrated> {
   const [
     canvasRows,

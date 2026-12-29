@@ -17,6 +17,7 @@ import { startDatabase as startPglite } from './workerRig.ts'
 const binary = rustBinary()
 const embedded = process.env.EMBEDDED_POSTGRES_BIN ?? ''
 const reviewUrl = process.env.REVIEW_PG_URL ?? ''
+const realPostgres = Boolean(reviewUrl || embedded)
 let localPostgres: LocalPostgres | undefined
 
 async function startDatabase() {
@@ -398,6 +399,155 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
     expect(again.status).toBe(200)
     expect(await query('select 1 from canvases where id = $1', [friends])).toHaveLength(1)
   })
+
+  it(
+    'keeps the event queue moving when Node refuses one event, and catches Node up from Postgres',
+    { timeout: 120_000 },
+    async () => {
+      const owner = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+      const friend = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+      await owner.signUp('pg-poison-owner@test.dev', 'PG Poison Owner')
+      await friend.signUp('pg-poison-friend@test.dev', 'PG Poison Friend')
+      const big = json<{ id: string }>(
+        await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Big references' }),
+      ).id
+      await query(
+        `insert into memory_references (id, canvas_id, frame_id, title, html, width, height, pinned_by, pinned_at)
+       select 'bigref'||g, $1, 'f', 't', repeat('x', 5000000), 1, 1, 'x', 1 from generate_series(1, 7) g`,
+        [big],
+      )
+      const duplicated = await ask(rust.port, 'POST', `/api/canvases/${big}/duplicate`, owner.header())
+      expect(duplicated.status).toBe(200)
+      expect(writtenBy(duplicated)).toBe('rust')
+      const copyId = /^\{"id":"([^"]+)"/.exec(duplicated.body)?.[1]
+      expect(copyId).toBeTruthy()
+      /* the oversized upsert was refused with 413; resync loaded the copy from Postgres */
+      await waitFor('Node to adopt the big copy from Postgres', async () => {
+        const list = await ask(node.port, 'GET', '/api/canvases', owner.header())
+        return list.status === 200 && list.body.includes(copyId as string)
+      })
+      const other = json<{ id: string }>(
+        await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Other' }),
+      ).id
+      const added = await ask(rust.port, 'POST', `/api/canvases/${other}/members`, owner.header(), {
+        email: 'pg-poison-friend@test.dev',
+      })
+      expect(added.status).toBe(200)
+      const userId = json<{ userId: string }>(added).userId
+      expect((await ask(node.port, 'GET', `/api/canvases/${other}`, friend.header())).status).toBe(200)
+      const removed = await ask(rust.port, 'DELETE', `/api/canvases/${other}/members/${userId}`, owner.header())
+      expect(removed.status).toBe(200)
+      expect((await ask(node.port, 'GET', `/api/canvases/${other}`, friend.header())).status).toBe(403)
+    },
+  )
+
+  it('duplicates 500 frames and their asset references with grouped inserts', { timeout: 60_000 }, async () => {
+    const owner = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+    await owner.signUp('pg-bigdup@test.dev', 'PG Bigdup')
+    const id = json<{ id: string }>(await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Wide' })).id
+    await query(
+      `insert into frames (id, canvas_id, name, x, y, width, height, html, created_at, updated_at, updated_by,
+                           lint, checks)
+       select 'bigf'||g, $1, 'F'||g, 0, 0, 100, 100,
+              repeat('<p>lorem ipsum</p>', 200)||'<img src="/a/a'||g||'.png"><img src="/a/b'||g||'.png">',
+              g, g, 'x',
+              case when g = 1 then '{"score":1,"issues":[]}'::jsonb end,
+              case when g = 1 then '{"width":1440}'::jsonb end
+       from generate_series(1, 500) g`,
+      [id],
+    )
+    const started = performance.now()
+    const answer = await ask(rust.port, 'POST', `/api/canvases/${id}/duplicate`, owner.header())
+    const elapsed = Math.round(performance.now() - started)
+    expect(answer.status, `500 frames in ${elapsed}ms`).toBe(200)
+    expect(writtenBy(answer)).toBe('rust')
+    const copy = json<{ id: string; frames: { id: string; html: string }[] }>(answer)
+    expect(copy.frames).toHaveLength(500)
+    const frames = await query<{ n: number }>('select count(*)::int as n from frames where canvas_id = $1', [copy.id])
+    expect(frames[0]?.n).toBe(500)
+    const refs = await query<{ n: number }>(
+      `select count(*)::int as n from asset_refs r join frames f on f.id = r.frame_id where f.canvas_id = $1`,
+      [copy.id],
+    )
+    expect(refs[0]?.n).toBe(1000)
+    const checked = await query<{ lint: string | null; checks: string | null }>(
+      `select lint::text as lint, checks::text as checks from frames where canvas_id = $1 and name = 'F1'`,
+      [copy.id],
+    )
+    expect(JSON.parse(checked[0]?.lint ?? 'null')).toEqual({ score: 1, issues: [] })
+    expect(JSON.parse(checked[0]?.checks ?? 'null')).toEqual({ width: 1440 })
+    expect(elapsed, `500 frames duplicated in ${elapsed}ms`).toBeLessThan(5000)
+  })
+
+  it.skipIf(!realPostgres)(
+    'keeps a canvas that became shared while the account purge was waiting',
+    { timeout: 60_000 },
+    async () => {
+      const owner = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+      const friend = new Client({ ...node, port: rust.port, base: `http://127.0.0.1:${rust.port}` })
+      await owner.signUp('pg-race-owner@test.dev', 'PG Race Owner')
+      await friend.signUp('pg-race-friend@test.dev', 'PG Race Friend')
+      const ownerId = ((await (await owner.get('/api/me')).json()) as { id: string }).id
+      const friendId = ((await (await friend.get('/api/me')).json()) as { id: string }).id
+      const created = []
+      for (const name of ['Locked first', 'Last']) {
+        const answer = await ask(rust.port, 'POST', '/api/canvases', owner.header(), { name })
+        expect(answer.status).toBe(200)
+        created.push(json<{ id: string }>(answer).id)
+      }
+      await waitFor('the owner canvases to land', async () => {
+        const rows = await query<{ id: string }>('select id from canvases where owner_id = $1 order by id', [ownerId])
+        return rows.length >= created.length
+      })
+      const all = (
+        await query<{ id: string }>('select id from canvases where owner_id = $1 order by id', [ownerId])
+      ).map((row) => row.id)
+      const first = all[0]!
+      const last = all.at(-1)!
+      const pg = (await import('pg')).default
+      const lock = new pg.Client({ connectionString: database.pg.url })
+      await lock.connect()
+      await lock.query('begin')
+      await lock.query('select 1 from canvases where id = $1 for update', [first])
+      const purge = ask(
+        rust.port,
+        'POST',
+        `/internal/canvas-owner/purge-user/${ownerId}`,
+        '',
+        {},
+        { 'x-diazo-secret': secret() },
+      )
+      try {
+        /* the purge reads the private list, then waits on the locked canvas */
+        await waitFor('the purge to wait on the locked canvas', async () => {
+          const rows = await query<{ n: number }>(
+            `select count(*)::int as n
+           from pg_locks l join pg_stat_activity a on a.pid = l.pid
+           where not l.granted and a.datname = current_database() and a.query ilike 'delete from canvases%'`,
+          )
+          return (rows[0]?.n ?? 0) > 0
+        })
+        const share = await ask(rust.port, 'POST', `/api/canvases/${last}/members`, owner.header(), {
+          email: 'pg-race-friend@test.dev',
+        })
+        expect(share.status).toBe(200)
+        await lock.query('commit')
+        const finished = await purge
+        expect(finished.status).toBe(200)
+        expect(json(finished)).toEqual({ ok: true })
+      } finally {
+        await lock.query('rollback').catch(() => {})
+        await lock.end().catch(() => {})
+      }
+      expect(last === first).toBe(false)
+      expect(await query('select 1 from canvases where id = $1', [first])).toEqual([])
+      expect(await query('select 1 from canvases where id = $1', [last])).toHaveLength(1)
+      expect(
+        await query('select 1 from canvas_members where canvas_id = $1 and user_id = $2', [last, friendId]),
+      ).toHaveLength(1)
+      expect((await ask(node.port, 'GET', `/api/canvases/${last}`, friend.header())).status).toBe(200)
+    },
+  )
 })
 
 function openRoom(port: number, cookie: string, canvasId: string) {

@@ -39,7 +39,7 @@ use crate::{
     database::{Database, Param, pool_wait, reasons},
     jsjson::JsValue,
     json::Json,
-    node::{AWAY, Node},
+    node::{AWAY, CanvasEventOutcome, Node},
     preferences::{fail, is_js_space, parsed_body, secret_matches},
     session::{Sessions, now_ms},
     workspaces::random_id,
@@ -90,14 +90,15 @@ const PURGE_PRIVATE: &str = include_str!("../queries/canvas_lifecycle_purge_priv
 const COPY_SOURCE: &str = include_str!("../queries/canvas_lifecycle_copy_source.sql");
 const COPY_FRAMES: &str = include_str!("../queries/canvas_lifecycle_copy_frames.sql");
 const COPY_CANVAS: &str = include_str!("../queries/canvas_lifecycle_copy_canvas.sql");
-const COPY_FRAME: &str = include_str!("../queries/canvas_lifecycle_copy_frame.sql");
+const COPY_FRAMES_INSERT: &str = include_str!("../queries/canvas_lifecycle_copy_frames_insert.sql");
 const COPY_GUIDELINE: &str = include_str!("../queries/canvas_lifecycle_copy_guideline.sql");
 const COPY_SKILL: &str = include_str!("../queries/canvas_lifecycle_copy_skill.sql");
 const COPY_COMPOSITION: &str = include_str!("../queries/canvas_lifecycle_copy_composition.sql");
 const COPY_COMPONENT: &str = include_str!("../queries/canvas_lifecycle_copy_component.sql");
 const COPY_TOKEN: &str = include_str!("../queries/canvas_lifecycle_copy_token.sql");
 const COPY_REFERENCE: &str = include_str!("../queries/canvas_lifecycle_copy_reference.sql");
-const COPY_ASSET_REF: &str = include_str!("../queries/canvas_lifecycle_copy_asset_ref.sql");
+const COPY_ASSET_REFS_INSERT: &str =
+    include_str!("../queries/canvas_lifecycle_copy_asset_refs_insert.sql");
 const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
 const REFERENCES: &str = include_str!("../queries/canvas_load_references.sql");
 const COMPONENTS: &str = include_str!("../queries/canvas_load_components.sql");
@@ -218,6 +219,13 @@ pub struct CanvasLifecycle {
 struct QueuedEvent {
     event: Value,
     done: Option<oneshot::Sender<bool>>,
+    resync: bool,
+}
+
+enum Delivery {
+    Delivered,
+    Refused(StatusCode),
+    Retry,
 }
 
 /// Tells Node of each committed change until it hears it, in order. A room
@@ -228,12 +236,34 @@ struct Events {
     draining: AtomicBool,
 }
 
+fn next_event_id() -> String {
+    random_id::<16>().unwrap_or_else(|_| format!("evt-{:x}", now_ms()))
+}
+
+/// The canvas whose state Node has to re-read when this event is refused.
+/// A resync is never answered with another one.
+fn event_canvas(event: &Value) -> Option<String> {
+    let kind = event.get("kind").and_then(Value::as_str);
+    if kind == Some("resync") {
+        return None;
+    }
+    let canvas = match kind {
+        Some("upsert") => event.get("canvas")?.get("id")?.as_str()?,
+        _ => event.get("canvasId")?.as_str()?,
+    };
+    (!canvas.is_empty()).then(|| canvas.to_owned())
+}
+
 impl Events {
-    async fn say(self: &Arc<Self>, event: Value) -> bool {
+    async fn say(self: &Arc<Self>, mut event: Value) -> bool {
+        if let Value::Object(fields) = &mut event {
+            fields.insert("id".to_owned(), Value::String(next_event_id()));
+        }
         let (done, answer) = oneshot::channel();
         lock(&self.pending).push_back(QueuedEvent {
             event,
             done: Some(done),
+            resync: false,
         });
         self.drain();
         match tokio::time::timeout(DELIVERY_WAIT, answer).await {
@@ -242,11 +272,12 @@ impl Events {
         }
     }
 
-    async fn deliver(&self, event: &Value) -> bool {
+    async fn deliver(&self, event: &Value) -> Delivery {
         for attempt in 0..2 {
             match self.node.canvas_event(event).await {
-                Ok(()) => return true,
-                Err(error) => {
+                CanvasEventOutcome::Delivered => return Delivery::Delivered,
+                CanvasEventOutcome::Refused(status) => return Delivery::Refused(status),
+                CanvasEventOutcome::Retry(error) => {
                     if attempt == 0 {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     } else {
@@ -255,7 +286,7 @@ impl Events {
                 }
             }
         }
-        false
+        Delivery::Retry
     }
 
     fn drain(self: &Arc<Self>) {
@@ -278,15 +309,51 @@ impl Events {
                     }
                     continue;
                 };
-                if events.deliver(&event).await {
-                    let finished = lock(&events.pending).pop_front();
-                    if let Some(queued) = finished
-                        && let Some(done) = queued.done
-                    {
-                        let _ = done.send(true);
+                match events.deliver(&event).await {
+                    Delivery::Delivered => {
+                        let finished = lock(&events.pending).pop_front();
+                        if let Some(queued) = finished
+                            && let Some(done) = queued.done
+                        {
+                            let _ = done.send(true);
+                        }
                     }
-                } else {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Delivery::Refused(status) => {
+                        let Some(queued) = lock(&events.pending).pop_front() else {
+                            continue;
+                        };
+                        let canvas = if queued.resync {
+                            None
+                        } else {
+                            event_canvas(&queued.event)
+                        };
+                        match canvas {
+                            Some(canvas) => {
+                                eprintln!(
+                                    "canvas change refused by node ({status}), resyncing {canvas}"
+                                );
+                                let event = json!({
+                                    "id": next_event_id(),
+                                    "kind": "resync",
+                                    "canvasId": canvas,
+                                });
+                                lock(&events.pending).push_front(QueuedEvent {
+                                    event,
+                                    done: queued.done,
+                                    resync: true,
+                                });
+                            }
+                            None => {
+                                eprintln!("canvas event dropped: node answered {status}");
+                                if let Some(done) = queued.done {
+                                    let _ = done.send(false);
+                                }
+                            }
+                        }
+                    }
+                    Delivery::Retry => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
                 }
             }
         });
@@ -1843,10 +1910,26 @@ impl CanvasLifecycle {
             deleted.insert(canvas.clone());
             let life = self.clone();
             let name = canvas.clone();
+            let leaving = user.to_owned();
             let response = self
                 .owner
                 .exclusive(&canvas, move |queued_at| {
                     Box::pin(async move {
+                        match life
+                            .database
+                            .owned_rows(PURGE_PRIVATE, &[leaving.as_str()])
+                            .await
+                        {
+                            Ok(rows)
+                                if !rows
+                                    .iter()
+                                    .any(|row| text(row, "id").is_ok_and(|id| id == name)) =>
+                            {
+                                return (internal_done(), true);
+                            }
+                            Ok(_) => {}
+                            Err(_) => return (internal_away(), true),
+                        }
                         match delete_rust_rows(&life.database, &name, queued_at).await {
                             Ok(()) => (internal_done(), true),
                             Err(error) => {
@@ -2183,10 +2266,81 @@ fn remap_pages(raw: Option<&str>, ids: &HashMap<String, String>) -> JsValue {
                 next.push(("startFrameId".to_owned(), JsValue::from(mapped)));
                 out.push(JsValue::Object(next));
             }
-            None => out.push(JsValue::Object(fields)),
+            None => out.push(JsValue::Object(
+                fields
+                    .into_iter()
+                    .filter(|(key, _)| key != "startFrameId")
+                    .collect(),
+            )),
         }
     }
     JsValue::Array(out)
+}
+
+struct CopyFrameRow {
+    id: String,
+    canvas_id: String,
+    page_id: Option<String>,
+    name: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    html: String,
+    created_at: i64,
+    updated_at: i64,
+    updated_by: String,
+    demo: Option<bool>,
+    hidden: Option<bool>,
+    locked: Option<bool>,
+    z: f64,
+    rotation: Option<f64>,
+    lint: Option<String>,
+    checks: Option<String>,
+}
+
+const FRAME_INSERT_CHUNK: usize = 100;
+const ASSET_REF_INSERT_CHUNK: usize = 1000;
+
+fn push_frame_inserts(steps: &mut Vec<(&'static str, Vec<Param>)>, rows: &[CopyFrameRow]) {
+    for chunk in rows.chunks(FRAME_INSERT_CHUNK) {
+        steps.push((
+            COPY_FRAMES_INSERT,
+            vec![
+                Param::TextArray(chunk.iter().map(|row| row.id.clone()).collect()),
+                Param::TextArray(chunk.iter().map(|row| row.canvas_id.clone()).collect()),
+                Param::NullableTextArray(chunk.iter().map(|row| row.page_id.clone()).collect()),
+                Param::TextArray(chunk.iter().map(|row| row.name.clone()).collect()),
+                Param::DoubleArray(chunk.iter().map(|row| row.x).collect()),
+                Param::DoubleArray(chunk.iter().map(|row| row.y).collect()),
+                Param::DoubleArray(chunk.iter().map(|row| row.width).collect()),
+                Param::DoubleArray(chunk.iter().map(|row| row.height).collect()),
+                Param::TextArray(chunk.iter().map(|row| row.html.clone()).collect()),
+                Param::BigintArray(chunk.iter().map(|row| row.created_at).collect()),
+                Param::BigintArray(chunk.iter().map(|row| row.updated_at).collect()),
+                Param::TextArray(chunk.iter().map(|row| row.updated_by.clone()).collect()),
+                Param::NullableBoolArray(chunk.iter().map(|row| row.demo).collect()),
+                Param::NullableBoolArray(chunk.iter().map(|row| row.hidden).collect()),
+                Param::NullableBoolArray(chunk.iter().map(|row| row.locked).collect()),
+                Param::DoubleArray(chunk.iter().map(|row| row.z).collect()),
+                Param::NullableDoubleArray(chunk.iter().map(|row| row.rotation).collect()),
+                Param::NullableTextArray(chunk.iter().map(|row| row.lint.clone()).collect()),
+                Param::NullableTextArray(chunk.iter().map(|row| row.checks.clone()).collect()),
+            ],
+        ));
+    }
+}
+
+fn push_asset_ref_inserts(steps: &mut Vec<(&'static str, Vec<Param>)>, refs: &[(String, String)]) {
+    for chunk in refs.chunks(ASSET_REF_INSERT_CHUNK) {
+        steps.push((
+            COPY_ASSET_REFS_INSERT,
+            vec![
+                Param::TextArray(chunk.iter().map(|(asset, _)| asset.clone()).collect()),
+                Param::TextArray(chunk.iter().map(|(_, frame)| frame.clone()).collect()),
+            ],
+        ));
+    }
 }
 
 /// `drop_demo` leaves product-made onboarding frames behind, as a gallery
@@ -2248,34 +2402,32 @@ fn build_copy(
 
     let mut frame_values = Vec::with_capacity(frames.len());
     let mut frame_json = Vec::with_capacity(frames.len());
+    let mut insert_rows = Vec::with_capacity(frames.len());
     for frame in &frames {
         let new_id = frame_ids.get(&frame.id).cloned().unwrap_or_default();
         let html = remap_frame_targets(&frame.html, &frame_ids);
         let z = frame.stack();
-        steps.push((
-            COPY_FRAME,
-            vec![
-                Param::Text(new_id.clone()),
-                Param::Text(canvas_id.clone()),
-                Param::NullableText(frame.page_id.clone()),
-                Param::Text(frame.name.clone()),
-                Param::Double(frame.x),
-                Param::Double(frame.y),
-                Param::Double(frame.width),
-                Param::Double(frame.height),
-                Param::Text(html.clone()),
-                Param::Bigint(now),
-                Param::Bigint(now),
-                Param::Text(by.to_owned()),
-                Param::NullableBool(frame.demo),
-                Param::NullableBool(frame.hidden),
-                Param::NullableBool(frame.locked),
-                Param::Double(z),
-                Param::NullableDouble(frame.rotation),
-                Param::NullableText(frame.lint.clone()),
-                Param::NullableText(frame.checks.clone()),
-            ],
-        ));
+        insert_rows.push(CopyFrameRow {
+            id: new_id.clone(),
+            canvas_id: canvas_id.clone(),
+            page_id: frame.page_id.clone(),
+            name: frame.name.clone(),
+            x: frame.x,
+            y: frame.y,
+            width: frame.width,
+            height: frame.height,
+            html: html.clone(),
+            created_at: now,
+            updated_at: now,
+            updated_by: by.to_owned(),
+            demo: frame.demo,
+            hidden: frame.hidden,
+            locked: frame.locked,
+            z,
+            rotation: frame.rotation,
+            lint: frame.lint.clone(),
+            checks: frame.checks.clone(),
+        });
         let mut fields = vec![
             ("id", JsValue::from(new_id.clone())),
             ("canvasId", JsValue::from(canvas_id.clone())),
@@ -2321,6 +2473,7 @@ fn build_copy(
         frame_json.push(JsValue::object(fields));
         frame_values.push((new_id, html));
     }
+    push_frame_inserts(&mut steps, &insert_rows);
 
     let mut guideline_json = Vec::with_capacity(source.guidelines.len());
     for guideline in &source.guidelines {
@@ -2572,14 +2725,13 @@ fn build_copy(
         ]));
     }
 
+    let mut asset_refs = Vec::new();
     for (frame_id, html) in &frame_values {
         for asset in extract_asset_ids(html) {
-            steps.push((
-                COPY_ASSET_REF,
-                vec![Param::Text(asset), Param::Text(frame_id.clone())],
-            ));
+            asset_refs.push((asset, frame_id.clone()));
         }
     }
+    push_asset_ref_inserts(&mut steps, &asset_refs);
 
     let mut fields: Vec<(&str, JsValue)> = vec![
         ("id", JsValue::from(canvas_id.clone())),
@@ -2702,7 +2854,7 @@ fn remap_frame_targets(html: &str, ids: &HashMap<String, String>) -> String {
     let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if !is_js_space(html[i..].chars().next().unwrap_or(' ')) {
+        if !html.is_char_boundary(i) || !is_js_space(html[i..].chars().next().unwrap_or(' ')) {
             i += 1;
             continue;
         }
@@ -2776,9 +2928,9 @@ fn remap_action_value(value: &str, ids: &HashMap<String, String>) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let boundary = i == 0 || !is_word(bytes[i - 1]);
-        let kind = if boundary && value[i..].starts_with("navigate:") {
+        let kind = if boundary && bytes[i..].starts_with(b"navigate:") {
             Some((9, "navigate"))
-        } else if boundary && value[i..].starts_with("overlay:") {
+        } else if boundary && bytes[i..].starts_with(b"overlay:") {
             Some((8, "overlay"))
         } else {
             None
@@ -3080,6 +3232,30 @@ mod tests {
         assert_eq!(
             remap_frame_targets("<p data-doop-action=\"cnavigate:a\"></p>", &ids),
             "<p data-doop-action=\"cnavigate:a\"></p>"
+        );
+        let accented = r#"<p>Café — déjà vu</p><div data-doop-action="é navigate:a" data-doop-interactions='overlay:b-1, créé'></div>"#;
+        assert_eq!(
+            remap_frame_targets(accented, &ids),
+            r#"<p>Café — déjà vu</p><div data-doop-action="é navigate:x" data-doop-interactions='overlay:y, créé'></div>"#
+        );
+    }
+
+    #[test]
+    fn duplicate_drops_a_start_frame_that_was_not_copied() {
+        let mut ids = HashMap::new();
+        ids.insert("kept".to_owned(), "copy".to_owned());
+        let pages = remap_pages(
+            Some(
+                r#"[{"id":"p","name":"Home","startFrameId":"gone"},{"id":"q","name":"About","startFrameId":"kept"}]"#,
+            ),
+            &ids,
+        );
+        let parsed: Value = serde_json::from_str(&pages.to_json()).expect("pages json");
+        let pages = parsed.as_array().expect("pages");
+        assert!(pages[0].get("startFrameId").is_none());
+        assert_eq!(
+            pages[1].get("startFrameId").and_then(Value::as_str),
+            Some("copy")
         );
     }
 
