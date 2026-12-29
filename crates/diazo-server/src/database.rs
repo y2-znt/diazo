@@ -46,6 +46,9 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// shared pooler may give the connection to someone else next.
 const BEGIN: &str = "begin; set local statement_timeout = '4s'";
 
+/// One consistent read of several tables, all on the same connection.
+const BEGIN_READ_ONLY: &str = "begin transaction isolation level repeatable read read only; set local statement_timeout = '4s'";
+
 /// To open a connection, which may take several trips to a database far away.
 /// Until then a database that hangs keeps every place, even once it is back.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -94,6 +97,40 @@ impl Database {
         parameters: &[&str],
     ) -> Result<Vec<Row>, Failure> {
         self.read(query, parameters, OWNED_TIMEOUT).await
+    }
+
+    /// Several reads on one connection, in one repeatable-read transaction that
+    /// cannot write. Every statement has 4 s, the whole read 5 s. A read that
+    /// runs late is closed with its transaction, never returned to the pool.
+    pub(crate) async fn owned_snapshot(
+        &self,
+        statements: &[(&str, &[&str])],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
+        let deadline = Instant::now() + OWNED_TIMEOUT;
+        let mut open = Open(Some(self.connection(deadline).await?));
+        let client = open.0.as_ref().ok_or("no connection")?;
+        let ran = timeout_at(deadline, async {
+            client.batch_execute(BEGIN_READ_ONLY).await?;
+            let mut results = Vec::with_capacity(statements.len());
+            for (query, parameters) in statements {
+                let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
+                    .iter()
+                    .map(|parameter| (parameter as _, Type::TEXT))
+                    .collect();
+                results.push(client.query_typed(query, &typed).await?);
+            }
+            client.batch_execute("commit").await?;
+            Ok::<_, tokio_postgres::Error>(results)
+        })
+        .await;
+        match ran {
+            Ok(Ok(rows)) => {
+                drop(open.0.take());
+                Ok(rows)
+            }
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err("no answer in time".into()),
+        }
     }
 
     async fn read(

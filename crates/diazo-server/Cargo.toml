@@ -20,9 +20,10 @@ hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
 percent-encoding = "2.3.2"
 ring = "0.17.14"
+ryu-js = "1.0.4"
 scrypt = { version = "0.11.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 socket2 = "0.6.7"

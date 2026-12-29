@@ -1286,7 +1286,7 @@ export async function listFrameVersions(frameId: string): Promise<FrameVersionIn
     })
     .from(t.frameVersions)
     .where(eq(t.frameVersions.frameId, frameId))
-    .orderBy(desc(t.frameVersions.savedAt))
+    .orderBy(desc(t.frameVersions.savedAt), t.frameVersions.id)
   return rows.map((row) => ({
     id: row.id,
     frameId: row.frameId,
@@ -2049,23 +2049,23 @@ export async function hydrate(): Promise<Hydrated> {
     db.select().from(t.canvases),
     /* every column but html: frame HTML is most of the database and loads
        per canvas when something needs it (store.load) */
-    db.select(frameMetaColumns).from(t.frames),
+    db.select(frameMetaColumns).from(t.frames).orderBy(t.frames.createdAt, t.frames.id),
     db.select().from(t.tasks).orderBy(desc(t.tasks.startedAt)),
     db.select().from(t.feedback).orderBy(desc(t.feedback.at)),
-    db.select().from(t.comments).orderBy(desc(t.comments.at)),
+    db.select().from(t.comments).orderBy(desc(t.comments.at), t.comments.id),
     db.select().from(t.chatMessages).orderBy(desc(t.chatMessages.at)),
     db.select().from(t.activity).orderBy(desc(t.activity.at)),
     db.select().from(t.guidelines).orderBy(t.guidelines.name),
     db.select().from(t.canvasSkills).orderBy(t.canvasSkills.name),
-    db.select().from(t.components).orderBy(t.components.name),
+    db.select().from(t.components).orderBy(t.components.name, t.components.id),
     db.select().from(t.designTokens).orderBy(t.designTokens.order, t.designTokens.name),
-    db.select().from(t.memoryReferences).orderBy(desc(t.memoryReferences.pinnedAt)),
+    db.select().from(t.memoryReferences).orderBy(desc(t.memoryReferences.pinnedAt), t.memoryReferences.id),
     db.select().from(t.decisions).orderBy(desc(t.decisions.at)),
     db.select().from(t.memoryProposals).orderBy(desc(t.memoryProposals.at)),
-    db.select().from(t.canvasMembers).orderBy(t.canvasMembers.addedAt),
-    db.select().from(t.compositions),
+    db.select().from(t.canvasMembers).orderBy(t.canvasMembers.addedAt, t.canvasMembers.userId),
+    db.select().from(t.compositions).orderBy(t.compositions.id),
     db.select().from(t.renderJobs).orderBy(desc(t.renderJobs.createdAt)),
-    db.select().from(t.reviews).orderBy(desc(t.reviews.createdAt)),
+    db.select().from(t.reviews).orderBy(desc(t.reviews.createdAt), t.reviews.id),
     db
       .select({
         kind: t.runs.kind,
