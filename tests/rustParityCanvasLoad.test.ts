@@ -938,6 +938,8 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
       const commentsAnswer = timed(slowComments, `/internal/test/canvases/${BIG}/comments`, {
         'x-diazo-secret': secret,
       })
+      // The role takes 2 s, so only the bound on the whole load stops the canvas at 5 s: the read alone would end at 7 s.
+      await new Promise((resolve) => setTimeout(resolve, 2000))
       release()
       const [canvas, comments] = await Promise.all([canvasAnswer, commentsAnswer])
       expect([canvas.by, canvas.status]).toEqual(['node', 200])
@@ -947,7 +949,7 @@ describe.skipIf(!binary)('Node and Rust load the same canvas', () => {
       })
       for (const ms of [canvas.ms, comments.ms]) {
         expect(ms).toBeGreaterThanOrEqual(4500)
-        expect(ms).toBeLessThan(7500)
+        expect(ms).toBeLessThan(6500)
       }
     } finally {
       release()
