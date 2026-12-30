@@ -750,9 +750,9 @@ pub(crate) fn referenced_tokens(value: &str) -> Vec<String> {
 }
 
 /// Every token name a `var()` in the html names, in one scan.
-fn referenced_token_names(html: &str) -> Vec<String> {
+fn referenced_token_names(html: &str) -> std::collections::HashSet<&str> {
     let bytes = html.as_bytes();
-    let mut out: Vec<String> = Vec::new();
+    let mut out = std::collections::HashSet::new();
     let mut at = 0;
     while let Some(start) = find_bytes(html, at, "var(") {
         let cursor = skip_js_space(html, start + 4);
@@ -764,10 +764,8 @@ fn referenced_token_names(html: &str) -> Vec<String> {
         let candidate = &html[name_start..end];
         if candidate.len() >= 3 && candidate.starts_with("--") {
             let after = skip_js_space(html, end);
-            if matches!(bytes.get(after), Some(b',' | b')'))
-                && !out.iter().any(|name| name == candidate)
-            {
-                out.push(candidate.to_owned());
+            if matches!(bytes.get(after), Some(b',' | b')')) {
+                out.insert(candidate);
             }
         }
         at = start + 4;
@@ -785,7 +783,7 @@ pub(crate) fn tokens_used_by(html: &str, tokens: &[CanvasToken]) -> Vec<CanvasTo
     let mut wanted: Vec<String> = Vec::new();
     let mut queue: Vec<String> = tokens
         .iter()
-        .filter(|token| referenced.iter().any(|name| name == &token.name))
+        .filter(|token| referenced.contains(token.name.as_str()))
         .map(|token| token.name.clone())
         .collect();
     while let Some(name) = queue.pop() {
@@ -1139,6 +1137,32 @@ mod tests {
         assert_eq!(
             names,
             vec!["--1", "--a", "--A", "--a_b", "--a-b", "--b", "--B"]
+        );
+    }
+
+    #[test]
+    fn token_reference_scan_handles_tens_of_thousands_of_names() {
+        use std::fmt::Write;
+        const NAMES: usize = 60_000;
+        let mut html = String::with_capacity(NAMES * 30);
+        for index in 0..NAMES {
+            let _ = write!(html, ".a{index}{{color:var(--ink-{index})}}");
+        }
+        let tokens = vec![
+            token("--ink-4242", "color", "#111111", 1.0, &[]),
+            token("--ink-59999", "color", "var(--ink-4242)", 2.0, &[]),
+            token("--missing", "color", "#222222", 3.0, &[]),
+        ];
+        let started = std::time::Instant::now();
+        let used = tokens_used_by(&html, &tokens);
+        let elapsed = started.elapsed();
+        let names: Vec<&str> = used.iter().map(|token| token.name.as_str()).collect();
+        assert!(names.contains(&"--ink-4242"));
+        assert!(names.contains(&"--ink-59999"));
+        assert!(!names.contains(&"--missing"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "tokens_used_by took {elapsed:?} for {NAMES} names"
         );
     }
 

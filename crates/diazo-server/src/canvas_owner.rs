@@ -1614,7 +1614,11 @@ impl CanvasActor {
                     self.entry.has_state.store(true, Ordering::Release);
                     self.state = Some(applied.state);
                     self.grew = true;
-                    self.inner.invalidate_thumbs(&applied.thumbs).await;
+                    if !applied.thumbs.is_empty() {
+                        let inner = Arc::clone(&self.inner);
+                        let thumbs = applied.thumbs;
+                        tokio::spawn(async move { inner.invalidate_thumbs(&thumbs).await });
+                    }
                     self.inner
                         .emit_room_messages(&self.entry.canvas, &applied.messages);
                 }

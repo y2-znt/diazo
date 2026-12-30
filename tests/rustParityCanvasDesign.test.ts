@@ -2,7 +2,7 @@
  * DIA-60-4: pages, guides and design tokens served by the Rust owner behind
  * DIAZO_TEST_CANVAS_OWNER=1, with the answers, rows and room messages of Node.
  */
-import { createServer, request as httpRequest } from 'node:http'
+import { createServer, request as httpRequest, type ServerResponse } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -40,6 +40,7 @@ const FONT_ORDER = 'design-font-order'
 const FONT_ACCENT = 'design-font-accent'
 const FONT_UNICODE = 'design-font-unicode'
 const THUMB = 'design-thumb'
+const MUTE = 'design-mute'
 const ALL = [
   PAGES,
   PAGES2,
@@ -62,6 +63,7 @@ const ALL = [
   FONT_ACCENT,
   FONT_UNICODE,
   THUMB,
+  MUTE,
 ]
 
 const PALETTE = ['#2743EE', '#0E9F6E', '#8B5CF6', '#D0341F', '#C77800', '#D62A7E', '#6B7A0C', '#8E2E5C']
@@ -879,6 +881,15 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       updated_at: 2402,
     })
     await insertToken(THUMB, { name: '--color-ink', type: 'color', value: '#111111', order: 1 })
+
+    /* ---- silent Node: a restyle does not wait for its thumbnail route ---- */
+    await insertCanvas(MUTE)
+    await insertFrame('mute-1', MUTE, 'p1', {
+      html: '<p style="color: var(--color-ink)">a</p>',
+      created_at: 2500,
+      updated_at: 2501,
+    })
+    await insertToken(MUTE, { name: '--color-ink', type: 'color', value: '#111111', order: 1 })
 
     await insertRow('fonts', {
       id: 'font-inter',
@@ -2240,6 +2251,49 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     expect(existsSync(untouchedThumb)).toBe(true)
     const stored = await q(`select html from frames where id = 'thumb-1'`)
     expect(String(stored[0]?.html)).toContain('--color-ink:#454545')
+  })
+
+  it('does not wait on a silent Node for thumbnails, and keeps reading the canvas fast', async () => {
+    const hanging: ServerResponse[] = []
+    const fake = createServer((req, res) => {
+      if (req.url === '/internal/thumbs/invalidate') {
+        req.resume()
+        hanging.push(res)
+        return
+      }
+      req.resume()
+      req.on('end', () => {
+        res.statusCode = 500
+        res.end()
+      })
+    })
+    await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve))
+    const fakeUrl = `http://127.0.0.1:${(fake.address() as { port: number }).port}`
+    const isolated = await startRust(binary!, { env: ownerEnv({ NODE_SERVER_URL: fakeUrl }) })
+    try {
+      const warm = await call(isolated.port, 'GET', `/api/canvases/${MUTE}/tokens`, owner.header())
+      expect(warm.status).toBe(200)
+      const started = Date.now()
+      const edit = await call(isolated.port, 'PUT', `/api/canvases/${MUTE}/tokens/--color-ink`, owner.header(), {
+        value: '#565656',
+      })
+      const elapsed = Date.now() - started
+      expect(edit.status).toBe(200)
+      expect(writtenBy(edit)).toBe('rust')
+      expect(elapsed).toBeLessThan(1000)
+      await until(() => hanging.length === 1, 'the silent thumbnail call', 5000)
+      const readStart = Date.now()
+      const read = await call(isolated.port, 'GET', `/api/canvases/${MUTE}/tokens`, owner.header())
+      const readElapsed = Date.now() - readStart
+      expect(read.status).toBe(200)
+      expect(readElapsed).toBeLessThan(1000)
+      expect((jsonOf(read) as unknown as { name: string; value: string }[])[0]?.value).toBe('#565656')
+    } finally {
+      isolated.child.kill()
+      for (const res of hanging) res.destroy()
+      fake.closeAllConnections()
+      fake.close()
+    }
   })
 
   it('answers design routes without reading Node memory when Node fails', async () => {
