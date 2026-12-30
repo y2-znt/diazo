@@ -157,10 +157,32 @@ async function askRust(method: string, path: string, body?: unknown): Promise<vo
   await askRustResponse(method, path, body)
 }
 
-async function askRustResponse(method: string, path: string, body?: unknown): Promise<Response> {
+export interface RustCanvasRole {
+  exists: boolean
+  role: 'view' | 'comment' | 'edit' | null
+}
+
+/** Whether the canvas exists and the role Rust decides for this request's
+ *  session (DIA-60-5, assets upload bridge). Throws when Rust does not answer. */
+export async function canvasRoleFromRust(canvasId: string, cookie: string | undefined): Promise<RustCanvasRole> {
+  const answer = await askRustResponse(
+    'GET',
+    `/internal/canvas-owner/role/${encodeURIComponent(canvasId)}`,
+    undefined,
+    cookie ? { cookie } : {},
+  )
+  return (await answer.json()) as RustCanvasRole
+}
+
+async function askRustResponse(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders: Record<string, string> = {},
+): Promise<Response> {
   const secret = versionsSecret()
   if (!secret || !rustIsInFront()) throw new Error('Rust owns the settings and is not answering')
-  const headers: Record<string, string> = { 'x-diazo-secret': secret }
+  const headers: Record<string, string> = { 'x-diazo-secret': secret, ...extraHeaders }
   if (body !== undefined) headers['content-type'] = 'application/json'
   let answer: Response
   try {

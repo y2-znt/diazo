@@ -24,6 +24,10 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    canvas_content_edits::{
+        ContentApplied, ContentFailure, ContentKind, ContentOp, apply_content_route,
+        media_delete_step, media_list_sql, media_row_json, media_save_step, parse_media_body,
+    },
     canvas_design::{json_answer, text_answer},
     canvas_design_edits::{DesignFailure, DesignOp, TokenKind, apply_design_route},
     canvas_edits::{
@@ -35,8 +39,9 @@ use crate::{
     canvas_state::{
         self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FONTS, FRAME_HTML, FRAMES,
         GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
-        SKILLS, TOKENS, attach_fonts, attach_history, column, frame_json, is_sign_off, opt_text,
-        parse_base, refusal_json_text, requested_status, statuses_from_db, text,
+        SKILLS, TOKENS, attach_fonts, attach_history, column, content_stale, frame_json,
+        is_sign_off, opt_text, parse_base, refusal_json_text, requested_status, statuses_from_db,
+        text,
     },
     database::{Database, pool_wait, reasons},
     jsjson::JsValue,
@@ -44,6 +49,7 @@ use crate::{
     node::Node,
     preferences::secret_matches,
     session::now_ms,
+    workspaces::random_id,
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -192,6 +198,13 @@ enum Command {
     },
     Design {
         op: Box<DesignOp>,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        _busy: Busy,
+    },
+    Content {
+        op: Box<ContentOp>,
         headers: HeaderMap,
         queued_at: Instant,
         reply: oneshot::Sender<Response>,
@@ -597,6 +610,58 @@ impl CanvasOwner {
         }
     }
 
+    pub(crate) async fn content_route(
+        &self,
+        canvas: &str,
+        op: ContentOp,
+        headers: HeaderMap,
+    ) -> Response {
+        let fallback = headers.clone();
+        let message = if op.is_read() {
+            LOAD_UNAVAILABLE
+        } else {
+            EDIT_UNAVAILABLE
+        };
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Content {
+                op: Box::new(op),
+                headers,
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => {
+                return error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, message).await;
+            }
+        };
+        match receiver.await {
+            Ok(response) => response,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, message).await
+            }
+        }
+    }
+
+    /// Whether Node holds a live stream for this frame. A Node that does not
+    /// answer leaves it false, so the stamp is attempted from the saved HTML.
+    pub(crate) async fn frame_streaming(&self, frame: &str) -> bool {
+        let Some(node) = self.inner.node.as_ref() else {
+            return false;
+        };
+        match node.frame_streaming(frame).await {
+            Ok(streaming) => streaming,
+            Err(error) => {
+                eprintln!("frame streaming state unknown: {}", reasons(&*error));
+                false
+            }
+        }
+    }
+
     pub(crate) async fn comments(&self, canvas: &str) -> OwnerCommentsRead {
         let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
             Command::Comments {
@@ -659,7 +724,7 @@ impl CanvasOwner {
         rows.first().map(|row| column(row, "canvas_id")).transpose()
     }
 
-    async fn comment_canvas(&self, comment: &str) -> Result<Option<String>, Failure> {
+    pub(crate) async fn comment_canvas(&self, comment: &str) -> Result<Option<String>, Failure> {
         let rows = self
             .inner
             .database
@@ -729,9 +794,9 @@ impl Inner {
         Ok(receiver)
     }
 
-    /// Node memory follows the pages, guides and tokens Rust committed, in
-    /// the same ordered retried event stream as the lifecycle writes.
-    async fn sync_design(&self, payload: &str) {
+    /// Node memory follows the fields Rust committed, in the same ordered
+    /// retried event stream as the lifecycle writes.
+    async fn sync_event(&self, payload: &str) {
         let Some(events) = self.events.as_ref() else {
             return;
         };
@@ -1063,6 +1128,17 @@ impl CanvasActor {
                     let answer = self.design(*op, headers, queued_at).await;
                     self.settle(busy, reply, answer);
                 }
+                Command::Content {
+                    op,
+                    headers,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.content(*op, headers, queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
             }
         }
         self.clear_state();
@@ -1209,6 +1285,43 @@ impl CanvasActor {
             .collect();
         state_frames.sort();
         db_pages != state_pages || db_frames != state_frames
+    }
+
+    async fn content_state_stale(&self) -> bool {
+        let canvas = self.entry.canvas.clone();
+        let rows = match self
+            .inner
+            .database
+            .owned_snapshot(&[
+                (GUIDELINES, &[canvas.as_str()]),
+                (REVIEWS, &[canvas.as_str()]),
+                (COMMENTS, &[canvas.as_str()]),
+            ])
+            .await
+        {
+            Ok(rows) if rows.len() == 3 => rows,
+            Ok(_) => return true,
+            Err(error) => {
+                eprintln!(
+                    "canvas {canvas} content state check failed: {}",
+                    reasons(&*error)
+                );
+                return true;
+            }
+        };
+        let Some(state) = self.state.as_ref() else {
+            return true;
+        };
+        match content_stale(state, &rows[0], &rows[1], &rows[2]) {
+            Ok(stale) => stale,
+            Err(error) => {
+                eprintln!(
+                    "canvas {canvas} content state parse failed: {}",
+                    reasons(&*error)
+                );
+                true
+            }
+        }
     }
 
     async fn ensure_loaded(&mut self, queued_at: Instant) -> Result<(), LoadProblem> {
@@ -1743,7 +1856,7 @@ impl CanvasActor {
                     self.state = Some(applied.state);
                     self.grew = true;
                     if let Some(sync) = &applied.sync {
-                        self.inner.sync_design(sync).await;
+                        self.inner.sync_event(sync).await;
                     }
                     if !applied.thumbs.is_empty() {
                         let inner = Arc::clone(&self.inner);
@@ -1780,6 +1893,286 @@ impl CanvasActor {
             json_answer(&headers, applied.body, is_read).await
         } else {
             text_answer(&headers, applied.kind, applied.body, is_read).await
+        }
+    }
+
+    async fn content(&mut self, op: ContentOp, headers: HeaderMap, queued_at: Instant) -> Response {
+        if !op.needs_state() {
+            return self.content_media(op, &headers, queued_at).await;
+        }
+        let is_read = op.is_read();
+        let unavailable = if is_read {
+            LOAD_UNAVAILABLE
+        } else {
+            EDIT_UNAVAILABLE
+        };
+        let mut refreshed = false;
+        loop {
+            if let Err(problem) = self.ensure_loaded(queued_at).await {
+                return match problem {
+                    LoadProblem::Refused(repairs) => refusal_response(&headers, &repairs).await,
+                    LoadProblem::Missing => {
+                        error_response(&headers, StatusCode::NOT_FOUND, "not found").await
+                    }
+                    LoadProblem::Unavailable => {
+                        error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, unavailable).await
+                    }
+                };
+            }
+            if refreshed || (!self.design_state_stale().await && !self.content_state_stale().await)
+            {
+                break;
+            }
+            refreshed = true;
+            self.clear_state();
+        }
+        let now = now_ms();
+        let state = self.state.as_ref().expect("loaded canvas").clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || apply_content_route(state, &op, now)).await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!(
+                    "canvas {} content route failed: {}",
+                    self.entry.canvas, error
+                );
+                return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                    .await;
+            }
+        };
+        let ContentApplied {
+            state,
+            steps,
+            body,
+            kind,
+            messages,
+            sync,
+        } = match outcome {
+            Ok(applied) => applied,
+            Err(failure) => return content_failure(&headers, failure).await,
+        };
+        if !steps.is_empty() {
+            match self
+                .inner
+                .database
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &steps,
+                    queued_at.into(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Some(next_state) = state {
+                        let bytes = next_state.bytes();
+                        self.entry.bytes.store(bytes, Ordering::Release);
+                        self.entry.has_state.store(true, Ordering::Release);
+                        self.state = Some(next_state);
+                        self.grew = true;
+                    }
+                    if let Some(sync) = &sync {
+                        self.inner.sync_event(sync).await;
+                    }
+                    self.inner.emit_room_messages(&self.entry.canvas, &messages);
+                }
+                Err(error) if pool_wait(&*error) => {
+                    eprintln!(
+                        "canvas {} content edit waited too long for a connection",
+                        self.entry.canvas
+                    );
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.doubt(&*error);
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            }
+        }
+        match kind {
+            ContentKind::Json { read } => json_answer(&headers, body, read).await,
+            ContentKind::Markdown => text_answer(&headers, TokenKind::Markdown, body, true).await,
+        }
+    }
+
+    async fn content_media(
+        &mut self,
+        op: ContentOp,
+        headers: &HeaderMap,
+        queued_at: Instant,
+    ) -> Response {
+        match op {
+            ContentOp::ListMedia { page_id } => {
+                let rows = match self
+                    .inner
+                    .database
+                    .owned_rows(media_list_sql(), &[&self.entry.canvas, &page_id])
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        eprintln!(
+                            "canvas {} media list failed: {}",
+                            self.entry.canvas,
+                            reasons(&*error)
+                        );
+                        return error_response(
+                            headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            LOAD_UNAVAILABLE,
+                        )
+                        .await;
+                    }
+                };
+                let mut media = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let Some(value) = media_row_json(row) else {
+                        return error_response(
+                            headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            LOAD_UNAVAILABLE,
+                        )
+                        .await;
+                    };
+                    media.push(value);
+                }
+                let body = JsValue::object(vec![("media", JsValue::Array(media))]).to_json();
+                json_answer(headers, body, true).await
+            }
+            ContentOp::SaveMedia {
+                page_id,
+                asset_id,
+                body,
+            } => {
+                let Some(parsed) = parse_media_body(&body) else {
+                    return error_message(
+                        headers,
+                        StatusCode::BAD_REQUEST,
+                        "not a valid scene_media body",
+                    )
+                    .await;
+                };
+                let now = now_ms();
+                let id = match random_id::<10>() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        return error_response(
+                            headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            EDIT_UNAVAILABLE,
+                        )
+                        .await;
+                    }
+                };
+                let step =
+                    media_save_step(&id, &self.entry.canvas, &page_id, &asset_id, &parsed, now);
+                let result = self
+                    .inner
+                    .database
+                    .write_owner_steps(
+                        Some((CANVAS_LOCK, &self.entry.canvas)),
+                        &[step],
+                        queued_at.into(),
+                    )
+                    .await;
+                match result {
+                    Ok(rows) => {
+                        let Some(row) = rows.first().and_then(|rows| rows.first()) else {
+                            return error_response(
+                                headers,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                EDIT_UNAVAILABLE,
+                            )
+                            .await;
+                        };
+                        let stored = (
+                            row.try_get::<_, String>("id"),
+                            row.try_get::<_, i64>("created_at"),
+                        );
+                        let (Ok(stored_id), Ok(created_at)) = stored else {
+                            return error_response(
+                                headers,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                EDIT_UNAVAILABLE,
+                            )
+                            .await;
+                        };
+                        let media = parsed.response_json(
+                            &stored_id,
+                            &self.entry.canvas,
+                            &page_id,
+                            &asset_id,
+                            created_at,
+                            now,
+                        );
+                        let body = JsValue::object(vec![("media", media)]).to_json();
+                        json_answer(headers, body, false).await
+                    }
+                    Err(error) if pool_wait(&*error) => {
+                        eprintln!(
+                            "canvas {} media edit waited too long for a connection",
+                            self.entry.canvas
+                        );
+                        error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                            .await
+                    }
+                    Err(error) => {
+                        self.doubt(&*error);
+                        error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                            .await
+                    }
+                }
+            }
+            ContentOp::DeleteMedia { page_id, media_id } => {
+                let step = media_delete_step(&self.entry.canvas, &media_id, &page_id);
+                let result = self
+                    .inner
+                    .database
+                    .write_owner_steps(
+                        Some((CANVAS_LOCK, &self.entry.canvas)),
+                        &[step],
+                        queued_at.into(),
+                    )
+                    .await;
+                match result {
+                    Ok(rows) => {
+                        if rows.first().is_none_or(|rows| rows.is_empty()) {
+                            return error_message(
+                                headers,
+                                StatusCode::NOT_FOUND,
+                                "no such media row",
+                            )
+                            .await;
+                        }
+                        let body = JsValue::object(vec![("ok", JsValue::Bool(true))]).to_json();
+                        json_answer(headers, body, false).await
+                    }
+                    Err(error) if pool_wait(&*error) => {
+                        eprintln!(
+                            "canvas {} media delete waited too long for a connection",
+                            self.entry.canvas
+                        );
+                        error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                            .await
+                    }
+                    Err(error) => {
+                        self.doubt(&*error);
+                        error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                            .await
+                    }
+                }
+            }
+            _ => unreachable!("state routes are not media routes"),
         }
     }
 
@@ -2025,6 +2418,24 @@ pub(crate) async fn error_message(
     match Json::from_text(body) {
         Ok(json) => json.changed_status(headers, status).await,
         Err(_) => status.into_response(),
+    }
+}
+
+async fn content_failure(headers: &HeaderMap, failure: ContentFailure) -> Response {
+    match failure {
+        ContentFailure::Invalid(message) => {
+            error_message(headers, StatusCode::BAD_REQUEST, &message).await
+        }
+        ContentFailure::NotFound(message) => {
+            error_message(headers, StatusCode::NOT_FOUND, &message).await
+        }
+        ContentFailure::Conflict(message) => {
+            error_message(headers, StatusCode::CONFLICT, &message).await
+        }
+        ContentFailure::Random => {
+            eprintln!("canvas content route failed: no random id");
+            error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await
+        }
     }
 }
 

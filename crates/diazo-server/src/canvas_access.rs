@@ -236,6 +236,12 @@ fn acting_role(role: Role, impersonated: bool) -> Role {
     if impersonated { Role::View } else { role }
 }
 
+/// Whether a canvas exists and the role a signed-in viewer has on it.
+pub(crate) struct RoleDecision {
+    pub exists: bool,
+    pub role: Option<Role>,
+}
+
 /// What a signed-in session may do on a canvas right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights {
@@ -384,6 +390,28 @@ impl CanvasAccess {
     /// An error is the database not answering.
     pub(crate) async fn signed_in(&self, headers: &HeaderMap) -> Result<Option<Viewer>, Failure> {
         self.sessions.current(headers).await
+    }
+
+    /// Whether the canvas exists and what this signed-in viewer may do on it,
+    /// for Node's assets upload bridge (DIA-60-5). An error is no answer.
+    pub(crate) async fn role_decision(
+        &self,
+        headers: &HeaderMap,
+        canvas: &str,
+    ) -> Result<RoleDecision, Failure> {
+        let (viewer, facts) = self.current(Who::SignedIn(headers), canvas).await?;
+        let Some(facts) = facts else {
+            return Ok(RoleDecision {
+                exists: false,
+                role: None,
+            });
+        };
+        let role = viewer.as_ref().and_then(|viewer| {
+            facts
+                .role(Some(&viewer.user_id))
+                .map(|role| acting_role(role, viewer.impersonated))
+        });
+        Ok(RoleDecision { exists: true, role })
     }
 
     /// The canvas row and this viewer's memberships now, or `None` when there

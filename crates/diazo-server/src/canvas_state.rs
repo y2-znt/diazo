@@ -267,6 +267,9 @@ pub(crate) struct CanvasState {
     pub references: Vec<JsValue>,
     pub components: Vec<CanvasComponent>,
     pub guidelines: Vec<JsValue>,
+    /// Node's memory keeps an empty guidelines array after deleting the last
+    /// doc; answer with it like Node until a reload drops the flag.
+    pub guidelines_shown: bool,
     pub skills: Vec<JsValue>,
     pub compositions: Vec<JsValue>,
     pub tokens: Vec<CanvasToken>,
@@ -369,7 +372,7 @@ impl CanvasState {
                 JsValue::Array(self.components.iter().map(component_json).collect()),
             ));
         }
-        if !self.guidelines.is_empty() {
+        if !self.guidelines.is_empty() || self.guidelines_shown {
             fields.push(("guidelines", JsValue::Array(self.guidelines.clone())));
         }
         if !self.skills.is_empty() {
@@ -682,7 +685,7 @@ pub(crate) fn token_json(token: &CanvasToken) -> JsValue {
     JsValue::object(fields)
 }
 
-fn comment_json(comment: &CanvasComment) -> JsValue {
+pub(crate) fn comment_json(comment: &CanvasComment) -> JsValue {
     let mut fields: Vec<(&str, JsValue)> = Vec::new();
     fields.push(("id", JsValue::from(comment.id.clone())));
     fields.push(("canvasId", JsValue::from(comment.canvas_id.clone())));
@@ -917,31 +920,7 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         });
     }
 
-    let mut guidelines = Vec::with_capacity(rows[6].len());
-    for row in &rows[6] {
-        let title = opt_text(row, "title")?;
-        let x = opt_column::<f64>(row, "x")?;
-        let y = opt_column::<f64>(row, "y")?;
-        let mut fields = vec![
-            ("name", JsValue::from(text(row, "name")?)),
-            ("markdown", JsValue::from(text(row, "markdown")?)),
-        ];
-        if let Some(title) = title {
-            fields.push(("title", JsValue::from(title)));
-        }
-        fields.push((
-            "updatedAt",
-            JsValue::from(column::<i64>(row, "updated_at")?),
-        ));
-        fields.push(("updatedBy", JsValue::from(text(row, "updated_by")?)));
-        if let Some(x) = x {
-            fields.push(("x", JsValue::from(x)));
-        }
-        if let Some(y) = y {
-            fields.push(("y", JsValue::from(y)));
-        }
-        guidelines.push(JsValue::object(fields));
-    }
+    let guidelines = guidelines_of(&rows[6])?;
 
     let mut skills = Vec::with_capacity(rows[7].len());
     for row in &rows[7] {
@@ -1041,6 +1020,7 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         members,
         references,
         components,
+        guidelines_shown: !guidelines.is_empty(),
         guidelines,
         skills,
         compositions,
@@ -1053,6 +1033,60 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         latest_versions: HashMap::new(),
         pending_versions: HashMap::new(),
     })))
+}
+
+fn guidelines_of(rows: &[Row]) -> Result<Vec<JsValue>, Failure> {
+    let mut guidelines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let title = opt_text(row, "title")?;
+        let x = opt_column::<f64>(row, "x")?;
+        let y = opt_column::<f64>(row, "y")?;
+        let mut fields = vec![
+            ("name", JsValue::from(text(row, "name")?)),
+            ("markdown", JsValue::from(text(row, "markdown")?)),
+        ];
+        if let Some(title) = title {
+            fields.push(("title", JsValue::from(title)));
+        }
+        fields.push((
+            "updatedAt",
+            JsValue::from(column::<i64>(row, "updated_at")?),
+        ));
+        fields.push(("updatedBy", JsValue::from(text(row, "updated_by")?)));
+        if let Some(x) = x {
+            fields.push(("x", JsValue::from(x)));
+        }
+        if let Some(y) = y {
+            fields.push(("y", JsValue::from(y)));
+        }
+        guidelines.push(JsValue::object(fields));
+    }
+    Ok(guidelines)
+}
+
+/// Whether guidelines, reviews or comments changed in Postgres since the
+/// owner loaded its state: Node still writes those tables in the trial.
+pub(crate) fn content_stale(
+    state: &CanvasState,
+    guideline_rows: &[Row],
+    review_rows: &[Row],
+    comment_rows: &[Row],
+) -> Result<bool, Failure> {
+    if guidelines_of(guideline_rows)? != state.guidelines {
+        return Ok(true);
+    }
+    let reviews = parse_reviews(review_rows)?;
+    if reviews.len() != state.reviews.len()
+        || reviews
+            .iter()
+            .zip(&state.reviews)
+            .any(|(fresh, kept)| fresh.id != kept.id || fresh.status != kept.status)
+    {
+        return Ok(true);
+    }
+    let mut repairs = Repairs::default();
+    let comments = parse_comments_window(&reviews, comment_rows, &mut repairs, true)?;
+    Ok(comments_json(&comments) != comments_json(&state.comments))
 }
 
 pub(crate) fn attach_history(

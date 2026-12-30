@@ -1756,6 +1756,16 @@ export function saveFeedback(fb: TaskFeedback) {
   )
 }
 
+/** Rust reads the thread directly from Postgres on the next reply. */
+export async function commentResolutionSaved(c: ElementComment): Promise<boolean> {
+  await ordered(c.canvasId)
+  const [row] = await db
+    .select({ resolvedAt: t.comments.resolvedAt })
+    .from(t.comments)
+    .where(and(eq(t.comments.canvasId, c.canvasId), eq(t.comments.id, c.id)))
+  return row?.resolvedAt != null
+}
+
 export function saveComment(c: ElementComment) {
   const slot = writeSlot('comments', c.canvasId, c.id)
   if (writesSealed()) {
