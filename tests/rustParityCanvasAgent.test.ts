@@ -252,10 +252,11 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
           ])
           return (rows[0]?.n ?? 0) === 1
         }, 'run_frames record')
-        const [record] = await db.pg.query<{ before_version_id: string | null; created: boolean }>(
-          'select before_version_id, created from run_frames where run_id = $1',
-          [runId],
-        )
+        const [record] = await db.pg.query<{
+          before_version_id: string | null
+          created: boolean
+          executions: string[]
+        }>('select before_version_id, created, executions from run_frames where run_id = $1', [runId])
         expect(record?.before_version_id).toBeTruthy()
         expect(record?.created).toBe(false)
         if (record?.before_version_id) {
@@ -263,7 +264,7 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
             'select id, run_id, saved_by_kind from frame_versions where id = $1',
             [record.before_version_id],
           )
-          expect(version?.run_id).toBeTruthy()
+          expect(version?.run_id).toBe(record.executions[0])
         }
         const authors = await db.pg.query<{ writer: string }>('select distinct writer from writer_audit')
         expect(authors.map((row) => row.writer).sort()).toEqual(['rust'])
@@ -347,6 +348,214 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
       expect(comments).toEqual([{ from_name: 'Diazo', from_user_id: null, text: 'On it' }])
       const authors = await db.pg.query<{ writer: string }>('select distinct writer from writer_audit')
       expect(authors.map((row) => row.writer)).toEqual(['rust'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 120_000)
+
+  it("refreshes the snapshot before each tool so a full rewrite keeps a person's edit", async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'stale'
+    const frameId = `${canvas}-f1`
+    let server: Server | undefined
+    try {
+      await seed(db, canvas, 1)
+      let step = 0
+      let release!: () => void
+      let reached!: () => void
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      const at = new Promise<void>((resolve) => (reached = resolve))
+      let secondRead = ''
+      stub.says(async (turn) => {
+        step++
+        if (step === 1) return { calls: [{ name: 'get_frame_html', args: { frame_id: frameId } }] }
+        if (step === 2) {
+          reached()
+          await gate
+          return { calls: [{ name: 'get_frame_html', args: { frame_id: frameId } }] }
+        }
+        if (step === 3) {
+          secondRead = turn.since.at(-1) ?? ''
+          const start = secondRead.indexOf('<!doctype html>')
+          const end = secondRead.indexOf('</html>') + '</html>'.length
+          const doc = secondRead.slice(start, end).replace('AGENT_SLOT', 'AGENT_EDIT')
+          return { calls: [{ name: 'set_frame_html', args: { frame_id: frameId, html: doc } }] }
+        }
+        return { text: 'Done.' }
+      })
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const alice = await signIn(server, 'alice-stale@test.dev', 'Alice')
+      await at
+      expect(await humanEdit(alice, frameId, 'HUMAN_A', 'ALICE_EDIT')).toBe(200)
+      release()
+      const run = await waitForRun(db, `${canvas}-run`, ['needs_review', 'done', 'failed'])
+      expect(run).toMatchObject({ state: expect.stringMatching(/needs_review|done/), error: null })
+      expect(secondRead).toContain('ALICE_EDIT')
+      const [frame] = await db.pg.query<{ html: string }>('select html from frames where id = $1', [frameId])
+      expect(frame!.html).toContain('ALICE_EDIT')
+      expect(frame!.html).toContain('AGENT_EDIT')
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 120_000)
+
+  it('keeps the agent edit when a human moves the frame before the lint note lands', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'lint'
+    const frameId = `${canvas}-f1`
+    let server: Server | undefined
+    try {
+      await seed(db, canvas, 1)
+      let step = 0
+      let stopHammer = false
+      let reached!: () => void
+      const at = new Promise<void>((resolve) => (reached = resolve))
+      const results: string[] = []
+      stub.says(async (turn) => {
+        step++
+        if (step === 1) {
+          reached()
+          await sleep(300)
+        }
+        if (step > 1 && step <= 7) results.push(turn.since.at(-1) ?? '')
+        if (step <= 6) {
+          return {
+            calls: [
+              {
+                name: 'edit_frame_html',
+                args: {
+                  frame_id: frameId,
+                  find: step === 1 ? 'AGENT_SLOT' : `AGENT_${step - 1}.`,
+                  replace: `AGENT_${step}.`,
+                },
+              },
+            ],
+          }
+        }
+        stopHammer = true
+        return { text: 'Done.' }
+      })
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const alice = await signIn(server, 'alice-lint@test.dev', 'Alice')
+      const hammer = (async () => {
+        await at
+        for (let i = 0; !stopHammer && i < 3000; i++) {
+          await humanEdit(alice, frameId, i ? `HUMAN_A${i - 1}x` : 'HUMAN_A', `HUMAN_A${i}x`)
+        }
+      })()
+      const run = await waitForRun(db, `${canvas}-run`, ['needs_review', 'done', 'failed'])
+      stopHammer = true
+      await hammer
+      expect(run).toMatchObject({ state: expect.stringMatching(/needs_review|done/), error: null })
+      expect(results).toHaveLength(6)
+      for (const result of results) expect(result).toContain('applied')
+      expect(results.join('\n')).not.toContain('changed since this verdict')
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 120_000)
+
+  it('files a before version and a run_frames row when the agent fills a blank frame', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'blank'
+    const frameId = `${canvas}-f1`
+    let server: Server | undefined
+    try {
+      await seed(db, canvas, 1)
+      await db.pg.query("update frames set html = '' where id = $1", [frameId])
+      let step = 0
+      stub.says(() => {
+        step++
+        if (step === 1) {
+          return { calls: [{ name: 'set_frame_html', args: { frame_id: frameId, html: frameHtml('new') } }] }
+        }
+        return { text: 'Done.' }
+      })
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const run = await waitForRun(db, `${canvas}-run`, ['needs_review', 'done', 'failed'])
+      expect(run).toMatchObject({ state: 'needs_review', error: null })
+      const [frame] = await db.pg.query<{ html: string }>('select html from frames where id = $1', [frameId])
+      expect(frame!.html).toContain('Frame new')
+      const [record] = await db.pg.query<{
+        before_version_id: string | null
+        created: boolean
+        executions: string[]
+      }>('select before_version_id, created, executions from run_frames where run_id = $1', [`${canvas}-run`])
+      expect(record).toMatchObject({ before_version_id: expect.any(String), created: false })
+      const [version] = await db.pg.query<{ run_id: string | null }>(
+        'select run_id from frame_versions where id = $1',
+        [record?.before_version_id],
+      )
+      expect(version?.run_id).toBe(record?.executions[0])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 120_000)
+
+  it('lets the agent add pages when a person changed the page list mid run', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'pages'
+    let server: Server | undefined
+    try {
+      await seed(db, canvas, 1)
+      let step = 0
+      let release!: () => void
+      let reached!: () => void
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      const at = new Promise<void>((resolve) => (reached = resolve))
+      const results: string[] = []
+      stub.says(async (turn) => {
+        step++
+        if (step === 1) {
+          reached()
+          await gate
+        }
+        if (step > 1) results.push(turn.since.at(-1) ?? '')
+        if (step <= 3) return { calls: [{ name: 'create_canvas_page', args: { name: `AgentPage${step}` } }] }
+        return { text: 'Done.' }
+      })
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const alice = await signIn(server, 'alice-pages@test.dev', 'Alice')
+      await at
+      const current = (await (await alice.get(`/api/canvases/${canvas}`)).json()) as {
+        pages: { id: string; name: string }[]
+      }
+      const added = await alice.put(`/api/canvases/${canvas}/pages`, {
+        pages: [...current.pages, { id: 'humanpage1', name: 'Human' }],
+        expectedPages: current.pages,
+      })
+      expect(added.status, await added.clone().text()).toBe(200)
+      release()
+      const run = await waitForRun(db, `${canvas}-run`, ['needs_review', 'done', 'failed'])
+      expect(run).toMatchObject({ state: expect.stringMatching(/needs_review|done/), error: null })
+      expect(results).toHaveLength(3)
+      expect(results.join('\n')).not.toContain('Pages changed')
+      const [pageRow] = await db.pg.query<{ pages: { id: string; name: string }[] }>(
+        'select pages from canvases where id = $1',
+        [canvas],
+      )
+      const names = pageRow?.pages.map((page) => page.name) ?? []
+      expect(names).toEqual(['One', 'Human', 'AgentPage1', 'AgentPage2', 'AgentPage3'])
     } finally {
       if (server) {
         server.stop()

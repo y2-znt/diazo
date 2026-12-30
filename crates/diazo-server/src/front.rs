@@ -263,11 +263,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
                 "/internal/canvas-agent/read/{canvas}",
                 get(owner_agent_read),
             )
-            .route(
-                "/internal/canvas-agent/edit",
-                post(owner_agent_edit)
-                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
-            )
+            .route("/internal/canvas-agent/edit", post(owner_agent_edit))
             .route(
                 "/internal/canvas-owner/{canvas}/{pin}",
                 post(owner_pin_add).delete(owner_pin_remove),
@@ -453,15 +449,19 @@ async fn owner_agent_read(
 async fn owner_agent_edit(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let Some(owner) = front.parts.canvas_owner.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let headers = request.headers().clone();
     if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let body = match to_bytes(request.into_body(), 10 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(_) => return too_large(&headers).await,
+    };
     owner.agent_edit(&body).await
 }
 

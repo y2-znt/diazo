@@ -3028,7 +3028,12 @@ fn note_html_change(
     let open = bursts.get(&prior.id).cloned();
     let now = now.max(written_updated_at);
     let joins = burst_joins(tweak, open.as_ref(), actor, now, burst_idle_ms);
-    let filed = if joins || prior.html.is_empty() {
+    // A run's first write files even a blank frame: its review puts that version back.
+    let run_begins = actor.run_id.is_some()
+        && open
+            .as_ref()
+            .is_none_or(|burst| burst.actor_run_id != actor.run_id);
+    let filed = if joins || (prior.html.is_empty() && !run_begins) {
         None
     } else {
         let id = random_id::<10>().map_err(|_| RouteFailure::Random)?;
@@ -3075,12 +3080,12 @@ fn resize_takes_over(burst: Option<&Burst>, actor: &RouteActor) -> bool {
     burst.is_some_and(|burst| burst.actor_run_id != actor.run_id)
 }
 
+type UpdatedRoute = (Vec<Step>, String, Vec<String>, Option<String>);
+
 #[allow(
     clippy::too_many_arguments,
     reason = "one route's edit and its burst rule"
 )]
-type UpdatedRoute = (Vec<Step>, String, Vec<String>, Option<String>);
-
 fn apply_route_update(
     next: &mut CanvasState,
     bursts: &mut HashMap<String, Burst>,

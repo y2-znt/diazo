@@ -3159,6 +3159,8 @@ export async function execTool(
   if (!checked.ok) return fail(checked.error)
 
   try {
+    /* people keep editing while the run works: each tool starts from the owner's current canvas */
+    await runState.owner?.refresh()
     /* a tool of the shared registry: its own handler, checked against its own input */
     const tool = sharedTool(block.name)
     if (tool) {

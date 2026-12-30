@@ -109,7 +109,13 @@ export class OwnerRunCanvas {
   }
 
   async lintFrame(frameId: string, lint: FrameLint): Promise<void> {
-    await this.edit('lint_frame', { frameId, lint })
+    try {
+      await this.edit('lint_frame', { frameId, lint })
+    } catch (error) {
+      /* the frame moved on since this score: it is not stored, and the write it follows still stands */
+      if (!(error instanceof CanvasOwnerError) || error.status !== 409) throw error
+      return
+    }
     const frame = this.frame(frameId)
     if (frame) frame.lint = lint
   }
