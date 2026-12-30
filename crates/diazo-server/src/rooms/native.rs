@@ -131,11 +131,15 @@ pub(crate) fn open(
                     }
                 }
             };
-            tokio::select! {
-                _ = is_cut => (),
-                _ = converse(listen, speak(letters, &mailbox.waiting.bytes, packs, &mut writer), &mailbox) => {
-                    let _ = writer.shutdown().await;
-                }
+            let said_goodbye = tokio::select! {
+                _ = is_cut => false,
+                said = converse(listen, speak(letters, &mailbox.waiting.bytes, packs, &mut writer), &mailbox) => said.is_some(),
+            };
+            if said_goodbye {
+                // Closing with something left to read would take the goodbye back.
+                let _ = writer.shutdown().await;
+                let mut read = reader.into_inner();
+                let _ = timeout(GOODBYE, tokio::io::copy(&mut read, &mut sink())).await;
             }
         }
     });
@@ -172,8 +176,19 @@ impl Peer {
         }
     }
     fn close(&self, code: u16) {
-        self.post(Mail::Goodbye(refusal(code)));
-        self.closed.store(true, Ordering::Release);
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.mailbox.post(Mail::Goodbye(refusal(code))).is_err() {
+            let _ = lock(&self.cut).take();
+            return;
+        }
+        if let Some(cut) = lock(&self.cut).take() {
+            tokio::spawn(async move {
+                sleep(GOODBYE).await;
+                drop(cut);
+            });
+        }
     }
     fn send(&self, msg: &Value) {
         self.post(Mail::Message(Arc::new(wire(msg))))
@@ -237,6 +252,7 @@ pub(crate) enum Action {
     Join(Arc<Peer>, Value, PinRoom),
     Load(Arc<Peer>, Value),
     Emit(Value),
+    FrameStatuses { workspace: String, statuses: Value },
 }
 fn broadcast(people: &[Member], msg: &Value, exclude: Option<&Value>) {
     let private = matches!(
@@ -283,6 +299,9 @@ fn build() -> &'static str {
     })
 }
 impl Room {
+    pub(crate) fn is_empty(&self) -> bool {
+        lock(&self.people).is_empty()
+    }
     pub(crate) async fn act(
         self: &Arc<Self>,
         state: &CanvasState,
@@ -373,6 +392,16 @@ impl Room {
             Action::Emit(msg) => {
                 self.refresh(&state.id, false).await;
                 broadcast(&lock(&self.people), &msg, None);
+                None
+            }
+            Action::FrameStatuses {
+                workspace,
+                statuses,
+            } => {
+                if state.workspace_id.as_deref() == Some(workspace.as_str()) {
+                    let msg = json!({"type":"frame-statuses","statuses":statuses});
+                    broadcast(&lock(&self.people), &msg, None);
+                }
                 None
             }
         }
@@ -656,6 +685,54 @@ mod tests {
         assert!(matches!(
             connected.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_peer_stalled_below_the_cap_is_cut_after_the_goodbye() {
+        let db = Arc::new(Database::new("postgres://u@127.0.0.1:1/db", None).expect("database"));
+        let sessions = Sessions::new(
+            db.clone(),
+            &Settings {
+                secret: "test",
+                origin: "http://localhost",
+            },
+        );
+        let access = Arc::new(CanvasAccess::new(db, sessions, PathBuf::new()));
+        let (mail, mut letters) = mpsc::unbounded_channel();
+        let (cut, mut is_cut) = oneshot::channel();
+        let peer = Arc::new(Peer {
+            headers: HeaderMap::new(),
+            access,
+            mailbox: Mailbox {
+                mail,
+                waiting: Waiting::new(),
+            },
+            cut: Mutex::new(Some(cut)),
+            closed: AtomicBool::new(false),
+        });
+        peer.mailbox
+            .waiting
+            .bytes
+            .store(12 * 1024 * 1024, Ordering::Relaxed);
+        peer.close(4403);
+        assert!(matches!(letters.try_recv(), Ok(Mail::Goodbye(_))));
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            is_cut.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(GOODBYE - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            is_cut.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            is_cut.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
         ));
     }
 }

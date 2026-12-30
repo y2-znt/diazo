@@ -496,6 +496,21 @@ impl CanvasOwner {
         }
     }
 
+    pub(crate) async fn workspace_statuses(&self, workspace: &str, statuses: serde_json::Value) {
+        let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
+            .values()
+            .filter(|entry| !entry.room.is_empty())
+            .cloned()
+            .collect();
+        for entry in entries {
+            let action = Action::FrameStatuses {
+                workspace: workspace.to_owned(),
+                statuses: statuses.clone(),
+            };
+            let _ = self.room_action(&entry.canvas, action).await;
+        }
+    }
+
     pub(crate) async fn room_event(&self, event: &serde_json::Value) {
         if let Some(canvas) = event["canvasId"].as_str() {
             let entry = crate::canvases::lock(&self.inner.canvases)

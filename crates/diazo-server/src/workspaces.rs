@@ -1372,20 +1372,22 @@ impl Workspaces {
     }
 
     async fn tell(&self, event: Value) -> bool {
-        if let Some(owner) = &self.canvas_owner
-            && matches!(
-                event["kind"].as_str(),
+        if let Some(owner) = &self.canvas_owner {
+            match event["kind"].as_str() {
+                Some("frame-statuses") => {
+                    let workspace = event["id"].as_str().unwrap_or("");
+                    let statuses = match &event["frameStatuses"] {
+                        Value::Array(_) => event["frameStatuses"].clone(),
+                        _ => serde_json::to_value(frame_statuses_default()).unwrap_or(Value::Null),
+                    };
+                    owner.workspace_statuses(workspace, statuses).await;
+                }
                 Some(
-                    "member-added"
-                        | "member-removed"
-                        | "member-role"
-                        | "owner-changed"
-                        | "deleted"
-                        | "resync"
-                )
-            )
-        {
-            owner.refresh_rooms().await;
+                    "member-added" | "member-removed" | "member-role" | "owner-changed" | "deleted"
+                    | "resync",
+                ) => owner.refresh_rooms().await,
+                _ => {}
+            }
         }
         self.events.say(event).await
     }

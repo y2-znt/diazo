@@ -219,7 +219,8 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
   it('orders native room updates, checks the sender and filters guests', async () => {
     const owner = await new Client(rustBase).signUp('native-owner@test.dev', 'Native Owner')
     const visitor = await new Client(rustBase).signUp('native-visitor@test.dev', 'Native Visitor')
-    const canvas = await (await owner.post('/api/canvases', { name: 'Native' })).json()
+    const workspace = await (await owner.post('/api/workspaces', { name: 'Native WS' })).json()
+    const canvas = await (await owner.post('/api/canvases', { name: 'Native', workspaceId: workspace.id })).json()
     const base = '/api/canvases/' + canvas.id
     expect((await owner.patch(base, { linkAccess: 'edit' })).ok).toBe(true)
     const sockets: WebSocket[] = []
@@ -240,6 +241,14 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     try {
       const missing = connect(owner.header(), 'missing', { canvasId: 'missing-native' })
       expect(await missing.closed).toBe(4404)
+      const flood = new WebSocket(`ws://127.0.0.1:${rust.port}/ws`, { headers: { cookie: owner.header() } })
+      sockets.push(flood)
+      const floodClosed = new Promise<number>((resolve) => flood.once('close', (code) => resolve(code)))
+      flood.once('open', () => {
+        flood.send(JSON.stringify({ type: 'join', canvasId: 'missing-native', clientId: 'flood' }))
+        for (let i = 0; i < 500; i++) flood.send(JSON.stringify({ type: 'cursor', x: i, y: 0 }))
+      })
+      expect(await floodClosed).toBe(4404)
       const a = connect(owner.header(), 'owner', { deferHtml: true, pageId: 'bad' })
       await a.ready()
       expect(a.ws.extensions).toContain('permessage-deflate')
@@ -302,6 +311,31 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
             ? ['frame:created', 'frame:updated', 'canvas:renamed']
             : ['status', 'frame:created', 'frame:updated', 'comment', 'canvas:renamed'],
         )
+      }
+      expect(
+        (
+          await owner.put(`/api/workspaces/${workspace.id}/frame-statuses`, {
+            statuses: [
+              { id: 'todo', name: '  To   do ', color: '#9298A2', category: 'draft' },
+              { id: 'review', name: 'Review', color: '#d97706', category: 'review' },
+              { id: 'ship', name: 'Shipped', color: '#1F5FFF', category: 'done' },
+              { id: 'ok', name: 'Approved', color: '#16a34a', category: 'approved' },
+            ],
+          })
+        ).ok,
+      ).toBe(true)
+      const frameStatuses = [
+        { id: 'todo', name: 'To do', color: '#9298a2', category: 'draft' },
+        { id: 'review', name: 'Review', color: '#d97706', category: 'review' },
+        { id: 'ok', name: 'Approved', color: '#16a34a', category: 'approved' },
+        { id: 'ship', name: 'Shipped', color: '#1f5fff', category: 'done' },
+      ]
+      for (const conn of [a, b, guest]) {
+        await until(() => conn.messages.some((m) => m.type === 'frame-statuses'), 'frame statuses')
+        expect(conn.messages.find((m) => m.type === 'frame-statuses')).toEqual({
+          type: 'frame-statuses',
+          statuses: frameStatuses,
+        })
       }
       a.send({ type: 'frames:load', frameIds: [frame.id, frame.id] })
       await until(() => a.messages.some((m) => m.type === 'frames:html'), 'frame html')
