@@ -98,11 +98,11 @@ Median is the mean of the 8th and 9th of 16 sorted values. p90 is the 15th of
 
 Memory:
 
-| Measure                                        | Rust driver   | TypeScript worker                 |
-| ---------------------------------------------- | ------------- | --------------------------------- |
-| Driver/worker process peak RSS                 | 9.0 to 9.6 MB | 162 to 177 MB (about 105 MB idle) |
-| Whole process tree peak RSS (Chrome dominates) | 902 to 917 MB | 812 to 888 MB                     |
-| Chromium tree peak RSS                         | 893 to 907 MB | 680 to 723 MB                     |
+| Measure                                        | Rust driver   | TypeScript worker |
+| ---------------------------------------------- | ------------- | ----------------- |
+| Driver/worker process peak RSS                 | 9.0 to 9.6 MB | 162 to 177 MB     |
+| Whole process tree peak RSS (Chrome dominates) | 902 to 917 MB | 812 to 888 MB     |
+| Chromium tree peak RSS                         | 893 to 907 MB | 680 to 723 MB     |
 
 Parity against production (`production.ts`) and between prototypes, from
 `--save-dir` artifacts of one run (`shasum -a 256`,
@@ -123,7 +123,7 @@ Parity against production (`production.ts`) and between prototypes, from
   245,783 bytes 11 times. The 1/255 rounding appears within one driver, so
   bytes are not a stable equality test.
 - Image PNG 2×: Rust, worker and production differ by at most 1/255 (mean 2.6
-  to 4.9 × 10⁻⁶ of full scale); sizes vary by a few bytes from run to run on
+  to 4.9 × 10⁻⁶ out of 255); sizes vary by a few bytes from run to run on
   all three.
 
 Network check: copy `fixtures/` to a temporary directory, add
