@@ -93,6 +93,45 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   workspaces: 'rust',
 }
 
+/** Tables Rust owns once CANVAS_OWNER=rust. Node writes them only in node mode. */
+export const CANVAS_OWNER_TABLES: readonly string[] = [
+  'asset_refs',
+  'canvas_members',
+  'canvas_skills',
+  'canvases',
+  'comments',
+  'components',
+  'composition_versions',
+  'compositions',
+  'design_tokens',
+  'frame_versions',
+  'frames',
+  'guideline_versions',
+  'guidelines',
+  'memory_references',
+  'render_jobs',
+  'scene_media',
+]
+
+/** Node files that may write canvas tables while CANVAS_OWNER=node. */
+export const NODE_CANVAS_WRITERS: readonly string[] = [
+  'server/accountDeletion.ts',
+  'server/assets.ts',
+  'server/canvasOwner.ts',
+  'server/db/persist.ts',
+  'server/linear/jobs.ts',
+  'server/slack/jobs.ts',
+  'server/speechJobs.ts',
+]
+
+export type CanvasOwnerMode = 'node' | 'rust'
+
+/** Who may write a table in the given canvas owner mode. */
+export function tableOwner(table: string, mode: CanvasOwnerMode = 'node'): 'node' | 'rust' {
+  if (mode === 'rust' && CANVAS_OWNER_TABLES.includes(table)) return 'rust'
+  return TABLE_OWNERS[table] ?? 'node'
+}
+
 /** Tables Rust writes only under a local trial setting, off by default. Node owns them otherwise. */
 export const RUST_TRIAL_TABLES: string[] = [
   'asset_refs',

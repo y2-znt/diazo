@@ -25,6 +25,8 @@ interface Front {
   port: number
   /** all it is given: it does not see the other secrets of this process */
   env: Record<string, string | undefined>
+  /** CANVAS_OWNER=rust: if Rust stops, Node keeps the port and never restarts it. */
+  ownerMode?: boolean
 }
 
 let rust: ChildProcess | undefined
@@ -63,7 +65,11 @@ export async function stopRust(): Promise<void> {
   await gone
 }
 
-async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, ready: () => void): Promise<void> {
+async function keepRustInFront(
+  server: HttpServer,
+  { bin, port, env, ownerMode }: Front,
+  ready: () => void,
+): Promise<void> {
   const node = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   let wait = FIRST_WAIT_MS
   let announce = () => {
@@ -83,6 +89,14 @@ async function keepRustInFront(server: HttpServer, { bin, port, env }: Front, re
     direct = await listenDirectly(server, port)
     if (stopping) return void direct.close()
     announce()
+    /* Owner mode: Rust died while owning the canvases. Node keeps the public
+       port and answers 503 on every owned route; it must not start Rust again. */
+    if (ownerMode) {
+      console.error(
+        `[rust] ${started ? 'stopped' : 'did not start'} (${reason}): node holds the port, canvas routes answer 503 until restart`,
+      )
+      return
+    }
     if (Date.now() - since > LONGEST_WAIT_MS) wait = FIRST_WAIT_MS
     console.error(`[rust] ${started ? 'stopped' : 'did not start'} (${reason}): node answers, next try in ${wait} ms`)
     await sleep(wait)

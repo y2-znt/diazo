@@ -96,6 +96,8 @@ struct Front {
 /// What this server does itself. Without them, it is all for Node.
 #[derive(Default)]
 pub struct Parts {
+    /// CANVAS_OWNER=rust: owned canvas routes never fall back to Node.
+    pub strict_canvas: bool,
     pub mcp_metadata: Option<McpMetadata>,
     pub mcp_connections: Option<McpConnections>,
     pub canvases: Option<CanvasRoute>,
@@ -254,6 +256,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.canvas_owner.is_some() {
         router = router
+            .route("/internal/canvas-drain", post(canvas_drain))
             .route("/internal/rooms/{canvas}/emit", post(owner_emit))
             .route("/internal/canvas-owner/health", get(owner_health))
             .route(
@@ -368,6 +371,33 @@ async fn owner_emit(
         Err(()) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+async fn canvas_drain(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match owner.drain().await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(failed) => {
+            let failed: Vec<_> = failed
+                .into_iter()
+                .map(|(table, error)| serde_json::json!({ "table": table, "error": error }))
+                .collect();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "ok": false, "failed": failed })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn owner_health(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -771,6 +801,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
             return answer;
         }
     }
+    if front.parts.strict_canvas
+        && protocol.is_none()
+        && is_owned_canvas_request(request.method(), request.uri())
+    {
+        return strict_unavailable(request.headers()).await;
+    }
     if protocol.is_none()
         && let Some(own) = Own::of(&front.parts, request.method(), request.uri())
         && let Some(user) = own.writer(request.headers()).await
@@ -814,6 +850,9 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         }
         return crate::rooms::native::open(&mut request, owner.clone(), access.clone());
     }
+    if front.parts.strict_canvas && request.uri().path() == "/ws" {
+        return strict_unavailable(request.headers()).await;
+    }
     let rooms = front.parts.rooms.as_ref();
     let entrance = rooms.and_then(|rooms| rooms.entrance(&request));
     let from_client = protocol.as_ref().map(|_| upgrade::on(&mut request));
@@ -851,6 +890,29 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         tokio::spawn(join(from_client, upgrade::on(&mut response)));
     }
     response.map(Body::new)
+}
+
+fn is_owned_canvas_request(method: &Method, uri: &Uri) -> bool {
+    if crate::canvas_frames::asked(method, uri).is_some()
+        || crate::canvas_design::asked(method, uri).is_some()
+        || crate::canvas_content::asked(method, uri).is_some()
+        || crate::canvas_lifecycle::asked(method, uri).is_some()
+        || crate::canvas_route::asked(method, uri).is_some()
+    {
+        return true;
+    }
+    let path = uri.path().to_ascii_lowercase();
+    let path = path.trim_end_matches('/');
+    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+    if *method == Method::POST && path.starts_with("/api/canvases/") && path.ends_with("/assets") {
+        return false;
+    }
+    under("/api/canvases") || under("/api/frames") || under("/api/comments")
+}
+
+async fn strict_unavailable(headers: &HeaderMap) -> Response {
+    crate::canvas_owner::error_response(headers, StatusCode::SERVICE_UNAVAILABLE, crate::node::AWAY)
+        .await
 }
 
 /// The head and the body of a request answered here, as far as Express reads.

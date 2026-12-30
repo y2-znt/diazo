@@ -115,6 +115,8 @@ const schema = {
   PORT: port({ default: 4400 }),
   RUST_SERVER_URL: origin({ default: undefined }),
   RUST_SERVER_BIN: str({ default: undefined }),
+  /* node (default) or rust: which server owns every canvas at boot (ADR 0019). */
+  CANVAS_OWNER: str({ choices: ['node', 'rust'], default: 'node' }),
   CANVAS_VERSIONS_FILE: str({ default: undefined }),
   /* the interface language for anyone who has not picked one in Settings */
   DEFAULT_LOCALE: str({ choices: LOCALES, default: FALLBACK_LOCALE }),

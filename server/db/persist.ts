@@ -2034,6 +2034,23 @@ export interface Hydrated {
 
 const LOG_CAP = 100
 
+/** What Node hydrates when Rust owns the canvases: nothing. */
+export function emptyHydrated(): Hydrated {
+  return {
+    canvases: [],
+    renderJobs: new Map(),
+    tasks: new Map(),
+    feedback: new Map(),
+    comments: new Map(),
+    chat: new Map(),
+    legacyCommentSelectors: new Map(),
+    activity: new Map(),
+    decisions: new Map(),
+    proposals: new Map(),
+    reviews: new Map(),
+  }
+}
+
 /** One canvas as boot hydrate holds it, frame HTML left to `store.load`.
  *  Node's resync after a refused canvas lifecycle event (DIA-60-7). */
 export async function loadCanvasForResync(canvasId: string): Promise<Canvas | undefined> {

@@ -65,6 +65,20 @@ const CANVASES: usize = 128 * 1024 * 1024;
 /// A canvas left unused this long leaves the owner's memory, as in Node.
 const CANVAS_IDLE_MS: u64 = 10 * 60_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasMode {
+    Node,
+    Rust,
+}
+
+fn canvas_mode() -> Result<CanvasMode, Failure> {
+    match variable("CANVAS_OWNER")?.as_deref() {
+        None | Some("node") => Ok(CanvasMode::Node),
+        Some("rust") => Ok(CanvasMode::Rust),
+        Some(other) => Err(format!("CANVAS_OWNER is not node or rust: {other}").into()),
+    }
+}
+
 fn main() -> Result<(), Failure> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--password-worker")) {
         return password::run();
@@ -100,7 +114,17 @@ fn check_trial_settings(
 
 #[tokio::main]
 async fn serve_http() -> Result<(), Failure> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preflight")) {
+        return preflight().await;
+    }
     let production = variable("NODE_ENV")?.as_deref() == Some("production");
+    let mode = canvas_mode()?;
+    let owner_mode = matches!(mode, CanvasMode::Rust);
+    if owner_mode && variable("NODE_SERVER_URL")?.is_none() {
+        return Err(
+            "CANVAS_OWNER=rust needs NODE_SERVER_URL, a database and CANVAS_VERSIONS_FILE".into(),
+        );
+    }
     check_trial_settings(
         cfg!(debug_assertions),
         production,
@@ -125,17 +149,28 @@ async fn serve_http() -> Result<(), Failure> {
     // In front it takes the place of Node, which listens on every address.
     let (listener, app) = match variable("NODE_SERVER_URL")? {
         Some(url) => {
-            let versions = variable("CANVAS_VERSIONS_FILE")?.map(PathBuf::from);
+            let versions = match variable("CANVAS_VERSIONS_FILE")? {
+                Some(versions) => Some(PathBuf::from(versions)),
+                None if owner_mode => {
+                    return Err("CANVAS_OWNER=rust needs CANVAS_VERSIONS_FILE".into());
+                }
+                None => None,
+            };
             let mut parts = match versions {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
                     let node = Arc::new(Node::new(&url, versions.clone()));
-                    let core = core()
-                        .inspect_err(|error| {
+                    let core = match core() {
+                        Ok(core) => Some(core),
+                        Err(error) => {
                             eprintln!("database left to node: {error}");
                             left = ", database left to node";
-                        })
-                        .ok();
+                            if owner_mode {
+                                return Err(error);
+                            }
+                            None
+                        }
+                    };
                     let model_accounts = core
                         .as_ref()
                         .map(|core| {
@@ -169,7 +204,8 @@ async fn serve_http() -> Result<(), Failure> {
                     let owner_trial = cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1");
-                    let canvas_access = if owner_trial {
+                    let canvas_routes = owner_mode || owner_trial;
+                    let canvas_access = if canvas_routes {
                         core.as_ref().map(|core| {
                             Arc::new(CanvasAccess::new(
                                 Arc::clone(&core.database),
@@ -181,7 +217,7 @@ async fn serve_http() -> Result<(), Failure> {
                         None
                     };
                     let events = Events::new(Arc::clone(&node));
-                    let canvas_owner = if owner_trial {
+                    let canvas_owner = if canvas_routes {
                         let idle = Duration::from_millis(canvas_idle_ms()?);
                         let burst_idle = Duration::from_millis(canvas_burst_idle_ms()?);
                         let base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
@@ -190,10 +226,11 @@ async fn serve_http() -> Result<(), Failure> {
                                 Arc::clone(&core.database),
                                 versions.clone(),
                                 idle,
-                                Some(Arc::clone(&node)),
+                                (!owner_mode).then(|| Arc::clone(&node)),
                                 burst_idle,
                                 base_url,
-                                Some(Arc::clone(&events)),
+                                (!owner_mode).then(|| Arc::clone(&events)),
+                                owner_mode,
                             ))
                         })
                     } else {
@@ -205,10 +242,7 @@ async fn serve_http() -> Result<(), Failure> {
                         }
                         _ => None,
                     };
-                    let canvas_lifecycle = if cfg!(debug_assertions)
-                        && !production
-                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1")
-                    {
+                    let canvas_lifecycle = if canvas_routes {
                         core.as_ref()
                             .zip(canvas_owner.as_ref())
                             .map(|(core, owner)| {
@@ -219,7 +253,7 @@ async fn serve_http() -> Result<(), Failure> {
                                     core.sessions.clone(),
                                     versions.clone(),
                                     billing_enabled,
-                                    Arc::clone(&events),
+                                    (!owner_mode).then(|| Arc::clone(&events)),
                                 ))
                             })
                     } else {
@@ -237,10 +271,11 @@ async fn serve_http() -> Result<(), Failure> {
                         }
                         _ => None,
                     };
-                    let canvas_load = if cfg!(debug_assertions)
+                    let load_trial = !owner_mode
+                        && cfg!(debug_assertions)
                         && !production
-                        && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1")
-                    {
+                        && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1");
+                    let canvas_load = if owner_mode || load_trial {
                         core.as_ref().map(|core| {
                             CanvasLoad::new(
                                 Arc::clone(&core.database),
@@ -251,12 +286,14 @@ async fn serve_http() -> Result<(), Failure> {
                                 ),
                                 versions.clone(),
                                 canvas_owner.clone(),
+                                owner_mode,
                             )
                         })
                     } else {
                         None
                     };
-                    let canvas_edits = if canvas_owner.is_none()
+                    let canvas_edits = if !owner_mode
+                        && canvas_owner.is_none()
                         && cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_EDITS")?.as_deref() == Some("1")
@@ -269,8 +306,9 @@ async fn serve_http() -> Result<(), Failure> {
                     };
                     let canvases = core
                         .as_ref()
-                        .map(|core| canvas_route(&node, core, &canvas_access));
+                        .map(|core| canvas_route(&node, core, &canvas_access, !owner_mode));
                     Parts {
+                        strict_canvas: owner_mode,
                         rooms: Some(rooms),
                         session_preview,
                         session_writes,
@@ -392,6 +430,30 @@ async fn serve_http() -> Result<(), Failure> {
     Ok(())
 }
 
+/// `diazo-server --preflight`: read-only load of every canvas in Postgres.
+async fn preflight() -> Result<(), Failure> {
+    let url = variable("DATABASE_URL")?.ok_or("DATABASE_URL is not set")?;
+    let database = Arc::new(diazo_server::database::Database::new(
+        &url,
+        variable("PGSSLMODE")?.as_deref(),
+    )?);
+    let base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
+    let (total, refused) = diazo_server::canvas_owner::preflight(&database, &base_url).await?;
+    let refused: Vec<_> = refused
+        .iter()
+        .map(|(canvas, reason)| serde_json::json!({ "canvas": canvas, "reason": reason }))
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({ "ok": refused.is_empty(), "canvases": total, "refused": refused })
+    );
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} canvas(es) refused by Rust", refused.len()).into())
+    }
+}
+
 fn canvas_idle_ms() -> Result<u64, Failure> {
     match variable("CANVAS_IDLE_MS")? {
         Some(value) => value
@@ -453,6 +515,7 @@ fn canvas_route(
     node: &Arc<Node>,
     core: &Core,
     canvas_access: &Option<Arc<CanvasAccess>>,
+    proxy: bool,
 ) -> CanvasRoute {
     CanvasRoute {
         access: access(
@@ -460,7 +523,7 @@ fn canvas_route(
             Arc::clone(node),
             canvas_access.clone(),
         ),
-        canvases: Canvases::new(Arc::clone(node), CANVASES),
+        canvases: proxy.then(|| Canvases::new(Arc::clone(node), CANVASES)),
         history: History(Arc::clone(&core.database)),
     }
 }

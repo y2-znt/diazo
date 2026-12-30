@@ -39,6 +39,8 @@ declare module 'vitest' {
 export interface Server {
   base: string
   port: number
+  /** pid of the Node server process */
+  pid?: number
   /** PGlite lives here; pass it back to startServer to reboot the same database */
   dataDir: string
   /** Resolves after the child process exits; useful before reopening its data directory. */
@@ -171,6 +173,7 @@ export async function boot(
     return {
       base,
       port,
+      pid: proc.pid ?? 0,
       dataDir,
       stopped,
       stop({ keepData }: { keepData?: boolean } = {}) {

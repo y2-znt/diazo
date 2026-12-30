@@ -1,4 +1,5 @@
 import { env } from './env.ts'
+import { RUST_CANVAS_OFF } from './canvasOwnerMode.ts'
 import express from 'express'
 import { and, eq, inArray } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
@@ -519,6 +520,9 @@ export function renameWorkspace(id: string, name: string): WorkspaceRecord | und
 /** Tear a workspace down: its canvases return to their owners' personal
  *  spaces (nothing is deleted), its subscription is canceled on Stripe. */
 async function deleteWorkspace(id: string): Promise<void> {
+  /* Rust detaches canvases itself in owner mode; Node must not remove a
+     workspace row without them. */
+  if (env.CANVAS_OWNER === 'rust') throw new Error(RUST_CANVAS_OFF)
   const ws = records.get(id)
   if (!ws) return
   if (billing.billingEnabled()) await billing.cancelSubscription(ws)
@@ -1109,6 +1113,9 @@ workspacesRouter.delete('/:id', async (req, res) => {
       res.json({ ok: true })
     })
   } catch (err) {
+    if (err instanceof Error && err.message === RUST_CANVAS_OFF) {
+      return res.status(503).json({ error: RUST_CANVAS_OFF })
+    }
     console.error('[workspaces] delete failed', err)
     res.status(500).json({ error: 'could not delete the workspace — try again' })
   }

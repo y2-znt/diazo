@@ -531,9 +531,11 @@ function buildAuth() {
             assertSignupDomainAllowed(user.email)
           },
           after: async (user) => {
-            const first = (user.name || 'Your').split(/\s+/)[0]
-            const canvas = store.createCanvas(`${first}'s first canvas`, user.id)
-            demo.markPending(canvas.id)
+            if (env.CANVAS_OWNER !== 'rust') {
+              const first = (user.name || 'Your').split(/\s+/)[0]
+              const canvas = store.createCanvas(`${first}'s first canvas`, user.id)
+              demo.markPending(canvas.id)
+            }
             /* the other half of the ADMIN_EMAILS reconcile: syncAdmins covers
                people who already existed at boot, this covers signups after.
                With SMTP on, a fresh signup is never verified yet, so the

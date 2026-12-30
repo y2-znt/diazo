@@ -32,6 +32,8 @@ import type { Canvas } from '../shared/types.ts'
 import { deleteCanvasRows, forgetCanvasSecrets } from './db/persist.ts'
 import { cancelDeviceAuth } from './modelAccounts.ts'
 import { rustAway } from './rustOwned.ts'
+import { env } from './env.ts'
+import { RUST_CANVAS_OFF } from './canvasOwnerMode.ts'
 import { store } from './store.ts'
 import { forgetWebhooks } from './webhooks.ts'
 import {
@@ -197,6 +199,7 @@ async function prepareUserDeletionInOrder(userId: string): Promise<{ deletedCanv
   /* Rust owns the settings tables (ADR 0019): with it away they cannot be
      emptied, so refuse before deleting anything. */
   if (deletionTokens.has(userId)) throw new Error('an account deletion is still pending')
+  if (env.CANVAS_OWNER === 'rust') throw new Error(RUST_CANVAS_OFF)
   if (rustAway()) throw new Error('Rust owns the settings and is not answering')
   /* The agent installations go with the transaction: left behind, a Slack or
      Linear installation keeps its bot token and keeps queueing work billed to
