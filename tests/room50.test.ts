@@ -33,6 +33,7 @@ const result = (
   durationSec: 90,
   warmupSec: 10,
   agent: 'substitute-outside-agent',
+  build: { commit: 'b179264b', binary: 'target/release/diazo-server', binarySha256: 'a'.repeat(64) },
   dataset: {
     canvasId: 'c1',
     users: 50,
@@ -209,7 +210,19 @@ describe('room50 comparison', () => {
     const canvasBytes = comparison.rows.find((row) => row.metric === 'Canvas bytes in owner memory, peak')!
     expect(canvasBytes.rustMedian).toBe(11)
     expect(comparison.rows.find((row) => row.metric === 'Rust RSS, peak')!.rustMedian).toBe(90)
+    expect(comparison.rows.find((row) => row.metric === 'Combined Node + Rust RSS, peak')!.rustMedian).toBe(590)
     expect(ROOM50.thresholdMs).toBe(5)
     expect(ROOM50.users).toBe(50)
+    expect(markdownComparison(comparison, [result('rust', 12), nodeOnly])).toContain('Build: commit b179264b')
+  })
+
+  it('refuses a comparison when a pass was not checked against PostgreSQL', () => {
+    const unchecked = { ...result('rust', 12), db: null }
+    expect(() => compareResults([unchecked], [result('node', 10)])).toThrow(
+      'every pass needs --pg-url: PostgreSQL was not checked',
+    )
+    expect(() => compareResults([result('rust', 12)], [{ ...result('node', 10), db: null }])).toThrow(
+      'every pass needs --pg-url: PostgreSQL was not checked',
+    )
   })
 })

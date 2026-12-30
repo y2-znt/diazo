@@ -57,6 +57,11 @@ export interface Room50Result {
   durationSec: number
   warmupSec: number
   agent: 'substitute-outside-agent'
+  build: {
+    commit: string | null
+    binary: string | null
+    binarySha256: string | null
+  }
   dataset: {
     canvasId: string
     users: number
@@ -345,6 +350,14 @@ const ROWS: Row[] = [
   { metric: 'Node RSS, end', unit: 'MB', pick: direct((result) => result.resources.node?.rssEndMb) },
   { metric: 'Node CPU, average', unit: '% of a core', pick: direct((result) => result.resources.node?.cpuPctAvg) },
   { metric: 'Rust RSS, peak', unit: 'MB', pick: direct((result) => result.resources.rust?.rssPeakMb) },
+  {
+    metric: 'Combined Node + Rust RSS, peak',
+    unit: 'MB',
+    pick: direct((result) => {
+      if (!result.resources.node && !result.resources.rust) return null
+      return (result.resources.node?.rssPeakMb ?? 0) + (result.resources.rust?.rssPeakMb ?? 0)
+    }),
+  },
   { metric: 'Rust RSS, end', unit: 'MB', pick: direct((result) => result.resources.rust?.rssEndMb) },
   { metric: 'Rust CPU, average', unit: '% of a core', pick: direct((result) => result.resources.rust?.cpuPctAvg) },
   {
@@ -412,6 +425,8 @@ const cleanMedian = (values: number[]): number | null => {
 
 export function compareResults(rust: Room50Result[], node: Room50Result[]): Room50Comparison {
   if (!rust.length || !node.length) throw new Error('both Rust and Node-only passes are required')
+  if ([...rust, ...node].some((result) => !result.db))
+    throw new Error('every pass needs --pg-url: PostgreSQL was not checked')
   const rows: ComparisonRow[] = ROWS.map((row) => {
     const rustValues = passValues(rust, row.pick)
     const nodeValues = passValues(node, row.pick)
@@ -515,6 +530,20 @@ export function markdownComparison(comparison: Room50Comparison, results: Room50
   lines.push('# 50-person room measure — Rust owner vs Node-only twin', '')
   lines.push(`- Passes: Rust ${comparison.rustPasses}, Node-only ${comparison.nodePasses}.`)
   if (results.length) {
+    const commits = [...new Set(results.map((result) => result.build?.commit).filter((value) => value))]
+    const binaries = [
+      ...new Set(
+        results
+          .map((result) => (result.build?.binarySha256 ? `${result.build.binarySha256.slice(0, 12)}…` : ''))
+          .filter((value) => value),
+      ),
+    ]
+    lines.push(
+      `- Build: commit ${commits.length ? commits.join(', ') : 'n/a'}, server binary sha256 ${binaries.length ? binaries.join(', ') : 'n/a'}.`,
+    )
+    lines.push(
+      '- Broadcast commit → last is measured from the HTTP acknowledgement (sent after commit and enqueue); the request-start → last row includes edit latency.',
+    )
     lines.push('- Machine load (1 min) before → after, peak during:')
     for (const result of results) {
       const m = result.machine

@@ -5,7 +5,8 @@
  *   npx tsx benchmarks/room50.ts seed --base http://127.0.0.1:4532 --out dataset.json
  *   npx tsx benchmarks/room50.ts run --base http://127.0.0.1:4530 --mode rust \
  *     --dataset dataset.json --out rust-1.json --node-pid 1234 --versions-file /path/versions \
- *     --pg-url postgres://postgres@127.0.0.1:45432/diazo_room50_rust
+ *     --pg-url postgres://postgres@127.0.0.1:45432/diazo_room50_rust \
+ *     --commit "$(git rev-parse HEAD)" --binary target/release/diazo-server
  *   npx tsx benchmarks/room50.ts report --rust rust-1.json,rust-2.json --node node-1.json,node-2.json
  *
  * The agent edit of DIA-60-9 is not in this pass: one worker sends an HTML
@@ -13,6 +14,7 @@
  * See docs/runbooks/room-50.md for the isolated two-instance run and what
  * each number means.
  */
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { cpus, loadavg, platform, release, totalmem } from 'node:os'
 import path from 'node:path'
@@ -517,6 +519,8 @@ async function runMeasure(options: {
   rustPidValue?: number
   versionsFile?: string
   pgUrl?: string
+  commit?: string
+  binary?: string
 }): Promise<Room50Result> {
   const { base, mode, durationSec, warmupSec } = options
   const dataset = JSON.parse(readFileSync(options.datasetPath, 'utf8')) as Dataset
@@ -2081,14 +2085,23 @@ async function runMeasure(options: {
         (row.hidden === true) !== (api.hidden === true) ||
         (row.locked === true) !== (api.locked === true) ||
         (row.z ?? null) !== (api.z ?? null) ||
-        (row.rotation ?? 0) !== (api.rotation ?? 0)
+        (row.rotation ?? 0) !== (api.rotation ?? 0) ||
+        row.html !== api.html
       ) {
         sample(`frame ${row.id} differs between DB and API`)
       }
     }
-    for (const [frameId, marker] of expectations.hotHtml) {
-      const row = rows.rows.find((item) => item.id === frameId)
-      if (!row || !row.html.includes(marker)) sample(`frame ${frameId} html marker ${marker} missing in DB`)
+    const canvasRows = await pgClient.query<{ pages: unknown; guides: unknown }>(
+      'select pages, guides from canvases where id = $1',
+      [canvas.id],
+    )
+    const canvasRow = canvasRows.rows[0]
+    if (!canvasRow) sample('canvas row missing in DB')
+    else {
+      if (pagesCanonical(canvasRow.pages) !== pagesCanonical(canvas.pages))
+        sample('canvas pages differ between DB and API')
+      if (guidesCanonical(canvasRow.guides) !== guidesCanonical(canvas.guides))
+        sample('canvas guides differ between DB and API')
     }
     const tokenRows = await pgClient.query<{ name: string; type: string; value: string }>(
       'select name, type, value from design_tokens where canvas_id = $1 order by name',
@@ -2229,6 +2242,7 @@ async function runMeasure(options: {
     ? Math.round((generatorSamples.reduce((total, value) => total + value, 0) / generatorSamples.length) * 100) / 100
     : null
 
+  const binarySha256 = options.binary ? createHash('sha256').update(readFileSync(options.binary)).digest('hex') : null
   const result: Room50Result = {
     schema: 1,
     mode,
@@ -2237,6 +2251,11 @@ async function runMeasure(options: {
     durationSec: Math.round(stableDuration * 1000) / 1000,
     warmupSec,
     agent: 'substitute-outside-agent',
+    build: {
+      commit: options.commit ?? null,
+      binary: options.binary ?? null,
+      binarySha256,
+    },
     dataset: {
       canvasId: dataset.canvasId,
       users: dataset.users.length,
@@ -2386,6 +2405,8 @@ const { values, positionals } = parseArgs({
     'rust-pid': { type: 'string' },
     'versions-file': { type: 'string' },
     'pg-url': { type: 'string' },
+    commit: { type: 'string' },
+    binary: { type: 'string' },
     rust: { type: 'string', multiple: true },
     node: { type: 'string', multiple: true },
     help: { type: 'boolean' },
@@ -2408,6 +2429,7 @@ try {
   room50.ts run --base <url> --mode rust|node --dataset <dataset.json> --out <result.json>
                 [--duration 90] [--warmup 10] [--node-pid <pid>] [--rust-pid <pid>]
                 [--versions-file <canvas-versions>] [--pg-url <database url>]
+                [--commit <sha>] [--binary <diazo-server path>]
   room50.ts report --rust <r1.json,r2.json> --node <n1.json,n2.json> [--out <report.md>]`)
     process.exit(0)
   }
@@ -2429,6 +2451,8 @@ try {
       rustPidValue: values['rust-pid'] ? Number(values['rust-pid']) : undefined,
       versionsFile: values['versions-file'],
       pgUrl: values['pg-url'],
+      commit: values.commit,
+      binary: values.binary,
     })
     console.log(
       `${mode} pass: HTTP ${result.http.ok}/${result.http.total} ok, p95 ${result.http.all.p95 ?? 'n/a'} ms; broadcast p95 ${result.broadcast.all.p95 ?? 'n/a'} ms (missed ${result.broadcast.missed}); presence p95 ${result.presence.fanout.p95 ?? 'n/a'} ms (missed ${result.presence.missed}); final ${result.finalState.ok ? 'ok' : 'DIFFERS'}`,
