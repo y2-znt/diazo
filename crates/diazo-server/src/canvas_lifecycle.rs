@@ -777,6 +777,7 @@ impl CanvasLifecycle {
     }
 
     async fn tell(&self, event: Value) {
+        self.owner.room_event(&event).await;
         if !self.events.say(event).await {
             eprintln!("canvas change is waiting for node to hear it");
         }
@@ -1502,8 +1503,7 @@ impl CanvasLifecycle {
             }
             Err(error) => return (away(headers, &*error).await, !pool_wait(&*error)),
         }
-        self.events
-            .say(json!({ "kind": "claim", "canvasId": canvas, "ownerId": user }))
+        self.tell(json!({ "kind": "claim", "canvasId": canvas, "ownerId": user }))
             .await;
         (ok(headers).await, true)
     }
@@ -1550,8 +1550,7 @@ impl CanvasLifecycle {
             eprintln!("canvas {canvas} not deleted: {}", reasons(&*error));
             return (away(headers, &*error).await, !pool_wait(&*error));
         }
-        self.events
-            .say(json!({ "kind": "deleted", "canvasId": canvas }))
+        self.tell(json!({ "kind": "deleted", "canvasId": canvas }))
             .await;
         (ok(headers).await, true)
     }
@@ -1659,16 +1658,15 @@ impl CanvasLifecycle {
         };
         if inserted {
             let inviter = self.inviter(user).await;
-            self.events
-                .say(json!({
-                    "kind": "member-added",
-                    "canvasId": canvas,
-                    "userId": target_id,
-                    "addedBy": user,
-                    "addedAt": now,
-                    "inviter": inviter,
-                }))
-                .await;
+            self.tell(json!({
+                "kind": "member-added",
+                "canvasId": canvas,
+                "userId": target_id,
+                "addedBy": user,
+                "addedAt": now,
+                "inviter": inviter,
+            }))
+            .await;
         }
         let mut fields = vec![
             ("userId", JsValue::from(target_id)),
@@ -1755,8 +1753,7 @@ impl CanvasLifecycle {
                 false,
             );
         }
-        self.events
-            .say(json!({ "kind": "member-removed", "canvasId": canvas, "userId": target }))
+        self.tell(json!({ "kind": "member-removed", "canvasId": canvas, "userId": target }))
             .await;
         (ok(headers).await, true)
     }
@@ -3148,7 +3145,7 @@ fn js_string(value: &Value) -> String {
     }
 }
 
-fn avatar_url(image: Option<&str>) -> Option<String> {
+pub(crate) fn avatar_url(image: Option<&str>) -> Option<String> {
     let image = image?;
     let name = image.strip_prefix("/a/")?;
     let (stem, ext) = name.rsplit_once('.')?;

@@ -216,6 +216,7 @@ pub(crate) struct CanvasComment {
 
 #[derive(Clone)]
 pub(crate) struct CanvasReview {
+    pub value: serde_json::Value,
     pub id: String,
     pub status: String,
 }
@@ -551,7 +552,9 @@ impl CanvasState {
         bytes += self
             .reviews
             .iter()
-            .map(|review| 32 + review.id.len() + review.status.len())
+            .map(|review| {
+                32 + review.value.to_string().len() + review.id.len() + review.status.len()
+            })
             .sum::<usize>();
         bytes += self.library.as_ref().map_or(0, JsValue::weight);
         bytes += self
@@ -1212,7 +1215,10 @@ fn parse_reviews(rows: &[Row]) -> Result<Vec<CanvasReview>, Failure> {
             } else {
                 "draft".to_owned()
             };
+            let mut value: serde_json::Value = serde_json::from_str(&text(row, "room_review")?)?;
+            value["status"] = serde_json::json!(status);
             Ok(CanvasReview {
+                value,
                 id: text(row, "id")?,
                 status,
             })

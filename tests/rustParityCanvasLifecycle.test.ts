@@ -137,8 +137,7 @@ function lifecycleRoute(method: string, url: string): boolean {
   return parts.length === 3 && parts[1] === 'members' && method === 'DELETE'
 }
 
-/** A room on Node (where the rooms still live in this trial). */
-function openRoom(port: number, cookie: string, canvasId: string) {
+function openRoom(port: number, cookie: string, canvasId: string, options: Record<string, unknown> = {}) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Cookie: cookie } })
   const messages: ({ type: string } & Record<string, unknown>)[] = []
   let resolveClosed!: (code: number) => void
@@ -147,7 +146,16 @@ function openRoom(port: number, cookie: string, canvasId: string) {
   ws.on('message', (data) => messages.push(JSON.parse(String(data)) as { type: string }))
   ws.on('close', (code) => resolveClosed(code))
   ws.on('open', () =>
-    ws.send(JSON.stringify({ type: 'join', canvasId, clientId: `t-${Math.random()}`, name: 't', kind: 'user' })),
+    ws.send(
+      JSON.stringify({
+        type: 'join',
+        canvasId,
+        clientId: options.clientId ?? `t-${Math.random()}`,
+        name: 't',
+        kind: 'user',
+        ...options,
+      }),
+    ),
   )
   return until(() => messages.some((message) => message.type === 'init'), 'the room to open').then(() => ({
     ws,
@@ -207,6 +215,267 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     await database?.remove()
     if (dir) rmSync(dir, { recursive: true, force: true })
   })
+
+  it('orders native room updates, checks the sender and filters guests', async () => {
+    const owner = await new Client(rustBase).signUp('native-owner@test.dev', 'Native Owner')
+    const visitor = await new Client(rustBase).signUp('native-visitor@test.dev', 'Native Visitor')
+    const workspace = await (await owner.post('/api/workspaces', { name: 'Native WS' })).json()
+    const canvas = await (await owner.post('/api/canvases', { name: 'Native', workspaceId: workspace.id })).json()
+    const base = '/api/canvases/' + canvas.id
+    expect((await owner.patch(base, { linkAccess: 'edit' })).ok).toBe(true)
+    const sockets: WebSocket[] = []
+    function connect(cookie: string, clientId: string, extra: Record<string, unknown> = {}, port = rust.port) {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { cookie },
+        perMessageDeflate: clientId !== 'plain',
+      })
+      sockets.push(ws)
+      const messages: Record<string, unknown>[] = []
+      const closed = new Promise<number>((resolve) => ws.once('close', (code) => resolve(code)))
+      const send = (msg: unknown) => ws.send(JSON.stringify(msg))
+      ws.on('message', (data) => messages.push(JSON.parse(String(data))))
+      ws.once('open', () => send({ type: 'join', canvasId: canvas.id, clientId, ...extra }))
+      const ready = () => until(() => messages[0]?.type === 'init', 'native init', 15000)
+      return { ws, send, messages, closed, ready }
+    }
+    try {
+      const missing = connect(owner.header(), 'missing', { canvasId: 'missing-native' })
+      expect(await missing.closed).toBe(4404)
+      const flood = new WebSocket(`ws://127.0.0.1:${rust.port}/ws`, { headers: { cookie: owner.header() } })
+      sockets.push(flood)
+      const floodClosed = new Promise<number>((resolve) => flood.once('close', (code) => resolve(code)))
+      flood.once('open', () => {
+        flood.send(JSON.stringify({ type: 'join', canvasId: 'missing-native', clientId: 'flood' }))
+        for (let i = 0; i < 500; i++) flood.send(JSON.stringify({ type: 'cursor', x: i, y: 0 }))
+      })
+      expect(await floodClosed).toBe(4404)
+      const a = connect(owner.header(), 'owner', { deferHtml: true, pageId: 'bad' })
+      await a.ready()
+      expect(a.ws.extensions).toContain('permessage-deflate')
+      expect(a.messages[0]).toMatchObject({
+        pageId: canvas.pages[0].id,
+        canvas: { role: 'edit' },
+        comments: [],
+        reviews: [],
+        pendingFrames: [],
+        presences: [],
+      })
+      const b = connect(visitor.header(), 'plain')
+      await b.ready()
+      expect(b.ws.extensions).toBe('')
+      expect(b.messages[0]).toMatchObject({ presences: [{ name: 'Native Owner', clientId: 'owner' }] })
+      const guest = connect('', 'guest')
+      await guest.ready()
+      expect(guest.messages[0]).toMatchObject({ canvas: { role: 'view' }, comments: [] })
+      for (const field of ['memberIds', 'guidelines', 'skills', 'references'])
+        expect(guest.messages[0]!.canvas).not.toHaveProperty(field)
+      const send = (type: string, fields: Record<string, unknown>) => b.send({ type, ...fields, clientId: 'fake' })
+      send('cursor', { x: 1, y: 2 })
+      send('viewport', { viewport: { x: 1, y: 2, zoom: 1, width: 10, height: 10 } })
+      send('editing', { frameId: 'f' })
+      send('frame:drag', { frameId: 'f', x: 3, y: 4, width: 1, height: 2 })
+      send('composition:playhead', { t: 1, pageId: canvas.pages[0].id })
+      await until(() => a.messages.some((m) => m.type === 'composition:playhead'), 'peer messages')
+      expect(a.messages.filter((m) => m.clientId === 'plain').map((m) => m.type)).toEqual([
+        'cursor',
+        'viewport',
+        'editing',
+        'frame:drag',
+        'composition:playhead',
+      ])
+      expect(b.messages.some((m) => m.type === 'cursor')).toBe(false)
+      const url = '/internal/rooms/' + canvas.id + '/emit'
+      const headers = { 'x-diazo-secret': readFileSync(versionsFile).subarray(8, 72).toString('latin1') }
+      const status = { type: 'status', clientId: 'agent:test', status: 'working' }
+      expect((await ask(rust.port, 'POST', url, '', status)).status).toBe(404)
+      expect((await ask(rust.port, 'POST', url, '', { type: 'role', role: 'edit' }, headers)).status).toBe(400)
+      expect((await ask(rust.port, 'POST', url, '', status, headers)).status).toBe(200)
+      const frame = await (
+        await owner.post(base + '/frames', { name: 'Card', width: 320, height: 300, html: '<p>First</p>' })
+      ).json()
+      expect((await owner.patch('/api/frames/' + frame.id, { name: 'Updated' })).ok).toBe(true)
+      expect(
+        (await owner.post(base + '/comments', { pageId: canvas.pages[0].id, x: 3, y: 4, text: 'secret' })).ok,
+      ).toBe(true)
+      expect((await owner.patch(base, { name: 'Updated' })).ok).toBe(true)
+      for (const conn of [a, b, guest]) {
+        await until(() => conn.messages.some((m) => m.type === 'canvas:renamed'), 'ordered commits')
+        expect(
+          conn.messages
+            .filter((m) =>
+              ['status', 'frame:created', 'frame:updated', 'comment', 'canvas:renamed'].includes(String(m.type)),
+            )
+            .map((m) => m.type),
+        ).toEqual(
+          conn === guest
+            ? ['frame:created', 'frame:updated', 'canvas:renamed']
+            : ['status', 'frame:created', 'frame:updated', 'comment', 'canvas:renamed'],
+        )
+      }
+      expect(
+        (
+          await owner.put(`/api/workspaces/${workspace.id}/frame-statuses`, {
+            statuses: [
+              { id: 'todo', name: '  To   do ', color: '#9298A2', category: 'draft' },
+              { id: 'review', name: 'Review', color: '#d97706', category: 'review' },
+              { id: 'ship', name: 'Shipped', color: '#1F5FFF', category: 'done' },
+              { id: 'ok', name: 'Approved', color: '#16a34a', category: 'approved' },
+            ],
+          })
+        ).ok,
+      ).toBe(true)
+      const frameStatuses = [
+        { id: 'todo', name: 'To do', color: '#9298a2', category: 'draft' },
+        { id: 'review', name: 'Review', color: '#d97706', category: 'review' },
+        { id: 'ok', name: 'Approved', color: '#16a34a', category: 'approved' },
+        { id: 'ship', name: 'Shipped', color: '#1f5fff', category: 'done' },
+      ]
+      for (const conn of [a, b, guest]) {
+        await until(() => conn.messages.some((m) => m.type === 'frame-statuses'), 'frame statuses')
+        expect(conn.messages.find((m) => m.type === 'frame-statuses')).toEqual({
+          type: 'frame-statuses',
+          statuses: frameStatuses,
+        })
+      }
+      expect((await (await owner.get(base)).json()).frameStatuses).toEqual(frameStatuses)
+      a.send({ type: 'frames:load', frameIds: [frame.id, frame.id] })
+      await until(() => a.messages.some((m) => m.type === 'frames:html'), 'frame html')
+      expect(a.messages.find((m) => m.type === 'frames:html')).toMatchObject({
+        frames: [{ id: frame.id, html: '<p>First</p>' }],
+      })
+      expect((await owner.patch(base, { linkAccess: 'view' })).ok).toBe(true)
+      await until(() => b.messages.some((m) => m.type === 'role' && m.role === 'view'), 'downgrade')
+      send('editing', { frameId: 'blocked' })
+      send('cursor', { x: 33, y: 2 })
+      await until(() => a.messages.some((m) => m.x === 33), 'read-only cursor')
+      expect(a.messages.some((m) => m.frameId === 'blocked')).toBe(false)
+      expect((await owner.patch(base, { linkAccess: 'none' })).ok).toBe(true)
+      expect(await b.closed).toBe(4403)
+      expect(await guest.closed).toBe(4403)
+      expect(await connect('', 'denied').closed).toBe(4401)
+      const me = await (await owner.get('/api/me')).json()
+      await query('update "session" set impersonated_by=$1 where user_id=$2', ['admin', me.id])
+      const silent = connect(owner.header(), 'silent')
+      await silent.ready()
+      expect(silent.messages[0]).toMatchObject({ canvas: { role: 'view' } })
+      silent.send({ type: 'cursor', x: 91, y: 0 })
+      silent.send({ type: 'frames:load', frameIds: [frame.id] })
+      await until(() => silent.messages.some((m) => m.type === 'frames:html'), 'silent load')
+      expect(a.messages.some((m) => m.clientId === 'silent')).toBe(false)
+      await query('update "session" set expires_at=now()-interval \'1 hour\' where user_id=$1', [me.id])
+      silent.send({ type: 'frames:load', frameIds: [frame.id] })
+      expect(await silent.closed).toBe(4403)
+    } finally {
+      for (const ws of sockets) ws.terminate()
+    }
+  }, 90000)
+
+  it('delivers each rename once to 50 native sockets and closes a deleted canvas', async () => {
+    const owner = await new Client(rustBase).signUp('native-many@test.dev', 'Many')
+    const canvas = await (await owner.post('/api/canvases', { name: 'Fifty' })).json()
+    const rooms = await Promise.all(Array.from({ length: 50 }, () => openRoom(rust.port, owner.header(), canvas.id)))
+    try {
+      const base = '/api/canvases/' + canvas.id
+      for (const name of ['One', 'Two']) expect((await owner.patch(base, { name })).ok).toBe(true)
+      expect((await ask(rust.port, 'DELETE', base, owner.header())).status).toBe(200)
+      for (const room of rooms) {
+        expect(await room.closed).toBe(4404)
+        expect(room.messages.filter((m) => m.type === 'canvas:renamed').map((m) => m.name)).toEqual(['One', 'Two'])
+        expect(room.messages.filter((m) => m.type === 'canvas:deleted')).toHaveLength(1)
+      }
+    } finally {
+      for (const room of rooms) room.close()
+    }
+  }, 90000)
+
+  it('matches Node for deferred pages, HTML batches, member removal and guest init', async () => {
+    const owner = await new Client(node).signUp('native-batches@test.dev', 'Pages')
+    const member = await new Client(node).signUp('native-member@test.dev', 'Member')
+    const me = await (await member.get('/api/me')).json()
+    const canvas = await (await owner.post('/api/canvases', { name: 'Pages' })).json()
+    const base = '/api/canvases/' + canvas.id
+    const pageId = 'second'
+    expect(
+      (
+        await owner.put(base + '/pages', {
+          expectedPages: canvas.pages,
+          pages: [...canvas.pages, { id: pageId, name: 'Second' }],
+        })
+      ).ok,
+    ).toBe(true)
+    expect((await owner.patch(base, { linkAccess: 'view' })).ok).toBe(true)
+    expect((await owner.post(base + '/members', { email: 'native-member@test.dev' })).ok).toBe(true)
+    const ids: string[] = []
+    for (const name of ['A', 'B']) {
+      const frame = await owner.post(base + '/frames', {
+        name,
+        width: 300,
+        height: 200,
+        pageId,
+        html: '<p>' + name.repeat(510000) + '</p>',
+      })
+      expect(frame.ok).toBe(true)
+      ids.push((await frame.json()).id)
+    }
+    await waitFor('both Node frames committed', async () => {
+      const result = await query('select id from frames where canvas_id=$1', [canvas.id])
+      return result.length === 2
+    })
+    // Compare the same persisted snapshot. New frames in the writing Node
+    // process omit approval until hydration restores the nullable column.
+    const referenceNode = await boot(
+      { DATABASE_URL: database.pg.url, BETTER_AUTH_SECRET: SECRET_KEY, SMTP_HOST: '' },
+      undefined,
+      inject('templateDir'),
+    )
+    const compare = async (cookie: string) => {
+      const init = async (port: number) => {
+        const room = await openRoom(port, cookie, canvas.id, { clientId: 'same', deferHtml: true, pageId: 'missing' })
+        try {
+          const first = room.messages[0]!
+          if (cookie) {
+            expect(first).toMatchObject({
+              pageId: canvas.pages[0].id,
+              canvas: { frames: ids.map((id) => ({ id, html: '', htmlDeferred: true })) },
+            })
+            room.ws.send(JSON.stringify({ type: 'frames:load', pageId, frameIds: ids }))
+            await until(() => room.messages.filter((m) => m.type === 'frames:html').length === 2, 'two batches')
+          }
+          return {
+            canvas: first.canvas,
+            selfColor: first.selfColor,
+            serverBuild: first.serverBuild,
+            comments: first.comments,
+            batches: room.messages.filter((m) => m.type === 'frames:html'),
+          }
+        } finally {
+          room.close()
+        }
+      }
+      const actual = await init(rust.port)
+      const reference = await init(referenceNode.port)
+      expect(actual.canvas).toEqual(reference.canvas)
+      expect(actual.selfColor).toEqual(reference.selfColor)
+      expect(actual.serverBuild).toEqual(reference.serverBuild)
+      expect(actual.comments).toEqual(reference.comments)
+      expect(actual.batches).toEqual(reference.batches)
+    }
+    try {
+      await compare(member.header())
+      await compare('')
+    } finally {
+      referenceNode.stop()
+      await referenceNode.stopped
+    }
+    const joined = await openRoom(rust.port, member.header(), canvas.id)
+    try {
+      expect((await ask(rust.port, 'PATCH', base, owner.header(), { linkAccess: 'none' })).status).toBe(200)
+      expect((await ask(rust.port, 'DELETE', base + '/members/' + me.id, owner.header())).status).toBe(200)
+      expect(await joined.closed).toBe(4403)
+    } finally {
+      joined.close()
+    }
+  }, 90000)
 
   /** The same flow on one server; every answer normalized, the ids it made. */
   async function lifecycleFlow(server: Server, port: number, tag: string) {

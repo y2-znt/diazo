@@ -87,6 +87,7 @@ const DEFAULTS: [(&str, &str, &str, &str); 5] = [
 ];
 
 pub struct Workspaces {
+    canvas_owner: Option<Arc<crate::canvas_owner::CanvasOwner>>,
     database: Arc<Database>,
     sessions: Sessions,
     node: Arc<Node>,
@@ -485,11 +486,20 @@ impl Workspaces {
             node,
             events,
             versions,
+            canvas_owner: None,
             writes: Arc::new(tokio::sync::Mutex::new(())),
             billing_enabled,
             mailer_configured,
             production,
         }
+    }
+
+    pub fn with_canvas_owner(
+        mut self,
+        owner: Option<Arc<crate::canvas_owner::CanvasOwner>>,
+    ) -> Self {
+        self.canvas_owner = owner;
+        self
     }
 
     /// Once Node is reachable again (a new Rust process, a missed event), its
@@ -1362,6 +1372,23 @@ impl Workspaces {
     }
 
     async fn tell(&self, event: Value) -> bool {
+        if let Some(owner) = &self.canvas_owner {
+            match event["kind"].as_str() {
+                Some("frame-statuses") => {
+                    let workspace = event["id"].as_str().unwrap_or("");
+                    let statuses = match &event["frameStatuses"] {
+                        Value::Array(_) => event["frameStatuses"].clone(),
+                        _ => serde_json::to_value(frame_statuses_default()).unwrap_or(Value::Null),
+                    };
+                    owner.workspace_statuses(workspace, statuses).await;
+                }
+                Some(
+                    "member-added" | "member-removed" | "member-role" | "owner-changed" | "deleted"
+                    | "resync",
+                ) => owner.refresh_rooms().await,
+                _ => {}
+            }
+        }
         self.events.say(event).await
     }
 
