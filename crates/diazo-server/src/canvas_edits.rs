@@ -1518,7 +1518,7 @@ fn token_upsert(token: &TokenRow) -> (&'static str, Vec<Param>) {
     )
 }
 
-fn asset_ids(html: &str) -> Vec<String> {
+pub(crate) fn asset_ids(html: &str) -> Vec<String> {
     let bytes = html.as_bytes();
     let mut ids = Vec::new();
     let mut at = 0;
@@ -2644,11 +2644,11 @@ fn frame_index(state: &CanvasState, frame_id: &str) -> Result<usize, RouteFailur
         .ok_or(RouteFailure::FrameNotFound)
 }
 
-fn body_map(body: &Value) -> serde_json::Map<String, Value> {
+pub(crate) fn body_map(body: &Value) -> serde_json::Map<String, Value> {
     body.as_object().cloned().unwrap_or_default()
 }
 
-fn finite_number(value: &Value) -> Option<f64> {
+pub(crate) fn finite_number(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
         _ => None,
@@ -2669,7 +2669,7 @@ fn js_truthy(value: &Value) -> bool {
     }
 }
 
-fn js_string(value: &Value) -> String {
+pub(crate) fn js_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
         Value::Bool(value) => value.to_string(),
@@ -2795,7 +2795,7 @@ fn created_frame_json(frame: &CanvasFrame) -> JsValue {
     JsValue::object(fields)
 }
 
-fn message_frame(kind: &str, frame: JsValue, actor: &RouteActor) -> String {
+pub(crate) fn message_frame(kind: &str, frame: JsValue, actor: &RouteActor) -> String {
     JsValue::object(vec![
         ("type", JsValue::from(kind)),
         ("frame", frame),
@@ -3412,7 +3412,7 @@ fn apply_route_approval(
     Ok((steps, body, vec![message]))
 }
 
-fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step> {
+pub(crate) fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step> {
     let mut steps = vec![(
         write_frame,
         vec![
@@ -3445,7 +3445,7 @@ fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step
     steps
 }
 
-fn owner_token_upsert(canvas_id: &str, token: &CanvasToken) -> Step {
+pub(crate) fn owner_token_upsert(canvas_id: &str, token: &CanvasToken) -> Step {
     (
         TOKEN_UPSERT,
         vec![
@@ -3462,11 +3462,11 @@ fn owner_token_upsert(canvas_id: &str, token: &CanvasToken) -> Step {
     )
 }
 
-fn js_canonical(value: &Value) -> JsValue {
+pub(crate) fn js_canonical(value: &Value) -> JsValue {
     JsValue::from_serde(value).canonical()
 }
 
-fn jsonb_js(value: Option<&JsValue>) -> Param {
+pub(crate) fn jsonb_js(value: Option<&JsValue>) -> Param {
     nullable_text(
         value
             .filter(|value| **value != JsValue::Null)
@@ -3474,7 +3474,7 @@ fn jsonb_js(value: Option<&JsValue>) -> Param {
     )
 }
 
-fn upsert_field(fields: &mut Vec<(String, JsValue)>, key: &str, value: JsValue) {
+pub(crate) fn upsert_field(fields: &mut Vec<(String, JsValue)>, key: &str, value: JsValue) {
     if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| name == key) {
         *existing = value;
     } else {
@@ -3499,7 +3499,7 @@ fn guides_kept_js(raw: Option<&JsValue>, pages: &HashSet<&str>) -> Option<JsValu
     (!kept.is_empty()).then_some(JsValue::Array(kept))
 }
 
-fn theme_list(value: Option<&JsValue>) -> Vec<String> {
+pub(crate) fn theme_list(value: Option<&JsValue>) -> Vec<String> {
     let Some(JsValue::Array(items)) = value else {
         return Vec::new();
     };
@@ -3513,7 +3513,7 @@ fn theme_list(value: Option<&JsValue>) -> Vec<String> {
     out
 }
 
-fn is_approved_js(approval: &JsValue) -> bool {
+pub(crate) fn is_approved_js(approval: &JsValue) -> bool {
     if approval.as_object().is_none() {
         return false;
     }

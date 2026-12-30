@@ -127,14 +127,14 @@ impl Json {
     }
 }
 
-fn gzip(text: &[u8]) -> io::Result<Bytes> {
+pub(crate) fn gzip(text: &[u8]) -> io::Result<Bytes> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(text)?;
     encoder.finish().map(Bytes::from)
 }
 
 /// Whether the caller takes gzip, and does not like it less than plain.
-fn takes_gzip(request: &HeaderMap) -> bool {
+pub(crate) fn takes_gzip(request: &HeaderMap) -> bool {
     let (mut gzip, mut any, mut plain) = (None, None, 0.0);
     let values = request.get_all(ACCEPT_ENCODING).iter();
     for part in values

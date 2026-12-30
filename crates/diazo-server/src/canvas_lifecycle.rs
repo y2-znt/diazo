@@ -231,7 +231,7 @@ enum Delivery {
 
 /// Tells Node of each committed change until it hears it, in order. A room
 /// keeps Node's memory in this trial until the native room (DIA-60-6).
-struct Events {
+pub struct Events {
     node: Arc<Node>,
     pending: Mutex<VecDeque<QueuedEvent>>,
     draining: AtomicBool,
@@ -256,7 +256,15 @@ fn event_canvas(event: &Value) -> Option<String> {
 }
 
 impl Events {
-    async fn say(self: &Arc<Self>, mut event: Value) -> bool {
+    pub fn new(node: Arc<Node>) -> Arc<Self> {
+        Arc::new(Self {
+            node,
+            pending: Mutex::new(VecDeque::new()),
+            draining: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) async fn say(self: &Arc<Self>, mut event: Value) -> bool {
         if let Value::Object(fields) = &mut event {
             fields.insert("id".to_owned(), Value::String(next_event_id()));
         }
@@ -398,12 +406,8 @@ impl CanvasLifecycle {
         sessions: Sessions,
         versions: PathBuf,
         billing_enabled: bool,
+        events: Arc<Events>,
     ) -> Self {
-        let events = Arc::new(Events {
-            node: Arc::clone(&node),
-            pending: Mutex::new(VecDeque::new()),
-            draining: AtomicBool::new(false),
-        });
         Self {
             database,
             node,

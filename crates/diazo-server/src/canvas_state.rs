@@ -9,7 +9,10 @@ use std::{
 
 use tokio_postgres::Row;
 
-use crate::jsjson::{JsValue, JsonbError};
+use crate::{
+    canvas_fonts::CustomFont,
+    jsjson::{JsValue, JsonbError},
+};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -28,6 +31,7 @@ pub(crate) const COMMENTS: &str = include_str!("../queries/canvas_load_comments.
 pub(crate) const LIBRARY: &str = include_str!("../queries/canvas_load_library.sql");
 pub(crate) const LIBRARY_COUNTS: &str = include_str!("../queries/canvas_load_library_counts.sql");
 pub(crate) const FRAME_VERSIONS_LIST: &str = include_str!("../queries/frame_versions_list.sql");
+pub(crate) const FONTS: &str = include_str!("../queries/canvas_load_fonts.sql");
 
 pub(crate) const LOG_CAP: usize = 100;
 
@@ -243,7 +247,10 @@ pub(crate) struct CanvasState {
     pub name: String,
     pub pages: Pages,
     pub guides: Option<JsValue>,
+    pub guides_shown: bool,
     pub token_themes: Option<JsValue>,
+    pub tokens_shown: bool,
+    pub compositions_shown: bool,
     pub owner_id: Option<String>,
     pub link_access: Option<String>,
     pub published_at: Option<i64>,
@@ -263,6 +270,7 @@ pub(crate) struct CanvasState {
     pub skills: Vec<JsValue>,
     pub compositions: Vec<JsValue>,
     pub tokens: Vec<CanvasToken>,
+    pub fonts: Vec<CustomFont>,
     pub comments: Vec<CanvasComment>,
     pub reviews: Vec<CanvasReview>,
     pub library: Option<JsValue>,
@@ -288,8 +296,13 @@ impl CanvasState {
             ("name", JsValue::from(self.name.clone())),
             ("pages", self.pages.value.clone()),
         ];
-        if let Some(guides) = self.guides.clone().filter(JsValue::has_length) {
-            fields.push(("guides", guides));
+        if self.guides_shown || self.guides.as_ref().is_some_and(JsValue::has_length) {
+            fields.push((
+                "guides",
+                self.guides
+                    .clone()
+                    .unwrap_or_else(|| JsValue::Array(Vec::new())),
+            ));
         }
         if let Some(token_themes) = self.token_themes.clone().filter(JsValue::has_length) {
             fields.push(("tokenThemes", token_themes));
@@ -362,10 +375,10 @@ impl CanvasState {
         if !self.skills.is_empty() {
             fields.push(("skills", JsValue::Array(self.skills.clone())));
         }
-        if !self.compositions.is_empty() {
+        if !self.compositions.is_empty() || self.compositions_shown {
             fields.push(("compositions", JsValue::Array(self.compositions.clone())));
         }
-        if !self.tokens.is_empty() {
+        if !self.tokens.is_empty() || self.tokens_shown {
             fields.push((
                 "tokens",
                 JsValue::Array(self.tokens.iter().map(token_json).collect()),
@@ -407,7 +420,7 @@ impl CanvasState {
         self.tokens.sort_by(|a, b| {
             a.order
                 .total_cmp(&b.order)
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| crate::canvas_tokens::collate_names(&a.name, &b.name))
         });
     }
 
@@ -479,6 +492,17 @@ impl CanvasState {
                     + component.code.as_ref().map_or(0, JsValue::weight)
                     + component.source.as_ref().map_or(0, JsValue::weight)
                     + component.updated_by.len()
+            })
+            .sum::<usize>();
+        bytes += self
+            .fonts
+            .iter()
+            .map(|font| {
+                96 + font.family.len()
+                    + font.weight.len()
+                    + font.style.len()
+                    + font.format.len()
+                    + font.url.len()
             })
             .sum::<usize>();
         bytes += self
@@ -640,7 +664,7 @@ fn component_json(component: &CanvasComponent) -> JsValue {
     JsValue::object(fields)
 }
 
-fn token_json(token: &CanvasToken) -> JsValue {
+pub(crate) fn token_json(token: &CanvasToken) -> JsValue {
     let mut fields = vec![
         ("name", JsValue::from(token.name.clone())),
         ("type", JsValue::from(token.token_type.clone())),
@@ -997,7 +1021,10 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         id,
         name,
         pages,
+        guides_shown: guides.as_ref().is_some_and(JsValue::has_length),
         guides,
+        tokens_shown: !tokens.is_empty(),
+        compositions_shown: !compositions.is_empty(),
         token_themes,
         owner_id,
         link_access,
@@ -1018,6 +1045,7 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         skills,
         compositions,
         tokens,
+        fonts: Vec::new(),
         comments,
         reviews,
         library,
@@ -1075,6 +1103,57 @@ pub(crate) fn attach_history(
     }
     state.pending_versions = pending;
     Ok(())
+}
+
+/// The font library a canvas designs with (`fontsForCanvas`): its
+/// workspace's fonts, or its owner's personal ones.
+pub(crate) fn attach_fonts(
+    state: &mut CanvasState,
+    rows: &[Row],
+    base_url: &str,
+) -> Result<(), Failure> {
+    let mut fonts = Vec::new();
+    let workspace = state.workspace_id.as_deref().filter(|id| !id.is_empty());
+    let owner = state.owner_id.as_deref().filter(|id| !id.is_empty());
+    if workspace.is_none() && owner.is_none() {
+        return Ok(());
+    }
+    for row in rows {
+        let row_workspace: Option<String> = opt_text(row, "workspace_id")?;
+        let row_owner: Option<String> = opt_text(row, "owner_id")?;
+        let in_scope = match workspace {
+            Some(workspace) => row_workspace.as_deref() == Some(workspace),
+            None => row_workspace.is_none() && row_owner.as_deref() == owner,
+        };
+        if !in_scope {
+            continue;
+        }
+        fonts.push(CustomFont {
+            family: text(row, "family")?,
+            weight: text(row, "weight")?,
+            style: text(row, "style")?,
+            format: text(row, "format")?,
+            url: format!(
+                "{}/a/{}.{}",
+                base_url,
+                text(row, "asset_id")?,
+                text(row, "ext")?
+            ),
+            created_at: column::<i64>(row, "created_at")?,
+        });
+    }
+    fonts.sort_by(|left, right| {
+        collate_text(&left.family, &right.family)
+            .then_with(|| collate_text(&left.weight, &right.weight))
+            .then_with(|| left.created_at.cmp(&right.created_at))
+    });
+    state.fonts = fonts;
+    Ok(())
+}
+
+fn collate_text(left: &str, right: &str) -> std::cmp::Ordering {
+    crate::canvas_tokens::collate_names(&left.to_ascii_lowercase(), &right.to_ascii_lowercase())
+        .then_with(|| left.cmp(right))
 }
 
 pub(crate) fn comments_route(
@@ -1492,11 +1571,11 @@ fn valid_hex_color(color: &str) -> bool {
         && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn js_space(letter: char) -> bool {
+pub(crate) fn js_space(letter: char) -> bool {
     letter == '\u{feff}' || (letter.is_whitespace() && letter != '\u{85}')
 }
 
-fn js_trim(text: &str) -> &str {
+pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(js_space)
 }
 

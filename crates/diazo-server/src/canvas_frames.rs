@@ -381,7 +381,7 @@ impl FrameRoutes {
     }
 }
 
-fn route_actor(viewer: &Viewer, client_id: Option<String>) -> RouteActor {
+pub(crate) fn route_actor(viewer: &Viewer, client_id: Option<String>) -> RouteActor {
     let trimmed = viewer.name.trim();
     let name = if trimmed.is_empty() {
         "Anonymous".to_owned()
@@ -396,7 +396,7 @@ fn route_actor(viewer: &Viewer, client_id: Option<String>) -> RouteActor {
     }
 }
 
-fn user_actor(viewer: &Viewer, body: &Value) -> RouteActor {
+pub(crate) fn user_actor(viewer: &Viewer, body: &Value) -> RouteActor {
     route_actor(viewer, client_id_from_body(body))
 }
 

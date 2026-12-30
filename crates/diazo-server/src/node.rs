@@ -150,6 +150,26 @@ impl Node {
         Ok(())
     }
 
+    /// Node drops the stored previews of the frames named, as it does after a
+    /// restyle of its own. Node takes the frames by batches of 2,000.
+    pub(crate) async fn invalidate_thumbs(&self, frames: &[String]) -> Result<(), Failure> {
+        for chunk in frames.chunks(2000) {
+            let response = timeout(
+                EVENT_TIMEOUT,
+                self.send_json(
+                    Method::POST,
+                    "thumbs/invalidate",
+                    &serde_json::json!({ "frames": chunk }),
+                ),
+            )
+            .await??;
+            if response.status() != StatusCode::NO_CONTENT {
+                return Err(format!("node answered {}", response.status()).into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether Node holds a live stream or playback for a frame, which blocks
     /// a sign-off in Rust as it does in Node.
     pub(crate) async fn frame_streaming(&self, frame: &str) -> Result<bool, Failure> {
