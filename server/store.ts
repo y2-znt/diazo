@@ -4,6 +4,7 @@ import type { CanvasSkill } from '../shared/skills.ts'
 import { nanoid } from 'nanoid'
 import { canvasPages, copyPageName, pageFrames, samePages } from '../shared/pages.ts'
 import { canvasChanged } from './canvasVersions.ts'
+import { canvasWritesNotAllowedHere } from './canvasOwnerMode.ts'
 import * as persist from './db/persist.ts'
 import { storedLinkAccess, type LinkAccess } from '../shared/canvasRole.ts'
 import { isCommunityCategory } from '../shared/types.ts'
@@ -374,6 +375,7 @@ class Store {
   }
 
   createCanvas(name: string, ownerId?: string, workspaceId?: string): Canvas {
+    canvasWritesNotAllowedHere()
     const now = Date.now()
     const canvas: Canvas = { id: nanoid(10), name, ownerId, createdAt: now, updatedAt: now, frames: [] }
     if (workspaceId) canvas.workspaceId = workspaceId
@@ -396,6 +398,7 @@ class Store {
     by: string,
     options: { name?: string; dropDemo?: boolean; workspaceId?: string } = {},
   ): Promise<Canvas | undefined> {
+    canvasWritesNotAllowedHere()
     const source = await this.load(id)
     if (!source) return undefined
     const now = Date.now()

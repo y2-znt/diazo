@@ -51,6 +51,7 @@ const FRAME_STATUSES: &str = include_str!("../queries/workspace_frame_statuses.s
 const DELETE_MEMBERS: &str = include_str!("../queries/workspace_delete_members.sql");
 const DELETE_INVITES: &str = include_str!("../queries/workspace_delete_invites.sql");
 const DELETE: &str = include_str!("../queries/workspace_delete.sql");
+const DETACH_CANVASES: &str = include_str!("../queries/workspace_detach_canvases.sql");
 const MEMBERS: &str = include_str!("../queries/workspace_members.sql");
 const INVITES: &str = include_str!("../queries/workspace_invites.sql");
 const MEMBER_ADD: &str = include_str!("../queries/workspace_member_add.sql");
@@ -513,6 +514,21 @@ impl Workspaces {
         });
     }
 
+    fn owns_canvases(&self) -> bool {
+        self.canvas_owner
+            .as_ref()
+            .is_some_and(|owner| owner.owner_mode())
+    }
+
+    /// Held across a workspace deletion because it detaches canvases. A drain
+    /// waits for it, and a deletion refused once the drain has started.
+    fn begin_canvas_write(&self) -> Result<Option<crate::canvas_owner::ActiveWrite>, ()> {
+        match &self.canvas_owner {
+            Some(owner) if owner.owner_mode() => owner.begin_write().map(Some).ok_or(()),
+            _ => Ok(None),
+        }
+    }
+
     /// The user of a request this server may answer, or `None` when the
     /// request goes back to Node.
     pub async fn writer(&self, headers: &HeaderMap) -> Option<String> {
@@ -740,7 +756,7 @@ impl Workspaces {
         let statements: [(&str, &[Param<'_>]); 2] = [(CREATE, &create), (MEMBER_ADD, &member)];
         if let Err(error) = self
             .database
-            .write_steps(Some((LOCK, id.as_str())), &statements)
+            .write_steps(&[(LOCK, id.as_str())], &statements)
             .await
         {
             eprintln!("workspace not created: {}", reasons(&*error));
@@ -935,6 +951,10 @@ impl Workspaces {
 
     async fn delete(&self, id: &str, user: &str, headers: &HeaderMap) -> Response {
         let _guard = self.writes.lock().await;
+        let _write = match self.begin_canvas_write() {
+            Ok(guard) => guard,
+            Err(()) => return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        };
         let entry = match self.required(id, user, None, headers).await {
             Ok(entry) => entry,
             Err(response) => return response,
@@ -952,16 +972,15 @@ impl Workspaces {
             .await;
         }
         let params = [Param::Text(id)];
-        let statements: [(&str, &[Param<'_>]); 3] = [
+        let mut statements: Vec<(&str, &[Param<'_>])> = vec![
             (DELETE_MEMBERS, &params),
             (DELETE_INVITES, &params),
             (DELETE, &params),
         ];
-        if let Err(error) = self
-            .database
-            .write_steps(Some((LOCK, id)), &statements)
-            .await
-        {
+        if self.owns_canvases() {
+            statements.push((DETACH_CANVASES, &params));
+        }
+        if let Err(error) = self.database.write_steps(&[(LOCK, id)], &statements).await {
             eprintln!("workspace not deleted: {}", reasons(&*error));
             self.resync_if_uncertain(&error).await;
             return fail(
@@ -1382,9 +1401,14 @@ impl Workspaces {
                     };
                     owner.workspace_statuses(workspace, statuses).await;
                 }
+                Some("deleted") => {
+                    if let Some(id) = event["id"].as_str() {
+                        owner.forget_workspace(id).await;
+                    }
+                    owner.refresh_rooms().await;
+                }
                 Some(
-                    "member-added" | "member-removed" | "member-role" | "owner-changed" | "deleted"
-                    | "resync",
+                    "member-added" | "member-removed" | "member-role" | "owner-changed" | "resync",
                 ) => owner.refresh_rooms().await,
                 _ => {}
             }
@@ -1526,7 +1550,7 @@ impl Workspaces {
                 ];
                 let results = match self
                     .database
-                    .write_steps(Some((LOCK, workspace)), &statements)
+                    .write_steps(&[(LOCK, workspace)], &statements)
                     .await
                 {
                     Ok(results) => results,
@@ -1549,19 +1573,25 @@ impl Workspaces {
                 };
                 return Ok((removed, told));
             }
+            let _write = self
+                .begin_canvas_write()
+                .map_err(|()| "canvas writes are closed while draining".to_owned())?;
             self.node
                 .before_delete_workspace(workspace)
                 .await
                 .map_err(|error| format!("node did not prepare: {error}"))?;
             let params = [Param::Text(workspace)];
-            let statements: [(&str, &[Param<'_>]); 3] = [
+            let mut statements: Vec<(&str, &[Param<'_>])> = vec![
                 (DELETE_MEMBERS, &params),
                 (DELETE_INVITES, &params),
                 (DELETE, &params),
             ];
+            if self.owns_canvases() {
+                statements.push((DETACH_CANVASES, &params));
+            }
             let results = match self
                 .database
-                .write_steps(Some((LOCK, workspace)), &statements)
+                .write_steps(&[(LOCK, workspace)], &statements)
                 .await
             {
                 Ok(results) => results,

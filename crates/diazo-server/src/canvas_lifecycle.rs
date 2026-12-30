@@ -56,8 +56,13 @@ const PERSON: &str = include_str!("../queries/canvas_lifecycle_person.sql");
 const USER_BY_EMAIL: &str = include_str!("../queries/canvas_lifecycle_user_by_email.sql");
 const USER_NAME: &str = include_str!("../queries/canvas_lifecycle_user_name.sql");
 const CREATE: &str = include_str!("../queries/canvas_lifecycle_create.sql");
+const CREATE_IN_WORKSPACE: &str =
+    include_str!("../queries/canvas_lifecycle_create_in_workspace.sql");
 const WORKSPACE: &str = include_str!("../queries/canvas_lifecycle_workspace.sql");
 const SET_WORKSPACE: &str = include_str!("../queries/canvas_lifecycle_set_workspace.sql");
+const SET_WORKSPACE_IN_WORKSPACE: &str =
+    include_str!("../queries/canvas_lifecycle_set_workspace_in_workspace.sql");
+const WORKSPACE_LOCK: &str = include_str!("../queries/workspace_lock.sql");
 const RENAME: &str = include_str!("../queries/canvas_lifecycle_rename.sql");
 const LINK_ACCESS: &str = include_str!("../queries/canvas_lifecycle_link_access.sql");
 const THUMBNAIL: &str = include_str!("../queries/canvas_lifecycle_thumbnail.sql");
@@ -82,6 +87,15 @@ const DELETE_COMPONENTS: &str = include_str!("../queries/canvas_lifecycle_delete
 const DELETE_SCENE_MEDIA: &str = include_str!("../queries/canvas_lifecycle_delete_scene_media.sql");
 const DELETE_CANVAS_MEMBERS: &str =
     include_str!("../queries/canvas_lifecycle_delete_canvas_members.sql");
+const DELETE_CANVAS_SKILLS: &str =
+    include_str!("../queries/canvas_lifecycle_delete_canvas_skills.sql");
+const DELETE_MEMORY_REFERENCES: &str =
+    include_str!("../queries/canvas_lifecycle_delete_memory_references.sql");
+const DELETE_COMPOSITIONS: &str =
+    include_str!("../queries/canvas_lifecycle_delete_compositions.sql");
+const DELETE_COMPOSITION_VERSIONS: &str =
+    include_str!("../queries/canvas_lifecycle_delete_composition_versions.sql");
+const DELETE_RENDER_JOBS: &str = include_str!("../queries/canvas_lifecycle_delete_render_jobs.sql");
 const DELETE_CANVAS: &str = include_str!("../queries/canvas_lifecycle_delete_canvas.sql");
 const PURGE_MEMBERS: &str = include_str!("../queries/canvas_lifecycle_purge_members.sql");
 const MEMBER_OF: &str = include_str!("../queries/canvas_lifecycle_member_of.sql");
@@ -214,7 +228,7 @@ pub struct CanvasLifecycle {
     sessions: Sessions,
     versions: PathBuf,
     billing_enabled: bool,
-    events: Arc<Events>,
+    events: Option<Arc<Events>>,
 }
 
 struct QueuedEvent {
@@ -406,7 +420,7 @@ impl CanvasLifecycle {
         sessions: Sessions,
         versions: PathBuf,
         billing_enabled: bool,
-        events: Arc<Events>,
+        events: Option<Arc<Events>>,
     ) -> Self {
         Self {
             database,
@@ -700,6 +714,10 @@ impl CanvasLifecycle {
     }
 
     async fn create(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+        let _write = match self.owner.begin_write() {
+            Some(guard) => guard,
+            None => return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        };
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
             Err((status, message)) => return fail(headers, status, message).await,
@@ -713,11 +731,6 @@ impl CanvasLifecycle {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        if let Some(workspace_id) = &workspace_id
-            && let Some(refused) = self.growable(workspace_id, user, headers).await
-        {
-            return refused;
-        }
         let id = match random_id::<10>() {
             Ok(id) => id,
             Err(error) => {
@@ -744,18 +757,41 @@ impl CanvasLifecycle {
         }
         canvas_fields.push(("pages".to_owned(), pages.clone()));
         let canvas = JsValue::Object(canvas_fields);
-        let params = vec![
+        let mut params = vec![
             Param::Text(id.clone()),
             Param::Text(name),
             Param::Text(pages.to_json()),
             Param::Text(user.to_owned()),
-            Param::NullableText(workspace_id),
+            Param::NullableText(workspace_id.clone()),
             Param::Bigint(now),
             Param::Bigint(now),
         ];
-        if let Err(error) = self.database.write_owned_steps(&[(CREATE, params)]).await {
-            eprintln!("canvas not created: {}", reasons(&*error));
-            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        let written = if let Some(workspace_id) = &workspace_id {
+            params.push(Param::Bool(self.billing_enabled));
+            self.database
+                .write_owned_locks(
+                    &[(WORKSPACE_LOCK, workspace_id)],
+                    &[(CREATE_IN_WORKSPACE, params)],
+                )
+                .await
+        } else {
+            self.database.write_owned_steps(&[(CREATE, params)]).await
+        };
+        match written {
+            Ok(rows)
+                if workspace_id.is_none() || rows.first().is_some_and(|rows| !rows.is_empty()) => {}
+            Ok(_) => {
+                if let Some(workspace_id) = &workspace_id
+                    && let Some(refused) = self.growable(workspace_id, user, headers).await
+                {
+                    return refused;
+                }
+                return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+            }
+            Err(error) => {
+                eprintln!("canvas not created: {}", reasons(&*error));
+                return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+            }
         }
         self.tell_upsert(&canvas, None).await;
         say_json(headers, StatusCode::OK, &canvas, false).await
@@ -778,7 +814,9 @@ impl CanvasLifecycle {
 
     async fn tell(&self, event: Value) {
         self.owner.room_event(&event).await;
-        if !self.events.say(event).await {
+        if let Some(events) = &self.events
+            && !events.say(event).await
+        {
             eprintln!("canvas change is waiting for node to hear it");
         }
     }
@@ -1439,24 +1477,46 @@ impl CanvasLifecycle {
                     false,
                 );
             }
-            if let Some(refused) = self.growable(target, user, headers).await {
-                return (refused, false);
+            let params = vec![
+                Param::Text(canvas.to_owned()),
+                Param::Text(target.clone()),
+                Param::Text(user.to_owned()),
+                Param::Bool(self.billing_enabled),
+            ];
+            match self
+                .database
+                .write_owner_locks(
+                    &[(CANVAS_LOCK, canvas), (WORKSPACE_LOCK, target)],
+                    &[(SET_WORKSPACE_IN_WORKSPACE, params)],
+                    queued_at.into(),
+                )
+                .await
+            {
+                Ok(rows) if rows.first().is_some_and(|rows| !rows.is_empty()) => {}
+                Ok(_) => {
+                    if let Some(refused) = self.growable(target, user, headers).await {
+                        return (refused, false);
+                    }
+                    return (
+                        fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+                        false,
+                    );
+                }
+                Err(error) => return (away(headers, &*error).await, !pool_wait(&*error)),
             }
-        }
-        let params = vec![
-            Param::Text(canvas.to_owned()),
-            Param::NullableText(target.clone()),
-        ];
-        if let Err(error) = self
-            .database
-            .write_owner_steps(
-                Some((CANVAS_LOCK, canvas)),
-                &[(SET_WORKSPACE, params)],
-                queued_at.into(),
-            )
-            .await
-        {
-            return (away(headers, &*error).await, !pool_wait(&*error));
+        } else {
+            let params = vec![Param::Text(canvas.to_owned()), Param::NullableText(None)];
+            if let Err(error) = self
+                .database
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, canvas)),
+                    &[(SET_WORKSPACE, params)],
+                    queued_at.into(),
+                )
+                .await
+            {
+                return (away(headers, &*error).await, !pool_wait(&*error));
+            }
         }
         self.tell(json!({ "kind": "workspace", "canvasId": canvas, "workspaceId": target }))
             .await;
@@ -1759,6 +1819,10 @@ impl CanvasLifecycle {
     }
 
     async fn duplicate(&self, source_id: &str, user: &str, headers: &HeaderMap) -> Response {
+        let _write = match self.owner.begin_write() {
+            Some(guard) => guard,
+            None => return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        };
         let row = match self.load_row(source_id, user).await {
             Ok(Some(row)) => row,
             Ok(None) => return fail(headers, StatusCode::NOT_FOUND, "not found").await,
@@ -1824,7 +1888,15 @@ impl CanvasLifecycle {
             }
         };
         let now = now_ms();
-        let copy = match build_copy(&source, user, &by, workspace_id, now, false) {
+        let mut copy = match build_copy(
+            &source,
+            user,
+            &by,
+            workspace_id.clone(),
+            self.billing_enabled,
+            now,
+            false,
+        ) {
             Ok(copy) => copy,
             Err(error) => {
                 eprintln!("canvas duplicate failed: {error}");
@@ -1836,14 +1908,37 @@ impl CanvasLifecycle {
                 .await;
             }
         };
-        if let Err(error) = self.database.write_owned_steps(&copy.steps).await {
-            eprintln!("canvas duplicate failed: {}", reasons(&*error));
-            return fail(
-                headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "could not duplicate canvas",
-            )
-            .await;
+        let written = match workspace_id.as_deref() {
+            Some(workspace) => {
+                self.database
+                    .write_owned_locks(&[(WORKSPACE_LOCK, workspace)], &copy.steps)
+                    .await
+            }
+            None => self.database.write_owned_steps(&copy.steps).await,
+        };
+        let rows = match written {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("canvas duplicate failed: {}", reasons(&*error));
+                return fail(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "could not duplicate canvas",
+                )
+                .await;
+            }
+        };
+        let attached = rows
+            .first()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.try_get::<_, Option<String>>("workspace_id").ok())
+            .flatten()
+            .filter(|workspace| !workspace.is_empty());
+        if let JsValue::Object(fields) = &mut copy.canvas {
+            fields.retain(|(key, _)| key != "workspaceId");
+            if let Some(workspace) = attached {
+                fields.push(("workspaceId".to_owned(), JsValue::from(workspace)));
+            }
         }
         self.tell_upsert(&copy.canvas, Some(source_id)).await;
         say_json(headers, StatusCode::OK, &copy.canvas, false).await
@@ -1854,6 +1949,10 @@ impl CanvasLifecycle {
     /// the user's own, outside any workspace that still lives, with no other
     /// member; their memberships everywhere else go too.
     pub(crate) async fn purge_user(&self, user: &str, body: &[u8]) -> Response {
+        let _write = match self.owner.begin_write() {
+            Some(guard) => guard,
+            None => return internal_away(),
+        };
         let value: Value = if body.is_empty() {
             json!({})
         } else {
@@ -2372,6 +2471,7 @@ fn build_copy(
     owner: &str,
     by: &str,
     workspace_id: Option<String>,
+    billing_enabled: bool,
     now: i64,
     drop_demo: bool,
 ) -> Result<Duplicate, Failure> {
@@ -2419,6 +2519,7 @@ fn build_copy(
             Param::NullableText(thumbnail.clone()),
             Param::Bigint(now),
             Param::Bigint(now),
+            Param::Bool(billing_enabled),
         ],
     ));
 
@@ -3065,6 +3166,11 @@ async fn delete_rust_rows(
         (DELETE_DESIGN_TOKENS, id.clone()),
         (DELETE_COMPONENTS, id.clone()),
         (DELETE_SCENE_MEDIA, id.clone()),
+        (DELETE_CANVAS_SKILLS, id.clone()),
+        (DELETE_MEMORY_REFERENCES, id.clone()),
+        (DELETE_COMPOSITION_VERSIONS, id.clone()),
+        (DELETE_COMPOSITIONS, id.clone()),
+        (DELETE_RENDER_JOBS, id.clone()),
         (DELETE_CANVAS_MEMBERS, id.clone()),
         (DELETE_CANVAS, id),
     ];

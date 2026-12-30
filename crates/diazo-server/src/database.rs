@@ -228,7 +228,7 @@ impl Database {
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<Vec<Row>, Failure> {
-        self.transaction(None, query, parameters).await
+        self.transaction(&[], query, parameters).await
     }
 
     /// The same, once no other transaction holds the lock. It is a statement of
@@ -239,7 +239,7 @@ impl Database {
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<Vec<Row>, Failure> {
-        self.transaction(Some(lock), query, parameters).await
+        self.transaction(&[lock], query, parameters).await
     }
 
     /// Several statements in one transaction, with values computed by the
@@ -248,11 +248,19 @@ impl Database {
         &self,
         statements: &[(&str, Vec<Param>)],
     ) -> Result<Vec<Vec<Row>>, Failure> {
+        self.write_owned_locks(&[], statements).await
+    }
+
+    pub(crate) async fn write_owned_locks(
+        &self,
+        locks: &[(&str, &str)],
+        statements: &[(&str, Vec<Param>)],
+    ) -> Result<Vec<Vec<Row>>, Failure> {
         let typed: Vec<_> = statements
             .iter()
             .map(|(query, parameters)| (*query, owned_typed(parameters)))
             .collect();
-        self.write_typed_steps(None, &typed, None).await
+        self.write_typed_steps(locks, &typed, None).await
     }
 
     /// The canvas owner's write: the same transaction, with a budget counted
@@ -265,20 +273,32 @@ impl Database {
         statements: &[(&str, Vec<Param>)],
         asked_at: Instant,
     ) -> Result<Vec<Vec<Row>>, Failure> {
+        match lock {
+            Some(lock) => self.write_owner_locks(&[lock], statements, asked_at).await,
+            None => self.write_owner_locks(&[], statements, asked_at).await,
+        }
+    }
+
+    pub(crate) async fn write_owner_locks(
+        &self,
+        locks: &[(&str, &str)],
+        statements: &[(&str, Vec<Param>)],
+        asked_at: Instant,
+    ) -> Result<Vec<Vec<Row>>, Failure> {
         let typed: Vec<_> = statements
             .iter()
             .map(|(query, parameters)| (*query, owned_typed(parameters)))
             .collect();
-        self.write_typed_steps(lock, &typed, Some(asked_at)).await
+        self.write_typed_steps(locks, &typed, Some(asked_at)).await
     }
 
     async fn transaction(
         &self,
-        lock: Option<(&str, &str)>,
+        locks: &[(&str, &str)],
         query: &str,
         parameters: &[Value<'_>],
     ) -> Result<Vec<Row>, Failure> {
-        let mut all = self.write_steps(lock, &[(query, parameters)]).await?;
+        let mut all = self.write_steps(locks, &[(query, parameters)]).await?;
         Ok(all.pop().unwrap_or_default())
     }
 
@@ -286,21 +306,21 @@ impl Database {
     /// Each keeps the rows of its `returning`, in the order given.
     pub(crate) async fn write_steps(
         &self,
-        lock: Option<(&str, &str)>,
+        locks: &[(&str, &str)],
         statements: &[(&str, &[Value<'_>])],
     ) -> Result<Vec<Vec<Row>>, Failure> {
         let typed: Vec<_> = statements
             .iter()
             .map(|(query, parameters)| (*query, typed(parameters)))
             .collect();
-        self.write_typed_steps(lock, &typed, None).await
+        self.write_typed_steps(locks, &typed, None).await
     }
 
     /// Runs typed statements in one transaction: the one place that decides
     /// when `COMMIT` is sent and what an uncertain answer means.
     async fn write_typed_steps(
         &self,
-        lock: Option<(&str, &str)>,
+        locks: &[(&str, &str)],
         statements: &[TypedStatement<'_>],
         asked_at: Option<Instant>,
     ) -> Result<Vec<Vec<Row>>, Failure> {
@@ -326,7 +346,7 @@ impl Database {
             client
                 .batch_execute(if owner_wait { BEGIN_OWNER } else { BEGIN })
                 .await?;
-            if let Some((lock, name)) = lock {
+            for &(lock, name) in locks {
                 client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
             }
             let mut results = Vec::with_capacity(statements.len());

@@ -65,6 +65,7 @@ const FRAME_VERSION: &str = include_str!("../queries/frame_version.sql");
 const FRAME_STATUSES: &str = include_str!("../queries/canvas_frame_statuses.sql");
 const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
 const DESIGN_STATE: &str = include_str!("../queries/canvas_owner_design_state.sql");
+const PREFLIGHT_IDS: &str = include_str!("../queries/canvas_owner_preflight_ids.sql");
 
 pub(crate) const BURST_IDLE_MS: i64 = 2 * 60_000;
 pub(crate) const EDIT_UNAVAILABLE: &str = "the edit was not saved, try again";
@@ -80,6 +81,10 @@ const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// request is refused instead of letting a stalled database grow the queue.
 const MAX_PENDING: usize = 64;
 
+/// How long a verified drain waits for the canvas queues to empty. Longer than
+/// a statement (4 s) and its commit (10 s).
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// A room message batch stays well under Node's 12 MB JSON limit, and a
 /// stalled room holds at most this much per canvas.
 const ROOM_BATCH_BYTES: usize = 8 * 1024 * 1024;
@@ -92,15 +97,26 @@ pub struct CanvasOwner {
     versions: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainState {
+    Normal,
+    Draining,
+    Drained,
+}
+
 struct Inner {
     database: Arc<Database>,
     node: Option<Arc<Node>>,
     events: Option<Arc<Events>>,
+    owner_mode: bool,
+    drain: Mutex<DrainState>,
+    drain_serial: tokio::sync::Mutex<()>,
     base_url: String,
     idle: Duration,
     burst_idle_ms: i64,
     budget: usize,
     canvases: Mutex<HashMap<String, Arc<CanvasEntry>>>,
+    active_writes: AtomicUsize,
     room_queues: Mutex<HashMap<String, Weak<RoomQueue>>>,
     pins: Mutex<HashMap<String, Pins>>,
     uncertain: Mutex<HashMap<String, String>>,
@@ -219,6 +235,12 @@ enum Command {
         reply: oneshot::Sender<Response>,
         _busy: Busy,
     },
+    ForgetWorkspace {
+        workspace: String,
+        queued_at: Instant,
+        reply: oneshot::Sender<()>,
+        _busy: Busy,
+    },
     Stop,
 }
 
@@ -295,6 +317,18 @@ struct Queues {
     ops: u64,
 }
 
+/// A lifecycle write outside a canvas actor's queue (create, duplicate, purge).
+/// Held across the write so a drain waits for it and refuses new ones.
+pub(crate) struct ActiveWrite {
+    inner: Arc<Inner>,
+}
+
+impl Drop for ActiveWrite {
+    fn drop(&mut self) {
+        self.inner.active_writes.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl CanvasOwner {
     pub fn new(database: Arc<Database>, versions: PathBuf, idle: Duration) -> Self {
         Self::serving(
@@ -305,9 +339,11 @@ impl CanvasOwner {
             Duration::from_millis(BURST_IDLE_MS.unsigned_abs()),
             String::new(),
             None,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn serving(
         database: Arc<Database>,
         versions: PathBuf,
@@ -316,16 +352,21 @@ impl CanvasOwner {
         burst_idle: Duration,
         base_url: String,
         events: Option<Arc<Events>>,
+        owner_mode: bool,
     ) -> Self {
         let inner = Arc::new(Inner {
             database,
             node,
             events,
+            owner_mode,
+            drain: Mutex::new(DrainState::Normal),
+            drain_serial: tokio::sync::Mutex::new(()),
             base_url,
             idle,
             burst_idle_ms: i64::try_from(burst_idle.as_millis()).unwrap_or(BURST_IDLE_MS),
             budget: BUDGET_BYTES,
             canvases: Mutex::new(HashMap::new()),
+            active_writes: AtomicUsize::new(0),
             room_queues: Mutex::new(HashMap::new()),
             pins: Mutex::new(HashMap::new()),
             uncertain: Mutex::new(HashMap::new()),
@@ -378,6 +419,168 @@ impl CanvasOwner {
         self.inner.change_pin(canvas, |pins| {
             pins.holds = pins.holds.saturating_sub(1);
         });
+    }
+
+    pub(crate) fn begin_write(&self) -> Option<ActiveWrite> {
+        let state = self
+            .inner
+            .drain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state != DrainState::Normal {
+            return None;
+        }
+        self.inner.active_writes.fetch_add(1, Ordering::AcqRel);
+        drop(state);
+        Some(ActiveWrite {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    pub(crate) fn owner_mode(&self) -> bool {
+        self.inner.owner_mode
+    }
+
+    /// Drops cached canvases of a workspace that was deleted, so the next read
+    /// reloads them with the workspace id cleared in Postgres.
+    pub(crate) async fn forget_workspace(&self, workspace: &str) {
+        let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
+            .values()
+            .cloned()
+            .collect();
+        for entry in entries {
+            let receiver = match Inner::submit(
+                &self.inner,
+                &entry.canvas,
+                false,
+                |busy, queued_at, reply| Command::ForgetWorkspace {
+                    workspace: workspace.to_owned(),
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                },
+            ) {
+                Ok(receiver) => receiver,
+                Err(()) => continue,
+            };
+            let _ = receiver.await;
+        }
+    }
+
+    pub(crate) fn writes_closed(&self) -> bool {
+        !matches!(
+            *self
+                .inner
+                .drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            DrainState::Normal
+        )
+    }
+
+    /// Stops admitting canvas mutations, waits for the queues already inside
+    /// to finish, and refuses if any canvas is uncertain. On success the owner
+    /// stays closed to writes until the process restarts. On failure it stays
+    /// the owner and accepts writes again.
+    pub(crate) async fn drain(&self) -> Result<(), Vec<(String, String)>> {
+        let _serial = self.inner.drain_serial.lock().await;
+        {
+            let mut state = self
+                .inner
+                .drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *state == DrainState::Drained {
+                return Ok(());
+            }
+            *state = DrainState::Draining;
+        }
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        let failure = loop {
+            let pending: usize = self
+                .inner
+                .canvases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .map(|entry| entry.pending.load(Ordering::Acquire))
+                .sum::<usize>()
+                + self.inner.active_writes.load(Ordering::Acquire);
+            let rooms: usize = self
+                .inner
+                .room_queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .filter_map(Weak::upgrade)
+                .map(|queue| {
+                    let state = queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.items.len() + usize::from(state.running)
+                })
+                .sum();
+            let uncertain: Vec<(String, String)> = self
+                .inner
+                .uncertain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(canvas, cause)| (canvas.clone(), cause.clone()))
+                .collect();
+            if pending == 0 && rooms == 0 {
+                if !uncertain.is_empty() {
+                    break Some(
+                        uncertain
+                            .into_iter()
+                            .map(|(canvas, cause)| {
+                                ("canvas".to_owned(), format!("{canvas}: {cause}"))
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                let mut state = self
+                    .inner
+                    .drain
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *state = DrainState::Drained;
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let mut failed = uncertain
+                    .into_iter()
+                    .map(|(canvas, cause)| ("canvas".to_owned(), format!("{canvas}: {cause}")))
+                    .collect::<Vec<_>>();
+                if pending > 0 {
+                    failed.push((
+                        "queues".to_owned(),
+                        format!("{pending} canvas operation(s) were still pending after {DRAIN_TIMEOUT:?}"),
+                    ));
+                }
+                if rooms > 0 {
+                    failed.push((
+                        "rooms".to_owned(),
+                        format!("{rooms} room message batch(es) were still pending after {DRAIN_TIMEOUT:?}"),
+                    ));
+                }
+                if failed.is_empty() {
+                    failed.push(("queues".to_owned(), "the canvas drain timed out".to_owned()));
+                }
+                break Some(failed);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let mut state = self
+            .inner
+            .drain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == DrainState::Draining {
+            *state = DrainState::Normal;
+        }
+        Err(failure.unwrap_or_default())
     }
 
     pub(crate) fn health(&self) -> Health {
@@ -438,7 +641,7 @@ impl CanvasOwner {
                 Err(error) => return self.lookup_failed(&error).await,
             },
         };
-        let receiver = match Inner::submit(&self.inner, &canvas, |busy, queued_at, reply| {
+        let receiver = match Inner::submit(&self.inner, &canvas, true, |busy, queued_at, reply| {
             Command::Edit {
                 edit: Box::new(edit),
                 queued_at,
@@ -475,7 +678,7 @@ impl CanvasOwner {
         canvas: &str,
         action: Action,
     ) -> Result<Option<Subscription>, ()> {
-        Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        Inner::submit(&self.inner, canvas, false, |busy, queued_at, reply| {
             Command::Room {
                 action: Box::new(action),
                 busy,
@@ -526,7 +729,7 @@ impl CanvasOwner {
         page: Option<&str>,
         role: &'static str,
     ) -> OwnerCanvasRead {
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        let receiver = match Inner::submit(&self.inner, canvas, false, |busy, queued_at, reply| {
             Command::Read {
                 page: page.map(str::to_owned),
                 role,
@@ -556,6 +759,10 @@ impl CanvasOwner {
         headers: HeaderMap,
     ) -> Response {
         let fallback = headers.clone();
+        if self.writes_closed() {
+            return error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                .await;
+        }
         // Asked before the canvas queue, so a stalled Node only holds this answer.
         let streaming = match (&op, &self.inner.node) {
             (FrameRouteOp::ApprovalRequest { frame_id, .. }, Some(node)) => {
@@ -563,7 +770,7 @@ impl CanvasOwner {
             }
             _ => None,
         };
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        let receiver = match Inner::submit(&self.inner, canvas, true, |busy, queued_at, reply| {
             Command::Frame {
                 op: Box::new(op),
                 streaming,
@@ -601,7 +808,7 @@ impl CanvasOwner {
         headers: HeaderMap,
     ) -> Response {
         let fallback = headers.clone();
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        let receiver = match Inner::submit(&self.inner, canvas, false, |busy, queued_at, reply| {
             Command::FrameRead {
                 frame_id: frame.to_owned(),
                 headers,
@@ -644,7 +851,10 @@ impl CanvasOwner {
         } else {
             EDIT_UNAVAILABLE
         };
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        if !read && self.writes_closed() {
+            return error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, message).await;
+        }
+        let receiver = match Inner::submit(&self.inner, canvas, !read, |busy, queued_at, reply| {
             Command::Design {
                 op: Box::new(op),
                 headers,
@@ -676,12 +886,16 @@ impl CanvasOwner {
         headers: HeaderMap,
     ) -> Response {
         let fallback = headers.clone();
-        let message = if op.is_read() {
+        let read = op.is_read();
+        let message = if read {
             LOAD_UNAVAILABLE
         } else {
             EDIT_UNAVAILABLE
         };
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        if !read && self.writes_closed() {
+            return error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, message).await;
+        }
+        let receiver = match Inner::submit(&self.inner, canvas, !read, |busy, queued_at, reply| {
             Command::Content {
                 op: Box::new(op),
                 headers,
@@ -709,6 +923,9 @@ impl CanvasOwner {
     /// Whether Node holds a live stream for this frame. A Node that does not
     /// answer leaves it false, so the stamp is attempted from the saved HTML.
     pub(crate) async fn frame_streaming(&self, frame: &str) -> bool {
+        if self.inner.owner_mode {
+            return false;
+        }
         let Some(node) = self.inner.node.as_ref() else {
             return false;
         };
@@ -722,7 +939,7 @@ impl CanvasOwner {
     }
 
     pub(crate) async fn comments(&self, canvas: &str) -> OwnerCommentsRead {
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        let receiver = match Inner::submit(&self.inner, canvas, false, |busy, queued_at, reply| {
             Command::Comments {
                 queued_at,
                 reply,
@@ -752,7 +969,10 @@ impl CanvasOwner {
         canvas: &str,
         work: impl FnOnce(Instant) -> Pin<Box<dyn Future<Output = (Response, bool)> + Send>>,
     ) -> Option<Response> {
-        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+        if self.writes_closed() {
+            return None;
+        }
+        let receiver = match Inner::submit(&self.inner, canvas, true, |busy, queued_at, reply| {
             Command::Exclusive {
                 run: work(queued_at),
                 queued_at,
@@ -806,9 +1026,17 @@ impl Inner {
     fn submit<T>(
         self: &Arc<Self>,
         canvas: &str,
+        write: bool,
         make: impl FnOnce(Busy, Instant, oneshot::Sender<T>) -> Command,
     ) -> Result<oneshot::Receiver<T>, ()> {
         let (entry, sender) = {
+            let drain = self
+                .drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if write && *drain != DrainState::Normal {
+                return Err(());
+            }
             let mut entries = self
                 .canvases
                 .lock()
@@ -868,6 +1096,9 @@ impl Inner {
     /// Node drops the stored previews of restyled frames, as its own restyle
     /// does; a Node that does not answer costs the previews, not the edit.
     async fn invalidate_thumbs(&self, frames: &[String]) {
+        if self.owner_mode {
+            return;
+        }
         let Some(node) = self.node.as_ref() else {
             return;
         };
@@ -883,6 +1114,9 @@ impl Inner {
     /// One task per canvas sends them in order; the queue is bounded, so a
     /// stalled Node loses room messages instead of holding the actor or memory.
     fn emit_room_messages(&self, canvas: &str, messages: &[String]) {
+        if self.owner_mode {
+            return;
+        }
         let Some(node) = self.node.as_ref() else {
             return;
         };
@@ -1109,6 +1343,20 @@ impl CanvasActor {
     async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
         while let Some(command) = receiver.recv().await {
             match command {
+                Command::ForgetWorkspace {
+                    workspace,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    if self.state.as_ref().is_some_and(|state| {
+                        state.workspace_id.as_deref() == Some(workspace.as_str())
+                    }) {
+                        self.clear_state();
+                    }
+                    self.settle(busy, reply, ());
+                }
                 Command::Stop => break,
                 Command::Room {
                     action,
@@ -2440,6 +2688,28 @@ impl CanvasActor {
     }
 }
 
+/// Read-only check of every canvas before CANVAS_OWNER=rust flips ownership:
+/// returns the total and the canvases Rust would refuse (or could not read).
+pub async fn preflight(
+    database: &Database,
+    base_url: &str,
+) -> Result<(usize, Vec<(String, String)>), Failure> {
+    let rows = database.owned_rows(PREFLIGHT_IDS, &[]).await?;
+    let mut refused = Vec::new();
+    for row in &rows {
+        let id: String = row.try_get("id")?;
+        match load_canvas(database, &id, base_url).await {
+            Ok(LoadedCanvas::State(_)) => {}
+            Ok(LoadedCanvas::Refused(repairs)) => {
+                refused.push((id, refusal_json_text(&repairs)));
+            }
+            Ok(LoadedCanvas::Missing) => {}
+            Err(error) => refused.push((id, reasons(&*error))),
+        }
+    }
+    Ok((rows.len(), refused))
+}
+
 async fn load_canvas(
     database: &Database,
     canvas: &str,
@@ -2708,13 +2978,16 @@ mod tests {
             .cloned()
             .expect("entry");
         entry.pending.store(MAX_PENDING, Ordering::Release);
-        let refused = owner
-            .inner
-            .submit::<OwnerCommentsRead>("busy", |busy, queued_at, reply| Command::Comments {
-                queued_at,
-                reply,
-                _busy: busy,
-            });
+        let refused =
+            owner
+                .inner
+                .submit::<OwnerCommentsRead>("busy", false, |busy, queued_at, reply| {
+                    Command::Comments {
+                        queued_at,
+                        reply,
+                        _busy: busy,
+                    }
+                });
         assert!(refused.is_err());
         assert_eq!(entry.pending.load(Ordering::Acquire), MAX_PENDING);
         let health = owner.health();

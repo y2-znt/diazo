@@ -205,6 +205,8 @@ import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
 import { ModelAccountsUnavailable, canvasRoleFromRust, rustAway, type RustCanvasRole } from './rustOwned.ts'
+import { CANVAS_NOT_AVAILABLE, RUST_CANVAS_OFF, RustCanvasUnavailable, canvasGate } from './canvasOwnerMode.ts'
+import { RustOwnedTableWrite } from './db/writeAudit.ts'
 import * as mcpConnections from './mcpConnections.ts'
 import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
@@ -271,64 +273,77 @@ const BUILD_ID = (() => {
 })()
 
 /* boot: connect the DB, hydrate memory, import pre-DB store.json once */
+const canvasOwnerRust = env.CANVAS_OWNER === 'rust'
+if (canvasOwnerRust && (!env.RUST_SERVER_BIN || !env.DATABASE_URL)) {
+  console.error('[canvas-owner] CANVAS_OWNER=rust needs RUST_SERVER_BIN and DATABASE_URL')
+  process.exit(1)
+}
 await initDb()
 await backgrounds.initBackgrounds()
 initAuth()
 await syncAdmins() // ADMIN_EMAILS -> user.role, for accounts that already exist
-let data = await persist.hydrate()
-if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
+/* With Rust owning the canvases, Node holds no canvas as its truth: no hydrate,
+   no legacy import, no repairs, no start-up writes. */
+let data = canvasOwnerRust ? persist.emptyHydrated() : await persist.hydrate()
+if (!canvasOwnerRust && data.canvases.length === 0 && (await persist.importLegacyJson())) {
   data = await persist.hydrate()
 }
 const versionsFile = env.CANVAS_VERSIONS_FILE ?? (env.RUST_SERVER_BIN && temporaryVersionsFile())
 if (versionsFile) openCanvasVersions(versionsFile)
-store.init(data.canvases)
+if (!canvasOwnerRust) store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await libraries.hydrateLibraries() // canvas.library, before the first canvas is sent
 libraries.wireLibraries()
-void libraries.purgeDisabledLibraries().catch((error: unknown) => console.error('[libraries] purge failed', error))
-libraryIndex.wireIndexer()
-/* stored frame previews go stale on a design write, and the stage images
-   someone looked at re-render ahead of the next zoom-out (thumbs.ts) */
-followFrameWrites()
-wireLibraryDescribe() // AI descriptions, only on libraries that turned them on
-/* full index runs a restart cut off go on in the background */
-void Promise.all(libraryIndex.resumeIndexing(libraries.allLibraries()))
-/* thumbnails missing from storage: after each index run, and once at boot
-   for every library already indexed */
-libraryIndex.onLibraryIndexed((canvasId) => libraryThumbQueue.schedulePrewarm(canvasId))
-libraryThumbQueue.prewarmAtBoot(
-  libraries
-    .allLibraries()
-    .filter((record) => record.indexState?.status === 'done')
-    .map((record) => record.canvasId),
-)
-await hydrateCurations() // AI library curations; the ones a restart cut off go on
-resumeCurations()
-resumeApplies()
+if (!canvasOwnerRust) {
+  void libraries.purgeDisabledLibraries().catch((error: unknown) => console.error('[libraries] purge failed', error))
+  libraryIndex.wireIndexer()
+  /* stored frame previews go stale on a design write, and the stage images
+     someone looked at re-render ahead of the next zoom-out (thumbs.ts) */
+  followFrameWrites()
+  wireLibraryDescribe() // AI descriptions, only on libraries that turned them on
+  /* full index runs a restart cut off go on in the background */
+  void Promise.all(libraryIndex.resumeIndexing(libraries.allLibraries()))
+  /* thumbnails missing from storage: after each index run, and once at boot
+     for every library already indexed */
+  libraryIndex.onLibraryIndexed((canvasId) => libraryThumbQueue.schedulePrewarm(canvasId))
+  libraryThumbQueue.prewarmAtBoot(
+    libraries
+      .allLibraries()
+      .filter((record) => record.indexState?.status === 'done')
+      .map((record) => record.canvasId),
+  )
+  await hydrateCurations() // AI library curations; the ones a restart cut off go on
+  resumeCurations()
+  resumeApplies()
+}
 await hydrateInstanceSettings() // the sign-in policy, read on every signup
 await webhooks.hydrateWebhooks()
-await recoverSpeechJobs()
-await recoverBlenderOps()
+if (!canvasOwnerRust) {
+  await recoverSpeechJobs()
+  await recoverBlenderOps()
+}
 await hydrateFonts() // before the first request: frame writes add the faces they use
 billing.reportBillingConfig()
 /* before the logs: a queued card's run must be found when it is picked up,
    the claims outside agents held are restored from their rows, and the runs
    a restart cut off either wait for the runner to resume them or fail here
    as their cards do below */
-await hydrateRuns()
-await hydrateRunFrames()
-await hydrateOpenAsks()
-externalRuns.hydrateClaims(await queueDeps.loadClaims())
-actions.hydrateLogs(data)
+if (!canvasOwnerRust) {
+  await hydrateRuns()
+  await hydrateRunFrames()
+  await hydrateOpenAsks()
+  externalRuns.hydrateClaims(await queueDeps.loadClaims())
+  actions.hydrateLogs(data)
+}
 /* render jobs the restart orphaned are already marked failed by hydrate;
    the in-memory pool mirrors the table for the REST routes */
 initRenderJobs(data.renderJobs)
-seed()
+if (!canvasOwnerRust) seed()
 
 /* Cards and chat asks still in the queue get their pickup after boot. Those a
    restart interrupted are not among them: the runner resumes their runs, or
    hydration marked them failed until a human retries. */
-{
+if (!canvasOwnerRust) {
   const pending = actions.canvasesWithQueuedWork()
   pending.forEach((canvasId, i) => {
     setTimeout(
@@ -345,33 +360,35 @@ seed()
    lease ran out (a restart cut them off) and, inline, executes the agent's
    work. Separate, workers execute it and call this process for the canvas
    (server/jobHost.ts); Postgres carries what this process tells them. */
-if (runnerMode === 'separate') {
-  if (!env.DATABASE_URL) {
-    console.error(
-      '[runner] DOOP_AGENT_RUNNER=separate needs DATABASE_URL: an embedded PGlite cannot be shared with a worker.',
-    )
-    process.exit(1)
+if (!canvasOwnerRust) {
+  if (runnerMode === 'separate') {
+    if (!env.DATABASE_URL) {
+      console.error(
+        '[runner] DOOP_AGENT_RUNNER=separate needs DATABASE_URL: an embedded PGlite cannot be shared with a worker.',
+      )
+      process.exit(1)
+    }
+    const channel = await openChannel()
+    linkWorkers(channel)
+    followJobs()
+    await requestWake(channel)
+  } else {
+    forgetJobs().catch((err: unknown) => console.error('[jobs] could not close the accesses of workers', loggable(err)))
   }
-  const channel = await openChannel()
-  linkWorkers(channel)
-  followJobs()
-  await requestWake(channel)
-} else {
-  forgetJobs().catch((err: unknown) => console.error('[jobs] could not close the accesses of workers', loggable(err)))
-}
-agentRunner.start()
-console.log(`⟡ agent runner      ${runnerMode}, ${agentRunner.cap} at once`)
+  agentRunner.start()
+  console.log(`⟡ agent runner      ${runnerMode}, ${agentRunner.cap} at once`)
 
-/* asset bookkeeping (no deletion): every upload records its canvas, and
-   asset_refs tracks which frames reference which assets — kept in sync on
-   every durable frame write, rebuilt here from the stored frames. Nothing
-   is ever deleted; asset_refs is the ledger any future cleanup would be
-   built on. */
-reconcileAssetRefs()
-  .then((n) => n && console.log(`[assets] reconciled ${n} asset ref(s)`))
-  .catch((e) => console.error('[assets] reconcile failed', e))
-/* image descriptions for agents: recover the backlog and listen for new assets. */
-void imageDescriptions.startImageDescriptions(broadcast)
+  /* asset bookkeeping (no deletion): every upload records its canvas, and
+     asset_refs tracks which frames reference which assets — kept in sync on
+     every durable frame write, rebuilt here from the stored frames. Nothing
+     is ever deleted; asset_refs is the ledger any future cleanup would be
+     built on. */
+  reconcileAssetRefs()
+    .then((n) => n && console.log(`[assets] reconciled ${n} asset ref(s)`))
+    .catch((e) => console.error('[assets] reconcile failed', e))
+  /* image descriptions for agents: recover the backlog and listen for new assets. */
+  void imageDescriptions.startImageDescriptions(broadcast)
+}
 
 /* One stray rejection must never take down the multiplayer server: Node's
    default is to exit, which turned a single aborted analytics upload into
@@ -608,23 +625,25 @@ function agentTouch(
   }
 }
 
-setInterval(() => {
-  if (canvasWritesClosed()) return
-  const now = Date.now()
-  for (const [canvasId, byName] of agentPresences) {
-    for (const [name, p] of byName) {
-      /* an agent with a posted status is likely thinking between tool calls —
-         keep it (and its status) on screen longer before expiring */
-      if (now - p.lastSeen > (p.status ? 60_000 : 20_000)) {
-        byName.delete(name)
-        broadcast(canvasId, { type: 'presence:leave', clientId: p.clientId })
-        actions.endAgentTasks(canvasId, p.name) // an agent that went silent is no longer "working on" anything
+if (!canvasOwnerRust) {
+  setInterval(() => {
+    if (canvasWritesClosed()) return
+    const now = Date.now()
+    for (const [canvasId, byName] of agentPresences) {
+      for (const [name, p] of byName) {
+        /* an agent with a posted status is likely thinking between tool calls —
+           keep it (and its status) on screen longer before expiring */
+        if (now - p.lastSeen > (p.status ? 60_000 : 20_000)) {
+          byName.delete(name)
+          broadcast(canvasId, { type: 'presence:leave', clientId: p.clientId })
+          actions.endAgentTasks(canvasId, p.name) // an agent that went silent is no longer "working on" anything
+        }
       }
     }
-  }
-  /* a claimed card outlives its agent's presence, up to CLAIM_IDLE_MS */
-  for (const { canvasId, agent } of externalRuns.idleClaims(now)) actions.endAgentTasks(canvasId, agent)
-}, 5000)
+    /* a claimed card outlives its agent's presence, up to CLAIM_IDLE_MS */
+    for (const { canvasId, agent } of externalRuns.idleClaims(now)) actions.endAgentTasks(canvasId, agent)
+  }, 5000)
+}
 
 actions.wire(broadcast, agentTouch)
 wireRuns(broadcast)
@@ -639,8 +658,10 @@ const sweepStaleDevTasks = () => {
     .catch((err: unknown) => console.error('[dev-tasks] stale sweep failed', loggable(err)))
     .finally(release)
 }
-sweepStaleDevTasks()
-setInterval(sweepStaleDevTasks, 60_000).unref()
+if (!canvasOwnerRust) {
+  sweepStaleDevTasks()
+  setInterval(sweepStaleDevTasks, 60_000).unref()
+}
 wireRenderJobs(broadcast)
 /* after the room has been told: email for the people who were not in it */
 onCanvasEvent(commentNotifications.onCanvasEvent)
@@ -654,6 +675,18 @@ const app = express()
 /* Railway/Fly terminate TLS in front of us; trust the proxy so req.protocol
    and secure cookies see https, and OAuth metadata echoes the right origin */
 app.set('trust proxy', 1)
+
+/* CANVAS_OWNER=rust: Node never answers a canvas route Rust owns, even when
+   Rust is down and Node holds the public port. Non-moved canvas features that
+   cannot work without a canvas say so with 503 too. */
+if (canvasOwnerRust) {
+  app.use((req, res, next) => {
+    const gate = canvasGate(req.method, req.path)
+    if (!gate) return next()
+    req.resume()
+    res.status(503).json({ error: gate === 'owned' ? CANVAS_NOT_AVAILABLE : RUST_CANVAS_OFF })
+  })
+}
 
 /* ADR 0019: while canvases are drained for a handover (or handed over), no
    new write or work is taken; reads still answer. The internal drain routes
@@ -752,21 +785,23 @@ if (versionsFile) {
   app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
   app.use('/internal/workspaces', workspaces.workspaceInternalRouter)
   app.use('/internal/canvas-owner', canvasOwnerInternalRouter({ refreshRoomRoles }))
-  app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
-  app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
-  app.get('/internal/canvases/:id', async (req, res, next) => {
-    const { id } = req.params
-    const { role, pageId } = req.query
-    if (!readsVersions(req.get('x-diazo-secret')) || !isCanvasRole(role)) return res.status(404).end()
-    try {
-      const canvas = await store.load(id)
-      res.set('X-Canvas-Version', canvasVersion(id))
-      if (canvas) sendCanvas(res, canvas, role, pageId)
-      else res.status(404).json({ error: 'not found' })
-    } catch (err) {
-      next(err)
-    }
-  })
+  if (!canvasOwnerRust) {
+    app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
+    app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
+    app.get('/internal/canvases/:id', async (req, res, next) => {
+      const { id } = req.params
+      const { role, pageId } = req.query
+      if (!readsVersions(req.get('x-diazo-secret')) || !isCanvasRole(role)) return res.status(404).end()
+      try {
+        const canvas = await store.load(id)
+        res.set('X-Canvas-Version', canvasVersion(id))
+        if (canvas) sendCanvas(res, canvas, role, pageId)
+        else res.status(404).json({ error: 'not found' })
+      } catch (err) {
+        next(err)
+      }
+    })
+  }
   /* ADR 0019 step 2: a verified drain of canvas writes. 200 {ok:true}, or 503
      {ok:false, failed:[{table, error}]} and Node stays (or becomes again) owner. */
   app.post('/internal/canvas-drain', async (req, res) => {
@@ -1274,8 +1309,9 @@ app.all('/api/auth/*', async (req, res, next) => {
     }
     sessionUserId = session?.user.id
   }
-  if (req.method === 'POST' && req.path === '/api/auth/delete-user' && sessionUserId) {
-    return handleCommittedDeletion(req, res, next, sessionUserId)
+  if (req.method === 'POST' && req.path === '/api/auth/delete-user') {
+    if (canvasOwnerRust) return res.status(503).json({ error: RUST_CANVAS_OFF })
+    if (sessionUserId) return handleCommittedDeletion(req, res, next, sessionUserId)
   }
   toNodeHandler(auth)(req, res).catch(next)
 })
@@ -3382,7 +3418,7 @@ app.post(
   '/api/canvases/:id/assets',
   express.raw({ type: () => true, limit: MAX_ASSET_BYTES + 1024 }),
   async (req, res) => {
-    if (env.DIAZO_TEST_CANVAS_OWNER) {
+    if (canvasOwnerRust || env.DIAZO_TEST_CANVAS_OWNER) {
       if (!(await requireCanvasEditFromRust(req, res, req.params.id))) return
     } else if (!requireCanvas(req, res, req.params.id, 'edit')) return
     try {
@@ -5375,6 +5411,16 @@ if (env.isProduction) {
   app.get('*', (_req, res) => res.sendFile(path.join(dist, 'index.html')))
 }
 
+/* A Node write to a canvas table while Rust owns the canvases is refused
+   by the write audit before it reaches Postgres. */
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err instanceof RustOwnedTableWrite || err instanceof RustCanvasUnavailable) {
+    if (!res.headersSent) res.status(503).json({ error: RUST_CANVAS_OFF })
+    return
+  }
+  next(err)
+})
+
 /* ------------------------------------------------- websocket */
 
 const server = http.createServer(app)
@@ -5397,6 +5443,11 @@ const wss = new WebSocketServer({
 closeHttp = httpCloser(server, wss)
 wss.on('connection', (ws, req) => serveRoom(ws, fromNodeHeaders(req.headers)))
 server.on('upgrade', (req, socket, head) => {
+  if (canvasOwnerRust) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    socket.destroy()
+    return
+  }
   const secret = req.headers['x-diazo-secret']
   if (req.url !== '/internal/rooms' || typeof secret !== 'string' || !readsVersions(secret)) {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
@@ -5679,6 +5730,7 @@ const listen = (ready: () => void) => {
     NODE_ENV,
     BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
     CANVAS_VERSIONS_FILE: versionsFile,
+    CANVAS_OWNER: env.CANVAS_OWNER,
     DIAZO_TEST_SESSION_WRITES: env.DIAZO_TEST_SESSION_WRITES ? '1' : '',
     DIAZO_TEST_CANVAS_LOAD: env.DIAZO_TEST_CANVAS_LOAD ? '1' : '',
     DIAZO_TEST_CANVAS_EDITS: env.DIAZO_TEST_CANVAS_EDITS ? '1' : '',
@@ -5688,7 +5740,7 @@ const listen = (ready: () => void) => {
       ',',
     ),
   }
-  listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared }, ready)
+  listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared, ownerMode: canvasOwnerRust }, ready)
 }
 
 listen(() => {
@@ -5709,7 +5761,7 @@ listen(() => {
   ).unref()
   /* comments anchored before element ids: stamped now, while serving, so a
      slow or failing row can never keep the server from coming up */
-  if (data.legacyCommentSelectors.size > 0) {
+  if (!canvasOwnerRust && data.legacyCommentSelectors.size > 0) {
     actions
       .backfillElementIds(data.legacyCommentSelectors)
       .then(({ stamped, lost, failed }) =>
@@ -5748,7 +5800,7 @@ listen(() => {
       : '⟡ image generation  on for users with a connected ChatGPT/OpenAI account only (set OPENAI_API_KEY to cover everyone else)',
   )
   /* automations fire from here: one tick a minute over the due rows */
-  startScheduler()
+  if (!canvasOwnerRust) startScheduler()
   startMcpTokenPrune()
   for (const extension of extensions) extension.startWorker?.()
 })

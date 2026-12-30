@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct CanvasRoute {
     pub access: Access,
-    pub canvases: Canvases,
+    pub canvases: Option<Canvases>,
     pub history: History,
 }
 
@@ -58,7 +58,7 @@ impl CanvasRoute {
 
     async fn read(&self, asked: Asked<'_>, role: &'static str) -> Option<Arc<Json>> {
         match asked {
-            Asked::Canvas { id, page } => self.canvases.open(id, role, page).await,
+            Asked::Canvas { id, page } => self.canvases.as_ref()?.open(id, role, page).await,
             Asked::Guideline { canvas, name } => {
                 self.history.of_guideline(canvas, name).await.map(Arc::new)
             }

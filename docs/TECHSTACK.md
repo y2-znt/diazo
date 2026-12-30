@@ -330,6 +330,7 @@ Status: current, updated 2026-12-26
   room message, cursor included, reads the session and the facts again (two queries on the shared
   pool of 5 connections), to decide before the native room (60-6). Tests:
   `rustParityAccess.test.ts`, `rustParityCanvasAccess.test.ts`.
+- Canvas ownership is one deployment setting, `CANVAS_OWNER` (`node` default, `rust`), read at startup and applying to all canvases (ADR 0019, DIA-60-8). `CANVAS_OWNER=rust` requires `RUST_SERVER_BIN` and `DATABASE_URL` in Node; Node hydrates no canvas, refuses writes to canvas tables through its runtime write audit and answers 503 on every Rust-owned route even when Rust is down and Node holds the public port. Rust mounts the canvas routes and native room in release, verifies `POST /internal/canvas-drain` (mutations 503, queues empty, no uncertain canvas) and offers `diazo-server --preflight`. Flip and return: [docs/runbooks/canvas-owner.md](runbooks/canvas-owner.md).
 - The Rust server reads a version of a frame and the past of a design doc in Postgres itself
   (`crates/diazo-server/src/history.rs`). The list of a frame's versions stays on Node, which waits
   for the ones it has yet to write. Tests: `rustParityHistory.test.ts`.
