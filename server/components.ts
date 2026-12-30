@@ -30,6 +30,7 @@ import {
   usedComponentIds,
   type EngineContext,
 } from './componentEngine.ts'
+import { htmlLoaded } from './frameHtml.ts'
 import { store } from './store.ts'
 import type { Canvas } from '../shared/types.ts'
 
@@ -231,6 +232,47 @@ export interface PreparedHtml {
   changed: ComponentDef[]
   /** components whose main only moved (here, or out of this frame): the room needs the new location */
   moved: ComponentDef[]
+}
+
+/** A component record saved before its design landed (revision 0, no main frame
+ *  known) gets its design back from the frame that still carries its main. Runs
+ *  when a canvas is first loaded after a start; a blank record with no main on
+ *  the canvas is left as it is. */
+export function repairEmptyComponents(canvas: Canvas): ComponentDef[] {
+  const empty = (canvas.components ?? []).filter((def) => def.rev === 0)
+  if (!empty.length) return []
+  const ctx = contextFor(canvas.id)
+  const repaired: ComponentDef[] = []
+  for (const def of empty) {
+    const marker = `${COMPONENT_ATTR}="${def.id}"`
+    for (const frame of canvas.frames) {
+      if (!htmlLoaded(frame) || !frame.html.includes(marker)) continue
+      const found = findMarked(frame.html, COMPONENT_ATTR).find((item) => attrOf(item.el, COMPONENT_ATTR) === def.id)
+      if (!found) continue
+      stampParts(found.el)
+      const template = templateFromMain(found.el, ctx)
+      if (!template || wouldCycle(canvas.id, def.id, template)) continue
+      const variants = def.props.filter((prop) => prop.type === 'enum').map((prop) => `data-${prop.name}`)
+      const { css, rawCss } = extractComponentCss(frameStylesheets(frame.html), found.el, def.id, variants)
+      const { props, slots } = derivePropsAndSlots(template, def.props)
+      const saved: ComponentDef = {
+        ...def,
+        template,
+        css,
+        rawCss,
+        head: frameHeadTags(frame.html),
+        props,
+        slots,
+        rev: 1,
+        mainFrameId: frame.id,
+        updatedAt: Date.now(),
+      }
+      store.saveComponent(canvas.id, saved)
+      repaired.push(saved)
+      break
+    }
+  }
+  return repaired
 }
 
 export function prepareFrameHtml(
