@@ -158,6 +158,18 @@ npx tsx benchmarks/room50.ts report \
 
 The report gives, per metric, the median and every pass value for Rust and Node, the delta and the threshold result; then each criterion with its detail. It exits 1 when a criterion fails, which is a result of the measure, not an execution error. Raw files stay in `results/` for audit.
 
+## 5b. With real agent edits (volet B)
+
+`--agent-runs N` replaces the `agent-substitute` worker with N real agent runs through DIA-60-9 (a queued card, the runner's canvas tools, the same owner queue as the other edits). No external model call is made: `benchmarks/room50AgentStub.ts` is a local test model.
+
+1. Add the test model and runner settings to the instance environment (`start_copy`): `DOOP_AGENT_PROVIDER=anthropic ANTHROPIC_API_KEY=stub ANTHROPIC_BASE_URL=http://127.0.0.1:4569 RESIDENT_TASK_LIMIT=1 DOOP_RUNNER_LEASE_MS=1200`.
+2. After restoring the pass's database and before starting the instance, queue the runs (one card per payer from `dataset.users`, oldest first; two hot frames): `npx tsx benchmarks/room50.ts queue-agent --pg-url "$PG_BASE/diazo_room50_rust" --dataset "$ROOM50/dataset.json" --count 2`. The boot sweep picks them up and waits at the stub.
+3. Start the stub before the instance, with the same gate folder the bench will write to: `npx tsx benchmarks/room50AgentStub.ts --port 4569 --gate-dir "$ROOM50/gates" &`.
+4. Run the pass with `--agent-runs 2 --agent-gate-dir "$ROOM50/gates"` (plus the usual arguments). During recording the bench opens each run's gate at 20 % and 60 % of the duration; each reply is `edit_frame_html` on a hot frame. The result gains `agentRuns`: release → DB commit, release → last of the 50 clients, run state, delivered clients, and the report adds the two agent latency rows and a criterion that every run finished with its edit at 50/50 clients.
+5. Stop the stub with its own PID with the instance.
+
+The warmup covers the queued run reaching the stub; runs are released only while recording, so a slow boot does not shift the schedule. Under `CANVAS_OWNER=rust` the public run routes stay off, so queuing in Postgres before the start is the harness path.
+
 ## 6. Clean up
 
 ```sh
@@ -169,7 +181,7 @@ Keep `dataset.json`, `results/`, `report.md` and the copy path until the work is
 
 ## Limits to state with the numbers
 
-- The agent edit of DIA-60-9 is not exercised: `agent-substitute` is an HTTP PATCH of frame HTML sent by a regular session. The full agent path and the real-data copy are volet B.
+- Without `--agent-runs`, `agent-substitute` is an HTTP PATCH of frame HTML sent by a regular session, not the agent. With `--agent-runs`, the real DIA-60-9 path runs on the local test model (not a live model provider). The real-data copy trial is volet B's other half.
 - The canvas is synthetic: no uploaded assets, storage or external integrations; delivery to 50 in-process sessions on loopback is not a browser on 50 machines.
 - Rust owner memory bytes come from `/internal/canvas-owner/health`; Node exposes no equivalent per-canvas byte counter, only its process RSS.
 - `pg_stat_activity` totals include idle Node auth connections beside the Rust pool of five; read the active maximum and the owner queue counters together.
