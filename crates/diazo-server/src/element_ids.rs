@@ -340,12 +340,16 @@ impl<'a> Tokenizer<'a> {
                     self.at += 1;
                 }
                 let raw = &self.html[start..self.at];
-                return Some(Token::Text(decode_entities(raw)));
+                return Some(Token::Text(decode_entities(raw, false)));
             }
             let start = self.at;
             if self.html[start..].starts_with("<!--") {
                 self.at += 4;
-                if let Some(end) = self.html[self.at..].find("-->") {
+                if self.html[self.at..].starts_with('>') {
+                    self.at += 1;
+                } else if self.html[self.at..].starts_with("->") {
+                    self.at += 2;
+                } else if let Some(end) = self.html[self.at..].find("-->") {
                     self.at += end + 3;
                 } else {
                     self.at = self.bytes.len();
@@ -442,7 +446,7 @@ impl<'a> Tokenizer<'a> {
                         while at < self.bytes.len() && self.bytes[at] != quote {
                             at += 1;
                         }
-                        value = decode_entities(&self.html[value_start..at]);
+                        value = decode_entities(&self.html[value_start..at], true);
                         if at < self.bytes.len() {
                             at += 1;
                         }
@@ -455,7 +459,7 @@ impl<'a> Tokenizer<'a> {
                         {
                             at += 1;
                         }
-                        value = decode_entities(&self.html[value_start..at]);
+                        value = decode_entities(&self.html[value_start..at], true);
                         attr_end = at;
                     }
                 }
@@ -487,7 +491,7 @@ impl<'a> Tokenizer<'a> {
             self.raw = None;
             let raw = &self.html[start..];
             return Token::Text(if decode {
-                decode_entities(raw)
+                decode_entities(raw, false)
             } else {
                 raw.to_owned()
             });
@@ -515,7 +519,7 @@ impl<'a> Tokenizer<'a> {
             self.raw = None;
             let raw = &self.html[start..];
             return Token::Text(if decode {
-                decode_entities(raw)
+                decode_entities(raw, false)
             } else {
                 raw.to_owned()
             });
@@ -534,7 +538,7 @@ impl<'a> Tokenizer<'a> {
         } else {
             self.pending_end = Some(tag.to_owned());
             Token::Text(if decode {
-                decode_entities(raw)
+                decode_entities(raw, false)
             } else {
                 raw.to_owned()
             })
@@ -546,7 +550,33 @@ impl<'a> Tokenizer<'a> {
 /* Character references                                               */
 /* ------------------------------------------------------------------ */
 
-fn decode_entities(text: &str) -> String {
+// HTML named character references, including the legacy forms without a semicolon.
+// Generate with json.dumps(html.entities.html5, sort_keys=True, indent=2) in Python.
+static ENTITIES: std::sync::LazyLock<std::collections::HashMap<&'static str, String>> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("html_entities.json")).expect("HTML entities")
+    });
+
+fn numeric_reference(n: u32) -> char {
+    // HTML remaps numeric C1 references using Windows-1252.
+    const C1: [char; 32] = [
+        '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}',
+        '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}',
+        '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}',
+        '\u{178}',
+    ];
+    match n {
+        0 => char::REPLACEMENT_CHARACTER,
+        0x80..=0x9f => C1[(n - 0x80) as usize],
+        _ => char::from_u32(n).unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+fn decode_entities(text: &str, attribute: bool) -> String {
+    if text.contains('\r') {
+        return decode_entities(&text.replace("\r\n", "\n").replace('\r', "\n"), attribute);
+    }
     if !text.contains('&') {
         return text.to_owned();
     }
@@ -578,41 +608,35 @@ fn decode_entities(text: &str) -> String {
                     if cursor < bytes.len() && bytes[cursor] == b';' {
                         cursor += 1;
                     }
-                    if let Some(letter) = code
-                        .filter(|code| *code != 0)
-                        .and_then(char::from_u32)
-                        .or(Some('\u{fffd}'))
-                    {
-                        out.push(letter);
-                        at = cursor;
-                        continue;
-                    }
+                    out.push(numeric_reference(code.unwrap_or(0)));
+                    at = cursor;
+                    continue;
                 }
             } else {
-                while cursor < bytes.len() && bytes[cursor].is_ascii_alphanumeric() {
+                // The longest HTML name has 32 bytes including its semicolon.
+                while cursor < bytes.len()
+                    && cursor - at <= 32
+                    && bytes[cursor].is_ascii_alphanumeric()
+                {
                     cursor += 1;
                 }
-                let name = &text[at + 1..cursor];
-                let semicolon = cursor < bytes.len() && bytes[cursor] == b';';
-                let known = match name {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some('\u{a0}'),
-                    "copy" => Some('\u{a9}'),
-                    "reg" => Some('\u{ae}'),
-                    "hellip" => Some('\u{2026}'),
-                    "mdash" => Some('\u{2014}'),
-                    "ndash" => Some('\u{2013}'),
-                    "times" => Some('\u{d7}'),
-                    _ => None,
-                };
-                if let Some(letter) = known {
-                    out.push(letter);
-                    at = cursor + usize::from(semicolon);
-                    continue;
+                if bytes.get(cursor) == Some(&b';') {
+                    cursor += 1;
+                }
+                let matched = (at + 2..=cursor)
+                    .rev()
+                    .find_map(|end| ENTITIES.get(&text[at + 1..end]).map(|value| (end, value)));
+                if let Some((end, value)) = matched {
+                    let ambiguous = attribute
+                        && bytes[end - 1] != b';'
+                        && bytes
+                            .get(end)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'=');
+                    if !ambiguous {
+                        out.push_str(value);
+                        at = end;
+                        continue;
+                    }
                 }
             }
         }
@@ -1109,8 +1133,9 @@ impl<'a> Tree<'a> {
         if name == "html" || name == "body" {
             return;
         }
-        let ns = self.current_namespace();
-        if ns != Namespace::Html {
+        if self.current_namespace() != Namespace::Html
+            && namespace_of(&self.doc, self.current(), name) != Namespace::Html
+        {
             let breakout = matches!(
                 name,
                 "b" | "big"
@@ -1730,6 +1755,42 @@ mod tests {
   </main>
   <section id="price:usd"><button>Buy</button></section>
 </body></html>"#;
+
+    #[test]
+    fn references_match_html5ever() {
+        for (name, &(a, b)) in html5ever::data::NAMED_ENTITIES.entries() {
+            if a == 0 {
+                continue;
+            }
+            let expected: String = [a, b]
+                .into_iter()
+                .filter(|n| *n != 0)
+                .filter_map(char::from_u32)
+                .collect();
+            assert_eq!(
+                decode_entities(&format!("&{name}"), false),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn references_follow_html_text_and_attribute_rules() {
+        assert_eq!(
+            decode_entities("&notin;&notit;&NotEqualTilde;&unknown;", false),
+            "∉¬it;≂\u{338}&unknown;"
+        );
+        assert_eq!(
+            decode_entities("&copy=2&copycat&copy; &#150; &#x80;", true),
+            "&copy=2&copycat© – €"
+        );
+        assert_eq!(decode_entities("a\r\nb\rc&#13;", true), "a\nb\nc\r");
+        let (html, _) =
+            stamp_element_id("<!--><p>First</p><!-- --><p>Second</p>", "body > p", None)
+                .expect("first paragraph");
+        assert!(html.starts_with("<!--><p data-doop-id="));
+    }
 
     #[test]
     fn ids_are_six_lowercase_alphanumerics() {

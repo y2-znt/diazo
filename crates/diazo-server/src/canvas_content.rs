@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::{
     canvas_access::{CanvasAccess, Role},
     canvas_content_edits::{ContentOp, MAX_ELEMENT_SELECTOR_CHARS},
-    canvas_frames::user_actor,
+    canvas_frames::{route_actor, user_actor},
     canvas_owner::{CanvasOwner, EDIT_UNAVAILABLE, error_response, error_with_role},
     database::reasons,
     express_route,
@@ -119,7 +119,6 @@ impl ContentRoutes {
             )
             .await;
         }
-        let actor = || user_actor(&viewer, &body);
         let (canvas, op) = match asked {
             ContentAsked::SetGuideline { canvas, name } => {
                 if let Err(response) = self
@@ -133,7 +132,7 @@ impl ContentRoutes {
                     ContentOp::SetGuideline {
                         name,
                         body: body.clone(),
-                        actor: actor(),
+                        actor: user_actor(&viewer, &body),
                     },
                 )
             }
@@ -224,7 +223,7 @@ impl ContentRoutes {
                     ContentOp::CreateFrameComment {
                         frame_id: frame,
                         body: body.clone(),
-                        actor: actor(),
+                        actor: route_actor(&viewer, None),
                         user_id: viewer.user_id.clone(),
                         streaming,
                     },
@@ -276,7 +275,7 @@ impl ContentRoutes {
                     ContentOp::ElementId {
                         frame_id: frame,
                         body: body.clone(),
-                        actor: actor(),
+                        actor: route_actor(&viewer, None),
                         streaming,
                     },
                 )

@@ -291,4 +291,45 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
       await control.stopped
     }
   })
+  it('matches browser snippets and preserves anchors like Node', async () => {
+    const control = await boot(
+      { ...env(), RUST_SERVER_BIN: '', DIAZO_TEST_CANVAS_OWNER: '' },
+      undefined,
+      inject('templateDir'),
+    )
+    try {
+      const node = new Client(control)
+      node.cookies = owner.cookies
+      for (const client of [node, owner]) {
+        const c = await (await client.post('/api/canvases', { name: 'Entities' })).json()
+        for (const [html, selector, snippet] of [
+          ['<p>Don&rsquo;t stop</p>', 'body > p', '<p>Don’t stop</p>'],
+          ['<a href="/x">Next &rarr;</a>', 'body > a', '<a href="/x">Next →</a>'],
+          ['<p>A &middot; B &bull; &eacute; &euro; &#150;</p>', 'body > p', '<p>A · B • é € –</p>'],
+          [
+            '<a href="/?a=1&copy=2" title="a\r\nb">Link</a>',
+            'body > a',
+            '<a href="/?a=1&amp;copy=2" title="a\nb">Link</a>',
+          ],
+          ['<svg><foreignObject><p>Text</p></foreignObject></svg>', 'body > svg > foreignObject > p', '<p>Text</p>'],
+        ] as const) {
+          for (const action of ['element-id', 'comments']) {
+            const frame = await (
+              await client.post('/api/canvases/' + c.id + '/frames', { name: 'Entity', width: 320, height: 200, html })
+            ).json()
+            const response = await client.post('/api/frames/' + frame.id + '/' + action, {
+              selector,
+              snippet,
+              text: 'Here',
+            })
+            expect(response.status, html).toBe(200)
+            expect((await response.json()).elementId, html).toMatch(/^[a-z0-9]{6}$/)
+          }
+        }
+      }
+    } finally {
+      control.stop()
+      await control.stopped
+    }
+  })
 })
