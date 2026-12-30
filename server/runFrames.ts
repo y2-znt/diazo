@@ -4,6 +4,7 @@ import { db } from './db/index.ts'
 import { blockWrite, writeSlot, writesSealed } from './db/writeLog.ts'
 import { runFrames as table } from './db/schema.ts'
 import { store } from './store.ts'
+import { env } from './env.ts'
 import * as runs from './runs.ts'
 import type { Frame, ServerMessage } from '../shared/types.ts'
 import { FRAME_REVIEWS, isWorkOver, type FrameReview, type PendingFrames, type RunFrame } from '../shared/runs.ts'
@@ -298,7 +299,7 @@ export function hasPendingFrame(runId: string): boolean {
 
 /** Still to decide: no decision yet, and still on the canvas. */
 export function isUndecided(record: RunFrameRecord): boolean {
-  return record.decision === 'pending' && Boolean(store.getFrame(record.frameId))
+  return record.decision === 'pending' && (env.CANVAS_OWNER === 'rust' || Boolean(store.getFrame(record.frameId)))
 }
 
 export interface DecisionRecord {

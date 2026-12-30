@@ -4144,8 +4144,8 @@ export function setSkill(
 
 /** The `# Canvas skills` block an agent's prompt carries: the list it picks
  *  from, then the full text of the skills the ask names as `/name`. */
-export function skillsBrief(canvasId: string, askText: string): string {
-  const skills = store.getSkills(canvasId)
+export function skillsBrief(canvasId: string, askText: string, canvas?: Canvas): string {
+  const skills = canvas ? (canvas.skills ?? []) : store.getSkills(canvasId)
   if (!skills.length) return ''
   const invoked = invokedSkills(askText, skills)
   const list = skills.map((s) => `- ${s.name}: ${s.description}`).join('\n')

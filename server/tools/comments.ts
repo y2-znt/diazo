@@ -216,6 +216,22 @@ export const COMMENT_TOOLS: ToolDefinition[] = [
         return mcpReply(ctx, canvas, found, comment_id, text, agent_name)
       }
       const awaiting = awaiting_answer === true
+      if (ctx.owner) {
+        const thread = ctx.owner.findComment(comment_id)
+        if (!thread) return failure('no such comment on this canvas')
+        const clean = text.trim()
+        if (!clean) return failure('empty reply')
+        const root = thread.parentId ? ctx.owner.findComment(thread.parentId) : thread
+        if (!root || root.resolvedAt) return failure('thread resolved, or its frame is gone')
+        const reply = await ctx.owner.replyComment(comment_id, clean)
+        ctx.run.threads.repliedThreads.add(root.id)
+        if (awaiting) ctx.run.threads.awaitingThreads.add(root.id)
+        return textReply(
+          awaiting
+            ? `replied (${reply.id}); the thread is handed back to the person when you finish — stop here`
+            : `replied in the thread (${reply.id})`,
+        )
+      }
       const thread = actions.findComment(comment_id)
       const people = thread ? await commentPeople(canvas, threadAuthorIds(thread)) : []
       const posted = replyInThread(canvas.id, comment_id, text, ctx.actor(), ctx.run.threads, awaiting, people)
@@ -244,6 +260,7 @@ export const COMMENT_TOOLS: ToolDefinition[] = [
     handler(ctx, { canvas_id, comment_id, agent_name }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
+      if (ctx.owner) return failure('resolving comments is not available while Rust owns the canvases')
       const found = commentOn(ctx, canvas.id, comment_id)
       if (isFailure(found)) return found
       const actor = ctx.actor(agent_name)

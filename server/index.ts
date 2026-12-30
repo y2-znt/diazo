@@ -13,7 +13,7 @@ import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
 import { forwardToRust } from './rustForward.ts'
-import { listenBehindRust, RUST_DRAIN_MS, stopRust, temporaryVersionsFile } from './rustFront.ts'
+import { listenBehindRust, RUST_DRAIN_MS, rustIsInFront, stopRust, temporaryVersionsFile } from './rustFront.ts'
 import {
   changeInstances,
   componentDetail,
@@ -334,6 +334,24 @@ if (!canvasOwnerRust) {
   await hydrateOpenAsks()
   externalRuns.hydrateClaims(await queueDeps.loadClaims())
   actions.hydrateLogs(data)
+} else {
+  /* DIA-60-9: only the run execution path wakes under CANVAS_OWNER=rust. Its
+     work rows are Node's; every canvas read and write goes through Rust. */
+  const work = await persist.hydrateRunWork()
+  await hydrateRuns()
+  await hydrateRunFrames()
+  await hydrateOpenAsks()
+  externalRuns.hydrateClaims(await queueDeps.loadClaims())
+  actions.hydrateLogs({
+    tasks: work.tasks,
+    feedback: work.feedback,
+    comments: new Map(),
+    chat: new Map(),
+    activity: new Map(),
+    decisions: new Map(),
+    proposals: new Map(),
+    reviews: new Map(),
+  })
 }
 /* render jobs the restart orphaned are already marked failed by hydrate;
    the in-memory pool mirrors the table for the REST routes */
@@ -343,18 +361,19 @@ if (!canvasOwnerRust) seed()
 /* Cards and chat asks still in the queue get their pickup after boot. Those a
    restart interrupted are not among them: the runner resumes their runs, or
    hydration marked them failed until a human retries. */
-if (!canvasOwnerRust) {
+const pickUpQueuedWork = () => {
   const pending = actions.canvasesWithQueuedWork()
   pending.forEach((canvasId, i) => {
     setTimeout(
       () => {
         import('./resident.ts').then((r) => r.onFeedback(canvasId)).catch(() => {})
       },
-      5_000 + i * 30_000,
+      canvasOwnerRust ? 500 + i * 500 : 5_000 + i * 30_000,
     )
   })
   if (pending.length) console.log(`[resident] ${pending.length} canvas(es) with queued work — starting after boot`)
 }
+if (!canvasOwnerRust) pickUpQueuedWork()
 
 /* The run queue (docs/runs.md): this process's runner resumes the runs whose
    lease ran out (a restart cut them off) and, inline, executes the agent's
@@ -5745,6 +5764,12 @@ const listen = (ready: () => void) => {
 
 listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
+  /* a run reads its canvas from Rust: started any earlier, or without it, a queued run fails at once */
+  if (canvasOwnerRust && rustIsInFront()) {
+    pickUpQueuedWork()
+    agentRunner.start()
+    console.log(`⟡ agent runner      inline, ${agentRunner.cap} at once (canvas owner: rust)`)
+  }
   /* frame HTML is loaded per canvas; a canvas nobody has used for
      CANVAS_IDLE_MS gives it back, unless a room, agent or stream is on it.
      Started here, once the room state it asks about exists. */

@@ -2198,6 +2198,72 @@ export async function loadCanvasForResync(canvasId: string): Promise<Canvas | un
   return canvas
 }
 
+/** The Node-owned work logs a run needs under CANVAS_OWNER=rust (DIA-60-9):
+ *  only the card and feedback rows, never the canvas tables. */
+export async function hydrateRunWork(): Promise<Pick<Hydrated, 'tasks' | 'feedback'>> {
+  const [taskRows, feedbackRows] = await Promise.all([
+    db.select().from(t.tasks).orderBy(desc(t.tasks.startedAt)),
+    db.select().from(t.feedback).orderBy(desc(t.feedback.at)),
+  ])
+  const tasks = new Map<string, AgentTask[]>()
+  for (const row of taskRows) {
+    const list = tasks.get(row.canvasId) ?? []
+    const isOpenCard = row.queuedBy != null && row.endedAt == null
+    if (list.length >= LOG_CAP && !isOpenCard) continue
+    const route = readCardRoute(row.route, row.routeAgent)
+    list.push({
+      id: row.id,
+      agentName: canonicalAgentName(row.agentName),
+      ...(row.owner != null ? { owner: row.owner } : {}),
+      color: row.color,
+      status: row.status,
+      startedAt: row.startedAt,
+      ...(row.endedAt != null ? { endedAt: row.endedAt } : {}),
+      ...(row.auto ? { auto: true } : {}),
+      ...(row.queuedBy != null ? { queuedBy: row.queuedBy } : {}),
+      ...(row.queuedByUserId != null ? { queuedByUserId: row.queuedByUserId } : {}),
+      ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
+      ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+      ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+      ...(row.pipeline ? { pipeline: row.pipeline.split(',').filter(Boolean) } : {}),
+      ...(row.stage != null ? { stage: row.stage } : {}),
+      ...(row.attachments ? { attachments: row.attachments.split(',').filter(Boolean) } : {}),
+      ...repoCardFields(row.kind, row.payload),
+      ...scopeField(row.scope),
+      ...referencesField(row.references),
+      ...(row.frameIds ? { frameIds: row.frameIds.split(',').filter(Boolean) } : {}),
+      ...runnerField(row.runner),
+      ...(route ? { route } : {}),
+      ...(row.heldTask ? { heldTask: row.heldTask } : {}),
+    })
+    tasks.set(row.canvasId, list)
+  }
+  const feedback = new Map<string, TaskFeedback[]>()
+  for (const row of feedbackRows) {
+    const list = feedback.get(row.canvasId) ?? []
+    if (list.length >= LOG_CAP) continue
+    list.push({
+      id: row.id,
+      taskId: row.taskId,
+      canvasId: row.canvasId,
+      agentName: canonicalAgentName(row.agentName),
+      ...(row.targetAgent != null ? { targetAgent: canonicalAgentName(row.targetAgent) } : {}),
+      from: row.fromName,
+      ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
+      ...runnerField(row.runner),
+      text: row.text,
+      at: row.at,
+      ...(row.deliveredAt != null ? { deliveredAt: row.deliveredAt } : {}),
+      ...(row.claimedBy != null ? { claimedBy: canonicalAgentName(row.claimedBy) } : {}),
+      ...(row.completedAt != null ? { completedAt: row.completedAt } : {}),
+      ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+      ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    })
+    feedback.set(row.canvasId, list)
+  }
+  return { tasks, feedback }
+}
+
 export async function hydrate(): Promise<Hydrated> {
   const [
     canvasRows,
