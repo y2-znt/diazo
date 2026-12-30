@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -193,7 +193,79 @@ describe('scripts/canvas-owner.sh', () => {
       expect(result.code, `round ${i}: ${result.stderr}`).toBe(0)
       expect(result.stdout).toContain('{"ok":true}')
     }
-  })
+  }, 30_000)
+
+  it('refuses drain and health when the versions file cannot yield the secret', async () => {
+    const rig = await makeRig()
+    await rig.start('node')
+    const versionsDir = path.join(rig.dir, 'versions-dir')
+    mkdirSync(versionsDir)
+    const env = { ...rig.env, CANVAS_VERSIONS_FILE: versionsDir }
+    const drain = await run(['drain'], env)
+    expect(drain.code).not.toBe(0)
+    expect(drain.stdout).toBe('')
+    expect(drain.stderr).toContain('secret header is incomplete')
+    const health = await run(['health'], env)
+    expect(health.code).not.toBe(0)
+    expect(health.stdout).toBe('')
+    expect(health.stderr).toContain('secret header is incomplete')
+  }, 15_000)
+
+  it('refuses return-to-node when the secret is missing and keeps the owner in place', async () => {
+    const rig = await makeRig()
+    const old = await rig.start('rust')
+    const short = path.join(rig.dir, 'short-versions')
+    writeFileSync(short, 'DIAZOCV1')
+    const result = await run(['return-to-node'], { ...rig.env, CANVAS_VERSIONS_FILE: short })
+    expect(result.code).not.toBe(0)
+    expect(result.stdout).not.toContain('Node owns every canvas')
+    expect(result.stderr).toContain('drain refused')
+    expect(result.stderr).not.toContain('unbound variable')
+    expect(alive(old.pid!)).toBe(true)
+  }, 15_000)
+
+  it('refuses to read a Rust 404 as Node when the secret disappears after the drain', async () => {
+    const rig = await makeRig()
+    await rig.start('rust')
+    const result = await run(['return-to-node'], {
+      ...rig.env,
+      CANVAS_OWNER: 'node',
+      STOP_CMD:
+        'kill -TERM "$(cat "$FAKE_PID")" 2>/dev/null || true; rm -f "$CANVAS_VERSIONS_FILE"; mkdir "$CANVAS_VERSIONS_FILE"',
+      START_CMD:
+        '(cd "$FAKE_DIR" && exec nohup env CANVAS_OWNER=rust "$NODE_BIN" "$FAKE_SERVER" >>"$FAKE_LOG" 2>&1 & echo $! > "$FAKE_PID")',
+    })
+    expect(result.code).not.toBe(0)
+    expect(result.stdout).not.toContain('Node owns every canvas')
+    expect(result.stderr).toContain('expected Node owner')
+    expect(result.stderr).toContain('secret header is incomplete')
+    expect(readFileSync(rig.logFile, 'utf8')).toContain('drain:authorized')
+    await waitFor(() => alive(pidOf(rig)), 'the Rust server left in place')
+    const health = await fetch(`${rig.base}/internal/canvas-owner/health`, {
+      headers: { 'x-diazo-secret': SECRET },
+    })
+    expect(health.status).toBe(200)
+  }, 15_000)
+
+  it('refuses to claim Rust ownership when the secret disappears after the drain', async () => {
+    const rig = await makeRig()
+    await rig.start('node')
+    const result = await run(['flip-to-rust'], {
+      ...rig.env,
+      CANVAS_OWNER: 'rust',
+      RUST_SERVER_BIN: rig.fakeBin,
+      DATABASE_URL: 'postgres://copy@127.0.0.1:5432/diazo_copy',
+      STOP_CMD:
+        'kill -TERM "$(cat "$FAKE_PID")" 2>/dev/null || true; rm -f "$CANVAS_VERSIONS_FILE"; mkdir "$CANVAS_VERSIONS_FILE"',
+      START_CMD:
+        '(cd "$FAKE_DIR" && exec nohup env CANVAS_OWNER=rust "$NODE_BIN" "$FAKE_SERVER" >>"$FAKE_LOG" 2>&1 & echo $! > "$FAKE_PID")',
+    })
+    expect(result.code).not.toBe(0)
+    expect(result.stdout).not.toContain('Rust owns every canvas')
+    expect(result.stderr).toContain('Rust owner health check failed')
+    expect(result.stderr).toContain('secret header is incomplete')
+    expect(readFileSync(rig.logFile, 'utf8')).toContain('drain:authorized')
+  }, 15_000)
 
   it('flips to Rust, verifies the old process is gone and the new owner answers', async () => {
     const rig = await makeRig()
