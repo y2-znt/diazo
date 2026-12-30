@@ -14,15 +14,16 @@ Status: first written 2026-12-30 for DIA-60-10 (volet A). The real-data copy tri
   - HTTP PATCH of frame HTML once a second as `agent-substitute`: a stand-in for the agent edit of DIA-60-9, clearly labelled **outside the agent**;
   - bursts of `frames:load` (eight clients at once, half by `pageId`, half by `frameIds`), about every 15 s;
   - two reconnect waves at the end: 25 clients, then all 50.
-- Each pass checks the final state: API against expected values, PostgreSQL against API, every one of the 50 client shadows against API, and the latest comments through a fresh `init`.
+- Each pass checks the final state: API against expected values, PostgreSQL against API (`canvases.pages`, `canvases.guides`, every `frames` row including its full HTML, `design_tokens` and `guidelines`), every one of the 50 client shadows against API, and the latest comments through a fresh `init`. Comments and frame history are checked through the API and room `init`, not row by row in PostgreSQL. Every pass must be given `--pg-url`; the report refuses a pass without a PostgreSQL check.
 - Metrics: HTTP edit latency (request to response), broadcast latency from the HTTP acknowledgement to the last of the 50 clients (negative means every client had it before the acknowledgement; the same file also reports request start to last client), presence fan-out from send to last peer, `join`/`init` latency, `frames:load` latency, Postgres connections and active queries sampled from `pg_stat_activity`, Rust owner queue depth and wait from `/internal/canvas-owner/health`, CPU and RSS of the Node and Rust processes via `ps`, and missing deliveries or errors.
 - Thresholds fixed before the passes: zero confirmed edit lost or differing, zero unexplained error, HTTP edit p95 at most the Node-only twin + 5 ms, broadcast p95 at most the twin + 5 ms, zero 503 outside a drain, no unexplained Postgres pool timeout. The report compares medians over repeated passes and shows every pass value.
+- Comparability rule for the shared Mac: a pass is kept only when the sampled 1-minute load average during it stays at or below 12 on the 12-core machine (`machine.loadDuringMax1`). A pass above that is set aside and replaced, not averaged with the others. In the DIA-60-10 report the retained passes peaked at 7.2–9.7 and one Rust pass at 17.56 was set aside.
 
 ## Isolation rules
 
 - Never run this against the live instance, `~/diazo`'s live data, or DIA-48 on ports 4400/4401. Use a disposable worktree, a disposable Postgres container bound to `127.0.0.1:45432`, and separate data directories.
 - Ports: `4532` seed, `4530` Rust owner, `4531` Node-only twin. Each instance has its own database, data directory and `versions` file.
-- Start every copy with `env -i` so keys from your shell do not reach it; `SMTP_HOST` is empty and model endpoints point to a closed loopback port, so nothing goes out. Secrets are generated into mode-600 files and never printed.
+- Start every copy with `env -i` so keys from your shell do not reach it; `SMTP_HOST` is empty and model endpoints point to a closed loopback port, so nothing goes out. `BETTER_AUTH_SECRET` is a fixed throwaway value for this disposable copy; the canvas versions secret is generated at random into a mode-600 file and never printed. The database listens only on loopback with trust authentication.
 - Stop only by the copy's own PID file and child PID. Never use a global `pkill`.
 
 ## 1. Build
@@ -48,7 +49,10 @@ mkdir -p "$ROOM50/results"
 docker rm -f diazo-room50-pg 2>/dev/null || true
 docker run -d --name diazo-room50-pg -p 127.0.0.1:45432:5432 \
   -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine
-until docker exec diazo-room50-pg pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do sleep 0.5; done
+i=0
+while ! docker exec diazo-room50-pg pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do
+  i=$((i+1)); [ "$i" -le 120 ] || { echo "Postgres did not start" >&2; exit 1; }; sleep 0.5
+done
 for db in diazo_room50_seed diazo_room50_rust diazo_room50_node; do
   psql "$PG" -q -c "drop database if exists $db with (force);" -c "create database $db;"
 done
@@ -73,16 +77,21 @@ start_copy() { # start_copy NAME PORT OWNER(node|rust)
       nohup node --import "$TSX" "$REPO/server/index.ts" >>"$dir/server.log" 2>&1 &
     echo $! >"$dir/node.pid"
   )
-  until curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port/healthz"; do sleep 0.5; done
+  i=0
+  while ! curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port/healthz"; do
+    i=$((i+1)); [ "$i" -le 120 ] || { echo "$name did not answer /healthz within 60 s" >&2; exit 1; }; sleep 0.5
+  done
   echo "started $name ($owner) on $port, pid $(cat "$dir/node.pid")"
 }
 
 stop_copy() { # stop_copy NAME
   dir=$ROOM50/$1; [ -f "$dir/node.pid" ] || return 0
   pid=$(cat "$dir/node.pid"); child=$(pgrep -P "$pid" diazo-server 2>/dev/null || true)
-  kill -TERM "$pid" $child 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+  [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true
   i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do i=$((i+1)); sleep 0.2; done
-  kill -KILL "$pid" $child 2>/dev/null || true
+  kill -KILL "$pid" 2>/dev/null || true
+  [ -n "$child" ] && kill -KILL "$child" 2>/dev/null || true
   rm -f "$dir/node.pid"
 }
 
@@ -112,14 +121,17 @@ The seed writes `dataset.json`: canvas and frame ids, pages, 50 accounts and the
 
 ## 4. Run the passes
 
-Restore and restart only the target of each pass from the dump; the other copy may stay up idle. Repeat at least three passes per side, interleaved (Rust, Node, Node, Rust, Rust, Node), so machine drift hits both sides. Each pass takes about two minutes (10 s warmup, 90 s load, reconnect and checks). Do not run another build or test on the Mac during passes; record the load average printed in each JSON.
+Restore and restart only the target of each pass from the dump; the other copy may stay up idle. Repeat at least three passes per side, interleaved (Rust, Node, Node, Rust, Rust, Node), so machine drift hits both sides. Each pass takes about two minutes (10 s warmup, 90 s load, reconnect and checks). Do not run another build or test on the Mac during passes; a pass above the load rule above is set aside and replaced.
 
 ```sh
 cd "$REPO"
 for name in rust node; do
   restore_room "$name"
-  port=4531; extra=""
-  if [ "$name" = rust ]; then port=4530; extra="--versions-file $ROOM50/rust/versions"; fi
+  port=4531; set --
+  if [ "$name" = rust ]; then
+    port=4530
+    set -- --versions-file "$ROOM50/rust/versions" --binary "$REPO/target/release/diazo-server"
+  fi
   start_copy "$name" "$port" "$name"
   sleep 1
   # A failing criterion exits 1; keep going to collect every pass.
@@ -128,11 +140,12 @@ for name in rust node; do
     --dataset "$ROOM50/dataset.json" --out "$ROOM50/results/$name-1.json" \
     --duration 90 --warmup 10 \
     --node-pid "$(cat "$ROOM50/$name/node.pid")" \
-    --pg-url "postgres://postgres@127.0.0.1:45432/diazo_room50_$name" $extra || true
+    --commit "$(git rev-parse HEAD)" \
+    --pg-url "postgres://postgres@127.0.0.1:45432/diazo_room50_$name" "$@" || true
 done
 ```
 
-Change the result suffix (`$name-2.json`, `$name-3.json`) for each pass, or run the Rust and Node blocks in the interleaved order you chose. The Node-only twin is started with `CANVAS_OWNER=node` and no `RUST_SERVER_BIN`; the Rust owner is started with `CANVAS_OWNER=rust` and the release binary.
+The loop works in both zsh and bash. Change the result suffix (`$name-2.json`, `$name-3.json`) for each pass, or run the Rust and Node blocks in the interleaved order you chose. Each result records `build.commit` and, for the Rust pass, `build.binary` with its SHA-256. The Node-only twin is started with `CANVAS_OWNER=node` and no `RUST_SERVER_BIN`; the Rust owner is started with `CANVAS_OWNER=rust` and the release binary.
 
 ## 5. Compute the comparison
 
@@ -161,5 +174,5 @@ Keep `dataset.json`, `results/`, `report.md` and the copy path until the work is
 - Rust owner memory bytes come from `/internal/canvas-owner/health`; Node exposes no equivalent per-canvas byte counter, only its process RSS.
 - `pg_stat_activity` totals include idle Node auth connections beside the Rust pool of five; read the active maximum and the owner queue counters together.
 - Broadcast latency is measured from the HTTP acknowledgement, which the server sends after the commit and the enqueue of the broadcast; a negative value means the last client received it before the caller got its acknowledgement. The request-start-to-last-client p95 is in the same file for comparison.
-- The shared Mac is not a quiet machine. Check each JSON's `machine.loadBefore`, `loadAfter` and `loadDuringMax1`, and treat passes with much heavier external load as separate.
+- The shared Mac is not a quiet machine. Check each JSON's `machine.loadBefore`, `loadAfter` and `loadDuringMax1` against the comparability rule (peak 1-minute load at most 12 here); a pass set aside for that reason stays in `results/` and is not averaged.
 - The empty-component repair (DIA-75, PR #91) is not active under `CANVAS_OWNER=rust`; it is listed in the DIA-60-10 report as a known limit.
