@@ -332,4 +332,13 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
       await control.stopped
     }
   })
+  it('persists a whole thread before acknowledging resolution', async () => {
+    const { base, pageId, id } = await canvas()
+    const root = await (await owner.post(base + '/comments', { pageId, x: 1, y: 2, text: 'Pin' })).json()
+    const thread = '/api/comments/' + root.id
+    for (let i = 0; i < 6; i++) expect((await owner.post(thread + '/replies', { text: 'Reply ' + i })).status).toBe(200)
+    expect((await owner.post(thread + '/resolve')).status).toBe(200)
+    expect(await db.pg.query('select id from comments where canvas_id=$1 and resolved_at is null', [id])).toEqual([])
+    expect((await owner.post(thread + '/replies', { text: 'late' })).status).toBe(404)
+  })
 })

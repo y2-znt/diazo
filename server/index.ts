@@ -4845,11 +4845,17 @@ app.post(['/api/runs/:runId/frames/:frameId/decision', '/api/runs/:runId/decisio
   }
 })
 
-app.post('/api/comments/:id/resolve', (req, res) => {
+app.post('/api/comments/:id/resolve', async (req, res) => {
   const found = actions.findComment(req.params.id)
   if (!found) return res.status(404).json({ error: 'comment not found' })
   if (!requireCanvas(req, res, found.canvasId, 'comment')) return
-  res.json(actions.resolveComment(req.params.id, req.user!.name, { user: { id: req.user!.id, name: req.user!.name } }))
+  const resolved = actions.resolveComment(req.params.id, req.user!.name, {
+    user: { id: req.user!.id, name: req.user!.name },
+  })
+  if (env.DIAZO_TEST_CANVAS_OWNER && resolved && !(await persist.commentResolutionSaved(resolved).catch(() => false))) {
+    return res.status(503).json({ error: 'the edit was not saved, try again' })
+  }
+  res.json(resolved)
 })
 
 /* drag a thread's pin somewhere else: onto an element, a frame as a whole
