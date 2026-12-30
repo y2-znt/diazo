@@ -641,3 +641,5 @@ mod tests {
         }
     }
 }
+
+pub(crate) mod native;

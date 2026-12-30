@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::rooms::native::{Action, Room, Subscription};
 use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -120,6 +121,7 @@ struct Pins {
 }
 
 struct CanvasEntry {
+    room: Arc<Room>,
     canvas: String,
     sender: mpsc::UnboundedSender<Command>,
     pending: AtomicUsize,
@@ -131,6 +133,7 @@ struct CanvasEntry {
 impl CanvasEntry {
     fn new(canvas: String, sender: mpsc::UnboundedSender<Command>) -> Self {
         Self {
+            room: Arc::default(),
             canvas,
             sender,
             pending: AtomicUsize::new(0),
@@ -155,6 +158,12 @@ struct RoomQueueState {
 }
 
 enum Command {
+    Room {
+        action: Box<Action>,
+        busy: Busy,
+        queued_at: Instant,
+        reply: oneshot::Sender<Result<Option<Subscription>, ()>>,
+    },
     Edit {
         edit: Box<ParsedEdit>,
         queued_at: Instant,
@@ -461,6 +470,42 @@ impl CanvasOwner {
         }
     }
 
+    pub(crate) async fn room_action(
+        &self,
+        canvas: &str,
+        action: Action,
+    ) -> Result<Option<Subscription>, ()> {
+        Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Room {
+                action: Box::new(action),
+                busy,
+                queued_at,
+                reply,
+            }
+        })?
+        .await
+        .map_err(|_| ())?
+    }
+    pub(crate) async fn refresh_rooms(&self) {
+        let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
+            .values()
+            .cloned()
+            .collect();
+        for entry in entries {
+            entry.room.refresh(&entry.canvas, false).await;
+        }
+    }
+
+    pub(crate) async fn room_event(&self, event: &serde_json::Value) {
+        if let Some(canvas) = event["canvasId"].as_str() {
+            let entry = crate::canvases::lock(&self.inner.canvases)
+                .get(canvas)
+                .cloned();
+            if let Some(entry) = entry {
+                entry.room.lifecycle(canvas, event).await;
+            }
+        }
+    }
     pub(crate) async fn read_canvas(
         &self,
         canvas: &str,
@@ -1051,6 +1096,24 @@ impl CanvasActor {
         while let Some(command) = receiver.recv().await {
             match command {
                 Command::Stop => break,
+                Command::Room {
+                    action,
+                    busy,
+                    queued_at,
+                    reply,
+                } => {
+                    self.note_wait(queued_at);
+                    let result = if self.ensure_loaded(queued_at).await.is_ok() {
+                        Ok(self
+                            .entry
+                            .room
+                            .act(self.state.as_ref().expect("loaded canvas"), *action)
+                            .await)
+                    } else {
+                        Err(())
+                    };
+                    self.settle(busy, reply, result);
+                }
                 Command::Edit {
                     edit,
                     queued_at,
@@ -1693,6 +1756,10 @@ impl CanvasActor {
                     self.state = Some(next_state);
                     self.bursts = next_bursts;
                     self.grew = true;
+                    self.entry
+                        .room
+                        .committed(&self.entry.canvas, &messages)
+                        .await;
                     self.inner.emit_room_messages(&self.entry.canvas, &messages);
                 }
                 Err(error) if pool_wait(&*error) => {
@@ -1863,6 +1930,10 @@ impl CanvasActor {
                         let thumbs = applied.thumbs;
                         tokio::spawn(async move { inner.invalidate_thumbs(&thumbs).await });
                     }
+                    self.entry
+                        .room
+                        .committed(&self.entry.canvas, &applied.messages)
+                        .await;
                     self.inner
                         .emit_room_messages(&self.entry.canvas, &applied.messages);
                 }
@@ -1974,6 +2045,10 @@ impl CanvasActor {
                     if let Some(sync) = &sync {
                         self.inner.sync_event(sync).await;
                     }
+                    self.entry
+                        .room
+                        .committed(&self.entry.canvas, &messages)
+                        .await;
                     self.inner.emit_room_messages(&self.entry.canvas, &messages);
                 }
                 Err(error) if pool_wait(&*error) => {

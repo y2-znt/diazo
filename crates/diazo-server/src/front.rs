@@ -254,6 +254,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.canvas_owner.is_some() {
         router = router
+            .route("/internal/rooms/{canvas}/emit", post(owner_emit))
             .route("/internal/canvas-owner/health", get(owner_health))
             .route(
                 "/internal/canvas-owner/{canvas}/{pin}",
@@ -340,6 +341,33 @@ async fn canvas_edit(
     edits.edit(&body).await
 }
 
+async fn owner_emit(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(canvas): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND;
+    }
+    let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if !matches!(msg["type"].as_str(), Some("status" | "frame:streaming")) {
+        return StatusCode::BAD_REQUEST;
+    }
+    match owner
+        .room_action(&canvas, crate::rooms::native::Action::Emit(msg))
+        .await
+    {
+        Ok(_) => StatusCode::OK,
+        Err(()) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
 async fn owner_health(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -777,6 +805,14 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
             .await
     {
         return answer;
+    }
+    if request.uri().path() == "/ws"
+        && let (Some(owner), Some(access)) = (&front.parts.canvas_owner, &front.parts.canvas_access)
+    {
+        if protocol.is_none() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        return crate::rooms::native::open(&mut request, owner.clone(), access.clone());
     }
     let rooms = front.parts.rooms.as_ref();
     let entrance = rooms.and_then(|rooms| rooms.entrance(&request));

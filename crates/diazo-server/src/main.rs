@@ -277,7 +277,7 @@ async fn serve_http() -> Result<(), Failure> {
                         canvas_load,
                         canvas_edits,
                         canvas_lifecycle,
-                        canvas_owner,
+                        canvas_owner: canvas_owner.clone(),
                         frame_routes,
                         design_routes,
                         content_routes,
@@ -343,6 +343,7 @@ async fn serve_http() -> Result<(), Failure> {
                                 mailer_configured,
                                 production,
                             )
+                            .with_canvas_owner(canvas_owner)
                         }),
                     }
                 }

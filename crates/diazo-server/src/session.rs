@@ -43,6 +43,7 @@ pub struct Sessions {
 }
 
 struct Session {
+    image: Option<String>,
     user_id: String,
     name: String,
     expires_at_ms: i64,
@@ -53,6 +54,7 @@ struct Session {
 /// Who a valid session belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Viewer {
+    pub image: Option<String>,
     pub user_id: String,
     pub name: String,
     /// An admin viewing as this person: reads are theirs, changes are not.
@@ -84,6 +86,7 @@ impl Sessions {
         Some(Viewer {
             user_id: session.user_id,
             name: session.name,
+            image: session.image,
             impersonated: session.impersonated,
         })
     }
@@ -105,6 +108,7 @@ impl Sessions {
             .map(|session| Viewer {
                 user_id: session.user_id,
                 name: session.name,
+                image: session.image,
                 impersonated: session.impersonated,
             }))
     }
@@ -157,6 +161,7 @@ fn session_of(row: &Row) -> Result<Session, Failure> {
     Ok(Session {
         user_id: row.try_get("user_id")?,
         name: row.try_get("user_name")?,
+        image: row.try_get("user_image")?,
         expires_at_ms: row.try_get("expires_at_ms")?,
         impersonated: row.try_get("impersonated")?,
     })
