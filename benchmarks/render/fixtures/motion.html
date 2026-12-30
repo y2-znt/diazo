@@ -1,0 +1,55 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: #0b1020;
+      }
+      canvas {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="stage" width="640" height="360"></canvas>
+    <script>
+      const canvas = document.getElementById('stage')
+      const ctx = canvas.getContext('2d')
+
+      window.__capture = (t) => {
+        const g = ctx.createLinearGradient(0, 0, 640, 360)
+        g.addColorStop(0, '#0b1020')
+        g.addColorStop(0.55, '#172554')
+        g.addColorStop(1, '#0e7490')
+        ctx.fillStyle = g
+        ctx.fillRect(0, 0, 640, 360)
+
+        const x = 110 + 420 * t
+        const y = 180 + Math.sin(t * Math.PI * 2) * 54
+        ctx.beginPath()
+        ctx.arc(x, y, 46, 0, Math.PI * 2)
+        ctx.fillStyle = '#fde68a'
+        ctx.fill()
+
+        ctx.save()
+        ctx.translate(520 - 120 * t, 92)
+        ctx.rotate(t * Math.PI)
+        ctx.fillStyle = 'rgba(255,255,255,0.82)'
+        ctx.fillRect(-26, -26, 52, 52)
+        ctx.restore()
+
+        ctx.fillStyle = '#f8fafc'
+        ctx.font = '600 26px -apple-system, Helvetica, Arial, sans-serif'
+        ctx.fillText('Frame ' + Math.round(t * 24), 28, 44)
+        ctx.fillStyle = 'rgba(248,250,252,0.65)'
+        ctx.fillRect(28, 302, 584 * Math.min(1, t + 0.08), 4)
+
+        return canvas.toDataURL('image/png')
+      }
+    </script>
+  </body>
+</html>
