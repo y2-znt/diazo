@@ -54,7 +54,7 @@ preflight() {
 drain() {
   local url=${1:-$BASE_URL} body code
   body=$(mktemp)
-  if ! code=$(header | curl -sS -o "$body" -w '%{http_code}' -X POST -H @- "$url/internal/canvas-drain"); then
+  if ! code=$(curl -sS -o "$body" -w '%{http_code}' -X POST -H @- "$url/internal/canvas-drain" <<<"$(header)"); then
     code=000
   fi
   cat "$body"
@@ -69,7 +69,7 @@ drain() {
 
 health() {
   local url=${1:-$BASE_URL}
-  header | curl -fsS -H @- "$url/internal/canvas-owner/health"
+  curl -fsS -H @- "$url/internal/canvas-owner/health" <<<"$(header)"
   printf '\n'
 }
 
@@ -110,7 +110,7 @@ wait_for_stop() {
 
 assert_rust_owner() {
   local url=$1 status
-  if ! header | curl -fsS -H @- "$url/internal/canvas-owner/health" >/dev/null; then
+  if ! curl -fsS -H @- "$url/internal/canvas-owner/health" >/dev/null <<<"$(header)"; then
     echo "Rust owner health check failed at $url" >&2
     return 1
   fi
@@ -123,7 +123,7 @@ assert_rust_owner() {
 
 assert_node_owner() {
   local url=$1 code status
-  if ! code=$(header | curl -sS -o /dev/null -w '%{http_code}' -H @- "$url/internal/canvas-owner/health"); then
+  if ! code=$(curl -sS -o /dev/null -w '%{http_code}' -H @- "$url/internal/canvas-owner/health" <<<"$(header)"); then
     code=000
   fi
   if [ "$code" != 404 ]; then
