@@ -2096,6 +2096,12 @@ fn set_tokens_batch(
         steps.push((TOKEN_DELETE, vec![text(&next.id), text(&name)]));
         steps.push((CANVAS_TOUCH, vec![text(&next.id), bigint(now)]));
         next.updated_at = now;
+        restyle_frames(next, actor, None, now, steps, messages, thumbs);
+        messages.push(tokens_message(
+            next,
+            themes_json(&state_themes(next)),
+            actor,
+        ));
         return token_result(&name, "deleted");
     }
     let token_type = match edit.token_type {

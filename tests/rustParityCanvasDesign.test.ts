@@ -754,7 +754,7 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       const tokFrames = [
         {
           id: 'room-1',
-          html: '<html><head></head><body style="color: var(--color-ink); font-family: Inter">room</body></html>',
+          html: '<html><head></head><body style="color: var(--color-ink); border-color: var(--color-temp); font-family: Inter">room</body></html>',
         },
         { id: 'room-2', html: '<p>plain</p>' },
       ]
@@ -830,6 +830,12 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
         type: 'color',
         value: 'var(--color-ink)',
         order: 2,
+      })
+      await insertToken(ROOM, {
+        name: '--color-temp',
+        type: 'color',
+        value: '#ff0000',
+        order: 3,
       })
     }
 
@@ -2052,14 +2058,19 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
           actor: { clientId: 'tab-noop' },
         }),
       )
+      answers.push(
+        await call(port, 'DELETE', `/api/canvases/${ROOM}/tokens/--color-temp`, owner.header(), {
+          actor: { clientId: 'tab-delete' },
+        }),
+      )
       return answers
     }
     const ours = new Set(['canvas:pages', 'guide', 'tokens', 'composition', 'frame:updated', 'frame:created'])
     const waiter = async (messages: RoomMessage[], before: number) => {
       await until(
         () =>
-          messages.slice(before).filter((message) => message.type !== 'init' && ours.has(message.type)).length >= 18,
-        '18 room messages',
+          messages.slice(before).filter((message) => message.type !== 'init' && ours.has(message.type)).length >= 20,
+        '20 room messages',
       )
     }
     const nodeRoom = await join(ROOM)
@@ -2123,6 +2134,17 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     expect(byClient(rustOurs, 'frame:updated', 'tab-rename')).toHaveLength(1)
     expect(byClient(rustOurs, 'frame:updated', 'tab-renamed')).toHaveLength(1)
     expect(byClient(rustOurs, 'frame:updated', 'tab-themes')).toHaveLength(2)
+    expect(byClient(rustOurs, 'frame:updated', 'tab-delete')).toHaveLength(1)
+    expect(byClient(rustOurs, 'tokens', 'tab-delete')).toHaveLength(1)
+    const deletedTokens = byClient(rustOurs, 'tokens', 'tab-delete')[0] as unknown as {
+      tokens: { name: string }[]
+    }
+    expect(deletedTokens.tokens.map((token) => token.name)).not.toContain('--color-temp')
+    const deletedFrame = byClient(rustOurs, 'frame:updated', 'tab-delete')[0] as unknown as {
+      frame: { id: string; html: string }
+    }
+    expect(deletedFrame.frame.id).toBe('room-1')
+    expect(deletedFrame.frame.html).not.toContain('--color-temp:')
     const tokenMessage = byClient(rustOurs, 'tokens', 'tab-themes')[0] as unknown as {
       themes: string[]
       tokens: { name: string; themes?: Record<string, string> }[]
@@ -2138,9 +2160,9 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     expect(frameMessage.frame.html).toContain('data-doop-theme="night"')
     expect(frameMessage.frame.html).toContain('--color-heading:#222222')
     // every message reached the room exactly once
-    expect(rustOurs).toHaveLength(18)
+    expect(rustOurs).toHaveLength(20)
     expect(types(rustOurs).filter((type) => type === 'canvas:pages')).toHaveLength(3)
-    expect(types(rustOurs).filter((type) => type === 'tokens')).toHaveLength(4)
+    expect(types(rustOurs).filter((type) => type === 'tokens')).toHaveLength(5)
     expect(types(rustOurs).filter((type) => type === 'guide')).toHaveLength(4)
     expect(types(rustOurs).filter((type) => type === 'composition')).toHaveLength(1)
     const compositionMessage = byClient(rustOurs, 'composition', 'tab-drop')[0] as unknown as {
