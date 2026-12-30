@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# CANVAS_OWNER flip, return and preflight helper (DIA-60-8).
+# Never run this against the live instance from the ticket that adds it.
+# See docs/runbooks/canvas-owner.md for the exact operations.
+set -euo pipefail
+
+BIN=${DIAZO_SERVER_BIN:-target/release/diazo-server}
+BASE_URL=${BASE_URL:-http://127.0.0.1:4400}
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/canvas-owner.sh <command>
+
+Commands:
+  preflight              read-only load of every canvas with `diazo-server --preflight`
+  drain [URL]            verified drain of the owner answering at URL (default $BASE_URL)
+  health [URL]           canvas owner health (Rust, internal route)
+  flip-to-rust           preflight, drain Node, STOP_CMD, start with CANVAS_OWNER=rust
+  return-to-node         drain Rust, STOP_CMD, start with CANVAS_OWNER=node
+
+Environment:
+  CANVAS_VERSIONS_FILE   versions file shared by Node and Rust (required for drain/health)
+  BASE_URL               public origin (default http://127.0.0.1:4400)
+  DIAZO_SERVER_BIN       Rust binary (default target/release/diazo-server)
+  STOP_CMD, START_CMD    shell commands for the two-process stop/start (flip/return only)
+  DATABASE_URL, PGSSLMODE, BETTER_AUTH_URL for --preflight
+EOF
+}
+
+secret() {
+  if [ -z "${CANVAS_VERSIONS_FILE:-}" ] || [ ! -r "$CANVAS_VERSIONS_FILE" ]; then
+    echo "CANVAS_VERSIONS_FILE must point to the readable canvas versions file" >&2
+    exit 2
+  fi
+  LC_ALL=C dd if="$CANVAS_VERSIONS_FILE" bs=1 skip=8 count=64 2>/dev/null
+}
+
+preflight() {
+  if [ ! -x "$BIN" ]; then
+    echo "Rust binary not found or not executable: $BIN" >&2
+    exit 2
+  fi
+  "$BIN" --preflight
+}
+
+drain() {
+  local url=${1:-$BASE_URL} body code
+  body=$(mktemp)
+  trap 'rm -f "$body"' RETURN
+  code=$(curl -sS -o "$body" -w '%{http_code}' -X POST \
+    -H "x-diazo-secret: $(secret)" "$url/internal/canvas-drain")
+  cat "$body"
+  printf '\n'
+  if [ "$code" != 200 ] || ! grep -q '"ok":true' "$body"; then
+    echo "drain refused (HTTP $code): the owner stays in place" >&2
+    return 1
+  fi
+}
+
+health() {
+  local url=${1:-$BASE_URL}
+  curl -fsS -H "x-diazo-secret: $(secret)" "$url/internal/canvas-owner/health"
+  printf '\n'
+}
+
+wait_for_server() {
+  local url=$1 i status
+  for i in $(seq 1 60); do
+    status=$(curl -s -o /dev/null -w '%{http_code}' "$url/healthz" || true)
+    if [ "$status" = 200 ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "server at $url did not answer /healthz within 60 s" >&2
+  return 1
+}
+
+require_hooks() {
+  if [ -z "${STOP_CMD:-}" ] || [ -z "${START_CMD:-}" ]; then
+    echo "STOP_CMD and START_CMD must be set for this command (see docs/runbooks/canvas-owner.md)" >&2
+    exit 2
+  fi
+}
+
+flip_to_rust() {
+  require_hooks
+  if [ "${CANVAS_OWNER:-}" != rust ]; then
+    echo "Set CANVAS_OWNER=rust in the target environment before flip-to-rust" >&2
+    exit 2
+  fi
+  if [ -z "${RUST_SERVER_BIN:-}" ] || [ -z "${DATABASE_URL:-}" ]; then
+    echo "CANVAS_OWNER=rust needs RUST_SERVER_BIN and DATABASE_URL" >&2
+    exit 2
+  fi
+  preflight
+  drain "$BASE_URL"
+  sh -c "$STOP_CMD"
+  CANVAS_OWNER=rust sh -c "$START_CMD"
+  wait_for_server "$BASE_URL"
+  local status
+  status=$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/canvases")
+  if [ "$status" = 503 ]; then
+    echo "canvas routes still answer 503 after starting Rust owner" >&2
+    exit 1
+  fi
+  echo "Rust owns every canvas at $BASE_URL"
+}
+
+return_to_node() {
+  require_hooks
+  if [ -n "${CANVAS_OWNER:-}" ] && [ "$CANVAS_OWNER" != node ]; then
+    echo "Set CANVAS_OWNER=node (or unset it) before return-to-node" >&2
+    exit 2
+  fi
+  drain "$BASE_URL"
+  sh -c "$STOP_CMD"
+  CANVAS_OWNER=node sh -c "$START_CMD"
+  wait_for_server "$BASE_URL"
+  local status
+  status=$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/canvases")
+  if [ "$status" = 503 ]; then
+    echo "canvas routes still answer 503 after starting Node owner" >&2
+    exit 1
+  fi
+  echo "Node owns every canvas at $BASE_URL"
+}
+
+case "${1:-}" in
+  preflight)
+    preflight
+    ;;
+  drain)
+    drain "${2:-$BASE_URL}"
+    ;;
+  health)
+    health "${2:-$BASE_URL}"
+    ;;
+  flip-to-rust)
+    flip_to_rust
+    ;;
+  return-to-node)
+    return_to_node
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

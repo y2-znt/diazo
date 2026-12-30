@@ -82,6 +82,15 @@ const DELETE_COMPONENTS: &str = include_str!("../queries/canvas_lifecycle_delete
 const DELETE_SCENE_MEDIA: &str = include_str!("../queries/canvas_lifecycle_delete_scene_media.sql");
 const DELETE_CANVAS_MEMBERS: &str =
     include_str!("../queries/canvas_lifecycle_delete_canvas_members.sql");
+const DELETE_CANVAS_SKILLS: &str =
+    include_str!("../queries/canvas_lifecycle_delete_canvas_skills.sql");
+const DELETE_MEMORY_REFERENCES: &str =
+    include_str!("../queries/canvas_lifecycle_delete_memory_references.sql");
+const DELETE_COMPOSITIONS: &str =
+    include_str!("../queries/canvas_lifecycle_delete_compositions.sql");
+const DELETE_COMPOSITION_VERSIONS: &str =
+    include_str!("../queries/canvas_lifecycle_delete_composition_versions.sql");
+const DELETE_RENDER_JOBS: &str = include_str!("../queries/canvas_lifecycle_delete_render_jobs.sql");
 const DELETE_CANVAS: &str = include_str!("../queries/canvas_lifecycle_delete_canvas.sql");
 const PURGE_MEMBERS: &str = include_str!("../queries/canvas_lifecycle_purge_members.sql");
 const MEMBER_OF: &str = include_str!("../queries/canvas_lifecycle_member_of.sql");
@@ -214,7 +223,7 @@ pub struct CanvasLifecycle {
     sessions: Sessions,
     versions: PathBuf,
     billing_enabled: bool,
-    events: Arc<Events>,
+    events: Option<Arc<Events>>,
 }
 
 struct QueuedEvent {
@@ -406,7 +415,7 @@ impl CanvasLifecycle {
         sessions: Sessions,
         versions: PathBuf,
         billing_enabled: bool,
-        events: Arc<Events>,
+        events: Option<Arc<Events>>,
     ) -> Self {
         Self {
             database,
@@ -700,6 +709,10 @@ impl CanvasLifecycle {
     }
 
     async fn create(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+        let _write = match self.owner.begin_write() {
+            Some(guard) => guard,
+            None => return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        };
         let value = match parsed_body(headers, body) {
             Ok(value) => value,
             Err((status, message)) => return fail(headers, status, message).await,
@@ -778,7 +791,9 @@ impl CanvasLifecycle {
 
     async fn tell(&self, event: Value) {
         self.owner.room_event(&event).await;
-        if !self.events.say(event).await {
+        if let Some(events) = &self.events
+            && !events.say(event).await
+        {
             eprintln!("canvas change is waiting for node to hear it");
         }
     }
@@ -1759,6 +1774,10 @@ impl CanvasLifecycle {
     }
 
     async fn duplicate(&self, source_id: &str, user: &str, headers: &HeaderMap) -> Response {
+        let _write = match self.owner.begin_write() {
+            Some(guard) => guard,
+            None => return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        };
         let row = match self.load_row(source_id, user).await {
             Ok(Some(row)) => row,
             Ok(None) => return fail(headers, StatusCode::NOT_FOUND, "not found").await,
@@ -1854,6 +1873,10 @@ impl CanvasLifecycle {
     /// the user's own, outside any workspace that still lives, with no other
     /// member; their memberships everywhere else go too.
     pub(crate) async fn purge_user(&self, user: &str, body: &[u8]) -> Response {
+        let _write = match self.owner.begin_write() {
+            Some(guard) => guard,
+            None => return internal_away(),
+        };
         let value: Value = if body.is_empty() {
             json!({})
         } else {
@@ -3065,6 +3088,11 @@ async fn delete_rust_rows(
         (DELETE_DESIGN_TOKENS, id.clone()),
         (DELETE_COMPONENTS, id.clone()),
         (DELETE_SCENE_MEDIA, id.clone()),
+        (DELETE_CANVAS_SKILLS, id.clone()),
+        (DELETE_MEMORY_REFERENCES, id.clone()),
+        (DELETE_COMPOSITION_VERSIONS, id.clone()),
+        (DELETE_COMPOSITIONS, id.clone()),
+        (DELETE_RENDER_JOBS, id.clone()),
         (DELETE_CANVAS_MEMBERS, id.clone()),
         (DELETE_CANVAS, id),
     ];

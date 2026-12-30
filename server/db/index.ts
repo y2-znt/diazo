@@ -8,6 +8,7 @@ import type { PoolClient } from 'pg'
 import { embeddedClientConfig, postgresFolder, startEmbedded, stopEmbedded } from './embeddedPostgres.ts'
 import { FolderInUse, FolderNotLockable, lockFolder } from './folderLock.ts'
 import * as schema from './schema.ts'
+import { auditWriter } from './writeAudit.ts'
 
 /**
  * DATABASE_URL set   -> real Postgres (production: Railway/Fly managed PG)
@@ -51,12 +52,12 @@ export async function initDb(options: { migrate?: boolean } = {}): Promise<void>
     const opened = await openPostgres(databaseUrl, options.migrate !== false, !env.DATABASE_URL)
     const pool = opened.$client
     unfinished = () => pool.waitingCount + pool.totalCount - pool.idleCount
-    db = opened
+    db = auditWriter(opened)
     return
   }
   const opened = await openPglite(path.join(data, 'pg'))
   pglite = opened.client
-  db = opened.db
+  db = auditWriter(opened.db)
 }
 
 /** Stops the Postgres this process started, once the writes nobody waited for

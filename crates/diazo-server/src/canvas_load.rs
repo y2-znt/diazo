@@ -39,6 +39,7 @@ pub struct CanvasLoad {
     access: Access,
     versions: PathBuf,
     owner: Option<Arc<CanvasOwner>>,
+    strict: bool,
 }
 
 #[derive(Serialize)]
@@ -59,12 +60,14 @@ impl CanvasLoad {
         access: Access,
         versions: PathBuf,
         owner: Option<Arc<CanvasOwner>>,
+        strict: bool,
     ) -> Self {
         Self {
             database,
             access,
             versions,
             owner,
+            strict,
         }
     }
 
@@ -95,6 +98,9 @@ impl CanvasLoad {
         let timed = timeout(TIMEOUT, async {
             let role = self.access.role(headers, On::Canvas(id)).await?;
             let (json, status) = match self.read_canvas(id, page, role).await {
+                ReadOutcome::NotOurs if self.strict => {
+                    (not_found_json().await.ok()?, StatusCode::NOT_FOUND)
+                }
                 ReadOutcome::NotOurs => return None,
                 ReadOutcome::Refused(repairs) => {
                     (refusal_json(&repairs).ok()?, StatusCode::CONFLICT)
@@ -110,7 +116,7 @@ impl CanvasLoad {
         match timed {
             Ok(answer) => answer,
             Err(_) => {
-                if self.owner.is_some() {
+                if self.owner.is_some() || self.strict {
                     eprintln!("the canvas owner took more than 5 s to load");
                     Some(unavailable(headers).await)
                 } else {
@@ -129,6 +135,9 @@ impl CanvasLoad {
                 Ok(None) => return None,
                 Err(error) => {
                     eprintln!("canvas versions left to node: {error}");
+                    if self.strict {
+                        return Some(unavailable(headers).await);
+                    }
                     return None;
                 }
             };
@@ -324,6 +333,10 @@ async fn unavailable(headers: &HeaderMap) -> Response {
         }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+async fn not_found_json() -> Result<Json, Failure> {
+    Json::of(&Said { error: "not found" }).await
 }
 
 async fn page_not_found_json() -> Result<Json, Failure> {

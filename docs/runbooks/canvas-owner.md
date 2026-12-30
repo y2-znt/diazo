@@ -1,0 +1,118 @@
+# Runbook: give all canvases to Rust or back to Node
+
+How to preflight, drain, flip `CANVAS_OWNER`, return to Node and recover after a Rust crash. Read by anyone operating a Diazo copy during the migration.
+Status: first written 2026-12-30 for DIA-60-8. **Never run this on the live instance from DIA-60-8**; the real flip waits for the copy trial and go/no-go of DIA-60-10.
+
+## Purpose
+
+- Open this when a copy is ready for the round trip Node to Rust and back, or when a copy running with `CANVAS_OWNER=rust` must return to Node.
+- `CANVAS_OWNER` has two values, `node` (default) and `rust`, read at startup only. It applies to every canvas at once: no per-canvas choice, no mixed ownership and no rolling update.
+- With `CANVAS_OWNER=rust`, Node must also have `RUST_SERVER_BIN` and `DATABASE_URL` (or it refuses to start). Rust owns the canvas tables and routes, the native room and verified drain. Node hydrates no canvas, writes no canvas table, starts no canvas repair or canvas tick, and answers 503 on every route Rust owns, even when it takes the public port after Rust dies.
+- With `CANVAS_OWNER=node` (or unset), behaviour is unchanged from before this setting.
+
+## Before the flip
+
+1. Stop anything that is not part of Diazo or is still writing canvas rows outside the process: workers, speech and render recoveries, webhooks, automations, thumbnails, library jobs. The Node drain refuses active runs (`queued`, `running`, `needs_input`).
+2. Keep one owner process per side. There is no rolling update, no second replica, no automatic restart of Rust in owner mode.
+3. Set the variables for the copy (example values; use the copy's own database, never the live one):
+
+```sh
+export BASE_URL=http://127.0.0.1:4400
+export CANVAS_VERSIONS_FILE=/run/diazo-copy/canvas-versions
+export DATABASE_URL=postgres://postgres@127.0.0.1:5433/diazo_copy
+export BETTER_AUTH_URL=http://127.0.0.1:4400
+export DIAZO_SERVER_BIN=target/release/diazo-server
+```
+
+### Preflight
+
+Rust reads every canvas exactly as the owner would load it.
+
+```sh
+scripts/canvas-owner.sh preflight
+# Expect: {"ok":true,"canvases":N,"refused":[]} and exit code 0
+```
+
+- Any refused canvas (`legacy-comment-anchors`, `interrupted-comment`, `orphan-frame`, `unsupported-shape`, `unsupported-text`) stops the flip: fix it with Node owning the copy first (normal Node boot repairs frames and legacy anchors), then run preflight again.
+- A read error or a refused list makes the command exit non-zero; do not continue.
+
+## Flip to Rust
+
+1. Run the copy with `CANVAS_OWNER=node` (or unset) and let it become healthy. No canvas write may be in flight.
+2. Set the stop and start commands for the copy. They must stop **both** Node and Rust, then start the new pair; an example for two hand-started processes:
+
+```sh
+export STOP_CMD='pkill -TERM -f "server/index.ts|diazo-server"; sleep 2'
+export START_CMD='cd /path/to/diazo-copy && CANVAS_OWNER=rust RUST_SERVER_BIN=target/release/diazo-server DATABASE_URL="$DATABASE_URL" CANVAS_VERSIONS_FILE="$CANVAS_VERSIONS_FILE" nohup npm start >/tmp/diazo-copy.log 2>&1 &'
+```
+
+3. Export `CANVAS_OWNER=rust`, `RUST_SERVER_BIN` and `DATABASE_URL`, then run:
+
+```sh
+scripts/canvas-owner.sh flip-to-rust
+# Expect: {"ok":true} from the Node drain, then "Rust owns every canvas at http://127.0.0.1:4400"
+```
+
+What the command does, in order:
+
+- preflight (above);
+- `POST /internal/canvas-drain` on Node with the secret from `CANVAS_VERSIONS_FILE`. On `200 {"ok":true}` Node stops taking non-read requests (503), flushes debounced frame writes and version writes, waits for every write, runs and job, and stays closed until restart;
+- on `503 {"ok":false,"failed":[...]}` Node stays the owner and replays blocked writes: fix the listed tables and start over, or restart with `CANVAS_OWNER=node`;
+- `STOP_CMD`, then `START_CMD` with `CANVAS_OWNER=rust`;
+- `/healthz` must answer 200 and `/api/canvases` must not answer 503 (401 without a session is expected).
+
+A flip is all or nothing: never start the new Node while the old Node or Rust from the node side is still running.
+
+## Return to Node
+
+With Rust owning the canvases, the Rust owner keeps every confirmed edit in Postgres before answering. It has no pending journal to flush, only queues that must be empty and no uncertain canvas.
+
+```sh
+export CANVAS_OWNER=node
+scripts/canvas-owner.sh return-to-node
+# Expect: {"ok":true} from the Rust drain, then "Node owns every canvas at http://127.0.0.1:4400"
+```
+
+What the command does:
+
+- `POST /internal/canvas-drain` on Rust (loopback, shared secret). Rust stops admitting canvas mutations (503), waits up to 15 s for every canvas queue and room queue to empty, and refuses if any canvas is uncertain;
+- on `503 {"ok":false,"failed":[{"table":"canvas","error":"..."}]}` Rust stays the owner and accepts writes again: find the cause, let the next request reload the canvas, and run the drain again;
+- on `200 {"ok":true}` Rust stays closed to canvas mutations until it is restarted;
+- `STOP_CMD`, then `START_CMD` with `CANVAS_OWNER=node`;
+- Node hydrates every canvas from Postgres and resumes normal ownership, including its start-up repairs.
+
+There is no `/resume` on Rust: after a successful Rust drain the only next step is the restart with `CANVAS_OWNER=node`.
+
+## Rust died or hangs while owning
+
+1. Make sure the Rust process is stopped or killed so it cannot come back. In owner mode Node never restarts Rust automatically: it keeps the public port and answers 503 on every owned canvas route, without serving anything from memory and without writing canvas tables.
+2. Check the public port:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE_URL/api/canvases"
+# Expect: 503 while Node holds the port for dead Rust
+```
+
+3. Every edit Rust confirmed is already in Postgres. An in-flight write with no answer may or may not have landed; its client retries.
+4. Stop the remaining Node process and start both again with `CANVAS_OWNER=node` (no drain is possible from the dead Rust). Node hydrates every canvas from Postgres.
+
+Never start Node with `CANVAS_OWNER=node` while the old Rust owner may still be alive: two owners would write the same canvas rows.
+
+## What is off while Rust owns the canvases
+
+- Owned by Rust: canvas read and history, frames and versions, pages, guides, tokens, guidelines, page media, comment rows, canvas list and lifecycle, members, native WebSocket room, asset upload role check.
+- Node answers 503 explicitly on owned routes and on non-moved features that cannot work without a canvas: comment actions (resolve, anchor, marks, reviews), chat, runs, tasks, feedback, components and propagation, skills, references, decisions, compositions and motion, libraries and search, MCP canvas tools, captures, exports, renders, speech, Blender, webhooks, automations, Linear, Slack, GitHub/sync/drift/code links/dev tasks and duels.
+- Account deletion is refused with 503 while Rust owns the canvases (Rust can purge its tables through `POST /internal/canvas-owner/purge-user/:user`; wiring Node deletion to it is left for a later ticket).
+- Signup does not create a first canvas while Rust owns the canvases.
+- Node's `/internal/canvases/:id` and `/internal/canvases/:id/role` are not mounted.
+
+## Diagnostics
+
+```sh
+scripts/canvas-owner.sh health
+# Expect: JSON with budgetBytes, bytes, canvases, loads, evictions, reloadsAfterDoubt, uncertain, queues
+```
+
+- `uncertain` above 0 blocks a Rust drain until the next request to that canvas reloads it, or the process restarts.
+- `queues.depth` stays above 0 when a canvas task is stuck; check Postgres latency and the drain timeout.
+- A Node log line `[canvas-owner]` or a 503 on a canvas route while Rust is alive points at the drain state, the Node 503 gate or the write audit; the tests `tests/rustParityCanvasOwnerMode.test.ts` and `tests/canvasOwnerMode.test.ts` cover the contracts.

@@ -10,7 +10,15 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import * as authSchema from '../server/db/auth-schema.ts'
 import * as schema from '../server/db/schema.ts'
-import { NODE_ACCOUNT_DELETION, NODE_WITHOUT_RUST, RUST_TRIAL_TABLES, TABLE_OWNERS } from '../server/db/tableOwners.ts'
+import {
+  CANVAS_OWNER_TABLES,
+  NODE_ACCOUNT_DELETION,
+  NODE_CANVAS_WRITERS,
+  NODE_WITHOUT_RUST,
+  RUST_TRIAL_TABLES,
+  TABLE_OWNERS,
+  tableOwner,
+} from '../server/db/tableOwners.ts'
 
 const root = path.resolve(import.meta.dirname, '..')
 const SQL_WRITE =
@@ -124,11 +132,26 @@ describe('each table has one server that writes it', () => {
     )
   })
 
+  it('gives the canvas tables to Rust only when CANVAS_OWNER=rust', () => {
+    expect(CANVAS_OWNER_TABLES.length).toBeGreaterThan(0)
+    for (const table of names) {
+      expect(tableOwner(table, 'node')).toBe(TABLE_OWNERS[table])
+      if (CANVAS_OWNER_TABLES.includes(table)) {
+        expect(RUST_TRIAL_TABLES).toContain(table)
+        expect(tableOwner(table, 'rust')).toBe('rust')
+      } else {
+        expect(tableOwner(table, 'rust')).toBe(TABLE_OWNERS[table])
+      }
+    }
+  })
+
   it("lets Node write only Node's tables, save where it works without Rust and the account deletion", () => {
     const { writes, unnamed } = nodeWrites()
     expect([...new Set(unnamed)]).toEqual(ANY_TABLE)
     expect(listed(writes.filter(({ table }) => TABLE_OWNERS[table] !== 'node'))).toEqual(
       [...NODE_WITHOUT_RUST, ...NODE_ACCOUNT_DELETION].sort(),
     )
+    const canvasWrites = writes.filter(({ table }) => CANVAS_OWNER_TABLES.includes(table))
+    expect([...new Set(canvasWrites.map(({ file }) => file))].sort()).toEqual([...NODE_CANVAS_WRITERS].sort())
   }, 120_000)
 })
