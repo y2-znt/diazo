@@ -1,0 +1,394 @@
+{
+  "generatedAt": "2026-12-30T15:35:10.711Z",
+  "host": {
+    "platform": "darwin 25.3.0 arm64",
+    "macos": "26.3",
+    "cpu": "Apple M4 Pro",
+    "cpus": 12,
+    "memoryGb": 24,
+    "node": "v24.24.0",
+    "bun": "1.3.0",
+    "rustc": "rustc 1.91.0 (f8297e351 2025-10-28) (Homebrew)",
+    "chrome": "Google Chrome 159.0.8154.113",
+    "chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "builtAt": "2026-12-30T15:33:44.497Z",
+    "iterations": 8,
+    "rounds": 2,
+    "loadBefore": [10.36, 7.71, 7.06],
+    "loadAfter": [9.05, 7.82, 7.14]
+  },
+  "runs": [
+    {
+      "round": 1,
+      "order": "rust,worker",
+      "mode": "rust",
+      "result": {
+        "chrome_launch_ms": 264.80262500000003,
+        "chrome_pid": 83034,
+        "cold_total_ms": 447.813125,
+        "first_render_ms": 183.01049999999998,
+        "first_render_op": "thumbnail_jpeg",
+        "first_render_sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87",
+        "mode": "rust-cdp",
+        "ops": {
+          "image_png_2x": {
+            "bytes": [829070, 829073, 831048, 829066, 829062, 829064, 829062, 829062],
+            "ms": [
+              453.448791, 455.19804200000004, 457.814083, 470.578625, 464.289083, 457.695875, 463.55724999999995,
+              441.06237500000003
+            ],
+            "sha256": "93e331ca494c33b0d92c437a15d045e813ff93d2b1ea08503ef2f7dda658d931"
+          },
+          "motion_pngseq": {
+            "bytes": [5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975],
+            "frame_hashes": [
+              "26edece921afbdf2d4f790cd9d4370f635e5cd83e930c643a99e6ee6fc0c2507",
+              "74b8a22a4c1fb9a68cf17bc313be77dfaafd7333f92f3734e6fd776f5cea86ef",
+              "e93d09504f7df03f092dbeaab6533db696be2b1ea221d865c23e810d37c66fe2",
+              "d62c303362eeef364bc45220771756580ccbd002c846ac3f4d6725adf93a7ba7",
+              "eb89d4bfcd5dcda54327efe2dbf1c7d80db6f8d4d87f1f6bbb7de4bccd1afe67",
+              "8e2fe2039632760858db1a1612ba36ed87f39862e1a5adfb9290b89deb4fa0bf",
+              "7e2bab258e3214a69fef21330b0a4762842d5e235ac091a3f5532bae2343c440",
+              "8923dead036f21bc587ccea6e6bafe1e686f12cfc8623403113d3462cacdc886",
+              "bdf0d02ee9632c48cde88fafa5a372deb0f2adf5aa25cd75686c706e4cef9885",
+              "a7b55cb8e47552ff9833e17fce83929c631938ea9bad63a5b70a56b7a2ab7e4c",
+              "301e45eca61a3662132c7faf5051bc5fdf8921535996a5c7654ec1c57fd8e422",
+              "f8d5fe963d6bcdf81669a6cff1f37d52dd32a68056ee264284db7bdb9f73d9bb",
+              "8f961bc550a0211fa9636a7d30dc1c68ba9117a0a23182a598c8caea8b86f73a",
+              "d13386fc45f298bcb1044df0c40cce711a7c3e77430cfa824cc59734af899735",
+              "bf4b3e71bfbd8961c04f73c652a02485d3b024e72a3c86111c0680a98d8dd642",
+              "9238afc30209afa6e79b08ec0b72c014b685e1bc3d16409162d34f913b89ecf0",
+              "9dee838f6f2615f53012e3b5ddfea949df4b2a945be394847854b95a0acbcc3d",
+              "413682a2f6f2c093467470a3f3e1839fa975d484d90018c019e7d60f23e69561",
+              "93de5961b78953a4bb493a2ab1084350525d857734fa7ffbc3ed4c2695e6de81",
+              "b4f85733dad919b1d27d76bfbb46b47d5881ab1ab54c638ab12ca3755626f7b0",
+              "7ec0275feafca0b9925a18f27ae7d64c85b71d3612d73ab1e6024ee4aa9edfa0",
+              "a378e44cdd2a826ab3d71327f8f9bd1b6dd01c69e9220e7352e44b1d169bd08b",
+              "b52a6fff4661277535fe23d13160ec17bdcd02084ca383d4ea684a8a1646bf10",
+              "cecc1dbb61e59cbdfa6492e6e3078c443a9099b867b3f2489373cfbe44fb99ff"
+            ],
+            "ms": [
+              250.179458, 250.92975, 259.667416, 255.79308299999997, 250.13375, 245.79575, 253.27712499999998,
+              252.21975000000003
+            ],
+            "sha256": "a5d411bc254e9b4b462471abafdad3782870d51e38ecf8db3bb08c0334ca49b6"
+          },
+          "pdf": {
+            "bytes": [133377, 133377, 133377, 133377, 133377, 133377, 133377, 133377],
+            "ms": [
+              256.683417, 248.186292, 244.277667, 247.20700000000002, 245.75125, 254.010083, 241.617083,
+              250.89774999999997
+            ],
+            "sha256": "a1bf5952070d38dc257979fd55a5f1f0039bbed998efe4a5beb5e459195ddd24"
+          },
+          "screenshot_png": {
+            "bytes": [247216, 247216, 247216, 247216, 247216, 247216, 247216, 247216],
+            "ms": [
+              277.02833300000003, 286.069708, 305.809416, 284.872458, 303.84445900000003, 308.591792,
+              334.37600000000003, 297.227541
+            ],
+            "sha256": "e99a469b7df3cdaddd65f4e86501e640ed10ce3e9476457c713a3f514225adac"
+          },
+          "thumbnail_jpeg": {
+            "bytes": [21987, 21987, 21987, 21987, 21987, 21987, 21987, 21987],
+            "ms": [
+              157.09045799999998, 164.99925, 158.228458, 141.317334, 160.933833, 157.564291, 150.345583, 147.997917
+            ],
+            "sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87"
+          }
+        },
+        "worker_spawn_ms": null
+      },
+      "resources": {
+        "samples": 131,
+        "durationMs": 13296,
+        "peakTreeRssMb": 914.2,
+        "peakChromeTreeRssMb": 905.5,
+        "peakNonChromeRssMb": 9,
+        "peakTreeProcesses": 11,
+        "totalCpuSeconds": 45.55,
+        "peakDriverProcessRssMb": 9
+      }
+    },
+    {
+      "round": 1,
+      "order": "rust,worker",
+      "mode": "worker",
+      "result": {
+        "chrome_launch_ms": null,
+        "chrome_pid": 87298,
+        "cold_total_ms": 699.344292,
+        "first_render_ms": 487.4715,
+        "first_render_op": "thumbnail_jpeg",
+        "first_render_sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87",
+        "mode": "ts-worker",
+        "ops": {
+          "image_png_2x": {
+            "bytes": [829070, 829060, 829061, 829060, 829059, 829061, 829064, 829063],
+            "ms": [
+              443.068625, 464.260583, 441.857958, 454.891958, 441.132584, 445.22166699999997, 457.88579200000004,
+              435.460416
+            ],
+            "sha256": "f7af633716651d79246ea465be04fb9ec1c4d80ab401f2b17bf4572cdee0199a"
+          },
+          "motion_pngseq": {
+            "bytes": [5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975],
+            "frame_hashes": [
+              "26edece921afbdf2d4f790cd9d4370f635e5cd83e930c643a99e6ee6fc0c2507",
+              "74b8a22a4c1fb9a68cf17bc313be77dfaafd7333f92f3734e6fd776f5cea86ef",
+              "e93d09504f7df03f092dbeaab6533db696be2b1ea221d865c23e810d37c66fe2",
+              "d62c303362eeef364bc45220771756580ccbd002c846ac3f4d6725adf93a7ba7",
+              "eb89d4bfcd5dcda54327efe2dbf1c7d80db6f8d4d87f1f6bbb7de4bccd1afe67",
+              "8e2fe2039632760858db1a1612ba36ed87f39862e1a5adfb9290b89deb4fa0bf",
+              "7e2bab258e3214a69fef21330b0a4762842d5e235ac091a3f5532bae2343c440",
+              "8923dead036f21bc587ccea6e6bafe1e686f12cfc8623403113d3462cacdc886",
+              "bdf0d02ee9632c48cde88fafa5a372deb0f2adf5aa25cd75686c706e4cef9885",
+              "a7b55cb8e47552ff9833e17fce83929c631938ea9bad63a5b70a56b7a2ab7e4c",
+              "301e45eca61a3662132c7faf5051bc5fdf8921535996a5c7654ec1c57fd8e422",
+              "f8d5fe963d6bcdf81669a6cff1f37d52dd32a68056ee264284db7bdb9f73d9bb",
+              "8f961bc550a0211fa9636a7d30dc1c68ba9117a0a23182a598c8caea8b86f73a",
+              "d13386fc45f298bcb1044df0c40cce711a7c3e77430cfa824cc59734af899735",
+              "bf4b3e71bfbd8961c04f73c652a02485d3b024e72a3c86111c0680a98d8dd642",
+              "9238afc30209afa6e79b08ec0b72c014b685e1bc3d16409162d34f913b89ecf0",
+              "9dee838f6f2615f53012e3b5ddfea949df4b2a945be394847854b95a0acbcc3d",
+              "413682a2f6f2c093467470a3f3e1839fa975d484d90018c019e7d60f23e69561",
+              "93de5961b78953a4bb493a2ab1084350525d857734fa7ffbc3ed4c2695e6de81",
+              "b4f85733dad919b1d27d76bfbb46b47d5881ab1ab54c638ab12ca3755626f7b0",
+              "7ec0275feafca0b9925a18f27ae7d64c85b71d3612d73ab1e6024ee4aa9edfa0",
+              "a378e44cdd2a826ab3d71327f8f9bd1b6dd01c69e9220e7352e44b1d169bd08b",
+              "b52a6fff4661277535fe23d13160ec17bdcd02084ca383d4ea684a8a1646bf10",
+              "cecc1dbb61e59cbdfa6492e6e3078c443a9099b867b3f2489373cfbe44fb99ff"
+            ],
+            "ms": [
+              274.353791, 261.554583, 274.413458, 265.48795800000005, 266.663792, 274.53575, 285.22508400000004,
+              268.827542
+            ],
+            "sha256": "a5d411bc254e9b4b462471abafdad3782870d51e38ecf8db3bb08c0334ca49b6"
+          },
+          "pdf": {
+            "bytes": [133377, 133377, 133377, 133377, 133377, 133377, 133377, 133377],
+            "ms": [
+              249.37645799999999, 302.82295799999997, 254.74195799999998, 253.368625, 258.63629199999997,
+              250.10674999999998, 255.468708, 253.17650000000003
+            ],
+            "sha256": "a47f9719de59211f492a5c9c7357ac7581a3eebfb3bb3d2055ee8d7e474ae3c3"
+          },
+          "screenshot_png": {
+            "bytes": [245783, 245783, 245783, 245783, 245783, 247216, 245783, 245783],
+            "ms": [
+              282.298041, 287.009292, 291.52625, 281.832375, 283.010916, 280.84166700000003, 281.560209, 283.714792
+            ],
+            "sha256": "20dc67011fa63f521abee0079ba5aca429c1eaba59b2baa476e7476d08305139"
+          },
+          "thumbnail_jpeg": {
+            "bytes": [21987, 21987, 21987, 21987, 21987, 21987, 21987, 21987],
+            "ms": [144.074416, 163.936334, 153.165, 149.379125, 140.944875, 149.74266699999998, 149.5825, 124.787916],
+            "sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87"
+          }
+        },
+        "ping_ms": [
+          0.965334, 0.307042, 0.175875, 0.15154099999999998, 0.13695800000000002, 0.117542, 0.12012500000000001,
+          0.12324999999999998, 0.182541, 0.129875, 0.14962499999999998, 0.127333, 0.11491699999999999,
+          0.14133400000000002, 0.106708, 0.083875, 0.077125, 0.07566700000000001, 0.077375, 0.073916, 0.101542,
+          0.109459, 0.087709, 0.083125, 0.078292, 0.072584, 0.066709, 0.12279200000000001, 0.12262500000000001, 0.108209
+        ],
+        "worker_pid": 87235,
+        "worker_spawn_ms": 211.872792
+      },
+      "resources": {
+        "samples": 133,
+        "durationMs": 13534,
+        "peakTreeRssMb": 851,
+        "peakChromeTreeRssMb": 720.4,
+        "peakNonChromeRssMb": 131.7,
+        "peakTreeProcesses": 10,
+        "totalCpuSeconds": 44.4,
+        "peakDriverProcessRssMb": 5.4,
+        "peakWorkerProcessRssMb": 126.3
+      }
+    },
+    {
+      "round": 2,
+      "order": "worker,rust",
+      "mode": "worker",
+      "result": {
+        "chrome_launch_ms": null,
+        "chrome_pid": 91532,
+        "cold_total_ms": 630.9149580000001,
+        "first_render_ms": 414.20912500000003,
+        "first_render_op": "thumbnail_jpeg",
+        "first_render_sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87",
+        "mode": "ts-worker",
+        "ops": {
+          "image_png_2x": {
+            "bytes": [829070, 829070, 829070, 829071, 829070, 829070, 831055, 829070],
+            "ms": [
+              539.2748750000001, 476.93625000000003, 541.556625, 572.3344999999999, 544.492666, 498.855083,
+              506.0593329999999, 479.1465
+            ],
+            "sha256": "c8d71b3cbc3a6ed73c87892abcd4a5a53de78e8a2644f9bed07c811369750349"
+          },
+          "motion_pngseq": {
+            "bytes": [5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975],
+            "frame_hashes": [
+              "26edece921afbdf2d4f790cd9d4370f635e5cd83e930c643a99e6ee6fc0c2507",
+              "74b8a22a4c1fb9a68cf17bc313be77dfaafd7333f92f3734e6fd776f5cea86ef",
+              "e93d09504f7df03f092dbeaab6533db696be2b1ea221d865c23e810d37c66fe2",
+              "d62c303362eeef364bc45220771756580ccbd002c846ac3f4d6725adf93a7ba7",
+              "eb89d4bfcd5dcda54327efe2dbf1c7d80db6f8d4d87f1f6bbb7de4bccd1afe67",
+              "8e2fe2039632760858db1a1612ba36ed87f39862e1a5adfb9290b89deb4fa0bf",
+              "7e2bab258e3214a69fef21330b0a4762842d5e235ac091a3f5532bae2343c440",
+              "8923dead036f21bc587ccea6e6bafe1e686f12cfc8623403113d3462cacdc886",
+              "bdf0d02ee9632c48cde88fafa5a372deb0f2adf5aa25cd75686c706e4cef9885",
+              "a7b55cb8e47552ff9833e17fce83929c631938ea9bad63a5b70a56b7a2ab7e4c",
+              "301e45eca61a3662132c7faf5051bc5fdf8921535996a5c7654ec1c57fd8e422",
+              "f8d5fe963d6bcdf81669a6cff1f37d52dd32a68056ee264284db7bdb9f73d9bb",
+              "8f961bc550a0211fa9636a7d30dc1c68ba9117a0a23182a598c8caea8b86f73a",
+              "d13386fc45f298bcb1044df0c40cce711a7c3e77430cfa824cc59734af899735",
+              "bf4b3e71bfbd8961c04f73c652a02485d3b024e72a3c86111c0680a98d8dd642",
+              "9238afc30209afa6e79b08ec0b72c014b685e1bc3d16409162d34f913b89ecf0",
+              "9dee838f6f2615f53012e3b5ddfea949df4b2a945be394847854b95a0acbcc3d",
+              "413682a2f6f2c093467470a3f3e1839fa975d484d90018c019e7d60f23e69561",
+              "93de5961b78953a4bb493a2ab1084350525d857734fa7ffbc3ed4c2695e6de81",
+              "b4f85733dad919b1d27d76bfbb46b47d5881ab1ab54c638ab12ca3755626f7b0",
+              "7ec0275feafca0b9925a18f27ae7d64c85b71d3612d73ab1e6024ee4aa9edfa0",
+              "a378e44cdd2a826ab3d71327f8f9bd1b6dd01c69e9220e7352e44b1d169bd08b",
+              "b52a6fff4661277535fe23d13160ec17bdcd02084ca383d4ea684a8a1646bf10",
+              "cecc1dbb61e59cbdfa6492e6e3078c443a9099b867b3f2489373cfbe44fb99ff"
+            ],
+            "ms": [277.817958, 283.309416, 264.57325, 249.6395, 260.840375, 257.096709, 279.158209, 305.801959],
+            "sha256": "a5d411bc254e9b4b462471abafdad3782870d51e38ecf8db3bb08c0334ca49b6"
+          },
+          "pdf": {
+            "bytes": [133377, 133377, 133377, 133377, 133377, 133377, 133377, 133377],
+            "ms": [
+              352.880042, 286.49775, 282.111125, 260.298042, 255.51579200000003, 258.005542, 347.633333, 252.843209
+            ],
+            "sha256": "e6d636e79a6bcf55b6eb0785f165f00324aaba697a295815de1145622077072f"
+          },
+          "screenshot_png": {
+            "bytes": [245783, 245783, 245783, 245783, 245783, 247216, 245783, 245783],
+            "ms": [274.042416, 274.844166, 275.354125, 273.713208, 277.81975, 335.762167, 373.194334, 370.699292],
+            "sha256": "20dc67011fa63f521abee0079ba5aca429c1eaba59b2baa476e7476d08305139"
+          },
+          "thumbnail_jpeg": {
+            "bytes": [21987, 21987, 21987, 21987, 21987, 21987, 21987, 21987],
+            "ms": [
+              151.78787499999999, 133.84691700000002, 125.09562499999998, 141.42458299999998, 149.234208, 150.435625,
+              139.054333, 143.35187499999998
+            ],
+            "sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87"
+          }
+        },
+        "ping_ms": [
+          0.9720840000000001, 0.365875, 0.277166, 0.192208, 0.205792, 0.198583, 0.137458, 0.212375, 0.21954200000000001,
+          0.155875, 0.16175, 0.17425000000000002, 0.1875, 0.128625, 0.098625, 0.08937500000000001, 0.081667, 0.079,
+          0.119541, 0.092958, 0.0885, 0.09241700000000001, 0.08495899999999999, 0.089625, 0.08445899999999999,
+          0.08841700000000001, 0.085958, 0.093583, 0.079833, 0.07675
+        ],
+        "worker_pid": 91471,
+        "worker_spawn_ms": 216.70583299999998
+      },
+      "resources": {
+        "samples": 142,
+        "durationMs": 14578,
+        "peakTreeRssMb": 767.4,
+        "peakChromeTreeRssMb": 645,
+        "peakNonChromeRssMb": 138.9,
+        "peakTreeProcesses": 10,
+        "totalCpuSeconds": 78.91,
+        "peakDriverProcessRssMb": 3.5,
+        "peakWorkerProcessRssMb": 136.9
+      }
+    },
+    {
+      "round": 2,
+      "order": "worker,rust",
+      "mode": "rust",
+      "result": {
+        "chrome_launch_ms": 289.098208,
+        "chrome_pid": 96231,
+        "cold_total_ms": 512.777458,
+        "first_render_ms": 223.67925,
+        "first_render_op": "thumbnail_jpeg",
+        "first_render_sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87",
+        "mode": "rust-cdp",
+        "ops": {
+          "image_png_2x": {
+            "bytes": [829063, 829064, 829063, 829063, 829064, 829065, 829065, 829063],
+            "ms": [448.72229200000004, 450.4345, 471.331375, 463.760791, 457.345, 466.576833, 455.404584, 448.898709],
+            "sha256": "3fe7901ad58594460e068bf5785265cb73452cdeadae0e568b2a1df04e5c17f5"
+          },
+          "motion_pngseq": {
+            "bytes": [5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975, 5710975],
+            "frame_hashes": [
+              "26edece921afbdf2d4f790cd9d4370f635e5cd83e930c643a99e6ee6fc0c2507",
+              "74b8a22a4c1fb9a68cf17bc313be77dfaafd7333f92f3734e6fd776f5cea86ef",
+              "e93d09504f7df03f092dbeaab6533db696be2b1ea221d865c23e810d37c66fe2",
+              "d62c303362eeef364bc45220771756580ccbd002c846ac3f4d6725adf93a7ba7",
+              "eb89d4bfcd5dcda54327efe2dbf1c7d80db6f8d4d87f1f6bbb7de4bccd1afe67",
+              "8e2fe2039632760858db1a1612ba36ed87f39862e1a5adfb9290b89deb4fa0bf",
+              "7e2bab258e3214a69fef21330b0a4762842d5e235ac091a3f5532bae2343c440",
+              "8923dead036f21bc587ccea6e6bafe1e686f12cfc8623403113d3462cacdc886",
+              "bdf0d02ee9632c48cde88fafa5a372deb0f2adf5aa25cd75686c706e4cef9885",
+              "a7b55cb8e47552ff9833e17fce83929c631938ea9bad63a5b70a56b7a2ab7e4c",
+              "301e45eca61a3662132c7faf5051bc5fdf8921535996a5c7654ec1c57fd8e422",
+              "f8d5fe963d6bcdf81669a6cff1f37d52dd32a68056ee264284db7bdb9f73d9bb",
+              "8f961bc550a0211fa9636a7d30dc1c68ba9117a0a23182a598c8caea8b86f73a",
+              "d13386fc45f298bcb1044df0c40cce711a7c3e77430cfa824cc59734af899735",
+              "bf4b3e71bfbd8961c04f73c652a02485d3b024e72a3c86111c0680a98d8dd642",
+              "9238afc30209afa6e79b08ec0b72c014b685e1bc3d16409162d34f913b89ecf0",
+              "9dee838f6f2615f53012e3b5ddfea949df4b2a945be394847854b95a0acbcc3d",
+              "413682a2f6f2c093467470a3f3e1839fa975d484d90018c019e7d60f23e69561",
+              "93de5961b78953a4bb493a2ab1084350525d857734fa7ffbc3ed4c2695e6de81",
+              "b4f85733dad919b1d27d76bfbb46b47d5881ab1ab54c638ab12ca3755626f7b0",
+              "7ec0275feafca0b9925a18f27ae7d64c85b71d3612d73ab1e6024ee4aa9edfa0",
+              "a378e44cdd2a826ab3d71327f8f9bd1b6dd01c69e9220e7352e44b1d169bd08b",
+              "b52a6fff4661277535fe23d13160ec17bdcd02084ca383d4ea684a8a1646bf10",
+              "cecc1dbb61e59cbdfa6492e6e3078c443a9099b867b3f2489373cfbe44fb99ff"
+            ],
+            "ms": [
+              284.617583, 291.256666, 256.56658300000004, 258.517875, 254.72375000000002, 256.200292,
+              257.35787500000004, 307.938791
+            ],
+            "sha256": "a5d411bc254e9b4b462471abafdad3782870d51e38ecf8db3bb08c0334ca49b6"
+          },
+          "pdf": {
+            "bytes": [133377, 133377, 133377, 133377, 133377, 133377, 133377, 133377],
+            "ms": [
+              243.147375, 259.860167, 255.654625, 250.391042, 275.31141599999995, 259.270083, 254.80866699999999,
+              267.442917
+            ],
+            "sha256": "070cff594f7f0ec61a50d41a06da9b156e74be78fb7b955843c1f204c4c46669"
+          },
+          "screenshot_png": {
+            "bytes": [247216, 247216, 247216, 247216, 247216, 247216, 247216, 247216],
+            "ms": [
+              305.830834, 286.237209, 298.359333, 305.932959, 302.310583, 312.63266699999997, 309.915542, 306.241791
+            ],
+            "sha256": "e99a469b7df3cdaddd65f4e86501e640ed10ce3e9476457c713a3f514225adac"
+          },
+          "thumbnail_jpeg": {
+            "bytes": [21987, 21987, 21987, 21987, 21987, 21987, 21987, 21987],
+            "ms": [
+              150.954084, 174.01649999999998, 157.856625, 151.131667, 155.1155, 142.046375, 152.69429100000002,
+              150.291167
+            ],
+            "sha256": "f63cca2a5f9e4de55b671c1c66f632839d373c556a646d6df5e9e8d84b425c87"
+          }
+        },
+        "worker_spawn_ms": null
+      },
+      "resources": {
+        "samples": 134,
+        "durationMs": 13630,
+        "peakTreeRssMb": 869,
+        "peakChromeTreeRssMb": 862.2,
+        "peakNonChromeRssMb": 9.9,
+        "peakTreeProcesses": 12,
+        "totalCpuSeconds": 46.1,
+        "peakDriverProcessRssMb": 9.9
+      }
+    }
+  ]
+}

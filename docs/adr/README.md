@@ -1,7 +1,7 @@
 # Architecture decision records
 
 Index of the architecture decisions for Diazo. Read by contributors and agents before changing an area.
-Status: current, updated 2026-12-26
+Status: current, updated 2026-12-30
 
 ## Rules
 
@@ -42,3 +42,4 @@ ADRs 0001 to 0012 record decisions Bryan made before this index existed; their d
 | [0019](0019-let-rust-write-with-one-owner-per-open-canvas.md)         | Let Rust write to Postgres, with one owner per open canvas                         | Accepted, 2026-12-25; amended by 0020, 0021 |
 | [0020](0020-commit-a-rust-write-only-once-it-has-answered.md)         | Commit a Rust write only once it has answered                                      | Accepted, 2026-12-26; amended by 0021       |
 | [0021](0021-delete-account-settings-in-the-deletion-transaction.md)   | Delete the account's settings in the account deletion transaction                  | Accepted, 2026-12-28                        |
+| [0022](0022-keep-a-small-typescript-render-worker.md)                 | Keep a small TypeScript render worker to drive Chromium                            | Proposed, 2026-12-30                        |

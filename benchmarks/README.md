@@ -22,6 +22,15 @@ throwaway account and creates two canvases (10 and 50 frames of 20 KB HTML).
 is already running. Local addresses only, and only `GET /healthz`: nothing is
 written to it.
 
+## Chromium render drivers
+
+```sh
+cargo build --release --manifest-path benchmarks/render/driver/Cargo.toml
+bunx tsx benchmarks/render/run.ts --iterations 8 --rounds 2 --out /tmp/render.json
+```
+
+Compares driving Chromium from Rust over CDP with a small TypeScript worker called over loopback HTTP, for [ADR 0022](../docs/adr/0022-keep-a-small-typescript-render-worker.md). Protocol, fixtures, memory samples and the parity check are in [render/README.md](render/README.md).
+
 ## One route, Node and Rust
 
 ```sh
