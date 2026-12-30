@@ -4,6 +4,7 @@ public/claude-extension
 data
 data.*/
 /target
+benchmarks/render/driver/target/
 desktop/src-tauri/target
 desktop/src-tauri/gen
 desktop/src-tauri-chromium/target

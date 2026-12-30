@@ -138,22 +138,30 @@ function runOne(mode: 'rust' | 'worker', round: number): Promise<RunOutcome> {
         let peakProcs = 0
         const firstCpu = new Map<number, number>()
         const lastCpu = new Map<number, number>()
+        const chromePids = new Set<number>()
         const maxRssByPid = new Map<number, number>()
         for (const tick of samples) {
           const procs = new Map<number, { ppid: number; rss: number; cpu: number }>()
           for (const [pid, ppid, rss, cpu] of tick.procs) {
             procs.set(pid, { ppid, rss, cpu })
-            if (!firstCpu.has(pid)) firstCpu.set(pid, cpu)
-            lastCpu.set(pid, cpu)
             maxRssByPid.set(pid, Math.max(maxRssByPid.get(pid) ?? 0, rss))
           }
           const tree = descendants(procs, root)
           let treeRss = 0
-          for (const pid of tree) treeRss += procs.get(pid)?.rss ?? 0
+          for (const pid of tree) {
+            const proc = procs.get(pid)!
+            treeRss += proc.rss
+            /* CPU is counted only for this run's process tree, never the whole Mac */
+            if (!firstCpu.has(pid)) firstCpu.set(pid, proc.cpu)
+            lastCpu.set(pid, proc.cpu)
+          }
           let chromeRss = 0
           if (chromePid && procs.has(chromePid)) {
             const chromeTree = descendants(procs, chromePid)
-            for (const pid of chromeTree) chromeRss += procs.get(pid)?.rss ?? 0
+            for (const pid of chromeTree) {
+              chromeRss += procs.get(pid)?.rss ?? 0
+              chromePids.add(pid)
+            }
           }
           peakTreeRss = Math.max(peakTreeRss, treeRss)
           peakChromeRss = Math.max(peakChromeRss, chromeRss)
@@ -161,7 +169,12 @@ function runOne(mode: 'rust' | 'worker', round: number): Promise<RunOutcome> {
           peakProcs = Math.max(peakProcs, tree.size)
         }
         let totalCpuSeconds = 0
-        for (const [pid, first] of firstCpu) totalCpuSeconds += Math.max(0, (lastCpu.get(pid) ?? first) - first)
+        let chromeCpuSeconds = 0
+        for (const [pid, first] of firstCpu) {
+          const used = Math.max(0, (lastCpu.get(pid) ?? first) - first)
+          totalCpuSeconds += used
+          if (chromePids.has(pid)) chromeCpuSeconds += used
+        }
         const rssMb = (kb: number) => Math.round((kb / 1024) * 10) / 10
         const resources = {
           samples: samples.length,
@@ -171,6 +184,8 @@ function runOne(mode: 'rust' | 'worker', round: number): Promise<RunOutcome> {
           peakNonChromeRssMb: rssMb(peakNonChromeRss),
           peakTreeProcesses: peakProcs,
           totalCpuSeconds: Math.round(totalCpuSeconds * 100) / 100,
+          chromeCpuSeconds: Math.round(chromeCpuSeconds * 100) / 100,
+          driverCpuSeconds: Math.round((totalCpuSeconds - chromeCpuSeconds) * 100) / 100,
           peakDriverProcessRssMb: rssMb(maxRssByPid.get(root) ?? 0),
           peakWorkerProcessRssMb: workerPid ? rssMb(maxRssByPid.get(workerPid) ?? 0) : undefined,
         }
