@@ -985,10 +985,7 @@ class Store {
       else delete c.category
     }
     if (fields.pages !== undefined) c.pages = canvasPages({ id: c.id, pages: fields.pages })
-    if (fields.guides !== undefined) {
-      if (fields.guides.length) c.guides = fields.guides
-      else delete c.guides
-    }
+    if (fields.guides !== undefined) c.guides = fields.guides
     if (fields.tokenThemes !== undefined) {
       if (fields.tokenThemes.length) c.tokenThemes = fields.tokenThemes
       else delete c.tokenThemes

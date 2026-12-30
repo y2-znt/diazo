@@ -19,7 +19,7 @@ use diazo_server::{
     canvas_design::DesignRoutes,
     canvas_edits::CanvasEdits,
     canvas_frames::FrameRoutes,
-    canvas_lifecycle::CanvasLifecycle,
+    canvas_lifecycle::{CanvasLifecycle, Events},
     canvas_load::CanvasLoad,
     canvas_owner::CanvasOwner,
     canvas_route::CanvasRoute,
@@ -179,6 +179,7 @@ async fn serve_http() -> Result<(), Failure> {
                     } else {
                         None
                     };
+                    let events = Events::new(Arc::clone(&node));
                     let canvas_owner = if owner_trial {
                         let idle = Duration::from_millis(canvas_idle_ms()?);
                         let burst_idle = Duration::from_millis(canvas_burst_idle_ms()?);
@@ -191,6 +192,7 @@ async fn serve_http() -> Result<(), Failure> {
                                 Some(Arc::clone(&node)),
                                 burst_idle,
                                 base_url,
+                                Some(Arc::clone(&events)),
                             ))
                         })
                     } else {
@@ -216,6 +218,7 @@ async fn serve_http() -> Result<(), Failure> {
                                     core.sessions.clone(),
                                     versions.clone(),
                                     billing_enabled,
+                                    Arc::clone(&events),
                                 ))
                             })
                     } else {

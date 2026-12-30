@@ -2261,6 +2261,14 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
         hanging.push(res)
         return
       }
+      if (req.url === '/internal/canvas-owner/events') {
+        req.resume()
+        req.on('end', () => {
+          res.statusCode = 204
+          res.end()
+        })
+        return
+      }
       req.resume()
       req.on('end', () => {
         res.statusCode = 500
@@ -2293,6 +2301,318 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       for (const res of hanging) res.destroy()
       fake.closeAllConnections()
       fake.close()
+    }
+  })
+
+  it('keeps Node memory on pages, guides and tokens after each Rust design edit', async () => {
+    const created = await call(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Sync memory' })
+    expect(created.status).toBe(200)
+    const canvas = jsonOf(created) as { id: string; pages: { id: string; name: string }[] }
+    const id = canvas.id
+    const pageId = canvas.pages[0]!.id
+    expect((await call(rust.port, 'GET', `/api/canvases/${id}`, owner.header())).status).toBe(200)
+
+    type NodeCanvas = {
+      pages: { id: string; name: string; background?: string }[]
+      guides?: { id: string; pageId: string; axis: string; at: number }[]
+      tokens?: { name: string; type: string; value: string; themes?: Record<string, string> }[]
+      tokenThemes?: string[]
+      updatedAt: number
+    }
+    const nodeCanvas = async () => {
+      const answer = await call(node.port, 'GET', `/api/canvases/${id}`, owner.header())
+      expect(answer.status).toBe(200)
+      return jsonOf(answer) as NodeCanvas
+    }
+    const dbRaw = async () => {
+      const rows = await q(
+        `select pages::text as pages, guides::text as guides, token_themes::text as token_themes, updated_at
+         from canvases where id = $1`,
+        [id],
+      )
+      return rows[0]!
+    }
+    const dbUpdated = async () => Number((await dbRaw()).updated_at)
+
+    // Page edit: Node follows pages and updatedAt, without touching the rest.
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/pages/${pageId}/background`, owner.header(), {
+          color: '#112233',
+        })
+      ).status,
+    ).toBe(200)
+    let onNode = await nodeCanvas()
+    expect(onNode.pages).toEqual([{ id: pageId, name: onNode.pages[0]!.name, background: '#112233' }])
+    expect(onNode.updatedAt).toBe(await dbUpdated())
+    expect(onNode.guides).toBeUndefined()
+    expect(onNode.tokens ?? []).toEqual([])
+
+    // Guide edit: Node follows guides only; updatedAt stays put like Node.
+    const afterPageUpdatedAt = onNode.updatedAt
+    expect(
+      (await call(rust.port, 'PUT', `/api/canvases/${id}/guides/sg-1`, owner.header(), { axis: 'v', at: 10, pageId }))
+        .status,
+    ).toBe(200)
+    onNode = await nodeCanvas()
+    expect(onNode.guides).toEqual([{ id: 'sg-1', pageId, axis: 'v', at: 10 }])
+    expect(onNode.pages[0]?.background).toBe('#112233')
+    expect(onNode.updatedAt).toBe(afterPageUpdatedAt)
+    expect(onNode.tokens ?? []).toEqual([])
+
+    // Token edits: Node follows tokens and token themes, keeping pages and guides.
+    expect(
+      (
+        await call(rust.port, 'POST', `/api/canvases/${id}/tokens`, owner.header(), {
+          name: '--sync-color',
+          type: 'color',
+          value: '#abcdef',
+        })
+      ).status,
+    ).toBe(200)
+    onNode = await nodeCanvas()
+    expect(onNode.tokens).toEqual([expect.objectContaining({ name: '--sync-color', type: 'color', value: '#abcdef' })])
+    expect(onNode.updatedAt).toBe(await dbUpdated())
+    expect(onNode.guides).toEqual([{ id: 'sg-1', pageId, axis: 'v', at: 10 }])
+    expect(onNode.pages[0]?.background).toBe('#112233')
+
+    expect(
+      (await call(rust.port, 'PUT', `/api/canvases/${id}/token-themes`, owner.header(), { themes: ['light', 'dark'] }))
+        .status,
+    ).toBe(200)
+    onNode = await nodeCanvas()
+    expect(onNode.tokenThemes).toEqual(['light', 'dark'])
+    expect(onNode.tokens).toHaveLength(1)
+    expect(onNode.updatedAt).toBe(await dbUpdated())
+
+    // Deleting the only guide leaves an empty guide list on both sides, as
+    // Node's own deleteGuide does.
+    expect((await call(rust.port, 'DELETE', `/api/canvases/${id}/guides/sg-1`, owner.header())).status).toBe(200)
+    onNode = await nodeCanvas()
+    expect(onNode.guides).toEqual([])
+    const rustCanvas = jsonOf(await call(rust.port, 'GET', `/api/canvases/${id}`, owner.header())) as NodeCanvas
+    expect(rustCanvas.guides).toEqual([])
+    expect(rustCanvas.pages).toEqual(onNode.pages)
+    expect(rustCanvas.guides ?? []).toEqual(onNode.guides ?? [])
+    expect(rustCanvas.tokenThemes).toEqual(onNode.tokenThemes)
+    expect(onNode.tokens?.map(({ name, type, value }) => ({ name, type, value }))).toEqual([
+      { name: '--sync-color', type: 'color', value: '#abcdef' },
+    ])
+  })
+
+  it('keeps a Components page created by Node across Rust design edits', async () => {
+    const created = await call(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Components memory' })
+    expect(created.status).toBe(200)
+    const canvas = jsonOf(created) as { id: string; pages: { id: string }[] }
+    const id = canvas.id
+    const firstPage = canvas.pages[0]!.id
+    expect((await call(rust.port, 'GET', `/api/canvases/${id}`, owner.header())).status).toBe(200)
+
+    const first = await call(rust.port, 'POST', `/api/canvases/${id}/components`, owner.header(), {
+      name: 'Card',
+      html: '<div class="card"><h2>Title</h2></div>',
+      width: 320,
+      height: 200,
+    })
+    expect(first.status).toBe(200)
+    type NodeCanvas = { pages: { id: string; name: string }[]; frames: { id: string; pageId?: string }[] }
+    const nodeCanvas = async () => {
+      const answer = await call(node.port, 'GET', `/api/canvases/${id}`, owner.header())
+      expect(answer.status).toBe(200)
+      return jsonOf(answer) as NodeCanvas
+    }
+    const afterFirst = await nodeCanvas()
+    const componentsPage = afterFirst.pages.find((page) => page.name === 'Components')
+    expect(componentsPage).toBeTruthy()
+    expect(afterFirst.frames.some((frame) => frame.pageId === componentsPage!.id)).toBe(true)
+
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/guides/g1`, owner.header(), {
+          axis: 'v',
+          at: 5,
+          pageId: firstPage,
+        })
+      ).status,
+    ).toBe(200)
+    const afterGuide = await nodeCanvas()
+    expect(afterGuide.pages).toEqual(afterFirst.pages)
+    expect(afterGuide.frames).toHaveLength(1)
+
+    const second = await call(rust.port, 'POST', `/api/canvases/${id}/components`, owner.header(), {
+      name: 'Button',
+      html: '<button>Go</button>',
+      width: 100,
+      height: 40,
+    })
+    expect(second.status).toBe(200)
+    await until(async () => {
+      const frames = await q(`select id from frames where canvas_id = $1`, [id])
+      const components = await q(`select id from components where canvas_id = $1`, [id])
+      return frames.length === 2 && components.length === 2
+    }, 'both component mains saved')
+    const raw = await q(`select pages::text as pages from canvases where id = $1`, [id])
+    const pages = JSON.parse(String(raw[0]?.pages)) as { id: string; name: string }[]
+    expect(pages.filter((page) => page.name === 'Components')).toHaveLength(1)
+    expect(pages.some((page) => page.id === componentsPage!.id)).toBe(true)
+    const frames = await q(`select id, page_id from frames where canvas_id = $1`, [id])
+    expect(frames).toHaveLength(2)
+    for (const frame of frames) expect(pages.some((page) => page.id === frame.page_id)).toBe(true)
+    const components = await q(`select id from components where canvas_id = $1`, [id])
+    expect(components).toHaveLength(2)
+  })
+
+  it('reloads the owner canvas when Node added frames or pages after load', async () => {
+    const created = await call(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Node frame reload' })
+    expect(created.status).toBe(200)
+    const canvas = jsonOf(created) as { id: string; pages: { id: string; name: string }[] }
+    const id = canvas.id
+    const page1 = canvas.pages[0]!.id
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/pages`, owner.header(), {
+          pages: [
+            { id: page1, name: 'One' },
+            { id: 'two', name: 'Two' },
+          ],
+          expectedPages: canvas.pages,
+        })
+      ).status,
+    ).toBe(200)
+    expect((await call(rust.port, 'GET', `/api/canvases/${id}`, owner.header())).status).toBe(200)
+    const frame = await call(node.port, 'POST', `/api/canvases/${id}/frames`, owner.header(), {
+      name: 'Node frame',
+      pageId: 'two',
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 480,
+      html: '<p>from node</p>',
+    })
+    expect(frame.status).toBe(200)
+    const drop = await call(rust.port, 'PUT', `/api/canvases/${id}/pages`, owner.header(), {
+      pages: [{ id: page1, name: 'One' }],
+      expectedPages: [
+        { id: page1, name: 'One' },
+        { id: 'two', name: 'Two' },
+      ],
+    })
+    expect(drop.status).toBe(400)
+    expect(jsonOf(drop)).toEqual({ error: 'Move the frames to another page before deleting this page.' })
+    const kept = JSON.parse(
+      String((await q(`select pages::text as pages from canvases where id = $1`, [id]))[0]?.pages),
+    )
+    expect(kept.map((page: { id: string }) => page.id)).toEqual([page1, 'two'])
+    const duplicate = await call(rust.port, 'POST', `/api/canvases/${id}/pages/two/duplicate`, owner.header(), {})
+    expect(duplicate.status).toBe(200)
+    const frames = await q(`select id, page_id, html from frames where canvas_id = $1`, [id])
+    expect(frames).toHaveLength(2)
+    const copied = frames.find((row) => row.page_id !== 'two')!
+    expect(String(copied.html)).toBe('<p>from node</p>')
+  })
+
+  it('sends design events through the ordered event queue with ids, retries and route fields only', async () => {
+    const created = await call(node.port, 'POST', '/api/canvases', owner.header(), { name: 'Retry design' })
+    expect(created.status).toBe(200)
+    const canvas = jsonOf(created) as { id: string; pages: { id: string }[] }
+    const id = canvas.id
+    const pageId = canvas.pages[0]!.id
+    const bodies: { id?: string; kind?: string; [key: string]: unknown }[] = []
+    let failed = false
+    const proxy = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks)
+        const isEvents = req.method === 'POST' && req.url === '/internal/canvas-owner/events'
+        let event: Record<string, unknown> | undefined
+        if (isEvents) {
+          try {
+            event = JSON.parse(raw.toString()) as Record<string, unknown>
+          } catch {
+            event = undefined
+          }
+        }
+        const outgoing = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: node.port,
+            method: req.method,
+            path: req.url,
+            headers: { ...req.headers, host: `127.0.0.1:${node.port}` },
+          },
+          (answer) => {
+            const parts: Buffer[] = []
+            answer.on('data', (chunk: Buffer) => parts.push(chunk))
+            answer.on('end', () => {
+              if (isEvents && event?.kind === 'design') {
+                bodies.push(event as { id?: string; kind?: string; [key: string]: unknown })
+                if (!failed) {
+                  failed = true
+                  res.statusCode = 500
+                  res.end('lost')
+                  return
+                }
+              }
+              res.statusCode = answer.statusCode ?? 502
+              for (const [name, value] of Object.entries(answer.headers)) {
+                if (value !== undefined) res.setHeader(name, value)
+              }
+              res.end(Buffer.concat(parts))
+            })
+          },
+        )
+        outgoing.on('error', () => {
+          res.statusCode = 502
+          res.end()
+        })
+        if (raw.length) outgoing.write(raw)
+        outgoing.end()
+      })
+    })
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`
+    const isolated = await startRust(binary!, { env: ownerEnv({ NODE_SERVER_URL: proxyUrl }) })
+    try {
+      const guide = await call(isolated.port, 'PUT', `/api/canvases/${id}/guides/rg-1`, owner.header(), {
+        axis: 'v',
+        at: 7,
+        pageId,
+      })
+      expect(guide.status).toBe(200)
+      const designBodies = () => bodies.filter((body) => body.kind === 'design')
+      expect(designBodies()).toHaveLength(2)
+      expect(designBodies()[0]!.id).toEqual(designBodies()[1]!.id)
+      expect(Object.keys(designBodies()[0]!).sort()).toEqual(['canvasId', 'guides', 'id', 'kind'])
+      expect(designBodies()[0]!.guides).toEqual([{ id: 'rg-1', pageId, axis: 'v', at: 7 }])
+      const onNode = jsonOf(await call(node.port, 'GET', `/api/canvases/${id}`, owner.header())) as {
+        guides?: { id: string }[]
+      }
+      expect(onNode.guides).toEqual([expect.objectContaining({ id: 'rg-1' })])
+
+      const background = await call(
+        isolated.port,
+        'PUT',
+        `/api/canvases/${id}/pages/${pageId}/background`,
+        owner.header(),
+        { color: '#223344' },
+      )
+      expect(background.status).toBe(200)
+      const pageEvent = designBodies().at(-1)!
+      expect(Object.keys(pageEvent).sort()).toEqual(['canvasId', 'guides', 'id', 'kind', 'pages', 'updatedAt'])
+
+      const token = await call(isolated.port, 'POST', `/api/canvases/${id}/tokens`, owner.header(), {
+        name: '--retry-color',
+        type: 'color',
+        value: '#abcdef',
+      })
+      expect(token.status).toBe(200)
+      const tokenEvent = designBodies().at(-1)!
+      expect(Object.keys(tokenEvent).sort()).toEqual(['canvasId', 'id', 'kind', 'tokenThemes', 'tokens', 'updatedAt'])
+    } finally {
+      isolated.child.kill()
+      proxy.closeAllConnections()
+      proxy.close()
     }
   })
 

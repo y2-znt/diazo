@@ -21,7 +21,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -32,11 +31,12 @@ use crate::{
         RouteFailure, apply_frame_route, apply_on_state, edit_creates_frame, edit_target,
         frame_id_taken, parse_edit,
     },
+    canvas_lifecycle::Events,
     canvas_state::{
         self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FONTS, FRAME_HTML, FRAMES,
         GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
-        SKILLS, TOKENS, attach_fonts, attach_history, column, frame_json, is_sign_off, parse_base,
-        refusal_json_text, requested_status, statuses_from_db,
+        SKILLS, TOKENS, attach_fonts, attach_history, column, frame_json, is_sign_off, opt_text,
+        parse_base, refusal_json_text, requested_status, statuses_from_db, text,
     },
     database::{Database, pool_wait, reasons},
     jsjson::JsValue,
@@ -57,6 +57,7 @@ const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_vers
 const FRAME_VERSION: &str = include_str!("../queries/frame_version.sql");
 const FRAME_STATUSES: &str = include_str!("../queries/canvas_frame_statuses.sql");
 const CANVAS_LOCK: &str = include_str!("../queries/canvas_lock.sql");
+const DESIGN_STATE: &str = include_str!("../queries/canvas_owner_design_state.sql");
 
 pub(crate) const BURST_IDLE_MS: i64 = 2 * 60_000;
 pub(crate) const EDIT_UNAVAILABLE: &str = "the edit was not saved, try again";
@@ -87,6 +88,7 @@ pub struct CanvasOwner {
 struct Inner {
     database: Arc<Database>,
     node: Option<Arc<Node>>,
+    events: Option<Arc<Events>>,
     base_url: String,
     idle: Duration,
     burst_idle_ms: i64,
@@ -280,6 +282,7 @@ impl CanvasOwner {
             None,
             Duration::from_millis(BURST_IDLE_MS.unsigned_abs()),
             String::new(),
+            None,
         )
     }
 
@@ -290,10 +293,12 @@ impl CanvasOwner {
         node: Option<Arc<Node>>,
         burst_idle: Duration,
         base_url: String,
+        events: Option<Arc<Events>>,
     ) -> Self {
         let inner = Arc::new(Inner {
             database,
             node,
+            events,
             base_url,
             idle,
             burst_idle_ms: i64::try_from(burst_idle.as_millis()).unwrap_or(BURST_IDLE_MS),
@@ -724,20 +729,16 @@ impl Inner {
         Ok(receiver)
     }
 
-    /// Node memory follows the pages, guides and tokens Rust committed, as
-    /// its own design routes would have changed them.
+    /// Node memory follows the pages, guides and tokens Rust committed, in
+    /// the same ordered retried event stream as the lifecycle writes.
     async fn sync_design(&self, payload: &str) {
-        let Some(node) = self.node.as_ref() else {
+        let Some(events) = self.events.as_ref() else {
             return;
         };
         let Ok(event) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            node.canvas_event(&event),
-        )
-        .await;
+        let _ = events.say(event).await;
     }
 
     /// Node drops the stored previews of restyled frames, as its own restyle
@@ -1113,6 +1114,94 @@ impl CanvasActor {
         self.grew = true;
         self.inner.loads.fetch_add(1, Ordering::Relaxed);
         self.settle_uncertain();
+    }
+
+    async fn design_state_stale(&self) -> bool {
+        let rows = match self
+            .inner
+            .database
+            .owned_rows(DESIGN_STATE, &[&self.entry.canvas])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!(
+                    "canvas {} state check failed: {}",
+                    self.entry.canvas,
+                    reasons(&*error)
+                );
+                return false;
+            }
+        };
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        let mut db_pages: Vec<(i64, String, String)> = Vec::new();
+        let mut db_frames: Vec<(String, Option<String>, i64)> = Vec::new();
+        for row in &rows {
+            let kind = match text(row, "kind") {
+                Ok(kind) => kind,
+                Err(_) => return false,
+            };
+            match kind.as_str() {
+                "page" => {
+                    let (Ok(id), Ok(name), Ok(position)) = (
+                        text(row, "id"),
+                        text(row, "name"),
+                        column::<i64>(row, "position"),
+                    ) else {
+                        return false;
+                    };
+                    db_pages.push((position, id, name));
+                }
+                "frame" => {
+                    let (Ok(id), Ok(page_id), Ok(updated_at)) = (
+                        text(row, "id"),
+                        opt_text(row, "page_id"),
+                        column::<i64>(row, "updated_at"),
+                    ) else {
+                        return false;
+                    };
+                    db_frames.push((id, page_id, updated_at));
+                }
+                _ => {}
+            }
+        }
+        db_pages.sort_by_key(|(position, _, _)| *position);
+        db_frames.sort();
+        let state_pages: Vec<(String, String)> = state
+            .pages
+            .value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|page| {
+                        (
+                            page.get("id")
+                                .and_then(JsValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            page.get("name")
+                                .and_then(JsValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let db_pages: Vec<(String, String)> = db_pages
+            .into_iter()
+            .map(|(_, id, name)| (id, name))
+            .collect();
+        let mut state_frames: Vec<(String, Option<String>, i64)> = state
+            .frames
+            .iter()
+            .map(|frame| (frame.id.clone(), frame.page_id.clone(), frame.updated_at))
+            .collect();
+        state_frames.sort();
+        db_pages != state_pages || db_frames != state_frames
     }
 
     async fn ensure_loaded(&mut self, queued_at: Instant) -> Result<(), LoadProblem> {
@@ -1574,23 +1663,11 @@ impl CanvasActor {
                     }
                 };
             }
-            /* A Node-owned route may have written a frame since this actor
-            loaded: read the canvas again before the flow-start check. */
-            let missing_frame = matches!(
-                &op,
-                DesignOp::SetFlowStart { body, .. }
-                    if matches!(
-                        body.get("frameId"),
-                        Some(Value::String(id))
-                            if !self.state.as_ref().is_some_and(|state| state
-                                .frames
-                                .iter()
-                                .any(|frame| &frame.id == id))
-                    )
-            );
-            if !missing_frame || refreshed {
+            if is_read || refreshed || !self.design_state_stale().await {
                 break;
             }
+            /* A Node-owned route may have written frames or pages since this
+            actor loaded: read the canvas again before this edit. */
             refreshed = true;
             self.clear_state();
         }

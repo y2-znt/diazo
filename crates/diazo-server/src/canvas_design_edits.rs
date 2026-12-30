@@ -277,27 +277,36 @@ pub(crate) fn apply_design_route(
     };
     thumbs.sort();
     thumbs.dedup();
+    /* Only what this edit changes: Node routes still write the other fields,
+    and this copy of them may be older than Node's. */
     let sync = (!steps.is_empty()).then(|| {
-        JsValue::object(vec![
+        let list =
+            |value: &Option<JsValue>| value.clone().unwrap_or_else(|| JsValue::Array(Vec::new()));
+        let mut fields = vec![
             ("kind", JsValue::from("design")),
             ("canvasId", JsValue::from(next.id.clone())),
-            ("pages", next.pages.value.clone()),
-            (
-                "guides",
-                next.guides
-                    .clone()
-                    .unwrap_or_else(|| JsValue::Array(Vec::new())),
-            ),
-            (
-                "tokenThemes",
-                next.token_themes
-                    .clone()
-                    .unwrap_or_else(|| JsValue::Array(Vec::new())),
-            ),
-            ("tokens", tokens_value(&next)),
-            ("updatedAt", JsValue::from(next.updated_at)),
-        ])
-        .to_json()
+        ];
+        match op {
+            DesignOp::SetGuide { .. } | DesignOp::DeleteGuide { .. } => {
+                fields.push(("guides", list(&next.guides)));
+            }
+            DesignOp::SetPages { .. }
+            | DesignOp::SetBackground { .. }
+            | DesignOp::SetFlowStart { .. }
+            | DesignOp::DuplicatePage { .. } => {
+                fields.push(("pages", next.pages.value.clone()));
+                if next.guides_shown || next.guides.as_ref().is_some_and(JsValue::has_length) {
+                    fields.push(("guides", list(&next.guides)));
+                }
+                fields.push(("updatedAt", JsValue::from(next.updated_at)));
+            }
+            _ => {
+                fields.push(("tokenThemes", list(&next.token_themes)));
+                fields.push(("tokens", tokens_value(&next)));
+                fields.push(("updatedAt", JsValue::from(next.updated_at)));
+            }
+        }
+        JsValue::object(fields).to_json()
     });
     Ok(DesignApplied {
         state: next,
