@@ -33,6 +33,9 @@ const OFF_PREFIXES = [
   '/api/dev-tasks',
   '/api/code-links',
   '/api/github',
+  '/ingest',
+  '/local-agent/mcp',
+  '/gemini-cloud/mcp',
 ]
 
 function under(path: string, prefix: string): boolean {
