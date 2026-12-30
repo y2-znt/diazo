@@ -43,7 +43,7 @@ use crate::{
     canvas_frames::{self, FrameRoutes},
     canvas_lifecycle::{self, CanvasLifecycle},
     canvas_load::CanvasLoad,
-    canvas_owner::CanvasOwner,
+    canvas_owner::{CanvasOwner, OwnerCanvasRead},
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
     mcp_connections::McpConnections,
@@ -260,6 +260,15 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             .route("/internal/rooms/{canvas}/emit", post(owner_emit))
             .route("/internal/canvas-owner/health", get(owner_health))
             .route(
+                "/internal/canvas-agent/read/{canvas}",
+                get(owner_agent_read),
+            )
+            .route(
+                "/internal/canvas-agent/edit",
+                post(owner_agent_edit)
+                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+            )
+            .route(
                 "/internal/canvas-owner/{canvas}/{pin}",
                 post(owner_pin_add).delete(owner_pin_remove),
             );
@@ -396,6 +405,64 @@ async fn canvas_drain(
                 .into_response()
         }
     }
+}
+
+async fn owner_agent_read(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(canvas): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match owner.read_canvas(&canvas, None, "edit").await {
+        OwnerCanvasRead::Answer(text) => axum::http::Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            )
+            .body(Body::from(text))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        OwnerCanvasRead::Refused(repairs) => (
+            StatusCode::CONFLICT,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            )],
+            crate::canvas_state::refusal_json_text(&repairs),
+        )
+            .into_response(),
+        OwnerCanvasRead::Missing | OwnerCanvasRead::PageNotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not found" })),
+        )
+            .into_response(),
+        OwnerCanvasRead::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "the canvas load is not available, try again" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn owner_agent_edit(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    owner.agent_edit(&body).await
 }
 
 async fn owner_health(

@@ -32,9 +32,9 @@ use crate::{
     canvas_design::{json_answer, text_answer},
     canvas_design_edits::{DesignFailure, DesignOp, TokenKind, apply_design_route},
     canvas_edits::{
-        ApplyError, Burst, EditTarget, FrameRouteOp, FrameVersionData, ParsedEdit, RouteApplied,
-        RouteFailure, apply_frame_route, apply_on_state, edit_creates_frame, edit_target,
-        frame_id_taken, parse_edit,
+        ApplyError, Burst, EditTarget, FrameRouteOp, FrameVersionData, ParsedEdit, RouteActor,
+        RouteApplied, RouteFailure, apply_frame_route, apply_on_state, edit_creates_frame,
+        edit_target, frame_id_taken, parse_edit,
     },
     canvas_lifecycle::Events,
     canvas_state::{
@@ -173,6 +173,172 @@ struct RoomQueueState {
     running: bool,
 }
 
+pub(crate) struct AgentEdit {
+    canvas: String,
+    actor: RouteActor,
+    op: AgentOp,
+}
+
+pub(crate) enum AgentOp {
+    CreateFrame {
+        body: serde_json::Value,
+    },
+    UpdateFrame {
+        frame_id: String,
+        body: serde_json::Value,
+    },
+    EditHtml {
+        frame_id: String,
+        find: String,
+        replace: String,
+    },
+    DeleteFrame {
+        frame_id: String,
+    },
+    SetPages {
+        body: serde_json::Value,
+    },
+    CreateTokens {
+        inputs: Vec<serde_json::Value>,
+    },
+    UpdateToken {
+        name: String,
+        body: serde_json::Value,
+    },
+    DeleteToken {
+        name: String,
+    },
+    SetTokenThemes {
+        body: serde_json::Value,
+    },
+    CreateComment {
+        frame_id: Option<String>,
+        body: serde_json::Value,
+    },
+    ReplyComment {
+        comment_id: String,
+        body: serde_json::Value,
+    },
+    LintFrame {
+        frame_id: String,
+        lint: JsValue,
+    },
+}
+
+fn agent_edit(body: &[u8]) -> Option<AgentEdit> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let canvas = value
+        .get("canvasId")?
+        .as_str()
+        .filter(|text| !text.is_empty())?
+        .to_owned();
+    let agent = value.get("agent")?.as_object()?;
+    let name = agent.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let run_id = agent
+        .get("runId")?
+        .as_str()
+        .filter(|text| !text.is_empty())?
+        .to_owned();
+    let actor = RouteActor {
+        name: name.to_owned(),
+        kind: "agent",
+        run_id: Some(run_id),
+        client_id: None,
+    };
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let op = match value.get("op")?.as_str()? {
+        "create_frame" => AgentOp::CreateFrame {
+            body: value.get("frame")?.clone(),
+        },
+        "update_frame" => AgentOp::UpdateFrame {
+            frame_id: text("frameId")?,
+            body: value.get("patch")?.clone(),
+        },
+        "edit_html" => AgentOp::EditHtml {
+            frame_id: text("frameId")?,
+            find: text("find")?,
+            replace: text("replace")?,
+        },
+        "delete_frame" => AgentOp::DeleteFrame {
+            frame_id: text("frameId")?,
+        },
+        "set_pages" => AgentOp::SetPages {
+            body: value.get("body")?.clone(),
+        },
+        "create_tokens" => AgentOp::CreateTokens {
+            inputs: value.get("tokens")?.as_array()?.clone(),
+        },
+        "update_token" => AgentOp::UpdateToken {
+            name: text("name")?,
+            body: value.get("body")?.clone(),
+        },
+        "delete_token" => AgentOp::DeleteToken {
+            name: text("name")?,
+        },
+        "set_token_themes" => AgentOp::SetTokenThemes {
+            body: value.get("body")?.clone(),
+        },
+        "create_comment" => AgentOp::CreateComment {
+            frame_id: text("frameId"),
+            body: value.get("body")?.clone(),
+        },
+        "reply_comment" => AgentOp::ReplyComment {
+            comment_id: text("commentId")?,
+            body: value.get("body")?.clone(),
+        },
+        "lint_frame" => AgentOp::LintFrame {
+            frame_id: text("frameId")?,
+            lint: JsValue::from_serde(value.get("lint")?),
+        },
+        _ => return None,
+    };
+    Some(AgentEdit { canvas, actor, op })
+}
+
+fn replace_once(html: &str, find: &str, replace: &str) -> Result<String, String> {
+    if find.is_empty() {
+        return Err("find must be a non-empty exact HTML string".to_owned());
+    }
+    let mut occurrences = 0;
+    let mut at = None;
+    let mut cursor = 0;
+    while let Some(offset) = html[cursor..].find(find) {
+        let index = cursor + offset;
+        if occurrences == 0 {
+            at = Some(index);
+        }
+        occurrences += 1;
+        if occurrences > 1 {
+            break;
+        }
+        cursor = index + find.len();
+    }
+    if occurrences == 0 {
+        return Err(
+            "\"find\" text not found — call get_frame_html and copy the exact text".to_owned(),
+        );
+    }
+    if occurrences > 1 {
+        return Err(format!(
+            "\"find\" text occurs {occurrences} times — include more surrounding context so it matches exactly once"
+        ));
+    }
+    let index = at.unwrap_or(0);
+    let mut out = String::with_capacity(html.len() - find.len() + replace.len());
+    out.push_str(&html[..index]);
+    out.push_str(replace);
+    out.push_str(&html[index + find.len()..]);
+    Ok(out)
+}
+
 enum Command {
     Room {
         action: Box<Action>,
@@ -230,6 +396,13 @@ enum Command {
     },
     Content {
         op: Box<ContentOp>,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        _busy: Busy,
+    },
+    Agent {
+        edit: Box<AgentEdit>,
         headers: HeaderMap,
         queued_at: Instant,
         reply: oneshot::Sender<Response>,
@@ -673,6 +846,44 @@ impl CanvasOwner {
         }
     }
 
+    pub(crate) async fn agent_edit(&self, body: &[u8]) -> Response {
+        let Some(edit) = agent_edit(body) else {
+            return said(StatusCode::BAD_REQUEST, "invalid canvas edit").await;
+        };
+        let canvas = edit.canvas.clone();
+        let receiver = match Inner::submit(&self.inner, &canvas, true, |busy, queued_at, reply| {
+            Command::Agent {
+                edit: Box::new(edit),
+                headers: HeaderMap::new(),
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => {
+                return said(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the edit was not saved, try again",
+                )
+                .await;
+            }
+        };
+        match receiver.await {
+            Ok(response) => response,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(&canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(&canvas);
+                said(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the edit was not saved, try again",
+                )
+                .await
+            }
+        }
+    }
+
     pub(crate) async fn room_action(
         &self,
         canvas: &str,
@@ -1056,6 +1267,7 @@ impl Inner {
                     state: None,
                     bursts: HashMap::new(),
                     grew: false,
+                    last_filed: None,
                 };
                 tokio::spawn(actor.run(receiver));
                 entry
@@ -1337,6 +1549,7 @@ struct CanvasActor {
     state: Option<CanvasState>,
     bursts: HashMap<String, Burst>,
     grew: bool,
+    last_filed: Option<String>,
 }
 
 impl CanvasActor {
@@ -1477,6 +1690,17 @@ impl CanvasActor {
                 } => {
                     self.note_wait(queued_at);
                     let answer = self.content(*op, headers, queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
+                Command::Agent {
+                    edit,
+                    headers,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.agent(*edit, headers, queued_at).await;
                     self.settle(busy, reply, answer);
                 }
             }
@@ -1988,6 +2212,7 @@ impl CanvasActor {
         }
         let now = now_ms();
         let burst_idle_ms = self.inner.burst_idle_ms;
+        self.last_filed = None;
         let outcome = {
             let state = self.state.as_ref().expect("loaded canvas");
             apply_frame_route(state, &self.bursts, &op, now, burst_idle_ms)
@@ -1998,6 +2223,7 @@ impl CanvasActor {
             steps,
             body,
             messages,
+            filed_version,
         } = match outcome {
             Ok(applied) => applied,
             Err(RouteFailure::Invalid(message)) => {
@@ -2033,6 +2259,7 @@ impl CanvasActor {
                     self.state = Some(next_state);
                     self.bursts = next_bursts;
                     self.grew = true;
+                    self.last_filed = filed_version;
                     self.entry
                         .room
                         .committed(&self.entry.canvas, &messages)
@@ -2066,6 +2293,205 @@ impl CanvasActor {
             Ok(json) => json.changed_status(&headers, StatusCode::OK).await,
             Err(_) => {
                 error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await
+            }
+        }
+    }
+
+    async fn with_before_version(&self, response: Response) -> Response {
+        let Some(version) = self.last_filed.clone() else {
+            return response;
+        };
+        let (parts, body) = response.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+            return Response::from_parts(parts, axum::body::Body::empty());
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Response::from_parts(parts, axum::body::Body::from(bytes));
+        };
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "beforeVersionId".to_owned(),
+                serde_json::Value::String(version),
+            );
+        }
+        let text = serde_json::to_string(&value).unwrap_or_default();
+        axum::http::Response::builder()
+            .status(parts.status)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            )
+            .body(axum::body::Body::from(text))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+
+    async fn load_failure(
+        &self,
+        problem: LoadProblem,
+        headers: &HeaderMap,
+        missing: &'static str,
+    ) -> Response {
+        match problem {
+            LoadProblem::Refused(repairs) => refusal_response(headers, &repairs).await,
+            LoadProblem::Missing => error_response(headers, StatusCode::NOT_FOUND, missing).await,
+            LoadProblem::Unavailable => {
+                error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await
+            }
+        }
+    }
+
+    async fn agent(&mut self, edit: AgentEdit, headers: HeaderMap, queued_at: Instant) -> Response {
+        let actor = edit.actor;
+        match edit.op {
+            AgentOp::CreateFrame { body } => {
+                self.frame(
+                    FrameRouteOp::Create { body, actor },
+                    None,
+                    headers,
+                    queued_at,
+                )
+                .await
+            }
+            AgentOp::UpdateFrame { frame_id, body } => {
+                let response = self
+                    .frame(
+                        FrameRouteOp::UpdateFrame {
+                            frame_id,
+                            expected: None,
+                            body,
+                            actor,
+                        },
+                        None,
+                        headers,
+                        queued_at,
+                    )
+                    .await;
+                self.with_before_version(response).await
+            }
+            AgentOp::EditHtml {
+                frame_id,
+                find,
+                replace,
+            } => {
+                if self.state.is_some() && self.design_state_stale().await {
+                    self.clear_state();
+                }
+                if let Err(problem) = self.ensure_loaded(queued_at).await {
+                    return self
+                        .load_failure(problem, &headers, "frame not found")
+                        .await;
+                }
+                let Some(frame) = self
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.frames.iter().find(|frame| frame.id == frame_id))
+                    .cloned()
+                else {
+                    return error_response(&headers, StatusCode::NOT_FOUND, "frame not found")
+                        .await;
+                };
+                let html = match replace_once(&frame.html, &find, &replace) {
+                    Ok(html) => html,
+                    Err(message) => {
+                        return error_message(&headers, StatusCode::BAD_REQUEST, &message).await;
+                    }
+                };
+                let mut body = serde_json::Map::new();
+                body.insert("html".to_owned(), serde_json::Value::String(html));
+                let response = self
+                    .frame(
+                        FrameRouteOp::UpdateFrame {
+                            frame_id,
+                            expected: Some(frame.updated_at),
+                            body: serde_json::Value::Object(body),
+                            actor,
+                        },
+                        None,
+                        headers,
+                        queued_at,
+                    )
+                    .await;
+                self.with_before_version(response).await
+            }
+            AgentOp::DeleteFrame { frame_id } => {
+                self.frame(
+                    FrameRouteOp::Delete {
+                        frame_id,
+                        expected: None,
+                        actor,
+                    },
+                    None,
+                    headers,
+                    queued_at,
+                )
+                .await
+            }
+            AgentOp::SetPages { body } => {
+                self.design(DesignOp::SetPages { body, actor }, headers, queued_at)
+                    .await
+            }
+            AgentOp::CreateTokens { inputs } => {
+                self.design(DesignOp::CreateTokens { inputs, actor }, headers, queued_at)
+                    .await
+            }
+            AgentOp::UpdateToken { name, body } => {
+                self.design(
+                    DesignOp::UpdateToken { name, body, actor },
+                    headers,
+                    queued_at,
+                )
+                .await
+            }
+            AgentOp::DeleteToken { name } => {
+                self.design(DesignOp::DeleteToken { name, actor }, headers, queued_at)
+                    .await
+            }
+            AgentOp::SetTokenThemes { body } => {
+                self.design(DesignOp::SetTokenThemes { body, actor }, headers, queued_at)
+                    .await
+            }
+            AgentOp::CreateComment { frame_id, body } => {
+                let op = match frame_id {
+                    Some(frame_id) => ContentOp::CreateFrameComment {
+                        frame_id,
+                        body,
+                        actor: actor.clone(),
+                        user_id: String::new(),
+                        streaming: false,
+                    },
+                    None => ContentOp::CreateCanvasComment {
+                        body,
+                        user_name: actor.name.clone(),
+                        user_id: String::new(),
+                    },
+                };
+                self.content(op, headers, queued_at).await
+            }
+            AgentOp::ReplyComment { comment_id, body } => {
+                self.content(
+                    ContentOp::Reply {
+                        comment_id,
+                        body,
+                        user_name: actor.name.clone(),
+                        user_id: String::new(),
+                    },
+                    headers,
+                    queued_at,
+                )
+                .await
+            }
+            AgentOp::LintFrame { frame_id, lint } => {
+                self.frame(
+                    FrameRouteOp::Lint {
+                        frame_id,
+                        lint,
+                        actor,
+                    },
+                    None,
+                    headers,
+                    queued_at,
+                )
+                .await
             }
         }
     }
@@ -3030,5 +3456,32 @@ mod tests {
         owner.inner.sweep();
         let health = owner.health();
         assert_eq!((health.canvases, health.evictions), (0, 0));
+    }
+
+    #[test]
+    fn agent_edits_replace_one_occurrence_and_require_a_run() {
+        assert_eq!(
+            replace_once("<p>one two</p>", "two", "three").as_deref(),
+            Ok("<p>one three</p>")
+        );
+        assert!(replace_once("<p>one</p>", "", "x").is_err());
+        assert!(replace_once("<p>one</p>", "missing", "x").is_err());
+        assert!(replace_once("<p>a a</p>", "a", "b").is_err());
+        let parsed = agent_edit(
+            br#"{"canvasId":"c","agent":{"name":"Diazo","runId":"r"},"op":"edit_html","frameId":"f","find":"a","replace":"b"}"#,
+        )
+        .expect("valid edit");
+        assert_eq!(
+            (
+                parsed.canvas.as_str(),
+                parsed.actor.kind,
+                parsed.actor.run_id.as_deref()
+            ),
+            ("c", "agent", Some("r"))
+        );
+        assert!(agent_edit(
+            br#"{"canvasId":"c","agent":{"name":"Diazo"},"op":"edit_html","frameId":"f","find":"a","replace":"b"}"#
+        )
+        .is_none());
     }
 }

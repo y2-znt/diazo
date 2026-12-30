@@ -459,6 +459,8 @@ pub(crate) struct RouteApplied {
     pub steps: Vec<Step>,
     pub body: String,
     pub messages: Vec<String>,
+    /// The version filed for the state an edit replaced, when it filed one.
+    pub filed_version: Option<String>,
 }
 
 struct RoutePrior {
@@ -2573,9 +2575,11 @@ pub(crate) fn apply_frame_route(
 ) -> Result<RouteApplied, RouteFailure> {
     let mut next = state.clone();
     let mut next_bursts = bursts.clone();
-    let (steps, body, messages) = match op {
+    let (steps, body, messages, filed_version) = match op {
         FrameRouteOp::Create { body, actor } => {
-            apply_route_create(&mut next, &mut next_bursts, body, actor, now)?
+            let (steps, body, messages) =
+                apply_route_create(&mut next, &mut next_bursts, body, actor, now)?;
+            (steps, body, messages, None)
         }
         FrameRouteOp::UpdateFrame {
             frame_id,
@@ -2593,26 +2597,39 @@ pub(crate) fn apply_frame_route(
         )?,
         FrameRouteOp::Delete {
             frame_id, actor, ..
-        } => apply_route_delete(&mut next, &mut next_bursts, frame_id, actor, now)?,
-        FrameRouteOp::Stack { writes, actor } => apply_route_stack(&mut next, writes, actor, now)?,
+        } => {
+            let (steps, body, messages) =
+                apply_route_delete(&mut next, &mut next_bursts, frame_id, actor, now)?;
+            (steps, body, messages, None)
+        }
+        FrameRouteOp::Stack { writes, actor } => {
+            let (steps, body, messages) = apply_route_stack(&mut next, writes, actor, now)?;
+            (steps, body, messages, None)
+        }
         FrameRouteOp::Lint {
             frame_id,
             lint,
             actor,
-        } => apply_route_lint(&mut next, frame_id, lint, actor, now)?,
+        } => {
+            let (steps, body, messages) = apply_route_lint(&mut next, frame_id, lint, actor, now)?;
+            (steps, body, messages, None)
+        }
         FrameRouteOp::Restore {
             frame_id,
             version,
             actor,
-        } => apply_route_restore(
-            &mut next,
-            &mut next_bursts,
-            frame_id,
-            version,
-            actor,
-            now,
-            burst_idle_ms,
-        )?,
+        } => {
+            let (steps, body, messages) = apply_route_restore(
+                &mut next,
+                &mut next_bursts,
+                frame_id,
+                version,
+                actor,
+                now,
+                burst_idle_ms,
+            )?;
+            (steps, body, messages, None)
+        }
         FrameRouteOp::Approval {
             frame_id,
             statuses,
@@ -2620,9 +2637,12 @@ pub(crate) fn apply_frame_route(
             user_id,
             user_name,
             actor,
-        } => apply_route_approval(
-            &mut next, frame_id, statuses, target, user_id, user_name, actor, now,
-        )?,
+        } => {
+            let (steps, body, messages) = apply_route_approval(
+                &mut next, frame_id, statuses, target, user_id, user_name, actor, now,
+            )?;
+            (steps, body, messages, None)
+        }
         FrameRouteOp::ApprovalRequest { .. } | FrameRouteOp::RestoreRequest { .. } => {
             return Err(RouteFailure::Random);
         }
@@ -2633,6 +2653,7 @@ pub(crate) fn apply_frame_route(
         steps,
         body,
         messages,
+        filed_version,
     })
 }
 
@@ -3058,6 +3079,8 @@ fn resize_takes_over(burst: Option<&Burst>, actor: &RouteActor) -> bool {
     clippy::too_many_arguments,
     reason = "one route's edit and its burst rule"
 )]
+type UpdatedRoute = (Vec<Step>, String, Vec<String>, Option<String>);
+
 fn apply_route_update(
     next: &mut CanvasState,
     bursts: &mut HashMap<String, Burst>,
@@ -3066,7 +3089,7 @@ fn apply_route_update(
     actor: &RouteActor,
     now: i64,
     burst_idle_ms: i64,
-) -> Result<(Vec<Step>, String, Vec<String>), RouteFailure> {
+) -> Result<UpdatedRoute, RouteFailure> {
     let index = frame_index(next, frame_id)?;
     let patch = route_patch(body, &next.pages.ids)?;
     let before = next.frames[index].clone();
@@ -3145,12 +3168,13 @@ fn apply_route_update(
     next.frames[index] = frame.clone();
     next.sort_frames();
     next.updated_at = updated_at;
+    let mut filed = None;
     if html_changed {
         let next_html = patch.html.as_deref().unwrap_or("");
         let shared = shared_span(&before.html, next_html) as f64;
         let small =
             shared >= js_len(next_html) as f64 * 0.5 && shared >= js_len(&before.html) as f64 * 0.5;
-        note_html_change(
+        filed = note_html_change(
             next,
             bursts,
             &prior,
@@ -3162,7 +3186,7 @@ fn apply_route_update(
             &mut steps,
         )?;
     } else if resized && resize_takes_over(bursts.get(frame_id), actor) {
-        note_html_change(
+        filed = note_html_change(
             next,
             bursts,
             &prior,
@@ -3176,7 +3200,7 @@ fn apply_route_update(
     }
     let body = frame_json(&frame, None, "").to_json();
     let message = message_frame("frame:updated", frame_json(&frame, None, ""), actor);
-    Ok((steps, body, vec![message]))
+    Ok((steps, body, vec![message], filed))
 }
 
 fn apply_route_delete(

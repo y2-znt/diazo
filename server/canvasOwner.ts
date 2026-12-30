@@ -3,7 +3,8 @@ import { eq, inArray } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
 import { loadCanvasForResync } from './db/persist.ts'
-import { canvasChanged, readsVersions } from './canvasVersions.ts'
+import { canvasChanged, readsVersions, versionsSecret } from './canvasVersions.ts'
+import { rustIsInFront } from './rustFront.ts'
 import { store } from './store.ts'
 import {
   forgetRustDeletedCanvas,
@@ -383,4 +384,92 @@ export function canvasOwnerInternalRouter(hooks: Hooks) {
     }
   })
   return router
+}
+
+/* ---- Agent runs through the Rust owner (DIA-60-9) ---- */
+
+export const OWNER_UNAVAILABLE = 'the server is not available, try again'
+const OWNER_ANSWER_TIMEOUT_MS = 20_000
+
+export class CanvasOwnerError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'CanvasOwnerError'
+  }
+}
+
+export const ownerUnavailable = (error: unknown): boolean =>
+  error instanceof CanvasOwnerError && (error.status === 0 || error.status === 503)
+
+export function canvasOwnerRust(): boolean {
+  return env.CANVAS_OWNER === 'rust'
+}
+
+async function askOwner<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const secret = versionsSecret()
+  if (!secret || !rustIsInFront()) throw new CanvasOwnerError(0, OWNER_UNAVAILABLE)
+  const headers: Record<string, string> = { 'x-diazo-secret': secret }
+  if (body !== undefined) headers['content-type'] = 'application/json'
+  let answer: Response
+  try {
+    answer = await fetch(`http://127.0.0.1:${env.PORT}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(OWNER_ANSWER_TIMEOUT_MS),
+    })
+  } catch {
+    throw new CanvasOwnerError(0, OWNER_UNAVAILABLE)
+  }
+  const text = await answer.text()
+  let parsed: unknown
+  try {
+    parsed = text ? JSON.parse(text) : undefined
+  } catch {
+    parsed = undefined
+  }
+  if (!answer.ok) {
+    const said = parsed && typeof parsed === 'object' && 'error' in parsed ? (parsed as { error: unknown }).error : ''
+    const message =
+      typeof said === 'string' && said
+        ? said
+        : answer.status === 503
+          ? OWNER_UNAVAILABLE
+          : `Rust answered ${answer.status}`
+    throw new CanvasOwnerError(answer.status, message)
+  }
+  return parsed as T
+}
+
+/** The whole canvas as the Rust owner serves it, for a run's context. */
+export function readOwnerCanvas(canvasId: string): Promise<Canvas> {
+  return askOwner<Canvas>('GET', `/internal/canvas-agent/read/${encodeURIComponent(canvasId)}`)
+}
+
+/** The comment window of a Rust-owned canvas, as the owner serves it. */
+export function readOwnerComments(canvasId: string): Promise<ElementComment[]> {
+  return askOwner<ElementComment[]>('GET', `/internal/test/canvases/${encodeURIComponent(canvasId)}/comments`)
+}
+
+/** A canvas edit by an agent, queued and committed by the canvas owner. */
+export function editOwnerCanvas(
+  canvasId: string,
+  agent: { name: string; runId: string },
+  op: string,
+  payload: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  return askOwner<Record<string, unknown>>('POST', '/internal/canvas-agent/edit', {
+    canvasId,
+    agent,
+    op,
+    ...payload,
+  })
+}
+
+/** Keep an open canvas in the owner's memory while a run works on it. */
+export async function holdCanvasInOwner(canvasId: string, add: boolean): Promise<void> {
+  await askOwner<unknown>(add ? 'POST' : 'DELETE', `/internal/canvas-owner/${encodeURIComponent(canvasId)}/hold`)
 }

@@ -3,6 +3,7 @@ import type { Actor, Canvas, Frame } from '../../shared/types.ts'
 import type { CanvasRole } from '../../shared/canvasRole.ts'
 import type { FrameLint } from '../../shared/slopRules.ts'
 import type { FramePlacement } from './placement.ts'
+import type { OwnerRunCanvas } from '../ownerRun.ts'
 
 /**
  * One canvas tool, defined once: what MCP clients list and call, and what the
@@ -131,6 +132,8 @@ export interface ToolContext {
   readonly notes: ToolNotes
   /** a resident run's bookkeeping; absent over MCP */
   readonly run?: RunHooks
+  /** the Rust owner this run edits through, under CANVAS_OWNER=rust */
+  readonly owner?: OwnerRunCanvas
 }
 
 /** One shared tool. `input` is the zod shape MCP registers and validates; the resident's schema is built from it. */

@@ -1189,7 +1189,7 @@ fn empty_comment(
         x: None,
         y: None,
         from_name: from.to_owned(),
-        from_user_id: Some(from_user_id.to_owned()),
+        from_user_id: (!from_user_id.is_empty()).then(|| from_user_id.to_owned()),
         text: text.to_owned(),
         at,
         for_agent: false,
