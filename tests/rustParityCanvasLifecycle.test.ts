@@ -337,6 +337,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
           statuses: frameStatuses,
         })
       }
+      expect((await (await owner.get(base)).json()).frameStatuses).toEqual(frameStatuses)
       a.send({ type: 'frames:load', frameIds: [frame.id, frame.id] })
       await until(() => a.messages.some((m) => m.type === 'frames:html'), 'frame html')
       expect(a.messages.find((m) => m.type === 'frames:html')).toMatchObject({

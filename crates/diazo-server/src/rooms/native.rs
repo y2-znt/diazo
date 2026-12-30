@@ -299,9 +299,6 @@ fn build() -> &'static str {
     })
 }
 impl Room {
-    pub(crate) fn is_empty(&self) -> bool {
-        lock(&self.people).is_empty()
-    }
     pub(crate) async fn act(
         self: &Arc<Self>,
         state: &CanvasState,

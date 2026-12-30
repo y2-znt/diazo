@@ -499,7 +499,6 @@ impl CanvasOwner {
     pub(crate) async fn workspace_statuses(&self, workspace: &str, statuses: serde_json::Value) {
         let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
             .values()
-            .filter(|entry| !entry.room.is_empty())
             .cloned()
             .collect();
         for entry in entries {
@@ -1119,6 +1118,21 @@ impl CanvasActor {
                 } => {
                     self.note_wait(queued_at);
                     let result = if self.ensure_loaded(queued_at).await.is_ok() {
+                        if let Action::FrameStatuses {
+                            workspace,
+                            statuses,
+                        } = action.as_ref()
+                            && let Some(state) = self.state.as_mut()
+                            && state.workspace_id.as_deref() == Some(workspace.as_str())
+                        {
+                            let next = JsValue::from_serde(statuses).canonical();
+                            let bytes = self.entry.bytes.load(Ordering::Acquire);
+                            self.entry.bytes.store(
+                                bytes + next.weight() - state.frame_statuses.weight(),
+                                Ordering::Release,
+                            );
+                            state.frame_statuses = next;
+                        }
                         Ok(self
                             .entry
                             .room
