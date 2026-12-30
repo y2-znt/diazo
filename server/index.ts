@@ -204,7 +204,7 @@ import { exportComposition } from './motionTools.ts'
 import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
-import { ModelAccountsUnavailable, rustAway } from './rustOwned.ts'
+import { ModelAccountsUnavailable, canvasRoleFromRust, rustAway, type RustCanvasRole } from './rustOwned.ts'
 import * as mcpConnections from './mcpConnections.ts'
 import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
@@ -3351,15 +3351,41 @@ app.post('/api/canvases/:id/proposals/:pid', (req, res) => {
    URL out. Same createAsset pipeline as the MCP ticket flow — the bytes are
    sniffed for the real type and capped at 5 MB. express.json ignores the
    image content-type, so express.raw here sees the untouched stream. */
+/* DIA-60-5: under the canvas owner trial the edit role is Rust's call; Node
+   stores nothing when Rust does not answer or refuses the decision. */
+async function requireCanvasEditFromRust(req: express.Request, res: express.Response, canvasId: string) {
+  let decision: RustCanvasRole
+  try {
+    decision = await canvasRoleFromRust(canvasId, req.headers.cookie)
+  } catch {
+    res.status(503).json({ error: 'the server is not available, try again' })
+    return false
+  }
+  if (!decision.exists) {
+    res.status(404).json({ error: 'not found' })
+    return false
+  }
+  if (!decision.role) {
+    res.status(403).json({ error: 'this canvas is private — ask the owner for access' })
+    return false
+  }
+  if (decision.role !== 'edit') {
+    res.status(403).json({ error: ROLE_DENIED.edit, role: decision.role })
+    return false
+  }
+  return true
+}
+
 app.post(
   '/api/canvases/:id/assets',
   express.raw({ type: () => true, limit: MAX_ASSET_BYTES + 1024 }),
   async (req, res) => {
-    const c = requireCanvas(req, res, req.params.id, 'edit')
-    if (!c) return
+    if (env.DIAZO_TEST_CANVAS_OWNER) {
+      if (!(await requireCanvasEditFromRust(req, res, req.params.id))) return
+    } else if (!requireCanvas(req, res, req.params.id, 'edit')) return
     try {
       const asset = await createAsset(Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0), {
-        canvasId: c.id,
+        canvasId: req.params.id,
         ownerId: req.user!.id,
         uploadedBy: req.user!.name,
       })

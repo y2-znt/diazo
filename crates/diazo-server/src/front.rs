@@ -239,6 +239,10 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             "/internal/test/canvases/{canvas}/access",
             get(canvas_access),
         );
+        router = router.route(
+            "/internal/canvas-owner/role/{canvas}",
+            get(canvas_owner_role),
+        );
     }
     if front.parts.canvas_edits.is_some() || front.parts.canvas_owner.is_some() {
         router = router.route(
@@ -439,6 +443,39 @@ async fn canvas_access(
     access
         .snapshot_answer(&canvas, &headers, message, editing)
         .await
+}
+
+async fn canvas_owner_role(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(canvas): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(access) = front.parts.canvas_access.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !access.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match access.role_decision(&headers, &canvas).await {
+        Ok(decision) => Json(serde_json::json!({
+            "exists": decision.exists,
+            "role": decision.role.map(|role| role.as_str()),
+        }))
+        .into_response(),
+        Err(error) => {
+            eprintln!(
+                "canvas role decision failed: {}",
+                crate::database::reasons(&*error)
+            );
+            crate::canvas_owner::error_response(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::node::AWAY,
+            )
+            .await
+        }
+    }
 }
 
 async fn model_account_change(
