@@ -849,6 +849,7 @@ describe.skipIf(!binary)('Rust canvas owner keeps memory, evicts idle canvases a
     const initial = await memoryEqualsDb(PARITY)
     expect(initial.frames).toHaveLength(4)
     await memoryEqualsDb(PARITY, `?pageId=${PARITY}:p2`)
+    await memoryEqualsDb(PARITY, `?pageId=${PARITY}%3Ap2`)
     await commentsEqualDb(PARITY)
 
     const version = (id: string, html: string, savedAt: number, extra: Record<string, unknown> = {}) => ({

@@ -130,9 +130,9 @@ pub(crate) fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
     }
 }
 
-/// One query value as Express reads it (`decodeURIComponent`), so a page id
-/// written with `:` or as `%3A` names the same page. A `+` stays a literal
-/// plus and is not a page id.
+/// One percent-decoded query value, so a page id written with `:` or as
+/// `%3A` names the same page. Express reads `+` as a space; here it stays a
+/// plus. Neither is a plain page id, so the request is not ours.
 fn decoded_query(raw: &str) -> Option<String> {
     percent_decode_str(raw)
         .decode_utf8()
