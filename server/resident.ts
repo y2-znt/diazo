@@ -117,7 +117,7 @@ import {
   type RepoRequest,
 } from '../shared/localRepo.ts'
 import { lintAndStore, lintFrame } from './lint.ts'
-import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, readOwnerCanvas } from './canvasOwner.ts'
+import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, probeOwner, readOwnerCanvas } from './canvasOwner.ts'
 import { OwnerRunCanvas } from './ownerRun.ts'
 import { rustIsInFront } from './rustFront.ts'
 import type { FrameLint } from '../shared/slopRules.ts'
@@ -170,6 +170,16 @@ export function onFeedback(canvasId: string) {
   } else agentRunner.request(canvasId)
 }
 
+/** Rust answers now: a hung process still counts as in front. */
+async function ownerAnswers(): Promise<boolean> {
+  try {
+    await probeOwner()
+    return true
+  } catch (error) {
+    return !ownerUnavailable(error)
+  }
+}
+
 /** Work every agent that has something waiting, one at a time. Re-checking the
  *  queue between runs is what carries a card into its next pipeline stage.
  *  The runner calls it; each card, ask or review it takes is leased there. */
@@ -184,17 +194,20 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
   /* the canvas stays loaded for every run of the sweep, however long a
      model turn takes (store.evictIdle) */
   let release = () => {}
+  const retryLater = () => {
+    if (rustIsInFront()) setTimeout(() => onFeedback(canvasId), 5_000).unref()
+  }
   try {
     closeIdleReviews(canvasId)
     /* only a canvas with work is loaded: wake() sweeps every canvas a person
        can edit, and loading them all would undo the per-canvas load */
     if (!actions.pendingWorkAgents(canvasId).length) return
     if (canvasOwnerRust()) {
-      if (!rustIsInFront()) return
+      if (!(await ownerAnswers())) return retryLater()
       try {
         await holdCanvasInOwner(canvasId, true)
       } catch (error) {
-        if (ownerUnavailable(error)) return
+        if (ownerUnavailable(error)) return retryLater()
       }
       release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
     } else {
@@ -202,11 +215,17 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
       release = store.hold(canvasId)
     }
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
-      if (canvasOwnerRust() && !rustIsInFront()) break
+      if (canvasOwnerRust() && !(await ownerAnswers())) {
+        retryLater()
+        break
+      }
       const next = actions.pendingWorkAgents(canvasId).find((name) => !idle.has(name))
       if (!next) break
       const outcome = await runAgent(canvasId, next, stalled, runner)
-      if (outcome === 'owner-down' || (canvasOwnerRust() && !rustIsInFront())) break
+      if (outcome === 'owner-down') {
+        retryLater()
+        break
+      }
       if (outcome === 'idle') {
         idle.add(next)
         continue
