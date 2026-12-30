@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, Method, Uri},
     response::Response,
 };
+use percent_encoding::percent_decode_str;
 use tokio::time::timeout;
 
 use crate::{
@@ -28,11 +29,11 @@ pub struct CanvasRoute {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Asked<'a> {
-    Canvas { id: &'a str, page: Option<&'a str> },
-    Guideline { canvas: &'a str, name: &'a str },
-    FrameVersion { frame: &'a str, id: &'a str },
-    FrameVersions { frame: &'a str },
+pub(crate) enum Asked {
+    Canvas { id: String, page: Option<String> },
+    Guideline { canvas: String, name: String },
+    FrameVersion { frame: String, id: String },
+    FrameVersions { frame: String },
 }
 
 impl CanvasRoute {
@@ -47,7 +48,7 @@ impl CanvasRoute {
         let on = asked.on();
         let (role, json) = in_time(async {
             let role = self.access.role(headers, on).await?;
-            Some((role, self.read(asked, role).await?))
+            Some((role, self.read(&asked, role).await?))
         })
         .await?;
         let response = json.answer(headers).await;
@@ -56,9 +57,14 @@ impl CanvasRoute {
         (now == role).then_some(response)
     }
 
-    async fn read(&self, asked: Asked<'_>, role: &'static str) -> Option<Arc<Json>> {
+    async fn read(&self, asked: &Asked, role: &'static str) -> Option<Arc<Json>> {
         match asked {
-            Asked::Canvas { id, page } => self.canvases.as_ref()?.open(id, role, page).await,
+            Asked::Canvas { id, page } => {
+                self.canvases
+                    .as_ref()?
+                    .open(id, role, page.as_deref())
+                    .await
+            }
             Asked::Guideline { canvas, name } => {
                 self.history.of_guideline(canvas, name).await.map(Arc::new)
             }
@@ -70,9 +76,9 @@ impl CanvasRoute {
     }
 }
 
-impl<'a> Asked<'a> {
-    fn on(&self) -> On<'a> {
-        match *self {
+impl Asked {
+    fn on(&self) -> On<'_> {
+        match self {
             Asked::Canvas { id, .. } => On::Canvas(id),
             Asked::Guideline { canvas, .. } => On::Canvas(canvas),
             Asked::FrameVersion { frame, .. } | Asked::FrameVersions { frame } => On::Frame(frame),
@@ -89,7 +95,7 @@ async fn in_time<T>(work: impl Future<Output = Option<T>>) -> Option<T> {
 
 /// What is asked for, when it is written as the app writes it. The other ways
 /// Express reads an address are its own business.
-pub(crate) fn asked<'a>(method: &Method, uri: &'a Uri) -> Option<Asked<'a>> {
+pub(crate) fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
     if method != Method::GET {
         return None;
     }
@@ -97,22 +103,41 @@ pub(crate) fn asked<'a>(method: &Method, uri: &'a Uri) -> Option<Asked<'a>> {
     match (path.as_slice(), uri.query()) {
         (&["canvases", id], query) => {
             let page = match query {
-                Some(query) => Some(query.strip_prefix("pageId=")?),
+                Some(query) => Some(decoded_query(query.strip_prefix("pageId=")?)?),
                 None => None,
             };
-            (is_plain(id) && page.is_none_or(is_plain_page)).then_some(Asked::Canvas { id, page })
+            (is_plain(id) && page.as_deref().is_none_or(is_plain_page)).then(|| Asked::Canvas {
+                id: id.to_owned(),
+                page,
+            })
         }
         (&["canvases", canvas, "guidelines", name, "history"], None) => {
-            (is_plain(canvas) && is_plain_name(name)).then_some(Asked::Guideline { canvas, name })
+            (is_plain(canvas) && is_plain_name(name)).then(|| Asked::Guideline {
+                canvas: canvas.to_owned(),
+                name: name.to_owned(),
+            })
         }
         (&["frames", frame, "versions", id], None) => {
-            (is_plain(frame) && is_plain(id)).then_some(Asked::FrameVersion { frame, id })
+            (is_plain(frame) && is_plain(id)).then(|| Asked::FrameVersion {
+                frame: frame.to_owned(),
+                id: id.to_owned(),
+            })
         }
-        (&["frames", frame, "versions"], None) => {
-            is_plain(frame).then_some(Asked::FrameVersions { frame })
-        }
+        (&["frames", frame, "versions"], None) => is_plain(frame).then(|| Asked::FrameVersions {
+            frame: frame.to_owned(),
+        }),
         _ => None,
     }
+}
+
+/// One query value as Express reads it (`decodeURIComponent`), so a page id
+/// written with `:` or as `%3A` names the same page. A `+` stays a literal
+/// plus and is not a page id.
+fn decoded_query(raw: &str) -> Option<String> {
+    percent_decode_str(raw)
+        .decode_utf8()
+        .ok()
+        .map(|value| value.into_owned())
 }
 
 /// The first page of a canvas is named `<canvas>:page1`.
@@ -138,7 +163,11 @@ mod tests {
 
     #[test]
     fn a_plain_address_is_ours() {
-        let canvas = |id, page| Asked::Canvas { id, page };
+        let canvas = |id: &str, page: Option<&str>| Asked::Canvas {
+            id: id.to_owned(),
+            page: page.map(str::to_owned),
+        };
+        let text = |value: &str| value.to_owned();
         for (uri, expected) in [
             ("/api/canvases/a_B-9", canvas("a_B-9", None)),
             ("/api/canvases/a?pageId=page-1", canvas("a", Some("page-1"))),
@@ -147,22 +176,27 @@ mod tests {
                 canvas("a", Some("a:page1")),
             ),
             (
+                "/api/canvases/a?pageId=a%3Apage1",
+                canvas("a", Some("a:page1")),
+            ),
+            ("/api/canvases/a?pageId=%78", canvas("a", Some("x"))),
+            (
                 "/api/canvases/a/guidelines/Design.md/history",
                 Asked::Guideline {
-                    canvas: "a",
-                    name: "Design.md",
+                    canvas: text("a"),
+                    name: text("Design.md"),
                 },
             ),
             (
                 "/api/frames/f/versions/v-1",
                 Asked::FrameVersion {
-                    frame: "f",
-                    id: "v-1",
+                    frame: text("f"),
+                    id: text("v-1"),
                 },
             ),
             (
                 "/api/frames/f/versions",
-                Asked::FrameVersions { frame: "f" },
+                Asked::FrameVersions { frame: text("f") },
             ),
         ] {
             let uri = Uri::from_static(uri);
@@ -186,7 +220,9 @@ mod tests {
             "/api/canvases/a?pageId=x&pageId=y",
             "/api/canvases/a?pageId[]=x",
             "/api/canvases/a?pageId=x+y",
-            "/api/canvases/a?pageId=%78",
+            "/api/canvases/a?pageId=a%2Fb",
+            "/api/canvases/a?pageId=%3A",
+            "/api/canvases/a?pageId=%ZZ",
             "/api/canvases/a?pageId=:",
             "/api/canvases/a?pageid=x",
             "/api/canvases/a?v=1",
