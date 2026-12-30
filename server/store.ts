@@ -997,6 +997,41 @@ class Store {
     return c
   }
 
+  applyAnnotation(frame: Frame): void {
+    const canvas = this.canvases.get(frame.canvasId)
+    if (!canvas) return
+    const current = this.getFrame(frame.id)
+    if (!current) {
+      this.frameIndex.set(frame.id, canvas.id)
+      canvas.frames.push(frame)
+      canvas.frames.sort(byStack)
+    } else if (current.canvasId === canvas.id && current.updatedAt <= frame.updatedAt) {
+      current.html = frame.html
+      current.updatedAt = frame.updatedAt
+      current.updatedBy = frame.updatedBy
+    }
+    canvas.updatedAt = Math.max(canvas.updatedAt, frame.updatedAt)
+  }
+
+  /** A guideline Rust committed (DIA-60-5): memory only, keeping Node's own
+   *  order and empty-list behavior after deleting the last doc. */
+  applyGuideline(canvasId: string, name: string, doc: GuidelineDoc | null, updatedAt?: number): boolean {
+    const c = this.canvases.get(canvasId)
+    if (!c) return false
+    const docs = (c.guidelines ??= [])
+    const at = docs.findIndex((d) => d.name === name)
+    if (doc) {
+      if (at === -1) {
+        docs.push(doc)
+        docs.sort((a, b) => a.name.localeCompare(b.name))
+      } else docs[at] = doc
+    } else if (at !== -1) {
+      docs.splice(at, 1)
+    }
+    if (updatedAt !== undefined) c.updatedAt = updatedAt
+    return true
+  }
+
   addMemberInMemory(id: string, userId: string): void {
     const c = this.canvases.get(id)
     if (!c || c.ownerId === userId) return

@@ -818,6 +818,8 @@ if (versionsFile) {
     'guide',
     'tokens',
     'composition',
+    'guidelines',
+    'comment',
   ])
   const isOwnerRoomMessage = (value: unknown) =>
     !!value &&

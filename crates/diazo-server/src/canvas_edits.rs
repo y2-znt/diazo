@@ -3412,6 +3412,16 @@ fn apply_route_approval(
     Ok((steps, body, vec![message]))
 }
 
+/// The frame upsert (with its asset references) an owner route writes after
+/// changing a frame's HTML in place, as a stamp of `data-doop-id` does.
+pub(crate) fn frame_updated_steps(frame: &CanvasFrame) -> Vec<Step> {
+    owner_frame_steps(frame, FRAME_UPSERT)
+}
+
+pub(crate) fn canvas_touch(canvas: &str, at: i64) -> Step {
+    (CANVAS_TOUCH, vec![text(canvas), bigint(at)])
+}
+
 pub(crate) fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step> {
     let mut steps = vec![(
         write_frame,

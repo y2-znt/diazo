@@ -1422,6 +1422,16 @@ function trimCommentLog(list: ElementComment[]) {
   list.splice(0, list.length, ...kept)
 }
 
+/** A comment row Rust committed (DIA-60-5): memory only, in the same
+ *  newest-first window as postComment. The room message comes from Rust. */
+export function rustCommentAdded(canvasId: string, comment: ElementComment): void {
+  const list = commentLog.get(canvasId) ?? []
+  if (list.some((c) => c.id === comment.id)) return
+  list.unshift(comment)
+  trimCommentLog(list)
+  commentLog.set(canvasId, list)
+}
+
 export function getReviews(canvasId: string): Review[] {
   return reviewLog.get(canvasId) ?? []
 }

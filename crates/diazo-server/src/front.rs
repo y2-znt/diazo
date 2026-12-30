@@ -37,6 +37,7 @@ use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
     canvas_access::CanvasAccess,
+    canvas_content::{self, ContentRoutes},
     canvas_design::{self, DesignRoutes},
     canvas_edits::CanvasEdits,
     canvas_frames::{self, FrameRoutes},
@@ -105,6 +106,7 @@ pub struct Parts {
     pub canvas_owner: Option<Arc<CanvasOwner>>,
     pub frame_routes: Option<FrameRoutes>,
     pub design_routes: Option<DesignRoutes>,
+    pub content_routes: Option<ContentRoutes>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
@@ -701,6 +703,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         && let Some(asked) = canvas_design::asked(request.method(), request.uri())
     {
         return design.answer(asked, request).await;
+    }
+    if protocol.is_none()
+        && let Some(content) = &front.parts.content_routes
+        && let Some(asked) = canvas_content::asked(request.method(), request.uri())
+    {
+        return content.answer(asked, request).await;
     }
     if peer.ip().to_canonical().is_loopback()
         && protocol.is_none()

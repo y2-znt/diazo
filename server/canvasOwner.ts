@@ -5,12 +5,25 @@ import * as t from './db/schema.ts'
 import { loadCanvasForResync } from './db/persist.ts'
 import { canvasChanged, readsVersions } from './canvasVersions.ts'
 import { store } from './store.ts'
-import { forgetRustDeletedCanvas, resolveActor, rustRenamedCanvas, rustSetCanvasThumbnail } from './actions.ts'
+import {
+  forgetRustDeletedCanvas,
+  resolveActor,
+  rustCommentAdded,
+  rustRenamedCanvas,
+  rustSetCanvasThumbnail,
+} from './actions.ts'
 import { emailShare } from './canvasShares.ts'
 import { notifyUsers } from './userEvents.ts'
 import { copyLibrary } from './libraries.ts'
 import type { DesignToken } from '../shared/designTokens.ts'
-import type { Canvas, CanvasGuide, CanvasPageInfo, CommunityCategory } from '../shared/types.ts'
+import type {
+  Canvas,
+  CanvasGuide,
+  CanvasPageInfo,
+  CommunityCategory,
+  ElementComment,
+  GuidelineDoc,
+} from '../shared/types.ts'
 
 /**
  * For the canvas lifecycle Rust owns under the trial setting
@@ -44,6 +57,8 @@ interface CanvasOwnerEvent {
   guides?: CanvasGuide[]
   tokenThemes?: string[]
   tokens?: DesignToken[]
+  doc?: GuidelineDoc | null
+  comment?: ElementComment
 }
 
 interface Hooks {
@@ -200,6 +215,39 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       if (event.tokens !== undefined) fields.tokens = event.tokens
       if (!store.applyCanvasFields(id, fields)) return
       canvasChanged(id)
+      return
+    }
+    case 'guideline': {
+      const id = event.canvasId ?? ''
+      const name = typeof event.name === 'string' ? event.name : ''
+      if (!id || !name) return
+      const doc = event.doc && typeof event.doc === 'object' ? (event.doc as GuidelineDoc) : null
+      const updatedAt = typeof event.updatedAt === 'number' ? event.updatedAt : undefined
+      if (!store.applyGuideline(id, name, doc, updatedAt)) return
+      canvasChanged(id)
+      return
+    }
+    case 'annotation': {
+      const id = event.canvasId
+      if (!id) return
+      if (event.frameId) {
+        const [row] = await db.select().from(t.frames).where(eq(t.frames.id, event.frameId))
+        if (row && row.canvasId === id) {
+          store.applyAnnotation({
+            ...row,
+            pageId: row.pageId ?? undefined,
+            demo: row.demo ?? undefined,
+            hidden: row.hidden ?? undefined,
+            locked: row.locked ?? undefined,
+            z: row.z ?? undefined,
+            rotation: row.rotation ?? undefined,
+            lint: row.lint ?? undefined,
+            checks: row.checks ?? undefined,
+          })
+          canvasChanged(id)
+        }
+      }
+      if (event.comment) rustCommentAdded(id, event.comment)
       return
     }
     case 'resync': {

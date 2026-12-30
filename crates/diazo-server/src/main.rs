@@ -16,6 +16,7 @@ use diazo_server::{
     agent_default::AgentDefault,
     agent_keys::AgentKeys,
     canvas_access::CanvasAccess,
+    canvas_content::ContentRoutes,
     canvas_design::DesignRoutes,
     canvas_edits::CanvasEdits,
     canvas_frames::FrameRoutes,
@@ -230,6 +231,12 @@ async fn serve_http() -> Result<(), Failure> {
                         }
                         _ => None,
                     };
+                    let content_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => {
+                            Some(ContentRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
+                        _ => None,
+                    };
                     let canvas_load = if cfg!(debug_assertions)
                         && !production
                         && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1")
@@ -273,6 +280,7 @@ async fn serve_http() -> Result<(), Failure> {
                         canvas_owner,
                         frame_routes,
                         design_routes,
+                        content_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {
