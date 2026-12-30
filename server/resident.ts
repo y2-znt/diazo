@@ -170,6 +170,17 @@ export function onFeedback(canvasId: string) {
   } else agentRunner.request(canvasId)
 }
 
+/** Rust answers now: a hung process still counts as in front. */
+async function ownerAnswers(canvasId: string): Promise<boolean> {
+  try {
+    await holdCanvasInOwner(canvasId, true)
+    await holdCanvasInOwner(canvasId, false)
+    return true
+  } catch (error) {
+    return !ownerUnavailable(error)
+  }
+}
+
 /** Work every agent that has something waiting, one at a time. Re-checking the
  *  queue between runs is what carries a card into its next pipeline stage.
  *  The runner calls it; each card, ask or review it takes is leased there. */
@@ -184,6 +195,9 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
   /* the canvas stays loaded for every run of the sweep, however long a
      model turn takes (store.evictIdle) */
   let release = () => {}
+  const retryLater = () => {
+    if (rustIsInFront()) setTimeout(() => onFeedback(canvasId), 5_000).unref()
+  }
   try {
     closeIdleReviews(canvasId)
     /* only a canvas with work is loaded: wake() sweeps every canvas a person
@@ -194,7 +208,7 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
       try {
         await holdCanvasInOwner(canvasId, true)
       } catch (error) {
-        if (ownerUnavailable(error)) return
+        if (ownerUnavailable(error)) return retryLater()
       }
       release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
     } else {
@@ -202,11 +216,17 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
       release = store.hold(canvasId)
     }
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
-      if (canvasOwnerRust() && !rustIsInFront()) break
+      if (canvasOwnerRust() && !(await ownerAnswers(canvasId))) {
+        retryLater()
+        break
+      }
       const next = actions.pendingWorkAgents(canvasId).find((name) => !idle.has(name))
       if (!next) break
       const outcome = await runAgent(canvasId, next, stalled, runner)
-      if (outcome === 'owner-down' || (canvasOwnerRust() && !rustIsInFront())) break
+      if (outcome === 'owner-down') {
+        retryLater()
+        break
+      }
       if (outcome === 'idle') {
         idle.add(next)
         continue
