@@ -9,7 +9,8 @@ import { forgetRustDeletedCanvas, resolveActor, rustRenamedCanvas, rustSetCanvas
 import { emailShare } from './canvasShares.ts'
 import { notifyUsers } from './userEvents.ts'
 import { copyLibrary } from './libraries.ts'
-import type { Canvas, CommunityCategory } from '../shared/types.ts'
+import type { DesignToken } from '../shared/designTokens.ts'
+import type { Canvas, CanvasGuide, CanvasPageInfo, CommunityCategory } from '../shared/types.ts'
 
 /**
  * For the canvas lifecycle Rust owns under the trial setting
@@ -39,6 +40,10 @@ interface CanvasOwnerEvent {
   publishedAt?: number
   description?: string | null
   category?: string | null
+  pages?: CanvasPageInfo[]
+  guides?: CanvasGuide[]
+  tokenThemes?: string[]
+  tokens?: DesignToken[]
 }
 
 interface Hooks {
@@ -182,6 +187,19 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       forgetPendingMemberNotice(id)
       canvasChanged(id)
       forgetRustDeletedCanvas(id)
+      return
+    }
+    case 'design': {
+      const id = event.canvasId ?? ''
+      if (!id) return
+      const fields: Parameters<typeof store.applyCanvasFields>[1] = {}
+      if (event.updatedAt !== undefined) fields.updatedAt = event.updatedAt
+      if (event.pages !== undefined) fields.pages = event.pages
+      if (event.guides !== undefined) fields.guides = event.guides
+      if (event.tokenThemes !== undefined) fields.tokenThemes = event.tokenThemes
+      if (event.tokens !== undefined) fields.tokens = event.tokens
+      if (!store.applyCanvasFields(id, fields)) return
+      canvasChanged(id)
       return
     }
     case 'resync': {

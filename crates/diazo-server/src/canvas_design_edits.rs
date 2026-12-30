@@ -147,6 +147,8 @@ pub(crate) struct DesignApplied {
     pub kind: TokenKind,
     /// Frames restyled by a token or theme edit, whose Node thumbnails drop.
     pub thumbs: Vec<String>,
+    /// The design fields Node memory follows in the canvas owner trial.
+    pub sync: Option<String>,
 }
 
 /// Applies one public design route request to a copy of the canvas state.
@@ -275,6 +277,28 @@ pub(crate) fn apply_design_route(
     };
     thumbs.sort();
     thumbs.dedup();
+    let sync = (!steps.is_empty()).then(|| {
+        JsValue::object(vec![
+            ("kind", JsValue::from("design")),
+            ("canvasId", JsValue::from(next.id.clone())),
+            ("pages", next.pages.value.clone()),
+            (
+                "guides",
+                next.guides
+                    .clone()
+                    .unwrap_or_else(|| JsValue::Array(Vec::new())),
+            ),
+            (
+                "tokenThemes",
+                next.token_themes
+                    .clone()
+                    .unwrap_or_else(|| JsValue::Array(Vec::new())),
+            ),
+            ("tokens", tokens_value(&next)),
+            ("updatedAt", JsValue::from(next.updated_at)),
+        ])
+        .to_json()
+    });
     Ok(DesignApplied {
         state: next,
         steps,
@@ -282,6 +306,7 @@ pub(crate) fn apply_design_route(
         messages,
         kind,
         thumbs,
+        sync,
     })
 }
 

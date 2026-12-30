@@ -2327,12 +2327,13 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       expect(tokens.status).toBe(200)
       expect(writtenBy(tokens)).toBe('rust')
       await until(() => asked.some((entry) => entry.includes('/emit')), 'the room emit', 5000)
-      // never the Node memory: only startup room probes and the room emit
+      // never a read of Node memory: only startup room probes, the room emit
+      // and the design fields told to Node memory
       for (const entry of asked) {
         expect(entry).not.toContain('/internal/canvases')
         expect(entry).not.toContain('/internal/frames')
         expect(entry).toMatch(
-          /^(GET \/internal\/rooms|GET \/internal\/workspaces|POST \/internal\/workspaces|POST \/internal\/rooms\/)/,
+          /^(GET \/internal\/rooms|GET \/internal\/workspaces|POST \/internal\/workspaces|POST \/internal\/rooms\/|POST \/internal\/canvas-owner\/events$)/,
         )
       }
     } finally {

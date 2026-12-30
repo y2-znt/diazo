@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -721,6 +722,22 @@ impl Inner {
             return Err(());
         }
         Ok(receiver)
+    }
+
+    /// Node memory follows the pages, guides and tokens Rust committed, as
+    /// its own design routes would have changed them.
+    async fn sync_design(&self, payload: &str) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return;
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            node.canvas_event(&event),
+        )
+        .await;
     }
 
     /// Node drops the stored previews of restyled frames, as its own restyle
@@ -1535,25 +1552,47 @@ impl CanvasActor {
 
     async fn design(&mut self, op: DesignOp, headers: HeaderMap, queued_at: Instant) -> Response {
         let is_read = op.is_read();
-        if let Err(problem) = self.ensure_loaded(queued_at).await {
-            return match problem {
-                LoadProblem::Refused(repairs) => refusal_response(&headers, &repairs).await,
-                LoadProblem::Missing => {
-                    error_response(&headers, StatusCode::NOT_FOUND, "not found").await
-                }
-                LoadProblem::Unavailable => {
-                    error_response(
-                        &headers,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        if is_read {
-                            LOAD_UNAVAILABLE
-                        } else {
-                            EDIT_UNAVAILABLE
-                        },
+        let mut refreshed = false;
+        loop {
+            if let Err(problem) = self.ensure_loaded(queued_at).await {
+                return match problem {
+                    LoadProblem::Refused(repairs) => refusal_response(&headers, &repairs).await,
+                    LoadProblem::Missing => {
+                        error_response(&headers, StatusCode::NOT_FOUND, "not found").await
+                    }
+                    LoadProblem::Unavailable => {
+                        error_response(
+                            &headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            if is_read {
+                                LOAD_UNAVAILABLE
+                            } else {
+                                EDIT_UNAVAILABLE
+                            },
+                        )
+                        .await
+                    }
+                };
+            }
+            /* A Node-owned route may have written a frame since this actor
+            loaded: read the canvas again before the flow-start check. */
+            let missing_frame = matches!(
+                &op,
+                DesignOp::SetFlowStart { body, .. }
+                    if matches!(
+                        body.get("frameId"),
+                        Some(Value::String(id))
+                            if !self.state.as_ref().is_some_and(|state| state
+                                .frames
+                                .iter()
+                                .any(|frame| &frame.id == id))
                     )
-                    .await
-                }
-            };
+            );
+            if !missing_frame || refreshed {
+                break;
+            }
+            refreshed = true;
+            self.clear_state();
         }
         let now = now_ms();
         let state = self.state.as_ref().expect("loaded canvas").clone();
@@ -1614,6 +1653,9 @@ impl CanvasActor {
                     self.entry.has_state.store(true, Ordering::Release);
                     self.state = Some(applied.state);
                     self.grew = true;
+                    if let Some(sync) = &applied.sync {
+                        self.inner.sync_design(sync).await;
+                    }
                     if !applied.thumbs.is_empty() {
                         let inner = Arc::clone(&self.inner);
                         let thumbs = applied.thumbs;

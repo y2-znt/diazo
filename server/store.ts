@@ -948,6 +948,10 @@ class Store {
       publishedAt?: number | null
       description?: string | null
       category?: string | null
+      pages?: CanvasPageInfo[]
+      guides?: CanvasGuide[]
+      tokenThemes?: string[]
+      tokens?: DesignToken[]
     },
   ): Canvas | undefined {
     const c = this.canvases.get(id)
@@ -979,6 +983,19 @@ class Store {
     if ('category' in fields) {
       if (isCommunityCategory(fields.category)) c.category = fields.category
       else delete c.category
+    }
+    if (fields.pages !== undefined) c.pages = canvasPages({ id: c.id, pages: fields.pages })
+    if (fields.guides !== undefined) {
+      if (fields.guides.length) c.guides = fields.guides
+      else delete c.guides
+    }
+    if (fields.tokenThemes !== undefined) {
+      if (fields.tokenThemes.length) c.tokenThemes = fields.tokenThemes
+      else delete c.tokenThemes
+    }
+    if (fields.tokens !== undefined) {
+      if (fields.tokens.length) c.tokens = fields.tokens
+      else delete c.tokens
     }
     return c
   }
