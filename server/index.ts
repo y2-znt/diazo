@@ -205,7 +205,7 @@ import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
 import { ModelAccountsUnavailable, canvasRoleFromRust, rustAway, type RustCanvasRole } from './rustOwned.ts'
-import { CANVAS_NOT_AVAILABLE, RUST_CANVAS_OFF, canvasGate } from './canvasOwnerMode.ts'
+import { CANVAS_NOT_AVAILABLE, RUST_CANVAS_OFF, RustCanvasUnavailable, canvasGate } from './canvasOwnerMode.ts'
 import { RustOwnedTableWrite } from './db/writeAudit.ts'
 import * as mcpConnections from './mcpConnections.ts'
 import * as backgrounds from './backgrounds.ts'
@@ -5414,7 +5414,7 @@ if (env.isProduction) {
 /* A Node write to a canvas table while Rust owns the canvases is refused
    by the write audit before it reaches Postgres. */
 app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (err instanceof RustOwnedTableWrite) {
+  if (err instanceof RustOwnedTableWrite || err instanceof RustCanvasUnavailable) {
     if (!res.headersSent) res.status(503).json({ error: RUST_CANVAS_OFF })
     return
   }

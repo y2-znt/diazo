@@ -235,6 +235,12 @@ enum Command {
         reply: oneshot::Sender<Response>,
         _busy: Busy,
     },
+    ForgetWorkspace {
+        workspace: String,
+        queued_at: Instant,
+        reply: oneshot::Sender<()>,
+        _busy: Busy,
+    },
     Stop,
 }
 
@@ -429,6 +435,36 @@ impl CanvasOwner {
         Some(ActiveWrite {
             inner: Arc::clone(&self.inner),
         })
+    }
+
+    pub(crate) fn owner_mode(&self) -> bool {
+        self.inner.owner_mode
+    }
+
+    /// Drops cached canvases of a workspace that was deleted, so the next read
+    /// reloads them with the workspace id cleared in Postgres.
+    pub(crate) async fn forget_workspace(&self, workspace: &str) {
+        let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
+            .values()
+            .cloned()
+            .collect();
+        for entry in entries {
+            let receiver = match Inner::submit(
+                &self.inner,
+                &entry.canvas,
+                false,
+                |busy, queued_at, reply| Command::ForgetWorkspace {
+                    workspace: workspace.to_owned(),
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                },
+            ) {
+                Ok(receiver) => receiver,
+                Err(()) => continue,
+            };
+            let _ = receiver.await;
+        }
     }
 
     pub(crate) fn writes_closed(&self) -> bool {
@@ -1307,6 +1343,20 @@ impl CanvasActor {
     async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
         while let Some(command) = receiver.recv().await {
             match command {
+                Command::ForgetWorkspace {
+                    workspace,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    if self.state.as_ref().is_some_and(|state| {
+                        state.workspace_id.as_deref() == Some(workspace.as_str())
+                    }) {
+                        self.clear_state();
+                    }
+                    self.settle(busy, reply, ());
+                }
                 Command::Stop => break,
                 Command::Room {
                     action,

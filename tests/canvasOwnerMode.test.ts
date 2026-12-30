@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { canvasGate } from '../server/canvasOwnerMode.ts'
+import { canvasGate, RUST_CANVAS_OFF } from '../server/canvasOwnerMode.ts'
+import { store } from '../server/store.ts'
 import { auditNodeTableWrite, RustOwnedTableWrite } from '../server/db/writeAudit.ts'
 import { rustBinary } from './rustParityRig.ts'
 import { TSX } from './harness.ts'
@@ -106,8 +107,8 @@ describe('CANVAS_OWNER mode', () => {
     }
   })
 
-  it('refuses an invalid CANVAS_OWNER or missing pieces when Rust starts', async () => {
-    const binary = rustBinary()
+  it.skipIf(!rustBinary())('refuses an invalid CANVAS_OWNER or missing pieces when Rust starts', async () => {
+    const binary = rustBinary()!
     if (!binary) return
     const cwd = mkdtempSync(path.join(tmpdir(), 'diazo-owner-rust-'))
     const base = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' }
@@ -145,5 +146,14 @@ describe('CANVAS_OWNER mode', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
+  })
+
+  it('refuses creating or duplicating a canvas in memory while Rust owns canvases', async () => {
+    stubEnv('CANVAS_OWNER', 'rust')
+    const before = store.canvases.size
+    expect(() => store.createCanvas('Ghost')).toThrow(RUST_CANVAS_OFF)
+    expect(store.canvases.size).toBe(before)
+    await expect(store.duplicateCanvas('any', 'user', 'Owner')).rejects.toThrow(RUST_CANVAS_OFF)
+    expect(store.canvases.size).toBe(before)
   })
 })

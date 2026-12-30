@@ -17,6 +17,10 @@ const OFF_PREFIXES = [
   '/api/feedback',
   '/api/find',
   '/api/library',
+  '/api/libraries',
+  '/api/library-curations',
+  '/api/community',
+  '/mcp',
   '/api/automations',
   '/api/renders',
   '/api/dev-tasks',
@@ -41,6 +45,13 @@ export function canvasGate(method: string, rawPath: string): CanvasGate {
   return null
 }
 
+export class RustCanvasUnavailable extends Error {
+  constructor() {
+    super(RUST_CANVAS_OFF)
+    this.name = 'RustCanvasUnavailable'
+  }
+}
+
 export function canvasWritesNotAllowedHere(): void {
-  if (env.CANVAS_OWNER === 'rust') throw new Error(RUST_CANVAS_OFF)
+  if (env.CANVAS_OWNER === 'rust') throw new RustCanvasUnavailable()
 }

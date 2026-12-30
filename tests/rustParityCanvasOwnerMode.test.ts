@@ -490,6 +490,122 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
         frame.id,
       ])
       expect(rows).toEqual([{ name: 'Card', html: '<p>alive</p>' }])
+
+      // Restarting as node serves every edit Rust confirmed.
+      server.stop()
+      await server.stopped
+      server = await bootNode(db, file)
+      const nodeOwner = await signIn(server, 'killed@test.dev')
+      const restarted = await nodeOwner.get(`/api/canvases/${canvas.id}`)
+      expect(restarted.status).toBe(200)
+      const afterRestart = (await restarted.json()) as {
+        frames: { id: string; name: string; html: string }[]
+      }
+      expect(afterRestart.frames.find((f) => f.id === frame.id)).toMatchObject({
+        name: 'Card',
+        html: '<p>alive</p>',
+      })
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('refuses MCP, libraries and community in owner mode without creating ghost canvases', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile('mcp-libraries')
+    const server = await bootRustOwner(db, file)
+    try {
+      const owner = await new Client(server).signUp('mcp@test.dev', 'MCP')
+      const created = await owner.post('/api/canvases', { name: 'Real canvas' })
+      expect(created.status).toBe(200)
+      const before = await db.pg.query<{ n: number }>('select count(*)::int as n from canvases')
+      const refusals: [string, string, unknown?][] = [
+        [
+          'POST',
+          '/mcp',
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'list_canvases', arguments: {} },
+          },
+        ],
+        [
+          'POST',
+          '/mcp',
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'create_canvas', arguments: { name: 'Ghost canvas' } },
+          },
+        ],
+        ['GET', '/api/libraries'],
+        ['POST', '/api/libraries/new', { name: 'Ghost library' }],
+        ['GET', '/api/community'],
+        ['GET', '/api/library-curations'],
+      ]
+      for (const [method, url, body] of refusals) {
+        const res = await owner.req(url, {
+          method,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        })
+        expect(res.status, `${method} ${url}`).toBe(503)
+        expect(await res.json()).toEqual({ error: 'not available while Rust owns the canvases' })
+      }
+      const after = await db.pg.query<{ n: number }>('select count(*)::int as n from canvases')
+      expect(after).toEqual(before)
+    } finally {
+      server.stop()
+      await server.stopped
+      await db.remove()
+    }
+  })
+
+  it('detaches a deleted workspace canvases in Rust and Node serves them again', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile('workspace-delete')
+    let server: Server | undefined
+    try {
+      server = await bootRustOwner(db, file)
+      const owner = await new Client(server).signUp('ws-owner@test.dev', 'Workspace')
+      const workspaceRes = await owner.post('/api/workspaces', { name: 'Team copy' })
+      expect(workspaceRes.status, await workspaceRes.clone().text()).toBe(200)
+      const workspace = (await workspaceRes.json()) as { id: string }
+      const canvasRes = await owner.post('/api/canvases', {
+        name: 'In workspace',
+        workspaceId: workspace.id,
+      })
+      expect(canvasRes.status, await canvasRes.clone().text()).toBe(200)
+      const canvas = (await canvasRes.json()) as { id: string; workspaceId?: string }
+      expect(canvas.workspaceId).toBe(workspace.id)
+      const inMemory = await owner.get(`/api/canvases/${canvas.id}`)
+      expect(inMemory.status).toBe(200)
+      expect(((await inMemory.json()) as { workspaceId?: string }).workspaceId).toBe(workspace.id)
+
+      const removed = await owner.delete(`/api/workspaces/${workspace.id}`)
+      expect(removed.status, await removed.clone().text()).toBe(200)
+      const rows = await db.pg.query<{ workspace_id: string | null }>(
+        'select workspace_id from canvases where id = $1',
+        [canvas.id],
+      )
+      expect(rows).toEqual([{ workspace_id: null }])
+      const detached = await owner.get(`/api/canvases/${canvas.id}`)
+      expect(detached.status).toBe(200)
+      expect((await detached.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
+
+      server.stop()
+      await server.stopped
+      server = await bootNode(db, file)
+      const nodeOwner = await signIn(server, 'ws-owner@test.dev')
+      const afterReturn = await nodeOwner.get(`/api/canvases/${canvas.id}`)
+      expect(afterReturn.status).toBe(200)
+      expect((await afterReturn.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
+      expect((await nodeOwner.get(`/api/workspaces/${workspace.id}`)).status).toBe(404)
     } finally {
       if (server) {
         server.stop()
