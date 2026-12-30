@@ -56,7 +56,7 @@ export interface Room50Result {
   startedAt: string
   durationSec: number
   warmupSec: number
-  agent: 'substitute-outside-agent'
+  agent: 'substitute-outside-agent' | 'real-agent'
   build: {
     commit: string | null
     binary: string | null
@@ -135,6 +135,7 @@ export interface Room50Result {
     queueMaxDepth: number | null
     queueMaxWaitMs: number | null
   } | null
+  agentRuns?: AgentRunSample[]
   resources: {
     node: ProcessStats | null
     rust: ProcessStats | null
@@ -158,6 +159,24 @@ export interface Room50Result {
     parseErrors: number
     notes: string[]
   }
+}
+
+/** One real agent run during a pass: released when the bench opens its gate. */
+export interface AgentRunSample {
+  runId: string
+  frameId: string
+  marker: string
+  /** Milliseconds after the recording phase started; null if never released. */
+  releasedAtMs: number | null
+  /** Release to the frame's HTML carrying the marker in Postgres. */
+  appliedMs: number | null
+  /** Release to the last of the 50 clients receiving the frame:updated with the marker. */
+  lastClientMs: number | null
+  deliveredClients: number
+  runState: string | null
+  runError: string | null
+  ok: boolean
+  detail: string | null
 }
 
 export interface DatasetFrame {
@@ -294,6 +313,26 @@ const ROWS: Row[] = [
   { metric: 'HTTP hot frame PATCH — p95', unit: 'ms', pick: opPick('hot-patch') },
   { metric: 'HTTP cold frame PATCH — p95', unit: 'ms', pick: opPick('cold-patch') },
   { metric: 'HTTP frame HTML edit (agent substitute) — p95', unit: 'ms', pick: opPick('agent-substitute') },
+  {
+    metric: 'Agent edit released → DB commit — max',
+    unit: 'ms',
+    pick: direct((result) => {
+      const values = (result.agentRuns ?? [])
+        .map((run) => run.appliedMs)
+        .filter((value): value is number => typeof value === 'number')
+      return values.length ? Math.max(...values) : null
+    }),
+  },
+  {
+    metric: 'Agent edit released → last of 50 clients — max',
+    unit: 'ms',
+    pick: direct((result) => {
+      const values = (result.agentRuns ?? [])
+        .map((run) => run.lastClientMs)
+        .filter((value): value is number => typeof value === 'number')
+      return values.length ? Math.max(...values) : null
+    }),
+  },
   { metric: 'HTTP frame create — p95', unit: 'ms', pick: opPick('frame-create') },
   { metric: 'HTTP frame delete — p95', unit: 'ms', pick: opPick('frame-delete') },
   { metric: 'HTTP comment create — p95', unit: 'ms', pick: opPick('comment-create') },
@@ -511,6 +550,17 @@ export function compareResults(rust: Room50Result[], node: Room50Result[]): Room
           : `Rust ${broadcast95.rustMedian} ms, Node ${broadcast95.nodeMedian} ms, delta ${broadcast95.delta.toFixed(3)} ms`,
     },
   ]
+  const agentRuns = all.flatMap((result) => result.agentRuns ?? [])
+  const hasAgentRuns = all.some((result) => (result.agentRuns?.length ?? 0) > 0 || result.agent === 'real-agent')
+  if (hasAgentRuns) {
+    const okRuns = agentRuns.filter((run) => run.ok).length
+    const passesWithRuns = all.filter((result) => (result.agentRuns?.length ?? 0) > 0).length
+    checks.push({
+      name: 'Real agent edits: every run finished and reached 50/50 clients',
+      ok: passesWithRuns === all.length && okRuns === agentRuns.length,
+      detail: `${okRuns}/${agentRuns.length} runs ok, ${passesWithRuns}/${all.length} passes with runs`,
+    })
+  }
   return {
     rustPasses: rust.length,
     nodePasses: node.length,
@@ -551,7 +601,14 @@ export function markdownComparison(comparison: Room50Comparison, results: Room50
         `  - ${result.mode} ${result.startedAt}: ${num(m.loadBefore[0], 2)} → ${num(m.loadAfter[0], 2)}, peak ${num(m.loadDuringMax1, 2)} on ${m.cpus} CPUs`,
       )
     }
-    lines.push('- Agent edits: substitute HTTP write, outside the agent (DIA-60-9 not in this pass).')
+    const runs = results.flatMap((result) => result.agentRuns ?? [])
+    if (results.some((result) => result.agent === 'real-agent')) {
+      lines.push(
+        `- Agent edits: ${runs.length} real runner runs through DIA-60-9 on the local test model (no external call), ${runs.filter((run) => run.ok).length} ok.`,
+      )
+    } else {
+      lines.push('- Agent edits: substitute HTTP write, outside the agent (DIA-60-9 not in this pass).')
+    }
   }
   lines.push('', '## Metrics', '')
   lines.push('| Metric | Rust median | Rust passes | Node-only median | Node-only passes | Δ Rust − Node | Threshold |')
