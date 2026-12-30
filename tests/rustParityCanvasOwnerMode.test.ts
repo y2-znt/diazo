@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
+import pg from 'pg'
 import WebSocket from 'ws'
 import { boot, Client, until, type Server } from './harness.ts'
 import { rustBinary, startRust, type RustServer } from './rustParityRig.ts'
@@ -102,6 +103,86 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
       headers: { 'x-diazo-secret': secretOf(file) },
     })
     return { status: res.status, body: (await res.json()) as { ok: boolean; failed?: unknown[] } }
+  }
+
+  const advisoryWaiters = async (db: TestDatabase) => {
+    const rows = await db.pg.query<{ n: number }>(
+      `select count(*)::int as n
+       from pg_locks
+       where locktype = 'advisory' and not granted
+         and database = (select oid from pg_database where datname = current_database())`,
+    )
+    return rows[0]?.n ?? 0
+  }
+
+  async function pauseCanvasWorkspaceWrites(db: TestDatabase) {
+    await db.pg.query(`
+      create or replace function test_pause_canvas_workspace_write() returns trigger language plpgsql as $$
+      begin
+        if NEW.workspace_id is not null then
+          perform pg_advisory_xact_lock(hashtext('test:pause-canvas-workspace-write'));
+        end if;
+        return NEW;
+      end $$
+    `)
+    await db.pg.query('drop trigger if exists test_pause_canvas_workspace_write on canvases')
+    await db.pg.query(`
+      create trigger test_pause_canvas_workspace_write
+        before insert or update of workspace_id on canvases
+        for each row execute function test_pause_canvas_workspace_write()
+    `)
+    const client = new pg.Client({ connectionString: db.pg.url })
+    await client.connect()
+    await client.query(`select pg_advisory_lock(hashtext('test:pause-canvas-workspace-write'))`)
+    let released = false
+    const release = async () => {
+      if (released) return
+      released = true
+      await client.query(`select pg_advisory_unlock(hashtext('test:pause-canvas-workspace-write'))`)
+      await client.end()
+    }
+    return {
+      release,
+      async drop() {
+        await release()
+        await db.pg.query('drop trigger if exists test_pause_canvas_workspace_write on canvases')
+        await db.pg.query('drop function if exists test_pause_canvas_workspace_write()')
+      },
+    }
+  }
+
+  async function pauseWorkspaceDelete(db: TestDatabase) {
+    await db.pg.query(`
+      create or replace function test_pause_workspace_delete() returns trigger language plpgsql as $$
+      begin
+        perform pg_advisory_xact_lock(hashtext('test:pause-workspace-delete'));
+        return OLD;
+      end $$
+    `)
+    await db.pg.query('drop trigger if exists test_pause_workspace_delete on workspaces')
+    await db.pg.query(`
+      create trigger test_pause_workspace_delete
+        before delete on workspaces
+        for each row execute function test_pause_workspace_delete()
+    `)
+    const client = new pg.Client({ connectionString: db.pg.url })
+    await client.connect()
+    await client.query(`select pg_advisory_lock(hashtext('test:pause-workspace-delete'))`)
+    let released = false
+    const release = async () => {
+      if (released) return
+      released = true
+      await client.query(`select pg_advisory_unlock(hashtext('test:pause-workspace-delete'))`)
+      await client.end()
+    }
+    return {
+      release,
+      async drop() {
+        await release()
+        await db.pg.query('drop trigger if exists test_pause_workspace_delete on workspaces')
+        await db.pg.query('drop function if exists test_pause_workspace_delete()')
+      },
+    }
   }
 
   it('round trips Node -> drain -> Rust (edits and room) -> drain -> Node without losing edits', async () => {
@@ -555,6 +636,10 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
         ['GET', '/api/integrations/linear'],
         ['GET', '/api/speech/voices'],
         ['GET', '/api/blender/status'],
+        ['POST', '/ingest/dk_00000000000000000000000000'],
+        ['OPTIONS', '/ingest/dk_00000000000000000000000000'],
+        ['POST', '/local-agent/mcp/run'],
+        ['POST', '/gemini-cloud/mcp/run'],
       ]
       for (const [method, url, body] of refusals) {
         const res = await owner.req(url, {
@@ -648,4 +733,194 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
       await db.remove()
     }
   })
+
+  it('never leaves a canvas in a workspace deleted during a create, move or duplicate', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile('workspace-races')
+    const server = await bootRustOwner(db, file)
+    try {
+      const owner = await new Client(server).signUp('ws-race@test.dev', 'Race Owner')
+      const makeWorkspace = async (name: string) => {
+        const res = await owner.post('/api/workspaces', { name })
+        expect(res.status, await res.clone().text()).toBe(200)
+        return (await res.json()) as { id: string }
+      }
+      const makeCanvas = async (body: Record<string, unknown>) => {
+        const res = await owner.post('/api/canvases', body)
+        expect(res.status, await res.clone().text()).toBe(200)
+        return (await res.json()) as { id: string; workspaceId?: string }
+      }
+      const canvasWorkspace = async (id: string) =>
+        (
+          await db.pg.query<{ workspace_id: string | null }>('select workspace_id from canvases where id = $1', [id])
+        ).map((row) => row.workspace_id)
+      const workspaceGone = async (id: string) =>
+        (await db.pg.query('select id from workspaces where id = $1', [id])).length === 0
+      const waitForDeleteOrWaiter = async (settled: () => boolean) =>
+        until(
+          async () => settled() || (await advisoryWaiters(db)) >= 2,
+          'the delete to wait for the canvas write',
+          5000,
+        )
+
+      {
+        const workspace = await makeWorkspace('Race create')
+        const pause = await pauseCanvasWorkspaceWrites(db)
+        let deleteSettled = false
+        try {
+          const creating = owner.post('/api/canvases', { name: 'Created during delete', workspaceId: workspace.id })
+          await until(async () => (await advisoryWaiters(db)) >= 1, 'the create to pause before inserting', 5000)
+          const deleting = owner.delete(`/api/workspaces/${workspace.id}`)
+          void deleting.then(
+            () => (deleteSettled = true),
+            () => (deleteSettled = true),
+          )
+          await waitForDeleteOrWaiter(() => deleteSettled)
+          await pause.release()
+          const created = await creating
+          expect(created.status, await created.clone().text()).toBe(200)
+          const canvas = (await created.json()) as { id: string }
+          expect((await deleting).status).toBe(200)
+          expect(await workspaceGone(workspace.id)).toBe(true)
+          expect(await canvasWorkspace(canvas.id)).toEqual([null])
+          const served = await owner.get(`/api/canvases/${canvas.id}`)
+          expect(served.status).toBe(200)
+          expect((await served.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
+        } finally {
+          await pause.drop()
+        }
+      }
+
+      {
+        const workspace = await makeWorkspace('Race move')
+        const canvas = await makeCanvas({ name: 'Moved during delete' })
+        const pause = await pauseCanvasWorkspaceWrites(db)
+        let deleteSettled = false
+        try {
+          const moving = owner.put(`/api/canvases/${canvas.id}/workspace`, { workspaceId: workspace.id })
+          await until(async () => (await advisoryWaiters(db)) >= 1, 'the move to pause before updating', 5000)
+          const deleting = owner.delete(`/api/workspaces/${workspace.id}`)
+          void deleting.then(
+            () => (deleteSettled = true),
+            () => (deleteSettled = true),
+          )
+          await waitForDeleteOrWaiter(() => deleteSettled)
+          await pause.release()
+          const moved = await moving
+          expect(moved.status, await moved.clone().text()).toBe(200)
+          expect((await deleting).status).toBe(200)
+          expect(await workspaceGone(workspace.id)).toBe(true)
+          expect(await canvasWorkspace(canvas.id)).toEqual([null])
+          const served = await owner.get(`/api/canvases/${canvas.id}`)
+          expect(served.status).toBe(200)
+          expect((await served.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
+        } finally {
+          await pause.drop()
+        }
+      }
+
+      {
+        const workspace = await makeWorkspace('Race duplicate')
+        const source = await makeCanvas({ name: 'Source during delete', workspaceId: workspace.id })
+        const pause = await pauseCanvasWorkspaceWrites(db)
+        let deleteSettled = false
+        try {
+          const duplicating = owner.post(`/api/canvases/${source.id}/duplicate`)
+          await until(async () => (await advisoryWaiters(db)) >= 1, 'the copy to pause before inserting', 5000)
+          const deleting = owner.delete(`/api/workspaces/${workspace.id}`)
+          void deleting.then(
+            () => (deleteSettled = true),
+            () => (deleteSettled = true),
+          )
+          await waitForDeleteOrWaiter(() => deleteSettled)
+          await pause.release()
+          const duplicated = await duplicating
+          expect(duplicated.status, await duplicated.clone().text()).toBe(200)
+          const copy = (await duplicated.json()) as { id: string; workspaceId?: string }
+          expect((await deleting).status).toBe(200)
+          expect(await workspaceGone(workspace.id)).toBe(true)
+          expect(await canvasWorkspace(source.id)).toEqual([null])
+          expect(await canvasWorkspace(copy.id)).toEqual([null])
+          const served = await owner.get(`/api/canvases/${copy.id}`)
+          expect(served.status).toBe(200)
+          expect((await served.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
+        } finally {
+          await pause.drop()
+        }
+      }
+
+      const orphans = await db.pg.query(
+        `select c.id from canvases c
+         left join workspaces w on w.id = c.workspace_id
+         where c.workspace_id is not null and w.id is null`,
+      )
+      expect(orphans).toEqual([])
+    } finally {
+      server.stop()
+      await server.stopped
+      await db.remove()
+    }
+  })
+
+  for (const mode of ['delete', 'leave'] as const) {
+    it(`makes a drain wait for a workspace deletion already in progress (${mode})`, async () => {
+      const db = await freshDatabase()
+      const file = versionsFile(`drain-workspace-${mode}`)
+      const server = await bootRustOwner(db, file)
+      const pause = await pauseWorkspaceDelete(db)
+      let deletion: Promise<Response> | undefined
+      try {
+        const email = `drain-${mode}@test.dev`
+        const owner = await new Client(server).signUp(email, 'Drain Owner')
+        const workspaceRes = await owner.post('/api/workspaces', { name: `Drain ${mode}` })
+        expect(workspaceRes.status, await workspaceRes.clone().text()).toBe(200)
+        const workspace = (await workspaceRes.json()) as { id: string }
+        const canvasRes = await owner.post('/api/canvases', { name: `Inside ${mode}`, workspaceId: workspace.id })
+        expect(canvasRes.status, await canvasRes.clone().text()).toBe(200)
+        const canvas = (await canvasRes.json()) as { id: string }
+        expect((await owner.get(`/api/canvases/${canvas.id}`)).status).toBe(200)
+
+        if (mode === 'delete') {
+          deletion = owner.delete(`/api/workspaces/${workspace.id}`)
+        } else {
+          const [me] = await db.pg.query<{ id: string }>('select id from "user" where email = $1', [email])
+          deletion = fetch(
+            `${server.base}/internal/workspaces/${encodeURIComponent(workspace.id)}/members/${encodeURIComponent(me!.id)}`,
+            { method: 'DELETE', headers: { 'x-diazo-secret': secretOf(file) } },
+          )
+        }
+        await until(
+          async () => (await advisoryWaiters(db)) >= 1,
+          'the workspace delete to pause in its transaction',
+          5000,
+        )
+
+        let drainSettled = false
+        const draining = drain(server.base, file).then((result) => {
+          drainSettled = true
+          return result
+        })
+        await sleep(250)
+        expect(drainSettled, 'the drain must wait for the workspace deletion').toBe(false)
+
+        await pause.release()
+        const deleted = await deletion
+        expect(deleted.status, await deleted.text()).toBe(200)
+        expect(await draining).toEqual({ status: 200, body: { ok: true } })
+        expect(await db.pg.query('select id from workspaces where id = $1', [workspace.id])).toEqual([])
+        expect(
+          await db.pg.query<{ workspace_id: string | null }>('select workspace_id from canvases where id = $1', [
+            canvas.id,
+          ]),
+        ).toEqual([{ workspace_id: null }])
+      } finally {
+        await pause.release().catch(() => {})
+        await deletion?.catch(() => {})
+        await pause.drop().catch(() => {})
+        server.stop()
+        await server.stopped
+        await db.remove()
+      }
+    })
+  }
 })
