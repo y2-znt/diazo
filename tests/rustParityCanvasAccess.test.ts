@@ -520,7 +520,7 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
     await settled('select id from canvases where id = $1', [id])
     const stranger = people.stranger.header()
     const asOwner = people.owner.header()
-    expect((await people.owner.patch(`/api/canvases/${id}`, { linkAccess: 'edit' })).status).toBe(200)
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'edit' })).status).toBe(200)
     await settled('select id from canvases where id = $1 and link_access = $2', [id, 'edit'])
     const visitor = await openRoom(id, stranger, 'visitor', rust.port)
     const watcher = await openRoom(id, asOwner, 'watcher', rust.port)
@@ -530,21 +530,23 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
       'the visitor editing',
     )
     /* the link narrows while nobody edits: the room is told and editing cleared */
-    expect((await people.owner.patch(`/api/canvases/${id}`, { linkAccess: 'view' })).status).toBe(200)
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'view' })).status).toBe(200)
     await until(() => heard(visitor, (msg) => msg.type === 'role' && msg.role === 'view'), 'the new role')
     await until(
       () => heard(watcher, (msg) => msg.type === 'editing' && msg.clientId === 'visitor' && msg.frameId === null),
       'editing to be cleared',
     )
     /* the link closes: the visitor is cut at once */
-    expect((await people.owner.patch(`/api/canvases/${id}`, { linkAccess: 'none' })).status).toBe(200)
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'none' })).status).toBe(200)
     await until(() => visitor.closed !== undefined, 'the visitor to be cut')
     expect(visitor.closed).toBe(4403)
     /* a canvas member removed while in the room is cut at once */
-    expect((await people.owner.post(`/api/canvases/${id}/members`, { email: 'stranger@test.dev' })).ok).toBe(true)
+    expect(
+      (await call(rust.port, 'POST', `/api/canvases/${id}/members`, asOwner, { email: 'stranger@test.dev' })).status,
+    ).toBe(200)
     await settled('select 1 from canvas_members where canvas_id = $1 and user_id = $2', [id, ids.stranger])
     const member = await openRoom(id, stranger, 'member', rust.port)
-    expect((await people.owner.delete(`/api/canvases/${id}/members/${ids.stranger}`)).ok).toBe(true)
+    expect((await call(rust.port, 'DELETE', `/api/canvases/${id}/members/${ids.stranger}`, asOwner)).status).toBe(200)
     await until(() => member.closed !== undefined, 'the removed member to be cut')
     expect(member.closed).toBe(4403)
     /* a workspace member removed while in the room is cut at once */
@@ -555,16 +557,22 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
       true,
     )
     await settled('select 1 from workspace_members where workspace_id = $1 and user_id = $2', [workspace, ids.stranger])
-    expect((await people.owner.put(`/api/canvases/${id}/workspace`, { workspaceId: workspace })).ok).toBe(true)
+    expect(
+      (await call(rust.port, 'PUT', `/api/canvases/${id}/workspace`, asOwner, { workspaceId: workspace })).status,
+    ).toBe(200)
     await settled('select id from canvases where id = $1 and workspace_id = $2', [id, workspace])
     const viaWorkspace = await openRoom(id, stranger, 'workspace', rust.port)
-    expect((await people.owner.delete(`/api/workspaces/${workspace}/members/${ids.stranger}`)).ok).toBe(true)
+    expect(
+      (await call(rust.port, 'DELETE', `/api/workspaces/${workspace}/members/${ids.stranger}`, asOwner)).status,
+    ).toBe(200)
     await until(() => viaWorkspace.closed !== undefined, 'the removed workspace member to be cut')
     expect(viaWorkspace.closed).toBe(4403)
     /* a revoked session closes the room on the next message it sends */
-    expect((await people.owner.put(`/api/canvases/${id}/workspace`, { workspaceId: null })).ok).toBe(true)
+    expect((await call(rust.port, 'PUT', `/api/canvases/${id}/workspace`, asOwner, { workspaceId: null })).status).toBe(
+      200,
+    )
     await settled('select id from canvases where id = $1 and workspace_id is null', [id])
-    expect((await people.owner.patch(`/api/canvases/${id}`, { linkAccess: 'edit' })).status).toBe(200)
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'edit' })).status).toBe(200)
     await settled('select id from canvases where id = $1 and link_access = $2', [id, 'edit'])
     const leaving = new Client(node)
     await leaving.signUp('native-signout@test.dev', 'Native Signout')
