@@ -2511,6 +2511,141 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     expect(String(copied.html)).toBe('<p>from node</p>')
   })
 
+  it('sees Node-written page backgrounds and tokens before a Rust design edit', async () => {
+    const created = await call(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Node writes' })
+    expect(created.status).toBe(200)
+    const canvas = jsonOf(created) as { id: string; pages: { id: string; name: string }[] }
+    const id = canvas.id
+    const page1 = canvas.pages[0]!.id
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/pages`, owner.header(), {
+          pages: [
+            { id: page1, name: 'One' },
+            { id: 'two', name: 'Two' },
+          ],
+          expectedPages: canvas.pages,
+        })
+      ).status,
+    ).toBe(200)
+    expect((await call(rust.port, 'GET', `/api/canvases/${id}`, owner.header())).status).toBe(200)
+
+    // Node writes a background on page Two after Rust loaded its state.
+    const nodeBackground = await call(node.port, 'PUT', `/api/canvases/${id}/pages/two/background`, owner.header(), {
+      color: '#abcdef',
+    })
+    expect(nodeBackground.status).toBe(200)
+    await until(async () => {
+      const rows = await q(`select pages::text as pages, updated_at from canvases where id = $1`, [id])
+      return String(rows[0]?.pages).includes('#abcdef') && Number(rows[0]?.updated_at) > 200
+    }, 'the Node background saved')
+
+    const rustBackground = await call(
+      rust.port,
+      'PUT',
+      `/api/canvases/${id}/pages/${page1}/background`,
+      owner.header(),
+      { color: '#112233' },
+    )
+    expect(rustBackground.status).toBe(200)
+    const readPages = async () => {
+      const rows = await q(`select pages::text as pages from canvases where id = $1`, [id])
+      return JSON.parse(String(rows[0]?.pages)) as { id: string; background?: string }[]
+    }
+    const pages = await readPages()
+    expect(pages.find((page) => page.id === page1)?.background).toBe('#112233')
+    expect(pages.find((page) => page.id === 'two')?.background).toBe('#abcdef')
+    const nodeAfterBackground = jsonOf(await call(node.port, 'GET', `/api/canvases/${id}`, owner.header())) as {
+      pages: { id: string; background?: string }[]
+    }
+    expect(nodeAfterBackground.pages.find((page) => page.id === page1)?.background).toBe('#112233')
+    expect(nodeAfterBackground.pages.find((page) => page.id === 'two')?.background).toBe('#abcdef')
+
+    // Node applies a token through token-sync/apply after Rust loaded.
+    const repoToken = await call(node.port, 'POST', `/api/canvases/${id}/token-sync/apply`, owner.header(), {
+      tokens: [{ name: '--repo', type: 'color', value: '#00aa00' }],
+    })
+    expect(repoToken.status).toBe(200)
+    await until(async () => {
+      const tokens = await q(`select name from design_tokens where canvas_id = $1 and name = '--repo'`, [id])
+      const canvasRow = await q(`select updated_at from canvases where id = $1`, [id])
+      const nodeCanvas = jsonOf(await call(node.port, 'GET', `/api/canvases/${id}`, owner.header())) as {
+        updatedAt: number
+      }
+      return tokens.length === 1 && Number(canvasRow[0]?.updated_at) === nodeCanvas.updatedAt
+    }, 'the Node token saved')
+
+    const rustToken = await call(rust.port, 'POST', `/api/canvases/${id}/tokens`, owner.header(), {
+      name: '--rust',
+      type: 'color',
+      value: '#0000ff',
+    })
+    expect(rustToken.status).toBe(200)
+    const nodeAfterToken = jsonOf(await call(node.port, 'GET', `/api/canvases/${id}`, owner.header())) as {
+      tokens?: { name: string }[]
+    }
+    expect(nodeAfterToken.tokens?.map((token) => token.name).sort()).toEqual(['--repo', '--rust'])
+    const stored = await q(`select name from design_tokens where canvas_id = $1 order by name`, [id])
+    expect(stored.map((row) => row.name)).toEqual(['--repo', '--rust'])
+    const updateRepo = await call(
+      rust.port,
+      'PUT',
+      `/api/canvases/${id}/tokens/${encodeURIComponent('--repo')}`,
+      owner.header(),
+      { value: '#00bb00' },
+    )
+    expect(updateRepo.status).toBe(200)
+    expect((await q(`select value from design_tokens where canvas_id = $1 and name = '--repo'`, [id]))[0]?.value).toBe(
+      '#00bb00',
+    )
+  })
+
+  it('does not reload a canvas whose pages column is NULL on every edit', async () => {
+    const id = 'design-null-pages'
+    await q(
+      `insert into canvases (id, name, pages, owner_id, created_at, updated_at)
+       values ($1, $1, null, $2, 100, 200)`,
+      [id, ownerId],
+    )
+    await q(
+      `insert into design_tokens (canvas_id, name, type, value, themes, description, "order", updated_at, updated_by)
+       values ($1, '--ink', 'color', '#111111', null, null, 1, 50, 'Seed')`,
+      [id],
+    )
+    const loads = async () =>
+      Number(
+        (
+          jsonOf(
+            await call(rust.port, 'GET', '/internal/canvas-owner/health', undefined, undefined, {
+              'x-diazo-secret': secret,
+            }),
+          ) as { loads: number }
+        ).loads,
+      )
+    const before = await loads()
+    expect((await call(rust.port, 'GET', `/api/canvases/${id}/tokens`, owner.header())).status).toBe(200)
+    const loaded = await loads()
+    expect(loaded).toBe(before + 1)
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/tokens/${encodeURIComponent('--ink')}`, owner.header(), {
+          value: '#222222',
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/tokens/${encodeURIComponent('--ink')}`, owner.header(), {
+          value: '#333333',
+        })
+      ).status,
+    ).toBe(200)
+    expect(await loads()).toBe(loaded)
+    expect((await q(`select value from design_tokens where canvas_id = $1 and name = '--ink'`, [id]))[0]?.value).toBe(
+      '#333333',
+    )
+  })
+
   it('sends design events through the ordered event queue with ids, retries and route fields only', async () => {
     const created = await call(node.port, 'POST', '/api/canvases', owner.header(), { name: 'Retry design' })
     expect(created.status).toBe(200)

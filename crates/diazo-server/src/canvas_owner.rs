@@ -1164,6 +1164,13 @@ impl CanvasActor {
                     };
                     db_frames.push((id, page_id, updated_at));
                 }
+                /* Node bumps it with each token, theme, background or
+                flow-start it writes. */
+                "canvas" => match column::<i64>(row, "updated_at") {
+                    Ok(updated_at) if updated_at != state.updated_at => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                },
                 _ => {}
             }
         }
