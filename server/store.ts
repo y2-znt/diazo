@@ -14,6 +14,7 @@ import { remapFrameTargets } from '../shared/prototype.ts'
 import type { ComponentDef } from '../shared/components.ts'
 import { byStack, frontOf, stackOf } from '../shared/frameStack.ts'
 import { htmlLoaded, setHtml, setHtmlMissHandler, unloadHtml, withHtml } from './frameHtml.ts'
+import { repairEmptyComponents } from './components.ts'
 import type { DesignToken } from '../shared/designTokens.ts'
 import type {
   Canvas,
@@ -175,6 +176,7 @@ class Store {
       if (html === undefined) console.error('[store] frame has no stored html', frame.id)
       setHtml(frame, html ?? '')
     }
+    repairEmptyComponents(canvas)
     this.loaded.set(canvasId, Date.now())
   }
 
