@@ -5,7 +5,7 @@
  * killed mid-edit leaves the frame whole and fails the run.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -556,6 +556,43 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
       )
       const names = pageRow?.pages.map((page) => page.name) ?? []
       expect(names).toEqual(['One', 'Human', 'AgentPage1', 'AgentPage2', 'AgentPage3'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 120_000)
+
+  it('waits for Rust before picking up queued work', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'slow-rust'
+    const frameId = `${canvas}-f1`
+    let server: Server | undefined
+    try {
+      await seed(db, canvas, 1)
+      const slow = path.join(dir, 'slow-rust.sh')
+      writeFileSync(slow, `#!/bin/sh\nsleep 1\nexec "${BIN}" "$@"\n`)
+      chmodSync(slow, 0o755)
+      let step = 0
+      stub.says(() => {
+        step++
+        if (step === 1) {
+          return {
+            calls: [
+              { name: 'edit_frame_html', args: { frame_id: frameId, find: 'AGENT_SLOT', replace: 'AGENT_EDIT' } },
+            ],
+          }
+        }
+        return { text: 'Done.' }
+      })
+      server = await boot({ ...nodeEnv(db, file), RUST_SERVER_BIN: slow }, undefined, inject('templateDir'))
+      const run = await waitForRun(db, `${canvas}-run`, ['needs_review', 'done', 'failed'])
+      expect(run).toMatchObject({ state: expect.stringMatching(/needs_review|done/), error: null })
+      const [frame] = await db.pg.query<{ html: string }>('select html from frames where id = $1', [frameId])
+      expect(frame!.html).toContain('AGENT_EDIT')
     } finally {
       if (server) {
         server.stop()

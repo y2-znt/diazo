@@ -13,7 +13,7 @@ import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
 import { forwardToRust } from './rustForward.ts'
-import { listenBehindRust, RUST_DRAIN_MS, stopRust, temporaryVersionsFile } from './rustFront.ts'
+import { listenBehindRust, RUST_DRAIN_MS, rustIsInFront, stopRust, temporaryVersionsFile } from './rustFront.ts'
 import {
   changeInstances,
   componentDetail,
@@ -361,7 +361,7 @@ if (!canvasOwnerRust) seed()
 /* Cards and chat asks still in the queue get their pickup after boot. Those a
    restart interrupted are not among them: the runner resumes their runs, or
    hydration marked them failed until a human retries. */
-{
+const pickUpQueuedWork = () => {
   const pending = actions.canvasesWithQueuedWork()
   pending.forEach((canvasId, i) => {
     setTimeout(
@@ -373,6 +373,7 @@ if (!canvasOwnerRust) seed()
   })
   if (pending.length) console.log(`[resident] ${pending.length} canvas(es) with queued work — starting after boot`)
 }
+if (!canvasOwnerRust) pickUpQueuedWork()
 
 /* The run queue (docs/runs.md): this process's runner resumes the runs whose
    lease ran out (a restart cut them off) and, inline, executes the agent's
@@ -406,9 +407,6 @@ if (!canvasOwnerRust) {
     .catch((e) => console.error('[assets] reconcile failed', e))
   /* image descriptions for agents: recover the backlog and listen for new assets. */
   void imageDescriptions.startImageDescriptions(broadcast)
-} else {
-  agentRunner.start()
-  console.log(`⟡ agent runner      inline, ${agentRunner.cap} at once (canvas owner: rust)`)
 }
 
 /* One stray rejection must never take down the multiplayer server: Node's
@@ -5766,6 +5764,12 @@ const listen = (ready: () => void) => {
 
 listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
+  /* a run reads its canvas from Rust: started any earlier, or without it, a queued run fails at once */
+  if (canvasOwnerRust && rustIsInFront()) {
+    pickUpQueuedWork()
+    agentRunner.start()
+    console.log(`⟡ agent runner      inline, ${agentRunner.cap} at once (canvas owner: rust)`)
+  }
   /* frame HTML is loaded per canvas; a canvas nobody has used for
      CANVAS_IDLE_MS gives it back, unless a room, agent or stream is on it.
      Started here, once the room state it asks about exists. */
