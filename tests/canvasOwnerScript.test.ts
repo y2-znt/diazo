@@ -107,10 +107,11 @@ http.createServer((req, res) => {
     FAKE_SERVER: fakeServer,
     FAKE_LOG: logFile,
     FAKE_PID: pidFile,
+    FAKE_DIR: dir,
     CANVAS_OWNER_STOP_SECONDS: '1',
     CANVAS_OWNER_START_SECONDS: '2',
     STOP_CMD: 'kill -TERM "$(cat "$FAKE_PID")" 2>/dev/null || true',
-    START_CMD: '"$NODE_BIN" "$FAKE_SERVER" >>"$FAKE_LOG" 2>&1 & echo $! > "$FAKE_PID"',
+    START_CMD: '(cd "$FAKE_DIR" && exec nohup "$NODE_BIN" "$FAKE_SERVER" >>"$FAKE_LOG" 2>&1 & echo $! > "$FAKE_PID")',
   } as Record<string, string>
   let spawned: ChildProcess | undefined
   const rig: Rig = {

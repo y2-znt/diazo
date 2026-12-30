@@ -520,6 +520,16 @@ impl Workspaces {
             .is_some_and(|owner| owner.owner_mode())
     }
 
+    /// After a successful Rust drain, no path may modify canvas rows until
+    /// restart. Workspace deletion detaches canvases, so it is closed too.
+    fn canvas_writes_closed(&self) -> bool {
+        self.owns_canvases()
+            && self
+                .canvas_owner
+                .as_ref()
+                .is_some_and(|owner| owner.writes_closed())
+    }
+
     /// The user of a request this server may answer, or `None` when the
     /// request goes back to Node.
     pub async fn writer(&self, headers: &HeaderMap) -> Option<String> {
@@ -948,6 +958,9 @@ impl Workspaces {
         };
         if entry.viewer_role != "owner" {
             return forbidden(headers, "owner").await;
+        }
+        if self.canvas_writes_closed() {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
         }
         if let Err(error) = self.node.before_delete_workspace(id).await {
             eprintln!("workspace not deleted, node did not prepare: {error}");
@@ -1563,6 +1576,9 @@ impl Workspaces {
                     true
                 };
                 return Ok((removed, told));
+            }
+            if self.canvas_writes_closed() {
+                return Err("canvas writes are closed while draining".into());
             }
             self.node
                 .before_delete_workspace(workspace)

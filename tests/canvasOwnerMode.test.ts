@@ -47,6 +47,13 @@ describe('CANVAS_OWNER mode', () => {
     expect(canvasGate('GET', '/healthz')).toBeNull()
     expect(canvasGate('POST', '/api/runs/r1/decision')).toBe('off')
     expect(canvasGate('GET', '/api/library')).toBe('off')
+    expect(canvasGate('GET', '/api/home/activity')).toBe('off')
+    expect(canvasGate('GET', '/api/image-descriptions')).toBe('off')
+    expect(canvasGate('GET', '/api/webhooks')).toBe('off')
+    expect(canvasGate('POST', '/webhooks/ext')).toBe('off')
+    expect(canvasGate('GET', '/api/integrations/linear')).toBe('off')
+    expect(canvasGate('GET', '/api/speech/voices')).toBe('off')
+    expect(canvasGate('GET', '/api/blender/status')).toBe('off')
   })
 
   it('audits Node writes to canvas tables in owner mode', () => {
@@ -108,8 +115,7 @@ describe('CANVAS_OWNER mode', () => {
   })
 
   it.skipIf(!rustBinary())('refuses an invalid CANVAS_OWNER or missing pieces when Rust starts', async () => {
-    const binary = rustBinary()!
-    if (!binary) return
+    const binary = path.resolve(rustBinary()!)
     const cwd = mkdtempSync(path.join(tmpdir(), 'diazo-owner-rust-'))
     const base = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' }
     try {

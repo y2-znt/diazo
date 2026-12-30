@@ -548,6 +548,13 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
         ['POST', '/api/libraries/new', { name: 'Ghost library' }],
         ['GET', '/api/community'],
         ['GET', '/api/library-curations'],
+        ['GET', '/api/home/activity'],
+        ['GET', '/api/image-descriptions'],
+        ['GET', '/api/webhooks'],
+        ['POST', '/webhooks/ext'],
+        ['GET', '/api/integrations/linear'],
+        ['GET', '/api/speech/voices'],
+        ['GET', '/api/blender/status'],
       ]
       for (const [method, url, body] of refusals) {
         const res = await owner.req(url, {
@@ -598,6 +605,30 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
       expect(detached.status).toBe(200)
       expect((await detached.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
 
+      // A successful Rust drain closes workspace deletion too: it detaches canvases.
+      const secondRes = await owner.post('/api/workspaces', { name: 'Drained workspace' })
+      expect(secondRes.status).toBe(200)
+      const second = (await secondRes.json()) as { id: string }
+      const secondCanvasRes = await owner.post('/api/canvases', {
+        name: 'Still in workspace',
+        workspaceId: second.id,
+      })
+      expect(secondCanvasRes.status).toBe(200)
+      const secondCanvas = (await secondCanvasRes.json()) as { id: string }
+      const loaded = await owner.get(`/api/canvases/${secondCanvas.id}`)
+      expect(loaded.status).toBe(200)
+      expect(await drain(server.base, file)).toEqual({ status: 200, body: { ok: true } })
+      const refused = await owner.delete(`/api/workspaces/${second.id}`)
+      expect(refused.status, await refused.clone().text()).toBe(503)
+      expect(await db.pg.query<{ id: string }>('select id from workspaces where id = $1', [second.id])).toEqual([
+        { id: second.id },
+      ])
+      expect(
+        await db.pg.query<{ workspace_id: string | null }>('select workspace_id from canvases where id = $1', [
+          secondCanvas.id,
+        ]),
+      ).toEqual([{ workspace_id: second.id }])
+
       server.stop()
       await server.stopped
       server = await bootNode(db, file)
@@ -606,6 +637,9 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
       expect(afterReturn.status).toBe(200)
       expect((await afterReturn.json()) as { workspaceId?: string }).not.toHaveProperty('workspaceId')
       expect((await nodeOwner.get(`/api/workspaces/${workspace.id}`)).status).toBe(404)
+      const secondAfter = await nodeOwner.get(`/api/canvases/${secondCanvas.id}`)
+      expect(secondAfter.status).toBe(200)
+      expect(((await secondAfter.json()) as { workspaceId?: string }).workspaceId).toBe(second.id)
     } finally {
       if (server) {
         server.stop()
