@@ -30,6 +30,7 @@ pub mod json;
 pub mod local_agents;
 pub mod mcp_connections;
 pub mod mcp_metadata;
+pub mod migrations;
 pub mod model_accounts;
 pub mod node;
 pub mod notifications;

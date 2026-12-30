@@ -31,6 +31,10 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "s
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14.0", features = ["ring", "webpki-roots"] }
 
+[build-dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+
 [dev-dependencies]
 html5ever = "0.40.1"
 http-body-util = "0.1.5"

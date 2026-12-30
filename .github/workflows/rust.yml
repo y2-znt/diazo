@@ -14,6 +14,7 @@ on:
       - 'shared/**'
       - 'tests/harness.ts'
       - 'tests/rustParity*.ts'
+      - 'tests/rustMigrations.test.ts'
       - 'package.json'
       - 'bun.lock'
   pull_request:
@@ -46,6 +47,9 @@ jobs:
       - run: rustup toolchain install
       - run: cargo build --locked -p diazo-server
       - run: bunx vitest run tests/rustParity
+        env:
+          DIAZO_SERVER_BIN: target/debug/diazo-server
+      - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustMigrations.test.ts
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server
       - run: bunx vitest run tests/canvasOwnerMode.test.ts

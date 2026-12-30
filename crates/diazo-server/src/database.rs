@@ -441,7 +441,7 @@ fn owned_typed(parameters: &[Param]) -> Vec<(&(dyn ToSql + Sync), Type)> {
 /// TLS, reads `PGSSLMODE` when the address has none, and uses no TLS without
 /// either. rustls always verifies, but tokio-postgres does not know the
 /// `verify-` names, and tries TLS unasked.
-fn connection(url: &str, ssl_mode: Option<&str>) -> Result<Config, Failure> {
+pub(crate) fn connection(url: &str, ssl_mode: Option<&str>) -> Result<Config, Failure> {
     let known = url
         .replace("sslmode=verify-ca", "sslmode=require")
         .replace("sslmode=verify-full", "sslmode=require");

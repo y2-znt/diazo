@@ -1,6 +1,6 @@
 # TECHSTACK - Diazo
 
-Status: current, updated 2026-12-26
+Status: current, updated 2026-12-30
 
 ## 1. Language and Runtime
 
@@ -523,6 +523,14 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
 - drizzle-orm 0.45.2 + drizzle-kit - schema in `server/db/schema.ts` and
   `server/db/auth-schema.ts`; migrations generated via `npx drizzle-kit generate` into
   `server/db/migrations`, applied at boot by `server/db/index.ts` (never by drizzle-kit itself).
+- The Rust server embeds the same journal and SQL files (`crates/diazo-server/build.rs`) and applies
+  the pending migrations on Postgres when `DATABASE_URL` is set, or explicitly with
+  `diazo-server --migrate`. It writes the same `drizzle.__drizzle_migrations` rows (SHA-256 hash and
+  `when` time), in one transaction, under the advisory lock `hashtext('diazo:migrations')` shared
+  with Node's Postgres migrator. PGlite (`data/pg`) has no `DATABASE_URL` and stays migrated by
+  Node only; every Postgres reached through `DATABASE_URL`, including the embedded Postgres 18
+  when Node gives its address to Rust, is covered by the Rust migrator. Tests:
+  `rustMigrations.test.ts`.
 - `@electric-sql/pglite` 0.5.4 - embedded Postgres so `bun run dev` works with zero external
   services.
 - `pg` 8.22.0 - Postgres driver for the real-database path.
