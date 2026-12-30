@@ -19,6 +19,7 @@ import {
   attrOf,
   derivePropsAndSlots,
   expandUses,
+  findAllMarked,
   findMarked,
   renderInstance,
   reconcileInstance,
@@ -239,16 +240,21 @@ export interface PreparedHtml {
  *  when a canvas is first loaded after a start; a blank record with no main on
  *  the canvas is left as it is. */
 export function repairEmptyComponents(canvas: Canvas): ComponentDef[] {
-  const empty = (canvas.components ?? []).filter((def) => def.rev === 0)
-  if (!empty.length) return []
+  const empty = new Map((canvas.components ?? []).filter((def) => def.rev === 0).map((def) => [def.id, def]))
   const ctx = contextFor(canvas.id)
   const repaired: ComponentDef[] = []
-  for (const def of empty) {
+  const repair = (def: ComponentDef) => {
+    empty.delete(def.id)
     const marker = `${COMPONENT_ATTR}="${def.id}"`
     for (const frame of canvas.frames) {
       if (!htmlLoaded(frame) || !frame.html.includes(marker)) continue
-      const found = findMarked(frame.html, COMPONENT_ATTR).find((item) => attrOf(item.el, COMPONENT_ATTR) === def.id)
+      /* a main can sit inside another component's main */
+      const found = findAllMarked(frame.html, COMPONENT_ATTR).find((item) => attrOf(item.el, COMPONENT_ATTR) === def.id)
       if (!found) continue
+      /* the components it uses first: an instance is read against its own component's template */
+      const main = serializeOuter(found.el)
+      for (const inner of [...empty.values()])
+        if (empty.has(inner.id) && referencesComponent(main, inner.id)) attempt(inner)
       stampParts(found.el)
       const template = templateFromMain(found.el, ctx)
       if (!template || wouldCycle(canvas.id, def.id, template)) continue
@@ -269,9 +275,18 @@ export function repairEmptyComponents(canvas: Canvas): ComponentDef[] {
       }
       store.saveComponent(canvas.id, saved)
       repaired.push(saved)
-      break
+      return
     }
   }
+  /* a component that cannot be read back must not keep its canvas from opening */
+  const attempt = (def: ComponentDef) => {
+    try {
+      repair(def)
+    } catch (error) {
+      console.error('[components] could not restore an empty component', canvas.id, def.id, error)
+    }
+  }
+  for (const def of [...empty.values()]) if (empty.has(def.id)) attempt(def)
   return repaired
 }
 
