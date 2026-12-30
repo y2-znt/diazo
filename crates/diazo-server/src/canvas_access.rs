@@ -24,6 +24,8 @@ type Failure = Box<dyn Error + Send + Sync>;
 
 const ACCESS: &str = include_str!("../queries/canvas_access.sql");
 const FRAME_CANVAS: &str = include_str!("../queries/canvas_access_frame.sql");
+const FRAME_SESSION: &str = include_str!("../queries/frame_session_access.sql");
+const CANVAS_SESSION: &str = include_str!("../queries/canvas_session_access.sql");
 
 /// The close codes of a room (`server/index.ts`).
 pub const GUEST_REFUSED: u16 = 4401;
@@ -242,6 +244,43 @@ pub(crate) struct RoleDecision {
     pub role: Option<Role>,
 }
 
+/// A signed-in caller, the canvas and this caller's memberships, read in one
+/// query for a frame route.
+pub(crate) struct Door {
+    pub(crate) viewer: Viewer,
+    pub(crate) exists: bool,
+    pub(crate) canvas: Option<String>,
+    facts: Option<Facts>,
+}
+
+impl Door {
+    pub(crate) fn role(&self) -> Option<Role> {
+        self.facts
+            .as_ref()
+            .and_then(|facts| facts.role(Some(&self.viewer.user_id)))
+    }
+}
+
+fn door_of(row: &Row) -> Result<Option<Door>, Failure> {
+    let expires_at_ms: i64 = row.try_get("expires_at_ms")?;
+    if expires_at_ms < crate::session::now_ms() {
+        return Ok(None);
+    }
+    let exists: bool = row.try_get("exists")?;
+    let facts = if exists { Some(facts_of(row)?) } else { None };
+    Ok(Some(Door {
+        viewer: Viewer {
+            user_id: row.try_get("user_id")?,
+            name: row.try_get("user_name")?,
+            image: row.try_get("user_image")?,
+            impersonated: row.try_get("impersonated")?,
+        },
+        exists,
+        canvas: row.try_get("canvas_id")?,
+        facts,
+    }))
+}
+
 /// What a signed-in session may do on a canvas right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights {
@@ -390,6 +429,44 @@ impl CanvasAccess {
     /// An error is the database not answering.
     pub(crate) async fn signed_in(&self, headers: &HeaderMap) -> Result<Option<Viewer>, Failure> {
         self.sessions.current(headers).await
+    }
+
+    /// Whether the session a connection carries still exists now. Access
+    /// facts stay cached in the room until an access-change event refreshes them.
+    pub(crate) async fn session_alive(&self, headers: &HeaderMap) -> Result<bool, Failure> {
+        Ok(self.sessions.current(headers).await?.is_some())
+    }
+
+    /// A frame route's session, canvas and memberships in one read.
+    pub(crate) async fn frame_door(
+        &self,
+        headers: &HeaderMap,
+        frame: &str,
+    ) -> Result<Option<Door>, Failure> {
+        let Some(token) = self.sessions.token(headers) else {
+            return Ok(None);
+        };
+        let rows = self
+            .database
+            .owned_rows(FRAME_SESSION, &[token.as_str(), frame])
+            .await?;
+        rows.first().map(door_of).transpose().map(Option::flatten)
+    }
+
+    /// A canvas route's session, canvas and memberships in one read.
+    pub(crate) async fn canvas_door(
+        &self,
+        headers: &HeaderMap,
+        canvas: &str,
+    ) -> Result<Option<Door>, Failure> {
+        let Some(token) = self.sessions.token(headers) else {
+            return Ok(None);
+        };
+        let rows = self
+            .database
+            .owned_rows(CANVAS_SESSION, &[token.as_str(), canvas])
+            .await?;
+        rows.first().map(door_of).transpose().map(Option::flatten)
     }
 
     /// Whether the canvas exists and what this signed-in viewer may do on it,

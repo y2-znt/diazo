@@ -173,9 +173,9 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
     closed?: number
   }
 
-  function openRoom(canvasId: string, cookie: string, clientId: string): Promise<Visit> {
+  function openRoom(canvasId: string, cookie: string, clientId: string, port = node.port): Promise<Visit> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${node.port}/ws`, { headers: { Cookie: cookie } })
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Cookie: cookie } })
       const visit: Visit = { ws, messages: [] }
       const timer = setTimeout(() => reject(new Error(`room ${canvasId} did not open`)), 8000)
       ws.on('open', () => ws.send(JSON.stringify({ type: 'join', canvasId, clientId })))
@@ -512,6 +512,75 @@ describe.skipIf(!binary)('canvas access is decided in Rust from Postgres', () =>
       message: 'close',
       refresh: { kind: 'cut' },
     })
+    watcher.ws.close()
+  })
+
+  it('refreshes and cuts the native room on access changes without waiting for an edit', async () => {
+    const id = (await made<{ id: string }>(people.owner.post('/api/canvases', { name: 'native-revocation' }))).id
+    await settled('select id from canvases where id = $1', [id])
+    const stranger = people.stranger.header()
+    const asOwner = people.owner.header()
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'edit' })).status).toBe(200)
+    await settled('select id from canvases where id = $1 and link_access = $2', [id, 'edit'])
+    const visitor = await openRoom(id, stranger, 'visitor', rust.port)
+    const watcher = await openRoom(id, asOwner, 'watcher', rust.port)
+    visitor.ws.send(JSON.stringify({ type: 'editing', frameId: 'f1' }))
+    await until(
+      () => heard(watcher, (msg) => msg.type === 'editing' && msg.clientId === 'visitor' && msg.frameId === 'f1'),
+      'the visitor editing',
+    )
+    /* the link narrows while nobody edits: the room is told and editing cleared */
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'view' })).status).toBe(200)
+    await until(() => heard(visitor, (msg) => msg.type === 'role' && msg.role === 'view'), 'the new role')
+    await until(
+      () => heard(watcher, (msg) => msg.type === 'editing' && msg.clientId === 'visitor' && msg.frameId === null),
+      'editing to be cleared',
+    )
+    /* the link closes: the visitor is cut at once */
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'none' })).status).toBe(200)
+    await until(() => visitor.closed !== undefined, 'the visitor to be cut')
+    expect(visitor.closed).toBe(4403)
+    /* a canvas member removed while in the room is cut at once */
+    expect(
+      (await call(rust.port, 'POST', `/api/canvases/${id}/members`, asOwner, { email: 'stranger@test.dev' })).status,
+    ).toBe(200)
+    await settled('select 1 from canvas_members where canvas_id = $1 and user_id = $2', [id, ids.stranger])
+    const member = await openRoom(id, stranger, 'member', rust.port)
+    expect((await call(rust.port, 'DELETE', `/api/canvases/${id}/members/${ids.stranger}`, asOwner)).status).toBe(200)
+    await until(() => member.closed !== undefined, 'the removed member to be cut')
+    expect(member.closed).toBe(4403)
+    /* a workspace member removed while in the room is cut at once */
+    const workspace = (await made<{ id: string }>(people.owner.post('/api/workspaces', { name: 'Native revocation' })))
+      .id
+    await settled('select 1 from workspace_members where workspace_id = $1 and user_id = $2', [workspace, ids.owner])
+    expect((await people.owner.post(`/api/workspaces/${workspace}/members`, { email: 'stranger@test.dev' })).ok).toBe(
+      true,
+    )
+    await settled('select 1 from workspace_members where workspace_id = $1 and user_id = $2', [workspace, ids.stranger])
+    expect(
+      (await call(rust.port, 'PUT', `/api/canvases/${id}/workspace`, asOwner, { workspaceId: workspace })).status,
+    ).toBe(200)
+    await settled('select id from canvases where id = $1 and workspace_id = $2', [id, workspace])
+    const viaWorkspace = await openRoom(id, stranger, 'workspace', rust.port)
+    expect(
+      (await call(rust.port, 'DELETE', `/api/workspaces/${workspace}/members/${ids.stranger}`, asOwner)).status,
+    ).toBe(200)
+    await until(() => viaWorkspace.closed !== undefined, 'the removed workspace member to be cut')
+    expect(viaWorkspace.closed).toBe(4403)
+    /* a revoked session closes the room on the next message it sends */
+    expect((await call(rust.port, 'PUT', `/api/canvases/${id}/workspace`, asOwner, { workspaceId: null })).status).toBe(
+      200,
+    )
+    await settled('select id from canvases where id = $1 and workspace_id is null', [id])
+    expect((await call(rust.port, 'PATCH', `/api/canvases/${id}`, asOwner, { linkAccess: 'edit' })).status).toBe(200)
+    await settled('select id from canvases where id = $1 and link_access = $2', [id, 'edit'])
+    const leaving = new Client(node)
+    await leaving.signUp('native-signout@test.dev', 'Native Signout')
+    const signedIn = await openRoom(id, leaving.header(), 'leaving', rust.port)
+    expect((await leaving.post('/api/auth/sign-out', {})).status).toBe(200)
+    signedIn.ws.send(JSON.stringify({ type: 'cursor', x: 1, y: 1 }))
+    await until(() => signedIn.closed !== undefined, 'the signed out visitor to be cut')
+    expect(signedIn.closed).toBe(4403)
     watcher.ws.close()
   })
 

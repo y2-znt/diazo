@@ -13,11 +13,9 @@ use axum::{
 use serde_json::Value;
 
 use crate::{
-    canvas_access::{CanvasAccess, Role},
+    canvas_access::{CanvasAccess, Door, Role},
     canvas_edits::{FrameRouteOp, RouteActor},
-    canvas_owner::{
-        CanvasOwner, EDIT_UNAVAILABLE, LOAD_UNAVAILABLE, error_response, error_with_role,
-    },
+    canvas_owner::{CanvasOwner, error_response, error_with_role},
     database::reasons,
     express_route,
     jsjson::JsValue,
@@ -69,16 +67,11 @@ impl FrameRoutes {
                 Err((status, message)) => return fail(&headers, status, message).await,
             }
         };
-        let viewer = match self.access.signed_in(&headers).await {
-            Ok(Some(viewer)) => viewer,
-            Ok(None) => {
-                return error_response(&headers, StatusCode::UNAUTHORIZED, "unauthorized").await;
-            }
-            Err(error) => {
-                eprintln!("canvas frame route auth failed: {}", reasons(&*error));
-                return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
-            }
+        let door = match self.door(&asked, &headers).await {
+            Ok(door) => door,
+            Err(response) => return response,
         };
+        let viewer = &door.viewer;
         if viewer.impersonated && !is_get {
             return error_response(
                 &headers,
@@ -88,47 +81,115 @@ impl FrameRoutes {
             .await;
         }
         match asked {
-            FrameAsked::GetFrame { frame } => self.get_frame(frame, &viewer, &headers).await,
+            FrameAsked::GetFrame { frame } => {
+                let canvas = match self.frame_allowed(&door, None, &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                self.get_frame(canvas, frame, &headers).await
+            }
             FrameAsked::CreateFrame { canvas } => {
-                self.create_frame(canvas, &body, &viewer, &headers).await
+                if let Err(response) = self.canvas_edit_allowed(&door, &headers).await {
+                    return response;
+                }
+                self.create_frame(canvas, &body, viewer, &headers).await
             }
             FrameAsked::PatchFrame { frame } => {
-                self.patch_frame(frame, &body, &viewer, &headers).await
+                let canvas = match self.frame_allowed(&door, Some(Role::Edit), &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                self.patch_frame(canvas, frame, &body, viewer, &headers)
+                    .await
             }
             FrameAsked::DeleteFrame { frame } => {
-                self.delete_frame(frame, &body, &viewer, &headers).await
+                let canvas = match self.frame_allowed(&door, Some(Role::Edit), &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                self.delete_frame(canvas, frame, &body, viewer, &headers)
+                    .await
             }
-            FrameAsked::Stack { canvas } => self.stack(canvas, &body, &viewer, &headers).await,
-            FrameAsked::Approval { frame } => self.approval(frame, &body, &viewer, &headers).await,
-            FrameAsked::Lint { frame } => self.lint(frame, &body, &viewer, &headers).await,
+            FrameAsked::Stack { canvas } => {
+                if let Err(response) = self.canvas_edit_allowed(&door, &headers).await {
+                    return response;
+                }
+                self.stack(canvas, &body, viewer, &headers).await
+            }
+            FrameAsked::Approval { frame } => {
+                let canvas = match self.frame_allowed(&door, Some(Role::Edit), &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                self.approval(canvas, frame, &body, viewer, &headers).await
+            }
+            FrameAsked::Lint { frame } => {
+                let canvas = match self.frame_allowed(&door, Some(Role::Edit), &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                self.lint(canvas, frame, &body, viewer, &headers).await
+            }
             FrameAsked::Restore { frame, version } => {
-                self.restore(frame, version, &body, &viewer, &headers).await
+                let canvas = match self.frame_allowed(&door, Some(Role::Edit), &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                self.restore(canvas, frame, version, &body, viewer, &headers)
+                    .await
             }
         }
     }
 
-    async fn canvas_gate(
-        &self,
-        viewer: &Viewer,
-        canvas: &str,
-        headers: &HeaderMap,
-        missing_not_found: bool,
-    ) -> Result<(), Response> {
-        let facts = match self.access.facts_for(viewer, canvas).await {
-            Ok(facts) => facts,
-            Err(error) => {
-                eprintln!("canvas frame route access failed: {}", reasons(&*error));
-                return Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await);
+    async fn door(&self, asked: &FrameAsked, headers: &HeaderMap) -> Result<Door, Response> {
+        let read = match asked {
+            FrameAsked::GetFrame { frame }
+            | FrameAsked::PatchFrame { frame }
+            | FrameAsked::DeleteFrame { frame }
+            | FrameAsked::Approval { frame }
+            | FrameAsked::Lint { frame }
+            | FrameAsked::Restore { frame, .. } => self.access.frame_door(headers, frame).await,
+            FrameAsked::CreateFrame { canvas } | FrameAsked::Stack { canvas } => {
+                self.access.canvas_door(headers, canvas).await
             }
         };
-        let Some(facts) = facts else {
-            return Err(if missing_not_found {
-                error_response(headers, StatusCode::NOT_FOUND, "not found").await
-            } else {
-                error_response(headers, StatusCode::FORBIDDEN, PRIVATE).await
-            });
+        match read {
+            Ok(Some(door)) => Ok(door),
+            Ok(None) => {
+                Err(error_response(headers, StatusCode::UNAUTHORIZED, "unauthorized").await)
+            }
+            Err(error) => {
+                eprintln!("canvas frame route auth failed: {}", reasons(&*error));
+                Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await)
+            }
+        }
+    }
+
+    async fn frame_allowed(
+        &self,
+        door: &Door,
+        need: Option<Role>,
+        headers: &HeaderMap,
+    ) -> Result<String, Response> {
+        let Some(canvas) = door.canvas.clone().filter(|_| door.exists) else {
+            return Err(error_response(headers, StatusCode::NOT_FOUND, "frame not found").await);
         };
-        let Some(role) = facts.role(Some(&viewer.user_id)) else {
+        let Some(role) = door.role() else {
+            return Err(error_response(headers, StatusCode::FORBIDDEN, PRIVATE).await);
+        };
+        if let Some(need) = need
+            && !role.allows(need)
+        {
+            return Err(error_with_role(headers, ROLE_DENIED_EDIT, role.as_str()).await);
+        }
+        Ok(canvas)
+    }
+
+    async fn canvas_edit_allowed(&self, door: &Door, headers: &HeaderMap) -> Result<(), Response> {
+        if !door.exists {
+            return Err(error_response(headers, StatusCode::NOT_FOUND, "not found").await);
+        }
+        let Some(role) = door.role() else {
             return Err(error_response(headers, StatusCode::FORBIDDEN, PRIVATE).await);
         };
         if !role.allows(Role::Edit) {
@@ -137,49 +198,7 @@ impl FrameRoutes {
         Ok(())
     }
 
-    async fn frame_canvas(
-        &self,
-        frame: &str,
-        headers: &HeaderMap,
-        read: bool,
-    ) -> Result<String, Response> {
-        match self.owner.frame_canvas(frame).await {
-            Ok(Some(canvas)) => Ok(canvas),
-            Ok(None) => {
-                Err(error_response(headers, StatusCode::NOT_FOUND, "frame not found").await)
-            }
-            Err(error) => {
-                eprintln!("canvas frame lookup failed: {}", reasons(&*error));
-                Err(error_response(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    if read {
-                        LOAD_UNAVAILABLE
-                    } else {
-                        EDIT_UNAVAILABLE
-                    },
-                )
-                .await)
-            }
-        }
-    }
-
-    async fn get_frame(&self, frame: String, viewer: &Viewer, headers: &HeaderMap) -> Response {
-        let canvas = match self.frame_canvas(&frame, headers, true).await {
-            Ok(canvas) => canvas,
-            Err(response) => return response,
-        };
-        let facts = match self.access.facts_for(viewer, &canvas).await {
-            Ok(Some(facts)) => facts,
-            Ok(None) => return error_response(headers, StatusCode::FORBIDDEN, PRIVATE).await,
-            Err(error) => {
-                eprintln!("canvas frame route access failed: {}", reasons(&*error));
-                return error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
-            }
-        };
-        if facts.role(Some(&viewer.user_id)).is_none() {
-            return error_response(headers, StatusCode::FORBIDDEN, PRIVATE).await;
-        }
+    async fn get_frame(&self, canvas: String, frame: String, headers: &HeaderMap) -> Response {
         self.owner
             .read_frame(&canvas, &frame, headers.clone())
             .await
@@ -192,9 +211,6 @@ impl FrameRoutes {
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, true).await {
-            return response;
-        }
         let actor = user_actor(viewer, body);
         let op = FrameRouteOp::Create {
             body: body.clone(),
@@ -205,18 +221,12 @@ impl FrameRoutes {
 
     async fn patch_frame(
         &self,
+        canvas: String,
         frame: String,
         body: &Value,
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        let canvas = match self.frame_canvas(&frame, headers, false).await {
-            Ok(canvas) => canvas,
-            Err(response) => return response,
-        };
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, false).await {
-            return response;
-        }
         let expected = match expected_field(body, headers).await {
             Ok(expected) => expected,
             Err(response) => return response,
@@ -233,18 +243,12 @@ impl FrameRoutes {
 
     async fn delete_frame(
         &self,
+        canvas: String,
         frame: String,
         body: &Value,
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        let canvas = match self.frame_canvas(&frame, headers, false).await {
-            Ok(canvas) => canvas,
-            Err(response) => return response,
-        };
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, false).await {
-            return response;
-        }
         let expected = match expected_field(body, headers).await {
             Ok(expected) => expected,
             Err(response) => return response,
@@ -265,9 +269,6 @@ impl FrameRoutes {
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, true).await {
-            return response;
-        }
         let Some(writes) = stack_writes(body) else {
             return error_response(
                 headers,
@@ -283,18 +284,12 @@ impl FrameRoutes {
 
     async fn approval(
         &self,
+        canvas: String,
         frame: String,
         body: &Value,
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        let canvas = match self.frame_canvas(&frame, headers, false).await {
-            Ok(canvas) => canvas,
-            Err(response) => return response,
-        };
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, false).await {
-            return response;
-        }
         let expected = match expected_field(body, headers).await {
             Ok(Some(expected)) => expected,
             Ok(None) => {
@@ -332,18 +327,12 @@ impl FrameRoutes {
 
     async fn lint(
         &self,
+        canvas: String,
         frame: String,
         body: &Value,
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        let canvas = match self.frame_canvas(&frame, headers, false).await {
-            Ok(canvas) => canvas,
-            Err(response) => return response,
-        };
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, false).await {
-            return response;
-        }
         let Some(lint) = lint_payload(body.get("lint")) else {
             return error_response(headers, StatusCode::BAD_REQUEST, "bad lint payload").await;
         };
@@ -358,19 +347,13 @@ impl FrameRoutes {
 
     async fn restore(
         &self,
+        canvas: String,
         frame: String,
         version: String,
         body: &Value,
         viewer: &Viewer,
         headers: &HeaderMap,
     ) -> Response {
-        let canvas = match self.frame_canvas(&frame, headers, false).await {
-            Ok(canvas) => canvas,
-            Err(response) => return response,
-        };
-        if let Err(response) = self.canvas_gate(viewer, &canvas, headers, false).await {
-            return response;
-        }
         let actor = user_actor(viewer, body);
         let op = FrameRouteOp::RestoreRequest {
             frame_id: frame,

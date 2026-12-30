@@ -33,8 +33,8 @@ use crate::{
     canvas_design_edits::{DesignFailure, DesignOp, TokenKind, apply_design_route},
     canvas_edits::{
         ApplyError, Burst, EditTarget, FrameRouteOp, FrameVersionData, ParsedEdit, RouteActor,
-        RouteApplied, RouteFailure, apply_frame_route, apply_on_state, edit_creates_frame,
-        edit_target, frame_id_taken, parse_edit,
+        RouteApplied, RouteFailure, apply_frame_route, apply_frame_update, apply_on_state,
+        edit_creates_frame, edit_target, frame_id_taken, parse_edit,
     },
     canvas_lifecycle::Events,
     canvas_state::{
@@ -1757,6 +1757,9 @@ impl CanvasActor {
     }
 
     async fn design_state_stale(&self) -> bool {
+        if self.inner.owner_mode {
+            return false;
+        }
         let rows = match self
             .inner
             .database
@@ -1852,6 +1855,9 @@ impl CanvasActor {
     }
 
     async fn content_state_stale(&self) -> bool {
+        if self.inner.owner_mode {
+            return false;
+        }
         let canvas = self.entry.canvas.clone();
         let rows = match self
             .inner
@@ -2199,7 +2205,15 @@ impl CanvasActor {
                 actor,
             };
         }
-        if let Some(frame_id) = op.pending_frame().map(str::to_owned)
+        let pending_needed = match &op {
+            FrameRouteOp::UpdateFrame { body, .. } => ["html", "width", "height"]
+                .iter()
+                .any(|field| body.get(*field).is_some()),
+            FrameRouteOp::RestoreRequest { .. } | FrameRouteOp::Restore { .. } => true,
+            _ => false,
+        };
+        if pending_needed
+            && let Some(frame_id) = op.pending_frame().map(str::to_owned)
             && let Err(error) = self.refresh_pending(&frame_id).await
         {
             eprintln!(
@@ -2213,18 +2227,53 @@ impl CanvasActor {
         let now = now_ms();
         let burst_idle_ms = self.inner.burst_idle_ms;
         self.last_filed = None;
-        let outcome = {
-            let state = self.state.as_ref().expect("loaded canvas");
-            apply_frame_route(state, &self.bursts, &op, now, burst_idle_ms)
+        let mut held: Option<(CanvasState, HashMap<String, Burst>)> = None;
+        let applied = match &op {
+            FrameRouteOp::UpdateFrame {
+                frame_id,
+                body: patch,
+                actor,
+                ..
+            } => {
+                let mut state = self.state.take().expect("loaded canvas");
+                let mut bursts = std::mem::take(&mut self.bursts);
+                match apply_frame_update(
+                    &mut state,
+                    &mut bursts,
+                    frame_id,
+                    patch,
+                    actor,
+                    now,
+                    burst_idle_ms,
+                ) {
+                    Ok((steps, body, messages, filed_version)) => {
+                        held = Some((state, bursts));
+                        Ok((steps, body, messages, filed_version))
+                    }
+                    Err(failure) => {
+                        held = None;
+                        Err(failure)
+                    }
+                }
+            }
+            _ => {
+                let state = self.state.as_ref().expect("loaded canvas");
+                apply_frame_route(state, &self.bursts, &op, now, burst_idle_ms).map(
+                    |RouteApplied {
+                         state,
+                         bursts,
+                         steps,
+                         body,
+                         messages,
+                         filed_version,
+                     }| {
+                        held = Some((state, bursts));
+                        (steps, body, messages, filed_version)
+                    },
+                )
+            }
         };
-        let RouteApplied {
-            state: next_state,
-            bursts: next_bursts,
-            steps,
-            body,
-            messages,
-            filed_version,
-        } = match outcome {
+        let (steps, body, messages, filed_version) = match applied {
             Ok(applied) => applied,
             Err(RouteFailure::Invalid(message)) => {
                 return error_response(&headers, StatusCode::BAD_REQUEST, message).await;
@@ -2253,6 +2302,7 @@ impl CanvasActor {
                 .await
             {
                 Ok(_) => {
+                    let (next_state, next_bursts) = held.expect("next state");
                     let bytes = next_state.bytes();
                     self.entry.bytes.store(bytes, Ordering::Release);
                     self.entry.has_state.store(true, Ordering::Release);
@@ -2260,10 +2310,7 @@ impl CanvasActor {
                     self.bursts = next_bursts;
                     self.grew = true;
                     self.last_filed = filed_version;
-                    self.entry
-                        .room
-                        .committed(&self.entry.canvas, &messages)
-                        .await;
+                    self.entry.room.committed(&messages);
                     self.inner.emit_room_messages(&self.entry.canvas, &messages);
                 }
                 Err(error) if pool_wait(&*error) => {
@@ -2288,6 +2335,9 @@ impl CanvasActor {
                     .await;
                 }
             }
+        } else if let Some((next_state, next_bursts)) = held {
+            self.state = Some(next_state);
+            self.bursts = next_bursts;
         }
         match Json::from_text(body) {
             Ok(json) => json.changed_status(&headers, StatusCode::OK).await,
@@ -2633,10 +2683,7 @@ impl CanvasActor {
                         let thumbs = applied.thumbs;
                         tokio::spawn(async move { inner.invalidate_thumbs(&thumbs).await });
                     }
-                    self.entry
-                        .room
-                        .committed(&self.entry.canvas, &applied.messages)
-                        .await;
+                    self.entry.room.committed(&applied.messages);
                     self.inner
                         .emit_room_messages(&self.entry.canvas, &applied.messages);
                 }
@@ -2748,10 +2795,7 @@ impl CanvasActor {
                     if let Some(sync) = &sync {
                         self.inner.sync_event(sync).await;
                     }
-                    self.entry
-                        .room
-                        .committed(&self.entry.canvas, &messages)
-                        .await;
+                    self.entry.room.committed(&messages);
                     self.inner.emit_room_messages(&self.entry.canvas, &messages);
                 }
                 Err(error) if pool_wait(&*error) => {
