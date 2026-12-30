@@ -117,8 +117,9 @@ import {
   type RepoRequest,
 } from '../shared/localRepo.ts'
 import { lintAndStore, lintFrame } from './lint.ts'
-import { canvasOwnerRust, holdCanvasInOwner, readOwnerCanvas } from './canvasOwner.ts'
+import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, readOwnerCanvas } from './canvasOwner.ts'
 import { OwnerRunCanvas } from './ownerRun.ts'
+import { rustIsInFront } from './rustFront.ts'
 import type { FrameLint } from '../shared/slopRules.ts'
 
 /**
@@ -189,16 +190,23 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
        can edit, and loading them all would undo the per-canvas load */
     if (!actions.pendingWorkAgents(canvasId).length) return
     if (canvasOwnerRust()) {
-      await holdCanvasInOwner(canvasId, true).catch(() => {})
+      if (!rustIsInFront()) return
+      try {
+        await holdCanvasInOwner(canvasId, true)
+      } catch (error) {
+        if (ownerUnavailable(error)) return
+      }
       release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
     } else {
       await store.load(canvasId)
       release = store.hold(canvasId)
     }
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
+      if (canvasOwnerRust() && !rustIsInFront()) break
       const next = actions.pendingWorkAgents(canvasId).find((name) => !idle.has(name))
       if (!next) break
       const outcome = await runAgent(canvasId, next, stalled, runner)
+      if (outcome === 'owner-down' || (canvasOwnerRust() && !rustIsInFront())) break
       if (outcome === 'idle') {
         idle.add(next)
         continue
@@ -567,7 +575,7 @@ function strategyFor(text: string, frames: NonNullable<ReturnType<typeof store.g
   )
 }
 
-type RunOutcome = 'ran' | 'idle' | 'no-model'
+type RunOutcome = 'ran' | 'idle' | 'no-model' | 'owner-down'
 
 /** Where a comment is pinned, for the kickoff: the element inside its frame
  *  (with the HTML it had at comment time), or a point on the canvas with the
@@ -657,6 +665,8 @@ export interface Session extends LoopHost {
   gate(tool: string): string | undefined
   /** run one tool call, without asking `gate` */
   runTool(block: Anthropic.ToolUseBlockParam): Promise<Anthropic.ToolResultBlockParam>
+  /** whether the run lost the Rust canvas owner while it was working */
+  ownerLost(): boolean
   /** what a restarted web process needs to carry on */
   save(): SavedSession
   /** let go: the ledger row, the presence, the frame binding. Once. */
@@ -951,6 +961,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
     over: canceled,
     gate,
     runTool,
+    ownerLost: () => Boolean(runState.owner?.unavailable),
 
     async attach() {
       await bindExecution(meter.id, runIds)
@@ -1428,19 +1439,21 @@ async function drawnByCutAttempts(executionId: string, runIds: readonly string[]
 }
 
 /** Work a session to its end here: the loop, or the desktop app's own. */
-async function drive(session: Session): Promise<void> {
+async function drive(session: Session): Promise<'done' | 'owner-down'> {
   try {
     const job = await prepared(session)
-    if (!job) return
+    if (job === 'owner-down') return 'owner-down'
+    if (!job) return session.ownerLost() ? 'owner-down' : 'done'
     if (session.model.runHarness) await runHarness(job, session, session.model.runHarness)
     else await runLoop(job, session.model, session)
+    return session.ownerLost() ? 'owner-down' : 'done'
   } finally {
     session.close()
   }
 }
 
 /** The session's job; when it cannot be prepared its work fails, visibly. */
-async function prepared(session: Session): Promise<LoopJob | undefined> {
+async function prepared(session: Session): Promise<LoopJob | 'owner-down' | undefined> {
   try {
     await session.attach()
     return await session.prepare()
@@ -1449,7 +1462,7 @@ async function prepared(session: Session): Promise<LoopJob | undefined> {
     console.error('[resident] run errored', err)
     const message = err instanceof Error ? err.message : String(err)
     await session.settle({ end: 'crashed', turns: 0, summary: '', error: { kind: 'other', message } })
-    return undefined
+    return canvasOwnerRust() && ownerUnavailable(err) ? 'owner-down' : undefined
   }
 }
 
@@ -1570,7 +1583,7 @@ async function runAgent(
         openReview(canvasId, role.name, comments, claimed, true))
       : undefined
   if (reviewRun) await queueRunner.adopt(canvasId, [reviewRun.id])
-  await workDesign({
+  const outcome = await workDesign({
     canvasId,
     role,
     payer,
@@ -1582,7 +1595,7 @@ async function runAgent(
     ...(drawing ? { drawing } : {}),
     ...(reviewRun ? { reviewRun } : {}),
   })
-  return 'ran'
+  return outcome === 'owner-down' ? 'owner-down' : 'ran'
 }
 
 const startReview = (queued: Run | undefined) => queued && runs.moveRun(queued.id, 'running')
@@ -1607,7 +1620,7 @@ function openReview(
 }
 
 /** Work claimed design work here, a repository import's cards first. */
-async function workDesign(claim: DesignClaim): Promise<void> {
+async function workDesign(claim: DesignClaim): Promise<'done' | 'owner-down'> {
   const { canvasId } = claim
   const repoCards = claim.cards.filter(isRepoCard)
   const session = designSession(claim)
@@ -1623,10 +1636,10 @@ async function workDesign(claim: DesignClaim): Promise<void> {
     }
     if (claim.feedback.length === 0 && claim.comments.length === 0 && session.runIds.length === 0) {
       session.close(repoCards.every((c) => c.endedAt) ? 'done' : 'failed')
-      return
+      return 'done'
     }
   }
-  await drive(session)
+  return drive(session)
 }
 
 /** Why work queued for an account nobody connected fails. */
@@ -1731,8 +1744,10 @@ export const openSession = (claim: DesignClaim | ChatClaim): Session =>
   'asks' in claim ? chatSession(claim) : designSession(claim)
 
 /** Work a claimed run here, as inline does. */
-const workHere = (claim: DesignClaim | ChatClaim): Promise<void> =>
-  'asks' in claim ? drive(chatSession(claim)) : workDesign(claim)
+const workHere = async (claim: DesignClaim | ChatClaim): Promise<void> => {
+  if ('asks' in claim) await drive(chatSession(claim))
+  else await workDesign(claim)
+}
 
 /** A run nothing can work now is looked at again after this long, or as soon
  *  as something changes on its canvas (callWorkers). */
@@ -2426,6 +2441,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
     over: canceled,
     gate,
     runTool,
+    ownerLost: () => false,
 
     attach: () => bindExecution(meter.id, askRunIds),
 
@@ -2643,8 +2659,8 @@ async function runChat(
     stalled.add(key)
     return 'no-model'
   }
-  await drive(chatSession({ canvasId, role, payer, picked, actor, asks }))
-  return 'ran'
+  const outcome = await drive(chatSession({ canvasId, role, payer, picked, actor, asks }))
+  return outcome === 'owner-down' ? 'owner-down' : 'ran'
 }
 
 export type CommentOutcome = { ok: true; summary: string } | { ok: false; reason: string }

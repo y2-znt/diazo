@@ -122,6 +122,34 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
     )
   }
 
+  async function seedQueue(db: TestDatabase, canvas: string, count: number) {
+    const pages = JSON.stringify([{ id: `${canvas}:p1`, name: 'One' }])
+    await db.pg.query(
+      `insert into canvases (id, name, pages, created_at, updated_at) values ($1, 'Queued canvas', $2::jsonb, 1, 2)`,
+      [canvas, pages],
+    )
+    await db.pg.query(
+      `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+       values ($1, $2, $3, 'Frame 1', 10, 10, 800, 600, $4, 101, 101, 'Seed')`,
+      [`${canvas}-f1`, canvas, `${canvas}:p1`, frameHtml(`${canvas}-f1`)],
+    )
+    const now = Date.now()
+    for (let i = 1; i <= count; i++) {
+      const taskId = `${canvas}-task-${i}`
+      const at = now - 10_000 + i
+      await db.pg.query(
+        `insert into tasks (id, canvas_id, agent_name, color, status, started_at, auto, queued_by, queued_by_user_id, pipeline, stage)
+         values ($1, $2, '', '#E8650A', $3, $4, false, 'Owner', $5, 'doop', 0)`,
+        [taskId, canvas, `Queue card ${i}`, at, `queue-user-${i}`],
+      )
+      await db.pg.query(
+        `insert into runs (id, canvas_id, kind, agent, owner_name, state, title, attempt, tokens_in, tokens_out, created_at, task_id, lease_until)
+         values ($1, $2, 'task', 'Diazo', 'Owner', 'queued', $3, 1, 0, 0, $4, $5, 0)`,
+        [`${canvas}-run-${i}`, canvas, `Queue card ${i}`, at, taskId],
+      )
+    }
+  }
+
   async function watchWriters(db: TestDatabase) {
     await db.pg.query('create table if not exists writer_audit (tbl text, op text, writer text)')
     await db.pg.query(
@@ -713,4 +741,140 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
   it('does the same when Rust is killed mid-edit on a 500-frame canvas', async () => {
     await sigkillCase(500)
   }, 150_000)
+
+  it('keeps queued runs waiting while Rust is away and finishes them when it is back', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'queue'
+    const frameId = `${canvas}-f1`
+    let server: Server | undefined
+    let go!: () => void
+    const gate = new Promise<void>((resolve) => (go = resolve))
+    try {
+      await seedQueue(db, canvas, 6)
+      let reached!: () => void
+      const at = new Promise<void>((resolve) => (reached = resolve))
+      stub.says(async (turn) => {
+        const card = /Queue card (\d+)/.exec(turn.kickoff)?.[1]
+        if (card === '1' && turn.since.length === 0) {
+          reached()
+          await gate
+          return {
+            calls: [
+              { name: 'edit_frame_html', args: { frame_id: frameId, find: 'AGENT_SLOT', replace: 'AGENT_EDIT' } },
+            ],
+          }
+        }
+        if (turn.since.length === 0) {
+          return {
+            calls: [
+              {
+                name: 'create_frame',
+                args: {
+                  name: `Queue result ${card ?? '?'}`,
+                  width: 800,
+                  height: 600,
+                  html: frameHtml(`queue-result-${card ?? '?'}`),
+                },
+              },
+            ],
+          }
+        }
+        return { text: 'Done.' }
+      })
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      await at
+      const children = execFileSync('pgrep', ['-P', String(server.pid)], { encoding: 'utf8' })
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map(Number)
+      expect(children.length).toBeGreaterThan(0)
+      for (const pid of children) process.kill(pid, 'SIGKILL')
+      await until(
+        async () => {
+          try {
+            const res = await fetch(`${server!.base}/healthz`)
+            return res.ok && (await res.text()).includes('"runner"')
+          } catch {
+            return false
+          }
+        },
+        'Node to take the public port after Rust stops',
+        25_000,
+      )
+      go()
+      const running = await until(
+        async () => {
+          const [row] = await db.pg.query<{ state: string; error: string | null }>(
+            'select state, error from runs where id = $1',
+            [`${canvas}-run-1`],
+          )
+          return row && ['failed', 'needs_input', 'done', 'needs_review'].includes(row.state) ? row : undefined
+        },
+        'the running request to settle after Rust stops',
+        25_000,
+      )
+      expect(['failed', 'needs_input']).toContain(running.state)
+      if (running.state === 'failed') expect(running.error).toBeTruthy()
+      const [task1] = await db.pg.query<{ failed_at: number | null; ended_at: number | null }>(
+        'select failed_at, ended_at from tasks where id = $1',
+        [`${canvas}-task-1`],
+      )
+      expect(task1?.ended_at).toBeNull()
+      await sleep(1_200)
+      const pendingTasks = await db.pg.query<{ id: string; failed_at: number | null; ended_at: number | null }>(
+        `select id, failed_at, ended_at from tasks
+         where canvas_id = $1 and queued_by is not null and id <> $2 order by id`,
+        [canvas, `${canvas}-task-1`],
+      )
+      expect(pendingTasks.filter((row) => row.failed_at !== null || row.ended_at !== null)).toEqual([])
+      const pendingRuns = await db.pg.query<{ id: string; state: string; error: string | null }>(
+        'select id, state, error from runs where canvas_id = $1 and id <> $2 order by id',
+        [canvas, `${canvas}-run-1`],
+      )
+      expect(pendingRuns.map((row) => [row.id, row.state, row.error])).toEqual(
+        [2, 3, 4, 5, 6].map((i) => [`${canvas}-run-${i}`, 'queued', null]),
+      )
+
+      /* In owner mode Node never restarts Rust itself: Rust comes back with the server. */
+      server.stop()
+      await server.stopped
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      await until(
+        async () => {
+          const rows = await db.pg.query<{ state: string }>(
+            'select state from runs where canvas_id = $1 and id <> $2',
+            [canvas, `${canvas}-run-1`],
+          )
+          return rows.length === 5 && rows.every((row) => row.state === 'needs_review' || row.state === 'done')
+            ? rows
+            : undefined
+        },
+        'queued runs to finish once Rust is back',
+        60_000,
+      )
+      const [frame] = await db.pg.query<{ html: string }>('select html from frames where id = $1', [frameId])
+      expect(frame!.html).toContain('AGENT_SLOT')
+      expect(frame!.html).not.toContain('AGENT_EDIT')
+      const frames = await db.pg.query<{ name: string }>('select name from frames where canvas_id = $1 order by name', [
+        canvas,
+      ])
+      expect(frames.map((row) => row.name)).toEqual([
+        'Frame 1',
+        'Queue result 2',
+        'Queue result 3',
+        'Queue result 4',
+        'Queue result 5',
+        'Queue result 6',
+      ])
+    } finally {
+      go()
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 180_000)
 })
