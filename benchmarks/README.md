@@ -147,6 +147,23 @@ Opening is fast behind Rust because it kept the canvas. Right after a change Nod
 again, and little is gained: renaming then opening takes 9.7 ms (8431 µs) on Node alone and 8.4 ms
 (5378 + 1901 µs) behind Rust, in a later run.
 
+## A 50-person room, Rust owner and Node-only twin
+
+```sh
+bunx tsx benchmarks/room50.ts seed --base http://127.0.0.1:4532 --out "$ROOM50/dataset.json"
+bunx tsx benchmarks/room50.ts run --base http://127.0.0.1:4530 --mode rust \
+  --dataset "$ROOM50/dataset.json" --out "$ROOM50/results/rust-1.json" \
+  --node-pid "$(cat "$ROOM50/rust/node.pid")" --versions-file "$ROOM50/rust/versions" \
+  --pg-url postgres://postgres@127.0.0.1:45432/diazo_room50_rust
+bunx tsx benchmarks/room50.ts report --rust "$ROOM50/results/rust-1.json" --node "$ROOM50/results/node-1.json"
+```
+
+50 sessions in one room on 4 pages, 500 frames of 20 KB HTML, tokens, guides, guidelines and comments: cursors,
+viewports, hot and cold edits, creates, deletes, page/token/guideline changes, comments, `frames:load` bursts and
+reconnect waves, compared with a Node-only twin on the same restored database and separate ports. The HTML edit is an
+`agent-substitute` until DIA-60-9 is in the pass. Isolation, exact commands, metrics, thresholds and limits are in
+[docs/runbooks/room-50.md](../docs/runbooks/room-50.md).
+
 ## On Linux, in the Docker image
 
 ```sh
