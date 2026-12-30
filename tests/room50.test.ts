@@ -6,6 +6,7 @@ import {
   processStats,
   roomFrameHtml,
   summarize,
+  type AgentRunSample,
   type ResourceSample,
   type Room50Result,
   type Stats,
@@ -18,6 +19,20 @@ const stat = (p50: number, p95: number, p99: number, max = p99): Stats => ({
   p99,
   max,
   mean: (p50 + p95) / 2,
+})
+
+const agentRun = (ok: boolean): AgentRunSample => ({
+  runId: 'room50-agent-run-1',
+  frameId: 'frame-1',
+  marker: 'room50-real-agent-1',
+  releasedAtMs: 18000,
+  appliedMs: ok ? 200 : null,
+  lastClientMs: ok ? 250 : null,
+  deliveredClients: ok ? 50 : 49,
+  runState: ok ? 'needs_review' : 'failed',
+  runError: ok ? null : 'run failed',
+  ok,
+  detail: ok ? null : 'state=failed',
 })
 
 const result = (
@@ -201,6 +216,50 @@ describe('room50 comparison', () => {
       'Zero unexplained error',
       'Zero 503 outside a drain',
     ])
+  })
+
+  it('passes with real agent runs delivered to all 50 clients', () => {
+    const rust = result('rust', 12, 12, { agent: 'real-agent', agentRuns: [agentRun(true), agentRun(true)] })
+    const node = result('node', 10, 10, { agent: 'real-agent', agentRuns: [agentRun(true), agentRun(true)] })
+    const comparison = compareResults([rust], [node])
+    expect(comparison.criteriaMet).toBe(true)
+    expect(comparison.checks.find((check) => check.name.startsWith('Real agent edits'))).toMatchObject({
+      ok: true,
+      detail: '4/4 runs ok, 2/2 passes with runs',
+    })
+    expect(comparison.rows.find((row) => row.metric === 'Agent edit released → DB commit — max')!.rustMedian).toBe(200)
+    expect(
+      comparison.rows.find((row) => row.metric === 'Agent edit released → last of 50 clients — max')!.nodeMedian,
+    ).toBe(250)
+    const markdown = markdownComparison(comparison, [rust, node])
+    expect(markdown).toContain('4 real runner runs through DIA-60-9')
+    expect(markdown).toContain('4 ok')
+  })
+
+  it('fails when a real agent run fails', () => {
+    const rust = result('rust', 12, 12, { agent: 'real-agent', agentRuns: [agentRun(true), agentRun(false)] })
+    const node = result('node', 10, 10, { agent: 'real-agent', agentRuns: [agentRun(true)] })
+    const comparison = compareResults([rust], [node])
+    expect(comparison.criteriaMet).toBe(false)
+    expect(comparison.checks.find((check) => check.name.startsWith('Real agent edits'))).toMatchObject({
+      ok: false,
+      detail: '2/3 runs ok, 2/2 passes with runs',
+    })
+    expect(comparison.checks.filter((check) => !check.ok).map((check) => check.name)).toContain(
+      'Real agent edits: every run finished and reached 50/50 clients',
+    )
+  })
+
+  it('fails when one pass has no real agent runs and another has some', () => {
+    const rust = result('rust', 12, 12, { agent: 'real-agent', agentRuns: [agentRun(true)] })
+    const node = result('node', 10, 10)
+    const comparison = compareResults([rust], [node])
+    expect(comparison.criteriaMet).toBe(false)
+    expect(comparison.checks.find((check) => check.name.startsWith('Real agent edits'))).toMatchObject({
+      ok: false,
+      detail: '1/1 runs ok, 1/2 passes with runs',
+    })
+    expect(markdownComparison(comparison, [rust, node])).toContain('1 real runner runs through DIA-60-9')
   })
 
   it('rejects an empty side and keeps missing metrics as n/a', () => {

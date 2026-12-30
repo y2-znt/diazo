@@ -9,13 +9,15 @@
  *     --commit "$(git rev-parse HEAD)" --binary target/release/diazo-server
  *   npx tsx benchmarks/room50.ts report --rust rust-1.json,rust-2.json --node node-1.json,node-2.json
  *
- * The agent edit of DIA-60-9 is not in this pass: one worker sends an HTML
- * frame edit and is reported as `agent-substitute`, outside the agent.
- * See docs/runbooks/room-50.md for the isolated two-instance run and what
- * each number means.
+ * By default one worker sends an HTML frame edit and it is reported as
+ * `agent-substitute`, outside the agent. With `--agent-runs N --agent-gate-dir
+ * <dir>`, that substitute is replaced by N real agent runs through DIA-60-9:
+ * queue them before the server starts with `queue-agent`, run the local test
+ * model with `room50AgentStub.ts`, and the bench opens each run's gate during
+ * the recording phase (see docs/runbooks/room-50.md).
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { cpus, loadavg, platform, release, totalmem } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -29,6 +31,7 @@ import {
   processStats,
   roomFrameHtml,
   summarize,
+  type AgentRunSample,
   type Dataset,
   type ResourceSample,
   type Room50Mode,
@@ -347,6 +350,45 @@ async function seed(base: string, out: string): Promise<void> {
   console.log(`dataset written to ${path.resolve(out)}`)
 }
 
+function agentRunSpec(dataset: Dataset, n: number): { runId: string; taskId: string; marker: string; frameId: string } {
+  return {
+    runId: `room50-agent-run-${n}`,
+    taskId: `room50-agent-task-${n}`,
+    marker: `room50-real-agent-${n}`,
+    frameId: dataset.hotFrameIds[(n - 1) % dataset.hotFrameIds.length]!,
+  }
+}
+
+async function queueAgent(options: { pgUrl: string; datasetPath: string; count: number }): Promise<void> {
+  const dataset = JSON.parse(readFileSync(options.datasetPath, 'utf8')) as Dataset
+  const client = new pg.Client({ connectionString: options.pgUrl })
+  await client.connect()
+  try {
+    for (let n = 1; n <= options.count; n++) {
+      const spec = agentRunSpec(dataset, n)
+      const payer = dataset.users[n % dataset.users.length]!.email
+      const found = await client.query<{ id: string }>('select id from "user" where email = $1', [payer])
+      const userId = found.rows[0]?.id
+      if (!userId) throw new Error(`queue-agent: user ${payer} not found`)
+      const now = Date.now()
+      const prompt = `ROOM50_AGENT marker=${spec.marker} frame=${spec.frameId}`
+      await client.query(
+        `insert into tasks (id, canvas_id, agent_name, color, status, started_at, auto, queued_by, queued_by_user_id, pipeline, stage)
+         values ($1, $2, '', '#E8650A', $3, $4, false, 'Owner', $5, 'doop', 0)`,
+        [spec.taskId, dataset.canvasId, prompt, now + n, userId],
+      )
+      await client.query(
+        `insert into runs (id, canvas_id, kind, agent, owner_name, state, title, attempt, tokens_in, tokens_out, created_at, task_id, lease_until)
+         values ($1, $2, 'task', 'Diazo', 'Owner', 'queued', $3, 1, 0, 0, $4, $5, 0)`,
+        [spec.runId, dataset.canvasId, prompt, now + n, spec.taskId],
+      )
+    }
+    console.log(`queued ${options.count} agent run(s) on canvas ${dataset.canvasId}`)
+  } finally {
+    await client.end()
+  }
+}
+
 type PresenceType = 'cursor' | 'viewport' | 'editing' | 'frame:drag'
 const PRESENCE_TYPES = new Set<string>(['cursor', 'viewport', 'editing', 'frame:drag'])
 const BROADCAST_TYPES = new Set<string>([
@@ -521,8 +563,17 @@ async function runMeasure(options: {
   pgUrl?: string
   commit?: string
   binary?: string
+  agentRuns?: number
+  agentGateDir?: string
 }): Promise<Room50Result> {
   const { base, mode, durationSec, warmupSec } = options
+  const agentRunCount = options.agentRuns ?? 0
+  const agentGateDir = options.agentGateDir ?? ''
+  if (agentRunCount > 0) {
+    if (!agentGateDir) throw new Error('--agent-runs needs --agent-gate-dir')
+    if (!options.pgUrl) throw new Error('--agent-runs needs --pg-url')
+    mkdirSync(agentGateDir, { recursive: true })
+  }
   const dataset = JSON.parse(readFileSync(options.datasetPath, 'utf8')) as Dataset
   if (dataset.schema !== 1 || !dataset.canvasId) throw new Error('unknown dataset format')
   const wsBase = base.replace(/^http/, 'ws')
@@ -605,6 +656,26 @@ async function runMeasure(options: {
       ]),
     ),
     recentComments: [],
+  }
+  const agentSamples: AgentRunSample[] = []
+  const agentRuntime = new Map<string, { seen: Set<number>; releasePerf: number | null }>()
+  for (let n = 1; n <= agentRunCount; n++) {
+    const spec = agentRunSpec(dataset, n)
+    agentSamples.push({
+      runId: spec.runId,
+      frameId: spec.frameId,
+      marker: spec.marker,
+      releasedAtMs: null,
+      appliedMs: null,
+      lastClientMs: null,
+      deliveredClients: 0,
+      runState: null,
+      runError: null,
+      ok: false,
+      detail: null,
+    })
+    agentRuntime.set(spec.marker, { seen: new Set(), releasePerf: null })
+    if (agentGateDir) rmSync(path.join(agentGateDir, spec.marker), { force: true })
   }
 
   // ------------------------------------------------------------------ signing in 50 sessions
@@ -695,6 +766,18 @@ async function runMeasure(options: {
     if (type === 'frame:updated' || type === 'frame:created') {
       const frame = asObj(msg.frame) as unknown as ApiFrame | undefined
       if (frame?.id) client.frames.set(frame.id, frameMeta(frame))
+      const html = asString(frame?.html) ?? ''
+      if (agentSamples.length && asObj(msg.actor)?.kind === 'agent' && html.includes('room50-real-agent-')) {
+        for (const sample of agentSamples) {
+          const runtime = agentRuntime.get(sample.marker)!
+          if (runtime.releasePerf === null || runtime.seen.has(client.index)) continue
+          if (frame?.id === sample.frameId && html.includes(`<!--${sample.marker}-->`)) {
+            runtime.seen.add(client.index)
+            sample.deliveredClients = runtime.seen.size
+            sample.lastClientMs = Math.round((performance.now() - runtime.releasePerf) * 1000) / 1000
+          }
+        }
+      }
     } else if (type === 'frame:deleted') {
       const id = asString(msg.frameId)
       if (id) client.frames.delete(id)
@@ -759,6 +842,8 @@ async function runMeasure(options: {
       const senderId = asString(msg.clientId)
       if (!senderId) return
       const state = presenceSenders.get(senderId)
+      /* a resident agent's own presence (agent:Diazo) is not one of the 50 senders */
+      if (!state && senderId.startsWith('agent:')) return
       const seen = client.presenceSeen.get(senderId) ?? 0
       client.presenceSeen.set(senderId, seen + 1)
       const record = state?.records[seen]
@@ -1229,7 +1314,7 @@ async function runMeasure(options: {
   }
 
   // Agent substitute: one HTML frame edit a second, outside the agent (60-9 is not in this pass).
-  {
+  if (agentRunCount === 0) {
     const session = clients[clients.length - 1]!
     workers.push(
       (async () => {
@@ -1817,12 +1902,45 @@ async function runMeasure(options: {
     presenceActive = stillActive
   }, 250)
 
+  // Real agent runs: notice the frame carrying the marker as soon as it is committed.
+  const agentLoop = async () => {
+    if (!pgClient || agentSamples.length === 0) return
+    while (!sampleController.signal.aborted) {
+      for (const sample of agentSamples) {
+        if (sample.appliedMs !== null) continue
+        const runtime = agentRuntime.get(sample.marker)!
+        if (runtime.releasePerf === null) continue
+        const row = (
+          await pgClient
+            .query<{ html: string }>('select html from frames where id = $1', [sample.frameId])
+            .catch(() => undefined)
+        )?.rows[0]
+        if (row?.html.includes(`<!--${sample.marker}-->`)) {
+          sample.appliedMs = Math.round((performance.now() - runtime.releasePerf) * 1000) / 1000
+          expectations.hotHtml.set(sample.frameId, sample.marker)
+        }
+      }
+      await sleep(25, undefined, { signal: sampleController.signal }).catch(() => undefined)
+    }
+  }
+
   // ------------------------------------------------------------------ warmup and stable phase
   await sleep(warmupSec * 1000)
-  const samplers = [resourceLoop(), dbLoop(), healthLoop()]
+  const samplers = [resourceLoop(), dbLoop(), healthLoop(), agentLoop()]
   recording = true
   startPresence()
   const stableStarted = performance.now()
+  const agentTimers = agentSamples.map((sample, index) =>
+    setTimeout(
+      () => {
+        const runtime = agentRuntime.get(sample.marker)!
+        runtime.releasePerf = performance.now()
+        sample.releasedAtMs = Math.round((runtime.releasePerf - stableStarted) * 100) / 100
+        writeFileSync(path.join(agentGateDir, sample.marker), `go ${sample.releasedAtMs}\n`)
+      },
+      Math.round(durationSec * 1000 * (0.2 + (0.4 * index) / Math.max(1, agentSamples.length - 1))),
+    ),
+  )
   const burstIntervalMs = Math.max(8_000, Math.min(15_000, (durationSec * 1000) / 5))
   const burstLoop = (async () => {
     let round = 0
@@ -1833,6 +1951,7 @@ async function runMeasure(options: {
     }
   })()
   await sleep(durationSec * 1000)
+  for (const timer of agentTimers) clearTimeout(timer)
   workerAbort.abort()
   await Promise.allSettled(workers)
   presenceAbort.abort()
@@ -1862,6 +1981,55 @@ async function runMeasure(options: {
   }
   clearInterval(broadcastSweep)
 
+  // Real agent runs: wait for each run to finish and its edit to reach every client.
+  if (agentSamples.length && pgClient) {
+    for (const sample of agentSamples) {
+      const runtime = agentRuntime.get(sample.marker)!
+      if (runtime.releasePerf === null) {
+        sample.detail = 'gate was never opened'
+        continue
+      }
+      const deadline = Date.now() + 45_000
+      while (Date.now() < deadline) {
+        const runRow = (
+          await pgClient.query<{ state: string; error: string | null }>('select state, error from runs where id = $1', [
+            sample.runId,
+          ])
+        ).rows[0]
+        const frameRow = (
+          await pgClient.query<{ html: string }>('select html from frames where id = $1', [sample.frameId])
+        ).rows[0]
+        const html = frameRow?.html ?? ''
+        if (sample.appliedMs === null && html.includes(`<!--${sample.marker}-->`)) {
+          sample.appliedMs = Math.round((performance.now() - runtime.releasePerf) * 1000) / 1000
+          expectations.hotHtml.set(sample.frameId, sample.marker)
+        }
+        sample.runState = runRow?.state ?? null
+        sample.runError = runRow?.error ?? null
+        const terminal = ['needs_review', 'done', 'failed', 'cancelled'].includes(sample.runState ?? '')
+        if (terminal && sample.appliedMs !== null && sample.deliveredClients === clients.length) break
+        await sleep(25)
+      }
+      const runFrames = (
+        await pgClient.query<{ n: number }>('select count(*)::int as n from run_frames where run_id = $1', [
+          sample.runId,
+        ])
+      ).rows[0]?.n
+      sample.ok =
+        sample.appliedMs !== null &&
+        (sample.runState === 'needs_review' || sample.runState === 'done') &&
+        sample.runError === null &&
+        sample.deliveredClients === clients.length &&
+        (runFrames ?? 0) > 0
+      if (!sample.ok) {
+        sample.detail = `state=${sample.runState} error=${sample.runError} applied=${sample.appliedMs} clients=${sample.deliveredClients}/${clients.length} runFrames=${runFrames ?? 0}`
+      }
+      notes.push(
+        `agent ${sample.runId}: ${sample.ok ? 'ok' : 'FAILED'} applied=${sample.appliedMs} ms clients=${sample.deliveredClients}/${clients.length} lastClient=${sample.lastClientMs} ms state=${sample.runState}`,
+      )
+    }
+  }
+
   // ------------------------------------------------------------------ snapshots and checks
   const finalState = {
     ok: false,
@@ -1875,6 +2043,11 @@ async function runMeasure(options: {
   }
   const mismatch = (kind: string, detail: string) => {
     if (finalState.samples.length < 30) finalState.samples.push(`${kind}: ${detail}`)
+  }
+  for (const sample of agentSamples) {
+    if (sample.ok) continue
+    finalState.apiMismatches++
+    mismatch('agent', `${sample.runId}: ${sample.detail ?? 'failed'}`)
   }
 
   async function readCanvas(): Promise<ApiCanvas> {
@@ -2250,7 +2423,8 @@ async function runMeasure(options: {
     startedAt,
     durationSec: Math.round(stableDuration * 1000) / 1000,
     warmupSec,
-    agent: 'substitute-outside-agent',
+    agent: agentSamples.length ? 'real-agent' : 'substitute-outside-agent',
+    ...(agentSamples.length ? { agentRuns: agentSamples } : {}),
     build: {
       commit: options.commit ?? null,
       binary: options.binary ?? null,
@@ -2407,6 +2581,9 @@ const { values, positionals } = parseArgs({
     'pg-url': { type: 'string' },
     commit: { type: 'string' },
     binary: { type: 'string' },
+    'agent-runs': { type: 'string' },
+    'agent-gate-dir': { type: 'string' },
+    count: { type: 'string' },
     rust: { type: 'string', multiple: true },
     node: { type: 'string', multiple: true },
     help: { type: 'boolean' },
@@ -2430,12 +2607,17 @@ try {
                 [--duration 90] [--warmup 10] [--node-pid <pid>] [--rust-pid <pid>]
                 [--versions-file <canvas-versions>] [--pg-url <database url>]
                 [--commit <sha>] [--binary <diazo-server path>]
+                [--agent-runs <n> --agent-gate-dir <dir>]
+  room50.ts queue-agent --pg-url <database url> --dataset <dataset.json> [--count 2]
   room50.ts report --rust <r1.json,r2.json> --node <n1.json,n2.json> [--out <report.md>]`)
     process.exit(0)
   }
   if (command === 'seed') {
     if (!base || !out) throw new Error('seed needs --base and --out')
     await seed(base, out)
+  } else if (command === 'queue-agent') {
+    if (!values['pg-url'] || !values.dataset) throw new Error('queue-agent needs --pg-url and --dataset')
+    await queueAgent({ pgUrl: values['pg-url'], datasetPath: values.dataset, count: numberOr(values.count, 2) })
   } else if (command === 'run') {
     const mode = values.mode
     if (mode !== 'rust' && mode !== 'node') throw new Error('run needs --mode rust|node')
@@ -2453,6 +2635,8 @@ try {
       pgUrl: values['pg-url'],
       commit: values.commit,
       binary: values.binary,
+      agentRuns: values['agent-runs'] ? numberOr(values['agent-runs'], 0) : 0,
+      agentGateDir: values['agent-gate-dir'],
     })
     console.log(
       `${mode} pass: HTTP ${result.http.ok}/${result.http.total} ok, p95 ${result.http.all.p95 ?? 'n/a'} ms; broadcast p95 ${result.broadcast.all.p95 ?? 'n/a'} ms (missed ${result.broadcast.missed}); presence p95 ${result.presence.fanout.p95 ?? 'n/a'} ms (missed ${result.presence.missed}); final ${result.finalState.ok ? 'ok' : 'DIFFERS'}`,
