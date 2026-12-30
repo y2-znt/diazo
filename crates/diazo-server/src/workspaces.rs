@@ -520,14 +520,13 @@ impl Workspaces {
             .is_some_and(|owner| owner.owner_mode())
     }
 
-    /// After a successful Rust drain, no path may modify canvas rows until
-    /// restart. Workspace deletion detaches canvases, so it is closed too.
-    fn canvas_writes_closed(&self) -> bool {
-        self.owns_canvases()
-            && self
-                .canvas_owner
-                .as_ref()
-                .is_some_and(|owner| owner.writes_closed())
+    /// Held across a workspace deletion because it detaches canvases. A drain
+    /// waits for it, and a deletion refused once the drain has started.
+    fn begin_canvas_write(&self) -> Result<Option<crate::canvas_owner::ActiveWrite>, ()> {
+        match &self.canvas_owner {
+            Some(owner) if owner.owner_mode() => owner.begin_write().map(Some).ok_or(()),
+            _ => Ok(None),
+        }
     }
 
     /// The user of a request this server may answer, or `None` when the
@@ -757,7 +756,7 @@ impl Workspaces {
         let statements: [(&str, &[Param<'_>]); 2] = [(CREATE, &create), (MEMBER_ADD, &member)];
         if let Err(error) = self
             .database
-            .write_steps(Some((LOCK, id.as_str())), &statements)
+            .write_steps(&[(LOCK, id.as_str())], &statements)
             .await
         {
             eprintln!("workspace not created: {}", reasons(&*error));
@@ -952,15 +951,16 @@ impl Workspaces {
 
     async fn delete(&self, id: &str, user: &str, headers: &HeaderMap) -> Response {
         let _guard = self.writes.lock().await;
+        let _write = match self.begin_canvas_write() {
+            Ok(guard) => guard,
+            Err(()) => return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        };
         let entry = match self.required(id, user, None, headers).await {
             Ok(entry) => entry,
             Err(response) => return response,
         };
         if entry.viewer_role != "owner" {
             return forbidden(headers, "owner").await;
-        }
-        if self.canvas_writes_closed() {
-            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
         }
         if let Err(error) = self.node.before_delete_workspace(id).await {
             eprintln!("workspace not deleted, node did not prepare: {error}");
@@ -980,11 +980,7 @@ impl Workspaces {
         if self.owns_canvases() {
             statements.push((DETACH_CANVASES, &params));
         }
-        if let Err(error) = self
-            .database
-            .write_steps(Some((LOCK, id)), &statements)
-            .await
-        {
+        if let Err(error) = self.database.write_steps(&[(LOCK, id)], &statements).await {
             eprintln!("workspace not deleted: {}", reasons(&*error));
             self.resync_if_uncertain(&error).await;
             return fail(
@@ -1554,7 +1550,7 @@ impl Workspaces {
                 ];
                 let results = match self
                     .database
-                    .write_steps(Some((LOCK, workspace)), &statements)
+                    .write_steps(&[(LOCK, workspace)], &statements)
                     .await
                 {
                     Ok(results) => results,
@@ -1577,9 +1573,9 @@ impl Workspaces {
                 };
                 return Ok((removed, told));
             }
-            if self.canvas_writes_closed() {
-                return Err("canvas writes are closed while draining".into());
-            }
+            let _write = self
+                .begin_canvas_write()
+                .map_err(|()| "canvas writes are closed while draining".to_owned())?;
             self.node
                 .before_delete_workspace(workspace)
                 .await
@@ -1595,7 +1591,7 @@ impl Workspaces {
             }
             let results = match self
                 .database
-                .write_steps(Some((LOCK, workspace)), &statements)
+                .write_steps(&[(LOCK, workspace)], &statements)
                 .await
             {
                 Ok(results) => results,

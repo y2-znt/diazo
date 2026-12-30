@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -182,6 +182,17 @@ describe('scripts/canvas-owner.sh', () => {
     expect(result.stdout).toContain('{"ok":true}')
     expect(result.stderr).not.toContain('unbound variable')
     expect(readFileSync(rig.logFile, 'utf8')).toContain('drain:authorized')
+  })
+
+  it('drains repeatedly without reporting a false refusal', async () => {
+    const rig = await makeRig()
+    await rig.start('node')
+    const rounds = /version 5\.3\./.test(execFileSync('bash', ['--version'], { encoding: 'utf8' })) ? 100 : 10
+    for (let i = 0; i < rounds; i++) {
+      const result = await run(['drain'], rig.env)
+      expect(result.code, `round ${i}: ${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain('{"ok":true}')
+    }
   })
 
   it('flips to Rust, verifies the old process is gone and the new owner answers', async () => {

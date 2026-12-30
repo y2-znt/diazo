@@ -54,6 +54,10 @@ describe('CANVAS_OWNER mode', () => {
     expect(canvasGate('GET', '/api/integrations/linear')).toBe('off')
     expect(canvasGate('GET', '/api/speech/voices')).toBe('off')
     expect(canvasGate('GET', '/api/blender/status')).toBe('off')
+    expect(canvasGate('POST', '/ingest/dk_00000000000000000000000000')).toBe('off')
+    expect(canvasGate('OPTIONS', '/ingest/dk_00000000000000000000000000')).toBe('off')
+    expect(canvasGate('POST', '/local-agent/mcp/run')).toBe('off')
+    expect(canvasGate('POST', '/gemini-cloud/mcp/run')).toBe('off')
   })
 
   it('audits Node writes to canvas tables in owner mode', () => {
