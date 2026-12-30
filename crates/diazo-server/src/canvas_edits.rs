@@ -49,6 +49,7 @@ const VERSION_DELETE: &str = include_str!("../queries/canvas_edit_version_delete
 const VERSIONS_FRAME_DELETE: &str =
     include_str!("../queries/canvas_edit_versions_frame_delete.sql");
 const FRAME_ROW: &str = include_str!("../queries/canvas_edit_frame_row.sql");
+const FRAME_META: &str = include_str!("../queries/canvas_edit_frame_meta.sql");
 const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
 const CANVAS_ROW: &str = include_str!("../queries/canvas_edit_canvas_row.sql");
 const FRAMES_STACK: &str = include_str!("../queries/canvas_edit_frames_stack.sql");
@@ -2563,6 +2564,21 @@ fn owner_delete_comment(
     Ok(steps)
 }
 
+/// Applies one frame update to the canvas state in place. The owner drops the
+/// state if the write from the returned steps fails, so a failed commit is
+/// never kept; the steps include the canvas stamp, so they are never empty.
+pub(crate) fn apply_frame_update(
+    state: &mut CanvasState,
+    bursts: &mut HashMap<String, Burst>,
+    frame_id: &str,
+    body: &Value,
+    actor: &RouteActor,
+    now: i64,
+    burst_idle_ms: i64,
+) -> Result<UpdatedRoute, RouteFailure> {
+    apply_route_update(state, bursts, frame_id, body, actor, now, burst_idle_ms)
+}
+
 /// Applies one public frame route request to a copy of the canvas state. The
 /// steps commit it; moving the copy into memory and telling the room happen
 /// only after the commit.
@@ -3165,7 +3181,11 @@ fn apply_route_update(
         .as_ref()
         .is_some_and(|value| *value != before.html);
     let resized = before.width != frame.width || before.height != frame.height;
-    let mut steps = owner_frame_steps(&frame, FRAME_UPSERT);
+    let mut steps = if html_changed {
+        owner_frame_steps(&frame, FRAME_UPSERT)
+    } else {
+        vec![owner_frame_meta(&frame)]
+    };
     steps.push((
         CANVAS_TOUCH,
         vec![text(&frame.canvas_id), bigint(updated_at)],
@@ -3449,6 +3469,33 @@ pub(crate) fn frame_updated_steps(frame: &CanvasFrame) -> Vec<Step> {
 
 pub(crate) fn canvas_touch(canvas: &str, at: i64) -> Step {
     (CANVAS_TOUCH, vec![text(canvas), bigint(at)])
+}
+
+/// A frame update whose HTML did not change keeps its asset references.
+fn owner_frame_meta(frame: &CanvasFrame) -> Step {
+    (
+        FRAME_META,
+        vec![
+            text(&frame.id),
+            text(&frame.canvas_id),
+            nullable_text(frame.page_id.clone()),
+            text(&frame.name),
+            double(frame.x),
+            double(frame.y),
+            double(frame.width),
+            double(frame.height),
+            bigint(frame.updated_at),
+            text(&frame.updated_by),
+            nullable_bool(frame.demo),
+            nullable_bool(frame.hidden),
+            nullable_bool(frame.locked),
+            nullable_double(frame.z),
+            nullable_double(frame.rotation),
+            jsonb_js(Some(&frame.approval)),
+            jsonb_js(frame.lint.as_ref()),
+            jsonb_js(frame.checks.as_ref()),
+        ],
+    )
 }
 
 pub(crate) fn owner_frame_steps(frame: &CanvasFrame, write_frame: &'static str) -> Vec<Step> {

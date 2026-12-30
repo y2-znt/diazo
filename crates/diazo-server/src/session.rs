@@ -91,6 +91,12 @@ impl Sessions {
         })
     }
 
+    /// The signed session token a request carries, before it is looked up.
+    pub(crate) fn token(&self, headers: &HeaderMap) -> Option<String> {
+        Cookies::read(headers.get_all(COOKIE))
+            .and_then(|cookies| cookies.signed(&self.session_cookie, &self.secret))
+    }
+
     /// Who a request comes from now, for a decision Rust makes alone. A session
     /// Node would only extend still holds, and no answer from the database is an
     /// error, not a signed-out visitor. Extending such a session is left to the

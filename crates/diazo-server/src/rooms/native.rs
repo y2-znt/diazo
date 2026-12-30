@@ -115,7 +115,7 @@ pub(crate) fn open(
                                         .ok_or_else(|| Ended::Broken(refusal(1011)))?,
                                 );
                             } else if let Some(sub) = &joined {
-                                if !sub.room.refresh_one(&peer, &sub.canvas, false).await {
+                                if !sub.room.refresh_speaker(&peer).await {
                                     continue;
                                 }
                                 if kind == "frames:load" {
@@ -242,6 +242,7 @@ struct Member {
     presence: Value,
     guest: bool,
     silent: bool,
+    /// The cached role: read at join, then refreshed only by `refresh_one`.
     role: Role,
 }
 #[derive(Default)]
@@ -254,27 +255,37 @@ pub(crate) enum Action {
     Emit(Value),
     FrameStatuses { workspace: String, statuses: Value },
 }
+fn private_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "comment"
+            | "comment:deleted"
+            | "guidelines"
+            | "skill"
+            | "review"
+            | "activity"
+            | "status"
+            | "reference"
+            | "decision"
+            | "proposal"
+            | "task"
+            | "feedback"
+            | "run"
+            | "run:event"
+            | "run:frame"
+    )
+}
+
+/// The type a serialized room message starts with, as every message builder
+/// writes `type` first. No need to parse the whole frame on every edit.
+fn raw_type(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("{\"type\":\"")?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 fn broadcast(people: &[Member], msg: &Value, exclude: Option<&Value>) {
-    let private = matches!(
-        msg["type"].as_str(),
-        Some(
-            "comment"
-                | "comment:deleted"
-                | "guidelines"
-                | "skill"
-                | "review"
-                | "activity"
-                | "status"
-                | "reference"
-                | "decision"
-                | "proposal"
-                | "task"
-                | "feedback"
-                | "run"
-                | "run:event"
-                | "run:frame"
-        )
-    );
+    let private = msg["type"].as_str().is_some_and(private_type);
     let message = Arc::new(wire(msg));
     for p in people {
         if (p.guest && private) || exclude == Some(&p.presence["clientId"]) {
@@ -387,7 +398,6 @@ impl Room {
                 None
             }
             Action::Emit(msg) => {
-                self.refresh(&state.id, false).await;
                 broadcast(&lock(&self.people), &msg, None);
                 None
             }
@@ -403,6 +413,51 @@ impl Room {
             }
         }
     }
+    /// On an incoming message, a signed-in peer only has its session checked;
+    /// its role stays the cached one until an access-change event or heartbeat.
+    async fn refresh_speaker(&self, peer: &Arc<Peer>) -> bool {
+        let guest = {
+            let people = lock(&self.people);
+            let Some(p) = people.iter().find(|p| Arc::ptr_eq(peer, &p.peer)) else {
+                return false;
+            };
+            p.guest
+        };
+        if guest {
+            return !peer.closed.load(Ordering::Acquire);
+        }
+        match peer.access.session_alive(&peer.headers).await {
+            Ok(true) => {
+                let mut people = lock(&self.people);
+                let Some(p) = people.iter_mut().find(|p| Arc::ptr_eq(peer, &p.peer)) else {
+                    return false;
+                };
+                if !p.role.allows(Role::Edit) && !p.presence["activeFrameId"].is_null() {
+                    p.presence["activeFrameId"] = Value::Null;
+                    let client = p.presence["clientId"].clone();
+                    broadcast(
+                        &people,
+                        &json!({"type":"editing","clientId":client,"frameId":null}),
+                        Some(&client),
+                    );
+                }
+                !peer.closed.load(Ordering::Acquire)
+            }
+            Ok(false) => {
+                peer.close(4403);
+                false
+            }
+            Err(error) => {
+                eprintln!(
+                    "canvas access failed: {}",
+                    crate::database::reasons(&*error)
+                );
+                peer.close(1011);
+                false
+            }
+        }
+    }
+
     async fn refresh_one(&self, peer: &Arc<Peer>, canvas: &str, force: bool) -> bool {
         let guest = {
             let people = lock(&self.people);
@@ -457,14 +512,25 @@ impl Room {
             self.refresh_one(&peer, canvas, force).await;
         }
     }
-    pub(crate) async fn committed(&self, canvas: &str, messages: &[String]) {
-        if lock(&self.people).is_empty() {
+    /// Roles stay cached in each member: they are read at join, refreshed on
+    /// access-change events (`lifecycle`, `CanvasOwner::refresh_rooms`) and for
+    /// a peer when it speaks or its heartbeat ticks. A committed change never
+    /// reads access again.
+    pub(crate) fn committed(&self, messages: &[String]) {
+        let people = lock(&self.people);
+        if people.is_empty() {
             return;
         }
-        self.refresh(canvas, false).await;
         for raw in messages {
-            if let Ok(msg) = serde_json::from_str(raw) {
-                broadcast(&lock(&self.people), &msg, None)
+            let private = raw_type(raw).is_some_and(private_type);
+            let message = Arc::new(Message::new(vec![Arc::new(Piece::new(Bytes::from(
+                raw.clone(),
+            )))]));
+            for p in people.iter() {
+                if p.guest && private {
+                    continue;
+                }
+                p.peer.post(Mail::Message(message.clone()));
             }
         }
     }
@@ -731,5 +797,63 @@ mod tests {
             is_cut.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_committed_change_reaches_fifty_peers_without_reading_access() {
+        // 127.0.0.1:1 answers nothing: any access read would close the peer.
+        let db = Arc::new(Database::new("postgres://u@127.0.0.1:1/db", None).expect("database"));
+        let sessions = Sessions::new(
+            db.clone(),
+            &Settings {
+                secret: "test",
+                origin: "http://localhost",
+            },
+        );
+        let access = Arc::new(CanvasAccess::new(db, sessions, PathBuf::new()));
+        let mut members = Vec::new();
+        let mut inboxes = Vec::new();
+        for i in 0..50 {
+            let (mail, inbox) = mpsc::unbounded_channel();
+            let (cut, _is_cut) = oneshot::channel();
+            members.push(Member {
+                peer: Arc::new(Peer {
+                    headers: HeaderMap::new(),
+                    access: access.clone(),
+                    mailbox: Mailbox {
+                        mail,
+                        waiting: Waiting::new(),
+                    },
+                    cut: Mutex::new(Some(cut)),
+                    closed: AtomicBool::new(false),
+                }),
+                presence: json!({"clientId": format!("p{i}")}),
+                guest: false,
+                silent: false,
+                role: Role::Edit,
+            });
+            inboxes.push(inbox);
+        }
+        let room = Arc::new(Room {
+            people: Mutex::new(members),
+        });
+        let message = json!({"type":"frame:updated","frameId":"f1"}).to_string();
+        room.committed(std::slice::from_ref(&message));
+        for mut inbox in inboxes {
+            match inbox.try_recv() {
+                Ok(Mail::Message(sent)) => assert_eq!(sent.size(), message.len()),
+                _ => panic!("a peer did not get the committed change"),
+            }
+            assert!(matches!(
+                inbox.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        let people = lock(&room.people);
+        assert!(
+            people
+                .iter()
+                .all(|p| !p.peer.closed.load(Ordering::Acquire))
+        );
     }
 }

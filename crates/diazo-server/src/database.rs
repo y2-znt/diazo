@@ -1,7 +1,15 @@
 //! Reading the Postgres of the Node server, which owns the schema. Each query is
 //! a file of `queries/`, tested on it by `tests/rustParityQueries.test.ts`.
 
-use std::{error::Error, fmt, iter::successors, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    future::Future,
+    iter::successors,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime, Timeouts};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -343,15 +351,34 @@ impl Database {
             started + OWNED_TIMEOUT
         };
         let ran = timeout_at(statement_by, async {
-            client
-                .batch_execute(if owner_wait { BEGIN_OWNER } else { BEGIN })
-                .await?;
+            let mut prelude: Vec<PendingRows<'_>> = vec![Box::pin(async {
+                client
+                    .batch_execute(if owner_wait { BEGIN_OWNER } else { BEGIN })
+                    .await
+                    .map(|_| Vec::new())
+            })];
             for &(lock, name) in locks {
-                client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
+                prelude.push(Box::pin(async move {
+                    client
+                        .execute_typed(lock, &[(&name, Type::TEXT)])
+                        .await
+                        .map(|_| Vec::new())
+                }));
             }
+            for result in all_ready(prelude).await {
+                result?;
+            }
+            let pending: Vec<PendingRows<'_>> = statements
+                .iter()
+                .map(|(query, parameters)| {
+                    let future: PendingRows<'_> =
+                        Box::pin(async move { client.query_typed(query, parameters).await });
+                    future
+                })
+                .collect();
             let mut results = Vec::with_capacity(statements.len());
-            for (query, parameters) in statements {
-                results.push(client.query_typed(query, parameters).await?);
+            for result in all_ready(pending).await {
+                results.push(result?);
             }
             Ok::<_, tokio_postgres::Error>(results)
         })
@@ -385,6 +412,35 @@ impl Database {
     }
 }
 
+/// Polls every future to completion, sending pipelined requests at once.
+async fn all_ready<T>(mut futures: Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>) -> Vec<T> {
+    let mut ready: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+    let mut left = futures.len();
+    if left == 0 {
+        return Vec::new();
+    }
+    std::future::poll_fn(|cx: &mut Context<'_>| {
+        for (slot, future) in ready.iter_mut().zip(futures.iter_mut()) {
+            if slot.is_none()
+                && let Poll::Ready(value) = future.as_mut().poll(cx)
+            {
+                *slot = Some(value);
+                left -= 1;
+            }
+        }
+        if left == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    ready
+        .into_iter()
+        .map(|value| value.expect("every future completed"))
+        .collect()
+}
+
 /// A connection whose transaction may still be open. Dropped with it, also when
 /// the request is given up midway, it is closed, not returned to the pool.
 struct Open(Option<Object>);
@@ -399,6 +455,8 @@ impl Drop for Open {
 
 type TypedParameter<'a> = &'a (dyn ToSql + Sync);
 type TypedStatement<'a> = (&'a str, Vec<(TypedParameter<'a>, Type)>);
+type PendingRows<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<Row>, tokio_postgres::Error>> + Send + 'a>>;
 
 fn typed<'a>(parameters: &'a [Value<'_>]) -> Vec<(&'a (dyn ToSql + Sync), Type)> {
     parameters
