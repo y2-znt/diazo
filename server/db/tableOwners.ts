@@ -101,6 +101,7 @@ export const RUST_TRIAL_TABLES: string[] = [
   'canvases',
   'comments',
   'components',
+  'composition_versions',
   'compositions',
   'design_tokens',
   'frame_versions',
@@ -108,6 +109,7 @@ export const RUST_TRIAL_TABLES: string[] = [
   'guideline_versions',
   'guidelines',
   'memory_references',
+  'render_jobs',
   'scene_media',
   'session',
 ]

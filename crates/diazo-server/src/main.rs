@@ -16,6 +16,7 @@ use diazo_server::{
     agent_default::AgentDefault,
     agent_keys::AgentKeys,
     canvas_access::CanvasAccess,
+    canvas_design::DesignRoutes,
     canvas_edits::CanvasEdits,
     canvas_frames::FrameRoutes,
     canvas_lifecycle::CanvasLifecycle,
@@ -181,6 +182,7 @@ async fn serve_http() -> Result<(), Failure> {
                     let canvas_owner = if owner_trial {
                         let idle = Duration::from_millis(canvas_idle_ms()?);
                         let burst_idle = Duration::from_millis(canvas_burst_idle_ms()?);
+                        let base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
                         core.as_ref().map(|core| {
                             Arc::new(CanvasOwner::serving(
                                 Arc::clone(&core.database),
@@ -188,6 +190,7 @@ async fn serve_http() -> Result<(), Failure> {
                                 idle,
                                 Some(Arc::clone(&node)),
                                 burst_idle,
+                                base_url,
                             ))
                         })
                     } else {
@@ -217,6 +220,12 @@ async fn serve_http() -> Result<(), Failure> {
                             })
                     } else {
                         None
+                    };
+                    let design_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => {
+                            Some(DesignRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
+                        _ => None,
                     };
                     let canvas_load = if cfg!(debug_assertions)
                         && !production
@@ -260,6 +269,7 @@ async fn serve_http() -> Result<(), Failure> {
                         canvas_lifecycle,
                         canvas_owner,
                         frame_routes,
+                        design_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {

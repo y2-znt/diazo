@@ -24,15 +24,17 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    canvas_design::{json_answer, text_answer},
+    canvas_design_edits::{DesignFailure, DesignOp, TokenKind, apply_design_route},
     canvas_edits::{
         ApplyError, Burst, EditTarget, FrameRouteOp, FrameVersionData, ParsedEdit, RouteApplied,
         RouteFailure, apply_frame_route, apply_on_state, edit_creates_frame, edit_target,
         frame_id_taken, parse_edit,
     },
     canvas_state::{
-        self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FRAME_HTML, FRAMES,
+        self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FONTS, FRAME_HTML, FRAMES,
         GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
-        SKILLS, TOKENS, attach_history, column, frame_json, is_sign_off, parse_base,
+        SKILLS, TOKENS, attach_fonts, attach_history, column, frame_json, is_sign_off, parse_base,
         refusal_json_text, requested_status, statuses_from_db,
     },
     database::{Database, pool_wait, reasons},
@@ -84,6 +86,7 @@ pub struct CanvasOwner {
 struct Inner {
     database: Arc<Database>,
     node: Option<Arc<Node>>,
+    base_url: String,
     idle: Duration,
     burst_idle_ms: i64,
     budget: usize,
@@ -184,6 +187,13 @@ enum Command {
         reply: oneshot::Sender<Response>,
         _busy: Busy,
     },
+    Design {
+        op: Box<DesignOp>,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        _busy: Busy,
+    },
     Stop,
 }
 
@@ -268,6 +278,7 @@ impl CanvasOwner {
             idle,
             None,
             Duration::from_millis(BURST_IDLE_MS.unsigned_abs()),
+            String::new(),
         )
     }
 
@@ -277,10 +288,12 @@ impl CanvasOwner {
         idle: Duration,
         node: Option<Arc<Node>>,
         burst_idle: Duration,
+        base_url: String,
     ) -> Self {
         let inner = Arc::new(Inner {
             database,
             node,
+            base_url,
             idle,
             burst_idle_ms: i64::try_from(burst_idle.as_millis()).unwrap_or(BURST_IDLE_MS),
             budget: BUDGET_BYTES,
@@ -536,6 +549,44 @@ impl CanvasOwner {
                     .mark_uncertain(canvas, "the canvas owner stopped");
                 self.inner.forget_if_idle(canvas);
                 error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, LOAD_UNAVAILABLE).await
+            }
+        }
+    }
+
+    pub(crate) async fn design_route(
+        &self,
+        canvas: &str,
+        op: DesignOp,
+        headers: HeaderMap,
+    ) -> Response {
+        let fallback = headers.clone();
+        let read = op.is_read();
+        let message = if read {
+            LOAD_UNAVAILABLE
+        } else {
+            EDIT_UNAVAILABLE
+        };
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Design {
+                op: Box::new(op),
+                headers,
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => {
+                return error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, message).await;
+            }
+        };
+        match receiver.await {
+            Ok(response) => response,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                error_response(&fallback, StatusCode::SERVICE_UNAVAILABLE, message).await
             }
         }
     }
@@ -969,6 +1020,17 @@ impl CanvasActor {
                     }
                     self.settle(busy, reply, response);
                 }
+                Command::Design {
+                    op,
+                    headers,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.design(*op, headers, queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
             }
         }
         self.clear_state();
@@ -1052,7 +1114,13 @@ impl CanvasActor {
             );
             return Err(LoadProblem::Unavailable);
         }
-        match load_canvas(&self.inner.database, &self.entry.canvas).await {
+        match load_canvas(
+            &self.inner.database,
+            &self.entry.canvas,
+            &self.inner.base_url,
+        )
+        .await
+        {
             Ok(LoadedCanvas::State(state)) => {
                 self.install(*state);
                 Ok(())
@@ -1451,6 +1519,113 @@ impl CanvasActor {
         }
     }
 
+    async fn design(&mut self, op: DesignOp, headers: HeaderMap, queued_at: Instant) -> Response {
+        let is_read = op.is_read();
+        if let Err(problem) = self.ensure_loaded(queued_at).await {
+            return match problem {
+                LoadProblem::Refused(repairs) => refusal_response(&headers, &repairs).await,
+                LoadProblem::Missing => {
+                    error_response(&headers, StatusCode::NOT_FOUND, "not found").await
+                }
+                LoadProblem::Unavailable => {
+                    error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        if is_read {
+                            LOAD_UNAVAILABLE
+                        } else {
+                            EDIT_UNAVAILABLE
+                        },
+                    )
+                    .await
+                }
+            };
+        }
+        let now = now_ms();
+        let outcome = {
+            let state = self.state.as_ref().expect("loaded canvas");
+            apply_design_route(state, &op, now)
+        };
+        let applied = match outcome {
+            Ok(applied) => applied,
+            Err(DesignFailure::Invalid(message)) => {
+                return error_message(&headers, StatusCode::BAD_REQUEST, &message).await;
+            }
+            Err(DesignFailure::NotFound(message)) => {
+                return error_message(&headers, StatusCode::NOT_FOUND, message).await;
+            }
+            Err(DesignFailure::PagesStale(pages)) => {
+                let body = JsValue::object(vec![
+                    (
+                        "error",
+                        JsValue::from("Pages changed since you opened them. Please try again."),
+                    ),
+                    ("pages", pages),
+                ]);
+                return match Json::from_text(body.to_json()) {
+                    Ok(json) => json.changed_status(&headers, StatusCode::CONFLICT).await,
+                    Err(_) => StatusCode::CONFLICT.into_response(),
+                };
+            }
+            Err(DesignFailure::Random) => {
+                eprintln!(
+                    "canvas {} design edit failed: no random id",
+                    self.entry.canvas
+                );
+                return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                    .await;
+            }
+        };
+        if !applied.steps.is_empty() {
+            match self
+                .inner
+                .database
+                .write_owner_steps(
+                    Some((CANVAS_LOCK, &self.entry.canvas)),
+                    &applied.steps,
+                    queued_at.into(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    let bytes = applied.state.bytes();
+                    self.entry.bytes.store(bytes, Ordering::Release);
+                    self.entry.has_state.store(true, Ordering::Release);
+                    self.state = Some(applied.state);
+                    self.grew = true;
+                    self.inner
+                        .emit_room_messages(&self.entry.canvas, &applied.messages);
+                }
+                Err(error) if pool_wait(&*error) => {
+                    eprintln!(
+                        "canvas {} edit waited too long for a connection",
+                        self.entry.canvas
+                    );
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.doubt(&*error);
+                    return error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            }
+        }
+        if applied.kind == TokenKind::Json {
+            json_answer(&headers, applied.body, is_read).await
+        } else {
+            text_answer(&headers, applied.kind, applied.body, is_read).await
+        }
+    }
+
     async fn edit(&mut self, edit: ParsedEdit, queued_at: Instant) -> Response {
         if let Err(problem) = self.ensure_loaded(queued_at).await {
             return match problem {
@@ -1611,8 +1786,12 @@ impl CanvasActor {
     }
 }
 
-async fn load_canvas(database: &Database, canvas: &str) -> Result<LoadedCanvas, Failure> {
-    let statements: [(&str, &[&str]); 17] = [
+async fn load_canvas(
+    database: &Database,
+    canvas: &str,
+    base_url: &str,
+) -> Result<LoadedCanvas, Failure> {
+    let statements: [(&str, &[&str]); 18] = [
         (CANVAS, &[canvas]),
         (FRAMES, &[canvas]),
         (FRAME_HTML, &[canvas]),
@@ -1630,11 +1809,13 @@ async fn load_canvas(database: &Database, canvas: &str) -> Result<LoadedCanvas, 
         (VERSIONS, &[canvas]),
         (LATEST_VERSIONS, &[canvas]),
         (PENDING_VERSIONS, &[canvas]),
+        (FONTS, &[canvas]),
     ];
     let rows = database.owned_snapshot(&statements).await?;
     match parse_base(&rows[..14], true)? {
         LoadedCanvas::State(mut state) => {
             attach_history(&mut state, &rows[14], &rows[15], &rows[16])?;
+            attach_fonts(&mut state, &rows[17], base_url)?;
             Ok(LoadedCanvas::State(state))
         }
         LoadedCanvas::Refused(repairs) => Ok(LoadedCanvas::Refused(repairs)),
@@ -1670,6 +1851,18 @@ pub(crate) async fn error_response(
     headers: &HeaderMap,
     status: StatusCode,
     message: &'static str,
+) -> Response {
+    let body = JsValue::object(vec![("error", JsValue::from(message))]).to_json();
+    match Json::from_text(body) {
+        Ok(json) => json.changed_status(headers, status).await,
+        Err(_) => status.into_response(),
+    }
+}
+
+pub(crate) async fn error_message(
+    headers: &HeaderMap,
+    status: StatusCode,
+    message: &str,
 ) -> Response {
     let body = JsValue::object(vec![("error", JsValue::from(message))]).to_json();
     match Json::from_text(body) {

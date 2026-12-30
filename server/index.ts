@@ -785,10 +785,19 @@ if (versionsFile) {
     if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
     res.json({ streaming: actions.isFrameStreaming(req.params.id) })
   })
-  /* DIA-60-3: frame mutations committed by the Rust owner, told to the room
+  /* DIA-60-3 and 60-4: mutations committed by the Rust owner, told to the room
      Node still holds. Only the messages the owner routes produce; a stack
      arrives as one batch, in order. */
-  const ownerRoomMessages = new Set(['frame:created', 'frame:updated', 'frame:deleted', 'frame:lint'])
+  const ownerRoomMessages = new Set([
+    'frame:created',
+    'frame:updated',
+    'frame:deleted',
+    'frame:lint',
+    'canvas:pages',
+    'guide',
+    'tokens',
+    'composition',
+  ])
   const isOwnerRoomMessage = (value: unknown) =>
     !!value &&
     typeof value === 'object' &&
