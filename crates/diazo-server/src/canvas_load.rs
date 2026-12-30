@@ -83,8 +83,8 @@ impl CanvasLoad {
         headers: &HeaderMap,
     ) -> Option<Response> {
         match asked(method, uri)? {
-            Asked::Canvas { id, page } => self.answer_canvas(id, page, headers).await,
-            Asked::FrameVersions { frame } => self.answer_versions(frame, headers).await,
+            Asked::Canvas { id, page } => self.answer_canvas(&id, page.as_deref(), headers).await,
+            Asked::FrameVersions { frame } => self.answer_versions(&frame, headers).await,
             Asked::Guideline { .. } | Asked::FrameVersion { .. } => None,
         }
     }
