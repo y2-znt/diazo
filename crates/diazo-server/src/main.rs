@@ -117,6 +117,9 @@ async fn serve_http() -> Result<(), Failure> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preflight")) {
         return preflight().await;
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--migrate")) {
+        return migrate().await;
+    }
     let production = variable("NODE_ENV")?.as_deref() == Some("production");
     let mode = canvas_mode()?;
     let owner_mode = matches!(mode, CanvasMode::Rust);
@@ -161,7 +164,23 @@ async fn serve_http() -> Result<(), Failure> {
                     let rooms = Rooms::new(&url, versions.clone())?;
                     let node = Arc::new(Node::new(&url, versions.clone()));
                     let core = match core() {
-                        Ok(core) => Some(core),
+                        Ok(core) => {
+                            let url = variable("DATABASE_URL")?.unwrap_or_default();
+                            let ssl = variable("PGSSLMODE")?;
+                            match diazo_server::migrations::apply(&url, ssl.as_deref()).await {
+                                Ok(0) => Some(core),
+                                Ok(applied) => {
+                                    eprintln!("[db] applied {applied} migration(s)");
+                                    Some(core)
+                                }
+                                Err(error) if error.unavailable() && !owner_mode => {
+                                    eprintln!("database left to node: {error}");
+                                    left = ", database left to node";
+                                    None
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
                         Err(error) => {
                             eprintln!("database left to node: {error}");
                             left = ", database left to node";
@@ -427,6 +446,15 @@ async fn serve_http() -> Result<(), Failure> {
         () = server => {},
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
     }
+    Ok(())
+}
+
+/// `diazo-server --migrate`: applies the pending Drizzle migrations and exits.
+async fn migrate() -> Result<(), Failure> {
+    let url = variable("DATABASE_URL")?.ok_or("DATABASE_URL is not set")?;
+    let ssl = variable("PGSSLMODE")?;
+    let applied = diazo_server::migrations::apply(&url, ssl.as_deref()).await?;
+    eprintln!("diazo-server: {applied} migration(s) applied");
     Ok(())
 }
 

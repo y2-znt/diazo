@@ -93,9 +93,22 @@ async function openPostgres(url: string, migrated: boolean, embedded: boolean) {
       client.release = () => {}
     })
   })
-  if (migrated) {
+  if (migrated && embedded) {
     const { migrate } = await import('drizzle-orm/node-postgres/migrator')
     await migrate(pool, { migrationsFolder: MIGRATIONS })
+  } else if (migrated) {
+    const { migrate } = await import('drizzle-orm/node-postgres/migrator')
+    /* Same advisory lock as the Rust migrator: Node and Rust take turns on one
+       database. Session-level, so migrate keeps its own transaction and one
+       connection (PGlite's wire server holds a transaction to itself). */
+    const lock = await pool.$client.connect()
+    try {
+      await lock.query("select pg_advisory_lock(hashtext('diazo:migrations'))")
+      await migrate(pool, { migrationsFolder: MIGRATIONS })
+    } finally {
+      await lock.query("select pg_advisory_unlock(hashtext('diazo:migrations'))").catch(() => {})
+      lock.release()
+    }
   }
   return pool
 }
