@@ -1,6 +1,6 @@
 select 'page' as kind,
        value->>'id' as id,
-       value->>'name' as name,
+       case when jsonb_typeof(value->'name') = 'string' then value->>'name' else '' end as name,
        null::text as page_id,
        null::bigint as updated_at,
        (at - 1)::bigint as position

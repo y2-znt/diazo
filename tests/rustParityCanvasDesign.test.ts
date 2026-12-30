@@ -2529,6 +2529,17 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       ).status,
     ).toBe(200)
     expect((await call(rust.port, 'GET', `/api/canvases/${id}`, owner.header())).status).toBe(200)
+    const createdFrame = await call(rust.port, 'POST', `/api/canvases/${id}/frames`, owner.header(), {
+      name: 'Moving',
+      pageId: page1,
+      x: 0,
+      y: 0,
+      width: 320,
+      height: 240,
+      html: '<p>moving</p>',
+    })
+    expect(createdFrame.status).toBe(200)
+    const frameId = (jsonOf(createdFrame) as { id: string }).id
 
     // Node writes a background on page Two after Rust loaded its state.
     const nodeBackground = await call(node.port, 'PUT', `/api/canvases/${id}/pages/two/background`, owner.header(), {
@@ -2539,6 +2550,8 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       const rows = await q(`select pages::text as pages, updated_at from canvases where id = $1`, [id])
       return String(rows[0]?.pages).includes('#abcdef') && Number(rows[0]?.updated_at) > 200
     }, 'the Node background saved')
+    // A Rust frame edit moves canvas.updated_at too and must not hide it.
+    expect((await call(rust.port, 'PATCH', `/api/frames/${frameId}`, owner.header(), { x: 321 })).status).toBe(200)
 
     const rustBackground = await call(
       rust.port,
@@ -2574,6 +2587,7 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       }
       return tokens.length === 1 && Number(canvasRow[0]?.updated_at) === nodeCanvas.updatedAt
     }, 'the Node token saved')
+    expect((await call(rust.port, 'PATCH', `/api/frames/${frameId}`, owner.header(), { x: 322 })).status).toBe(200)
 
     const rustToken = await call(rust.port, 'POST', `/api/canvases/${id}/tokens`, owner.header(), {
       name: '--rust',
@@ -2598,6 +2612,107 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     expect((await q(`select value from design_tokens where canvas_id = $1 and name = '--repo'`, [id]))[0]?.value).toBe(
       '#00bb00',
     )
+  })
+
+  it('does not reload on frame and design edits without a Node write', async () => {
+    const created = await call(rust.port, 'POST', '/api/canvases', owner.header(), { name: 'Frame pairs' })
+    expect(created.status).toBe(200)
+    const canvas = jsonOf(created) as { id: string; pages: { id: string; name: string }[] }
+    const id = canvas.id
+    const page1 = canvas.pages[0]!.id
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/pages`, owner.header(), {
+          pages: [
+            { id: page1, name: 'One' },
+            { id: 'two', name: 'Two' },
+          ],
+          expectedPages: canvas.pages,
+        })
+      ).status,
+    ).toBe(200)
+    const createdFrame = await call(rust.port, 'POST', `/api/canvases/${id}/frames`, owner.header(), {
+      name: 'Steady',
+      pageId: page1,
+      x: 0,
+      y: 0,
+      width: 320,
+      height: 240,
+      html: '<p>steady</p>',
+    })
+    expect(createdFrame.status).toBe(200)
+    const frameId = (jsonOf(createdFrame) as { id: string }).id
+    const loads = async () =>
+      Number(
+        (
+          jsonOf(
+            await call(rust.port, 'GET', '/internal/canvas-owner/health', undefined, undefined, {
+              'x-diazo-secret': secret,
+            }),
+          ) as { loads: number }
+        ).loads,
+      )
+    const loaded = await loads()
+    for (let i = 0; i < 5; i++) {
+      expect((await call(rust.port, 'PATCH', `/api/frames/${frameId}`, owner.header(), { x: i })).status).toBe(200)
+      expect(
+        (
+          await call(rust.port, 'PUT', `/api/canvases/${id}/pages/${page1}/background`, owner.header(), {
+            color: i % 2 ? '#111111' : '#222222',
+          })
+        ).status,
+      ).toBe(200)
+    }
+    expect(await loads()).toBe(loaded)
+  })
+
+  it('sees a frame added in the database when a stored page has no name', async () => {
+    const id = 'design-page-noname'
+    await q(
+      `insert into canvases (id, name, pages, owner_id, created_at, updated_at)
+       values ($1, $1, '[{"id":"a"},{"id":"b","name":"B"}]'::jsonb, $2, 100, 200)`,
+      [id, ownerId],
+    )
+    await q(
+      `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+       values ($1, $2, 'a', 'First', 0, 0, 10, 10, '<p>first</p>', 100, 150, 'Seed')`,
+      [`${id}-f`, id],
+    )
+    const loads = async () =>
+      Number(
+        (
+          jsonOf(
+            await call(rust.port, 'GET', '/internal/canvas-owner/health', undefined, undefined, {
+              'x-diazo-secret': secret,
+            }),
+          ) as { loads: number }
+        ).loads,
+      )
+    const before = await loads()
+    expect((await call(rust.port, 'GET', `/api/canvases/${id}/tokens`, owner.header())).status).toBe(200)
+    const loaded = await loads()
+    expect(loaded).toBe(before + 1)
+    expect(
+      (
+        await call(rust.port, 'PUT', `/api/canvases/${id}/guides/steady`, owner.header(), {
+          pageId: 'a',
+          axis: 'v',
+          at: 1,
+        })
+      ).status,
+    ).toBe(200)
+    expect(await loads()).toBe(loaded)
+    await q(
+      `insert into frames (id, canvas_id, page_id, name, x, y, width, height, html, created_at, updated_at, updated_by)
+       values ($1, $2, 'a', 'Added', 0, 0, 10, 10, '<p>added</p>', 100, 160, 'Node')`,
+      [`${id}-n`, id],
+    )
+    const duplicate = await call(rust.port, 'POST', `/api/canvases/${id}/pages/a/duplicate`, owner.header(), {})
+    expect(duplicate.status).toBe(200)
+    const frames = await q(`select id, page_id, html from frames where canvas_id = $1`, [id])
+    expect(frames).toHaveLength(4)
+    const copied = frames.filter((row) => row.page_id !== 'a')
+    expect(copied.map((row) => String(row.html)).sort()).toEqual(['<p>added</p>', '<p>first</p>'])
   })
 
   it('does not reload a canvas whose pages column is NULL on every edit', async () => {

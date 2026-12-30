@@ -1145,14 +1145,14 @@ impl CanvasActor {
             };
             match kind.as_str() {
                 "page" => {
-                    let (Ok(id), Ok(name), Ok(position)) = (
+                    let (Ok(id), Ok(position), Ok(name)) = (
                         text(row, "id"),
-                        text(row, "name"),
                         column::<i64>(row, "position"),
+                        opt_text(row, "name"),
                     ) else {
                         return false;
                     };
-                    db_pages.push((position, id, name));
+                    db_pages.push((position, id, name.unwrap_or_default()));
                 }
                 "frame" => {
                     let (Ok(id), Ok(page_id), Ok(updated_at)) = (
@@ -1308,6 +1308,11 @@ impl CanvasActor {
         headers: HeaderMap,
         queued_at: Instant,
     ) -> Response {
+        /* A frame edit moves `canvas.updated_at` too: compare first so a
+        Node write is not hidden from the next design edit. */
+        if self.state.is_some() && self.design_state_stale().await {
+            self.clear_state();
+        }
         if let Err(problem) = self.ensure_loaded(queued_at).await {
             return match problem {
                 LoadProblem::Refused(repairs) => refusal_response(&headers, &repairs).await,
