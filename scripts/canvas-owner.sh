@@ -52,9 +52,14 @@ preflight() {
 }
 
 drain() {
-  local url=${1:-$BASE_URL} body code
+  local url=${1:-$BASE_URL} body code auth
+  auth=$(header) || true
+  if [ "${#auth}" != 80 ]; then
+    echo "drain refused: canvas secret header is incomplete; the owner stays in place" >&2
+    return 1
+  fi
   body=$(mktemp)
-  if ! code=$(curl -sS -o "$body" -w '%{http_code}' -X POST -H @- "$url/internal/canvas-drain" <<<"$(header)"); then
+  if ! code=$(curl -sS -o "$body" -w '%{http_code}' -X POST -H @- "$url/internal/canvas-drain" <<<"$auth"); then
     code=000
   fi
   cat "$body"
@@ -68,8 +73,13 @@ drain() {
 }
 
 health() {
-  local url=${1:-$BASE_URL}
-  curl -fsS -H @- "$url/internal/canvas-owner/health" <<<"$(header)"
+  local url=${1:-$BASE_URL} auth
+  auth=$(header) || true
+  if [ "${#auth}" != 80 ]; then
+    echo "canvas secret header is incomplete; refusing to read owner health" >&2
+    return 1
+  fi
+  curl -fsS -H @- "$url/internal/canvas-owner/health" <<<"$auth"
   printf '\n'
 }
 
@@ -109,8 +119,13 @@ wait_for_stop() {
 }
 
 assert_rust_owner() {
-  local url=$1 status
-  if ! curl -fsS -H @- "$url/internal/canvas-owner/health" >/dev/null <<<"$(header)"; then
+  local url=$1 status auth
+  auth=$(header) || true
+  if [ "${#auth}" != 80 ]; then
+    echo "Rust owner health check failed at $url: canvas secret header is incomplete" >&2
+    return 1
+  fi
+  if ! curl -fsS -H @- "$url/internal/canvas-owner/health" >/dev/null <<<"$auth"; then
     echo "Rust owner health check failed at $url" >&2
     return 1
   fi
@@ -122,8 +137,13 @@ assert_rust_owner() {
 }
 
 assert_node_owner() {
-  local url=$1 code status
-  if ! code=$(curl -sS -o /dev/null -w '%{http_code}' -H @- "$url/internal/canvas-owner/health" <<<"$(header)"); then
+  local url=$1 code status auth
+  auth=$(header) || true
+  if [ "${#auth}" != 80 ]; then
+    echo "expected Node owner at $url, but the canvas secret header is incomplete" >&2
+    return 1
+  fi
+  if ! code=$(curl -sS -o /dev/null -w '%{http_code}' -H @- "$url/internal/canvas-owner/health" <<<"$auth"); then
     code=000
   fi
   if [ "$code" != 404 ]; then
