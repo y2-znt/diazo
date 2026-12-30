@@ -1,12 +1,16 @@
 //! The Drizzle migrations in `server/db/migrations`, applied by Rust with the
 //! same journal, hashes and times as Drizzle, and a Postgres advisory lock.
 
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, time::Duration};
 
+use tokio::time::timeout;
 use tokio_postgres::Client;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::database::{connection, reasons};
+
+/// Well under the 3 s Node gives this server to listen (server/rustFront.ts).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct MigrationFile {
     pub tag: &'static str,
@@ -18,7 +22,7 @@ pub struct MigrationFile {
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
 /// Shared with the Node server's migrator, so both take turns on one database.
-const LOCK: &str = "select pg_advisory_xact_lock(hashtext('diazo:migrations'))";
+const LOCK: &str = include_str!("../queries/migrations_lock.sql");
 
 const SCHEMA: &str = r#"
 create schema if not exists "drizzle";
@@ -28,11 +32,9 @@ create table if not exists "drizzle"."__drizzle_migrations" (
     created_at bigint
 )"#;
 
-const LAST: &str =
-    r#"select created_at from "drizzle"."__drizzle_migrations" order by created_at desc limit 1"#;
+const LAST: &str = include_str!("../queries/migrations_last.sql");
 
-const INSERT: &str =
-    r#"insert into "drizzle"."__drizzle_migrations" ("hash", "created_at") values ($1, $2)"#;
+const INSERT: &str = include_str!("../queries/migrations_insert.sql");
 
 /// Drizzle splits each file on this marker before running its statements.
 const BREAKPOINT: &str = "--> statement-breakpoint";
@@ -80,9 +82,10 @@ impl StdError for MigrateError {}
 /// shared with Node. Returns how many were applied.
 pub async fn apply(url: &str, ssl_mode: Option<&str>) -> Result<usize, MigrateError> {
     let config = connection(url, ssl_mode).map_err(MigrateError::Unavailable)?;
-    let (client, running) = config
-        .connect(MakeRustlsConnect::with_webpki_roots())
+    let connecting = config.connect(MakeRustlsConnect::with_webpki_roots());
+    let (client, running) = timeout(CONNECT_TIMEOUT, connecting)
         .await
+        .map_err(|error| MigrateError::Unavailable(Box::new(error)))?
         .map_err(|error| MigrateError::Unavailable(Box::new(error)))?;
     tokio::spawn(async move {
         let _ = running.await;

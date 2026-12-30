@@ -41,6 +41,8 @@ RUN grep -qF "\"$RUST_VERSION\"" /tmp/rust-toolchain.toml \
   || { echo "this image has Rust $RUST_VERSION, rust-toolchain.toml names another" >&2; exit 1; }
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# build.rs embeds the Drizzle migrations
+COPY server/db/migrations ./server/db/migrations
 RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p diazo-server
 
 # ---- Postgres (ADR 0018) ----

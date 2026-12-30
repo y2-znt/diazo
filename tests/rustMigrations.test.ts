@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -380,6 +381,71 @@ describe.skipIf(!available)('Rust applies the Drizzle migrations', () => {
     } finally {
       child.kill()
       await new Promise<void>((resolve) => child.once('exit', () => resolve()))
+    }
+  })
+
+  it('gives up on a database that accepts but never answers before Node’s 3 s', async () => {
+    const sockets: Socket[] = []
+    const server = createServer((socket) => {
+      sockets.push(socket)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `postgres://postgres@127.0.0.1:${port}/db?sslmode=disable`
+    try {
+      const migrateStart = Date.now()
+      const migrate = await migrateRust(url)
+      expect(migrate.code).not.toBe(0)
+      expect(migrate.stderr).toMatch(/elapsed|timeout/i)
+      expect(Date.now() - migrateStart).toBeLessThan(2_500)
+
+      const front = spawn(BIN, [], {
+        env: {
+          ...process.env,
+          DATABASE_URL: url,
+          PGSSLMODE: '',
+          PORT: '0',
+          NODE_SERVER_URL: 'http://127.0.0.1:9',
+          CANVAS_VERSIONS_FILE: '/dev/null',
+          BETTER_AUTH_SECRET: AUTH,
+          BETTER_AUTH_URL: 'http://127.0.0.1:4400',
+          SMTP_HOST: '',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      front.stdout.on('data', (chunk) => (stdout += String(chunk)))
+      front.stderr.on('data', (chunk) => (stderr += String(chunk)))
+      const frontStart = Date.now()
+      try {
+        for (const until = frontStart + 5_000; !stdout.includes('diazo-server http');) {
+          if (front.exitCode !== null) throw new Error(`the front server exited early:\n${stderr}`)
+          if (Date.now() > until) throw new Error(`the front server did not listen:\n${stderr}`)
+          await sleep(20)
+        }
+        expect(Date.now() - frontStart).toBeLessThan(2_800)
+        expect(stdout).toContain('database left to node')
+        expect(stderr).toContain('database left to node')
+      } finally {
+        front.kill()
+        await new Promise<void>((resolve) => front.once('exit', () => resolve()))
+      }
+
+      const ownerStart = Date.now()
+      const owner = await migrateRust(url, [], {
+        CANVAS_OWNER: 'rust',
+        NODE_SERVER_URL: 'http://127.0.0.1:9',
+        CANVAS_VERSIONS_FILE: '/dev/null',
+        BETTER_AUTH_SECRET: AUTH,
+        BETTER_AUTH_URL: 'http://127.0.0.1:4400',
+      })
+      expect(owner.code).not.toBe(0)
+      expect(owner.stderr).toMatch(/elapsed|timeout/i)
+      expect(Date.now() - ownerStart).toBeLessThan(2_500)
+    } finally {
+      for (const socket of sockets) socket.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
 })
