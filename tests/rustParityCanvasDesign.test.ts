@@ -2145,6 +2145,8 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     }
     expect(deletedFrame.frame.id).toBe('room-1')
     expect(deletedFrame.frame.html).not.toContain('--color-temp:')
+    const nodeFrame = byClient(nodeOurs, 'frame:updated', 'tab-delete')[0] as unknown as typeof deletedFrame
+    expect(deletedFrame.frame.html).toBe(nodeFrame.frame.html)
     const tokenMessage = byClient(rustOurs, 'tokens', 'tab-themes')[0] as unknown as {
       themes: string[]
       tokens: { name: string; themes?: Record<string, string> }[]
@@ -2273,6 +2275,14 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     expect(existsSync(untouchedThumb)).toBe(true)
     const stored = await q(`select html from frames where id = 'thumb-1'`)
     expect(String(stored[0]?.html)).toContain('--color-ink:#454545')
+    writeFileSync(restyledThumb, 'stale preview')
+    const removed = await call(rust.port, 'DELETE', `/api/canvases/${THUMB}/tokens/--color-ink`, owner.header())
+    expect(removed.status).toBe(200)
+    expect(writtenBy(removed)).toBe('rust')
+    await until(() => !existsSync(restyledThumb), 'the restyled frame preview dropped after token deletion', 5000)
+    expect(existsSync(untouchedThumb)).toBe(true)
+    const deleted = await q(`select html from frames where id = 'thumb-1'`)
+    expect(String(deleted[0]?.html)).not.toContain('--color-ink:')
   })
 
   it('does not wait on a silent Node for thumbnails, and keeps reading the canvas fast', async () => {
