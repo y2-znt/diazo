@@ -927,9 +927,10 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
       const first = await waitForRun(db, `${canvas}-run-1`, ['needs_review', 'done', 'failed'], 25_000)
       expect(first.state).toBe('needs_review')
       expect(first.error).toBeNull()
-      /* longer than one owner timeout (20 s): without the fix the sweep picks
-         the next card and fails it while Rust is frozen */
-      await sleep(27_000)
+      /* two owner timeouts (20 s each): covers the retry at the sweep's first
+         health check and the retry before each run; without the fix the sweep
+         picks the next card and fails it while Rust is frozen */
+      await sleep(50_000)
       const pendingTasks = await db.pg.query<{ id: string; failed_at: number | null; ended_at: number | null }>(
         `select id, failed_at, ended_at from tasks
          where canvas_id = $1 and queued_by is not null and id <> $2 order by id`,
@@ -968,6 +969,106 @@ describe.skipIf(!available)('agent edits a Rust-owned canvas through the owner',
         'Frozen result 3',
         'Frozen result 4',
       ])
+    } finally {
+      go()
+      for (const pid of frozen) {
+        try {
+          process.kill(pid, 'SIGCONT')
+        } catch {
+          /* the process already ended */
+        }
+      }
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  }, 180_000)
+
+  it('resumes the queue when Rust freezes before the run makes its first change', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    const canvas = 'frozen-midrun'
+    let server: Server | undefined
+    let go!: () => void
+    const gate = new Promise<void>((resolve) => (go = resolve))
+    let frozen: number[] = []
+    try {
+      await seedQueue(db, canvas, 4)
+      let reached!: () => void
+      const at = new Promise<void>((resolve) => (reached = resolve))
+      stub.says(async (turn) => {
+        const card = /Queue card (\d+)/.exec(turn.kickoff)?.[1]
+        if (card === '1' && turn.since.length === 0) {
+          reached()
+          await gate
+        }
+        if (turn.since.length === 0) {
+          return {
+            calls: [
+              {
+                name: 'create_frame',
+                args: {
+                  name: `Frozen midrun result ${card ?? '?'}`,
+                  width: 800,
+                  height: 600,
+                  html: frameHtml(`frozen-midrun-result-${card ?? '?'}`),
+                },
+              },
+            ],
+          }
+        }
+        return { text: 'Done.' }
+      })
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      await at
+      frozen = execFileSync('pgrep', ['-P', String(server.pid)], { encoding: 'utf8' })
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map(Number)
+      expect(frozen.length).toBeGreaterThan(0)
+      for (const pid of frozen) process.kill(pid, 'SIGSTOP')
+      go()
+      const active = await waitForRun(db, `${canvas}-run-1`, ['failed', 'needs_review', 'done'], 25_000)
+      expect(active.state).toBe('failed')
+      expect(active.error).toBeTruthy()
+      /* longer than one owner timeout (20 s): the retry after owner-down has to
+         come back and probe the owner without taking a queued card meanwhile */
+      await sleep(27_000)
+      const pendingTasks = await db.pg.query<{ id: string; failed_at: number | null; ended_at: number | null }>(
+        `select id, failed_at, ended_at from tasks
+         where canvas_id = $1 and queued_by is not null and id <> $2 order by id`,
+        [canvas, `${canvas}-task-1`],
+      )
+      expect(pendingTasks.filter((row) => row.failed_at !== null || row.ended_at !== null)).toEqual([])
+      const pendingRuns = await db.pg.query<{ id: string; state: string; error: string | null }>(
+        'select id, state, error from runs where canvas_id = $1 and id <> $2 order by id',
+        [canvas, `${canvas}-run-1`],
+      )
+      expect(pendingRuns.map((row) => [row.id, row.state, row.error])).toEqual(
+        [2, 3, 4].map((i) => [`${canvas}-run-${i}`, 'queued', null]),
+      )
+      for (const pid of frozen) process.kill(pid, 'SIGCONT')
+      const finished = await until(
+        async () => {
+          const rows = await db.pg.query<{ id: string; state: string; error: string | null }>(
+            'select id, state, error from runs where canvas_id = $1 and id <> $2 order by id',
+            [canvas, `${canvas}-run-1`],
+          )
+          return rows.length === 3 && rows.every((row) => ['needs_review', 'done'].includes(row.state) && !row.error)
+            ? rows
+            : undefined
+        },
+        'queued runs to finish once Rust resumes',
+        60_000,
+      )
+      expect(finished.map((row) => row.id)).toEqual([`${canvas}-run-2`, `${canvas}-run-3`, `${canvas}-run-4`])
+      const frames = await db.pg.query<{ name: string }>('select name from frames where canvas_id = $1', [canvas])
+      expect(frames.map((row) => row.name)).toEqual(
+        expect.arrayContaining(['Frozen midrun result 2', 'Frozen midrun result 3', 'Frozen midrun result 4']),
+      )
     } finally {
       go()
       for (const pid of frozen) {

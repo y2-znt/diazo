@@ -117,7 +117,7 @@ import {
   type RepoRequest,
 } from '../shared/localRepo.ts'
 import { lintAndStore, lintFrame } from './lint.ts'
-import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, readOwnerCanvas } from './canvasOwner.ts'
+import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, probeOwner, readOwnerCanvas } from './canvasOwner.ts'
 import { OwnerRunCanvas } from './ownerRun.ts'
 import { rustIsInFront } from './rustFront.ts'
 import type { FrameLint } from '../shared/slopRules.ts'
@@ -171,10 +171,9 @@ export function onFeedback(canvasId: string) {
 }
 
 /** Rust answers now: a hung process still counts as in front. */
-async function ownerAnswers(canvasId: string): Promise<boolean> {
+async function ownerAnswers(): Promise<boolean> {
   try {
-    await holdCanvasInOwner(canvasId, true)
-    await holdCanvasInOwner(canvasId, false)
+    await probeOwner()
     return true
   } catch (error) {
     return !ownerUnavailable(error)
@@ -204,7 +203,7 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
        can edit, and loading them all would undo the per-canvas load */
     if (!actions.pendingWorkAgents(canvasId).length) return
     if (canvasOwnerRust()) {
-      if (!rustIsInFront()) return
+      if (!(await ownerAnswers())) return retryLater()
       try {
         await holdCanvasInOwner(canvasId, true)
       } catch (error) {
@@ -216,7 +215,7 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
       release = store.hold(canvasId)
     }
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
-      if (canvasOwnerRust() && !(await ownerAnswers(canvasId))) {
+      if (canvasOwnerRust() && !(await ownerAnswers())) {
         retryLater()
         break
       }

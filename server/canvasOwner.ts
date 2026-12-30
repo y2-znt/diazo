@@ -469,6 +469,11 @@ export function editOwnerCanvas(
   })
 }
 
+/** Rust answers now; reads only, so a late delivery leaves nothing behind. */
+export async function probeOwner(): Promise<void> {
+  await askOwner<unknown>('GET', '/internal/canvas-owner/health')
+}
+
 /** Keep an open canvas in the owner's memory while a run works on it. */
 export async function holdCanvasInOwner(canvasId: string, add: boolean): Promise<void> {
   await askOwner<unknown>(add ? 'POST' : 'DELETE', `/internal/canvas-owner/${encodeURIComponent(canvasId)}/hold`)
