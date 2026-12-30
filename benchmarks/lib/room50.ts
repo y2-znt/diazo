@@ -551,12 +551,14 @@ export function compareResults(rust: Room50Result[], node: Room50Result[]): Room
     },
   ]
   const agentRuns = all.flatMap((result) => result.agentRuns ?? [])
-  if (agentRuns.length) {
+  const hasAgentRuns = all.some((result) => (result.agentRuns?.length ?? 0) > 0 || result.agent === 'real-agent')
+  if (hasAgentRuns) {
     const okRuns = agentRuns.filter((run) => run.ok).length
+    const passesWithRuns = all.filter((result) => (result.agentRuns?.length ?? 0) > 0).length
     checks.push({
       name: 'Real agent edits: every run finished and reached 50/50 clients',
-      ok: okRuns === agentRuns.length,
-      detail: `${okRuns}/${agentRuns.length} runs ok`,
+      ok: passesWithRuns === all.length && okRuns === agentRuns.length,
+      detail: `${okRuns}/${agentRuns.length} runs ok, ${passesWithRuns}/${all.length} passes with runs`,
     })
   }
   return {

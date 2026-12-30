@@ -168,6 +168,8 @@ The report gives, per metric, the median and every pass value for Rust and Node,
 4. Run the pass with `--agent-runs 2 --agent-gate-dir "$ROOM50/gates"` (plus the usual arguments). During recording the bench opens each run's gate at 20 % and 60 % of the duration; each reply is `edit_frame_html` on a hot frame. The result gains `agentRuns`: release → DB commit, release → last of the 50 clients, run state, delivered clients, and the report adds the two agent latency rows and a criterion that every run finished with its edit at 50/50 clients.
 5. Stop the stub with its own PID with the instance.
 
+Timing differs by owner: Node broadcasts `frame:updated` and then writes the frame to Postgres in its debounced write log, while Rust commits first and broadcasts after. The two `Agent edit released → …` rows therefore measure different instants in each mode; compare each side with its own row, not one across modes.
+
 The warmup covers the queued run reaching the stub; runs are released only while recording, so a slow boot does not shift the schedule. Under `CANVAS_OWNER=rust` the public run routes stay off, so queuing in Postgres before the start is the harness path.
 
 ## 6. Clean up

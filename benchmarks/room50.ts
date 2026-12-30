@@ -767,7 +767,7 @@ async function runMeasure(options: {
       const frame = asObj(msg.frame) as unknown as ApiFrame | undefined
       if (frame?.id) client.frames.set(frame.id, frameMeta(frame))
       const html = asString(frame?.html) ?? ''
-      if (agentSamples.length && html.includes('room50-real-agent-')) {
+      if (agentSamples.length && asObj(msg.actor)?.kind === 'agent' && html.includes('room50-real-agent-')) {
         for (const sample of agentSamples) {
           const runtime = agentRuntime.get(sample.marker)!
           if (runtime.releasePerf === null || runtime.seen.has(client.index)) continue
@@ -843,10 +843,10 @@ async function runMeasure(options: {
       if (!senderId) return
       const state = presenceSenders.get(senderId)
       /* a resident agent's own presence (agent:Diazo) is not one of the 50 senders */
-      if (!state) return
+      if (!state && senderId.startsWith('agent:')) return
       const seen = client.presenceSeen.get(senderId) ?? 0
       client.presenceSeen.set(senderId, seen + 1)
-      const record = state.records[seen]
+      const record = state?.records[seen]
       if (!record || record.type !== type) {
         parseErrors++
         if (notes.length < 40)
@@ -1938,7 +1938,7 @@ async function runMeasure(options: {
         sample.releasedAtMs = Math.round((runtime.releasePerf - stableStarted) * 100) / 100
         writeFileSync(path.join(agentGateDir, sample.marker), `go ${sample.releasedAtMs}\n`)
       },
-      Math.round(durationSec * 1000 * (0.2 + 0.4 * index)),
+      Math.round(durationSec * 1000 * (0.2 + (0.4 * index) / Math.max(1, agentSamples.length - 1))),
     ),
   )
   const burstIntervalMs = Math.max(8_000, Math.min(15_000, (durationSec * 1000) / 5))

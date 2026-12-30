@@ -37,7 +37,7 @@ stub.says(async (turn) => {
   const frameId = match[2]!
   if (turn.since.length === 0) {
     const gate = path.join(gateDir, marker)
-    for (let i = 0; i < 2400 && !existsSync(gate); i++) await sleep(50)
+    while (!existsSync(gate)) await sleep(50)
     return {
       calls: [
         { name: 'edit_frame_html', args: { frame_id: frameId, find: '</main>', replace: `<!--${marker}--></main>` } },
