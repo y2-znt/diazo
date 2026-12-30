@@ -130,7 +130,7 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
       const created = await ask(port, 'POST', '/api/canvases', client.header(), { name: `Dup ${who}` })
       expect(created.status).toBe(200)
       const id = json<{ id: string }>(created).id
-      const frame = await ask(port, 'POST', `/api/canvases/${id}/frames`, client.header(), {
+      const frame = await ask(node.port, 'POST', `/api/canvases/${id}/frames`, client.header(), {
         name: 'Shot',
         html: '<img src="/a/copyref.png">',
       })

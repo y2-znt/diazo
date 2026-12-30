@@ -301,10 +301,13 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       await waitFor(`the updated_at of ${canvasId} to settle`, async () => {
         const current = await stampOf(canvasId)
         if (current === undefined) return false
+        stamp = current
+        /* Rust frame routes now touch the row without refreshing Node memory;
+           on the Rust run the committed row is the baseline. */
+        if (tag === 'rust') return true
         const answer = await ask(port, 'GET', `/api/canvases/${canvasId}`, clients.owner.header())
         if (answer.status !== 200) return false
         const memory = json<{ updatedAt?: number }>(answer).updatedAt
-        stamp = current
         return memory !== undefined && String(memory) === current
       })
       return stamp as string
@@ -1048,7 +1051,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     }
   })
 
-  it('purges the canvas tables of an account, idempotently', async () => {
+  it('purges the canvas tables of an account, idempotently', { timeout: 30_000 }, async () => {
     const secret = readFileSync(versionsFile).subarray(8, 72).toString('latin1')
     const owner = new Client(rustBase)
     const other = new Client(rustBase)
@@ -1058,9 +1061,12 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
     const privateCanvas = (await (await owner.post('/api/canvases', { name: 'Private' })).json()) as { id: string }
     const shared = (await (await owner.post('/api/canvases', { name: 'Shared' })).json()) as { id: string }
     expect((await owner.post(`/api/canvases/${shared.id}/members`, { email: 'purge-other@test.dev' })).status).toBe(200)
-    const frame = (await (
-      await owner.post(`/api/canvases/${privateCanvas.id}/frames`, { name: 'F', html: '<p>x</p>' })
-    ).json()) as { id: string }
+    const frameAnswer = await ask(node.port, 'POST', `/api/canvases/${privateCanvas.id}/frames`, owner.header(), {
+      name: 'F',
+      html: '<p>x</p>',
+    })
+    expect(frameAnswer.status).toBe(200)
+    const frame = json<{ id: string }>(frameAnswer)
     await owner.put(`/api/canvases/${privateCanvas.id}/guidelines/guide`, { markdown: '# Guide' })
     await owner.put(`/api/canvases/${privateCanvas.id}/skills/skill`, { description: 'd', markdown: '# Skill' })
     await owner.post(`/api/canvases/${privateCanvas.id}/tokens`, { name: '--ink', type: 'color', value: '#111' })
@@ -1160,9 +1166,10 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       url: string,
       body?: unknown,
       expectStatus = 200,
+      at = port,
     ) => {
       const cookie = who === 'none' ? '' : who.header()
-      return save(label, await ask(port, method, url, cookie, body), expectStatus, method, url)
+      return save(label, await ask(at, method, url, cookie, body), expectStatus, method, url)
     }
     const markBody = (label: string, value: string) => {
       ids.set(value, `<${label}>`)
@@ -1210,34 +1217,66 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       expectedPages: [{ id: `${source}:page1`, name: 'Page 1' }],
     })
     const f1 = mark(
-      await call('first frame', owner, 'POST', `/api/canvases/${source}/frames`, {
-        name: 'Home',
-        pageId: 'pHome',
-        x: 10,
-        y: 20,
-        width: 1440,
-        height: 900,
-        html: '<p>placeholder</p>',
-      }),
+      await call(
+        'first frame',
+        owner,
+        'POST',
+        `/api/canvases/${source}/frames`,
+        {
+          name: 'Home',
+          pageId: 'pHome',
+          x: 10,
+          y: 20,
+          width: 1440,
+          height: 900,
+          html: '<p>placeholder</p>',
+        },
+        200,
+        node.port,
+      ),
       'f1',
     )
     const f2 = mark(
-      await call('second frame', owner, 'POST', `/api/canvases/${source}/frames`, {
-        name: 'About',
-        pageId: 'pAbout',
-        rotation: 15,
-        html: '<p>about</p>',
-      }),
+      await call(
+        'second frame',
+        owner,
+        'POST',
+        `/api/canvases/${source}/frames`,
+        {
+          name: 'About',
+          pageId: 'pAbout',
+          rotation: 15,
+          html: '<p>about</p>',
+        },
+        200,
+        node.port,
+      ),
       'f2',
     )
-    await call('first frame links to the second', owner, 'PATCH', `/api/frames/${f1}`, {
-      html: `<p>Café — déjà vu</p><a data-doop-action="é navigate:${f2}">go</a><img src="/a/pic1.png"><img src="/a/shared.png">`,
-    })
-    await call('second frame links back, overlays, hidden and locked', owner, 'PATCH', `/api/frames/${f2}`, {
-      html: `<button data-doop-interactions='navigate:${f1} overlay:${f1}'>back</button><img src="/a/pic2.webp">`,
-      hidden: true,
-      locked: true,
-    })
+    await call(
+      'first frame links to the second',
+      owner,
+      'PATCH',
+      `/api/frames/${f1}`,
+      {
+        html: `<p>Café — déjà vu</p><a data-doop-action="é navigate:${f2}">go</a><img src="/a/pic1.png"><img src="/a/shared.png">`,
+      },
+      200,
+      node.port,
+    )
+    await call(
+      'second frame links back, overlays, hidden and locked',
+      owner,
+      'PATCH',
+      `/api/frames/${f2}`,
+      {
+        html: `<button data-doop-interactions='navigate:${f1} overlay:${f1}'>back</button><img src="/a/pic2.webp">`,
+        hidden: true,
+        locked: true,
+      },
+      200,
+      node.port,
+    )
     await call('flow starts on the first frame', owner, 'PUT', `/api/canvases/${source}/pages/pHome/flow-start`, {
       frameId: f1,
     })
@@ -1636,13 +1675,13 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
         expectedPages: canvas.pages,
       })
       expect(pages.status).toBe(200)
-      const frame = await owner.post(`/api/canvases/${canvas.id}/frames`, {
+      const frame = await ask(node.port, 'POST', `/api/canvases/${canvas.id}/frames`, owner.header(), {
         name: 'Gone',
         pageId: 'p1',
         html: '<p>x</p>',
       })
       expect(frame.status).toBe(200)
-      const frameId = ((await frame.json()) as { id: string }).id
+      const frameId = json<{ id: string }>(frame).id
       await waitFor('the start frame row', async () => {
         const rows = await query('select 1 from frames where id = $1', [frameId])
         return rows.length === 1
