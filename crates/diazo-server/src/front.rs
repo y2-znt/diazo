@@ -39,6 +39,7 @@ use crate::{
     canvas_access::CanvasAccess,
     canvas_edits::CanvasEdits,
     canvas_frames::{self, FrameRoutes},
+    canvas_lifecycle::{self, CanvasLifecycle},
     canvas_load::CanvasLoad,
     canvas_owner::CanvasOwner,
     canvas_route::CanvasRoute,
@@ -98,6 +99,7 @@ pub struct Parts {
     pub canvases: Option<CanvasRoute>,
     pub canvas_load: Option<CanvasLoad>,
     pub canvas_edits: Option<CanvasEdits>,
+    pub canvas_lifecycle: Option<Arc<CanvasLifecycle>>,
     pub canvas_access: Option<Arc<CanvasAccess>>,
     pub canvas_owner: Option<Arc<CanvasOwner>>,
     pub frame_routes: Option<FrameRoutes>,
@@ -250,6 +252,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
                 post(owner_pin_add).delete(owner_pin_remove),
             );
     }
+    if front.parts.canvas_lifecycle.is_some() {
+        router = router.route(
+            "/internal/canvas-owner/purge-user/{user}",
+            post(canvas_purge_user).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        );
+    }
     if front.parts.workspaces.is_some() {
         router = router
             .route("/internal/users/{user}/purge", delete(workspace_purge))
@@ -378,6 +386,22 @@ fn owner_pin(
         _ => return StatusCode::NOT_FOUND.into_response(),
     }
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn canvas_purge_user(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(lifecycle) = front.parts.canvas_lifecycle.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !lifecycle.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    lifecycle.purge_user(&user, &body).await
 }
 
 async fn canvas_comments(
@@ -642,6 +666,16 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
             .await
     {
         return answer;
+    }
+    if protocol.is_none()
+        && let Some(lifecycle) = &front.parts.canvas_lifecycle
+        && let Some(asked) = canvas_lifecycle::asked(request.method(), request.uri())
+    {
+        let (parts, body) = match whole(request).await {
+            Ok(whole) => whole,
+            Err(refused) => return refused,
+        };
+        return lifecycle.answer(asked, &parts.headers, &body).await;
     }
     if protocol.is_none() && request.body().is_end_stream() {
         let (method, uri, headers) = (request.method(), request.uri(), request.headers());

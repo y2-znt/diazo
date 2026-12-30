@@ -85,6 +85,7 @@ pub(crate) enum Value<'a> {
 }
 
 /// A value owned by the caller, for a write whose values are computed first.
+#[derive(Clone)]
 pub(crate) enum Param {
     Text(String),
     Bigint(i64),
@@ -95,6 +96,12 @@ pub(crate) enum Param {
     NullableBigint(Option<i64>),
     NullableDouble(Option<f64>),
     NullableBool(Option<bool>),
+    TextArray(Vec<String>),
+    NullableTextArray(Vec<Option<String>>),
+    BigintArray(Vec<i64>),
+    DoubleArray(Vec<f64>),
+    NullableDoubleArray(Vec<Option<f64>>),
+    NullableBoolArray(Vec<Option<bool>>),
 }
 
 pub struct Database(Pool);
@@ -398,6 +405,14 @@ fn owned_typed(parameters: &[Param]) -> Vec<(&(dyn ToSql + Sync), Type)> {
             Param::NullableBigint(number) => (number as &(dyn ToSql + Sync), Type::INT8),
             Param::NullableDouble(number) => (number as &(dyn ToSql + Sync), Type::FLOAT8),
             Param::NullableBool(value) => (value as &(dyn ToSql + Sync), Type::BOOL),
+            Param::TextArray(values) => (values as &(dyn ToSql + Sync), Type::TEXT_ARRAY),
+            Param::NullableTextArray(values) => (values as &(dyn ToSql + Sync), Type::TEXT_ARRAY),
+            Param::BigintArray(values) => (values as &(dyn ToSql + Sync), Type::INT8_ARRAY),
+            Param::DoubleArray(values) => (values as &(dyn ToSql + Sync), Type::FLOAT8_ARRAY),
+            Param::NullableDoubleArray(values) => {
+                (values as &(dyn ToSql + Sync), Type::FLOAT8_ARRAY)
+            }
+            Param::NullableBoolArray(values) => (values as &(dyn ToSql + Sync), Type::BOOL_ARRAY),
         })
         .collect()
 }

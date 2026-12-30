@@ -53,6 +53,14 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// What a person is told when Node does not answer.
 pub(crate) const AWAY: &str = "the server is not available, try again";
 
+/// Node's answer to one canvas lifecycle event: applied, refused for good
+/// (a 4xx other than 404/408/429), or worth trying again.
+pub(crate) enum CanvasEventOutcome {
+    Delivered,
+    Refused(StatusCode),
+    Retry(String),
+}
+
 pub struct Node {
     origin: String,
     versions: PathBuf,
@@ -180,6 +188,47 @@ impl Node {
         let response = timeout(
             EVENT_TIMEOUT,
             self.send_json(Method::POST, "workspaces/resync", &body),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Node learns of a canvas lifecycle change from Rust before the write answers:
+    /// its memory, open rooms and broadcasts follow (DIA-60-7).
+    pub(crate) async fn canvas_event(&self, event: &Value) -> CanvasEventOutcome {
+        let response = match timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, "canvas-owner/events", event),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return CanvasEventOutcome::Retry(error.to_string()),
+            Err(_) => return CanvasEventOutcome::Retry("node did not answer in time".to_owned()),
+        };
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return CanvasEventOutcome::Delivered;
+        }
+        if status.is_client_error()
+            && status != StatusCode::NOT_FOUND // internal 404: secret or route, not a business refusal
+            && status != StatusCode::REQUEST_TIMEOUT
+            && status != StatusCode::TOO_MANY_REQUESTS
+        {
+            return CanvasEventOutcome::Refused(status);
+        }
+        CanvasEventOutcome::Retry(format!("node answered {status}"))
+    }
+
+    /// Node deletes the rows it still owns for a canvas, before Rust deletes its own.
+    pub(crate) async fn purge_canvas(&self, canvas: &str) -> Result<(), Failure> {
+        let path = format!("canvas-owner/canvases/{}/purge", encoded(canvas));
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, &path, &serde_json::json!({})),
         )
         .await??;
         if response.status() != StatusCode::NO_CONTENT {

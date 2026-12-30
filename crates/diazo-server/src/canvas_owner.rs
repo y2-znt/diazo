@@ -6,7 +6,9 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     error::Error,
+    future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -170,6 +172,14 @@ enum Command {
     FrameRead {
         frame_id: String,
         headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        _busy: Busy,
+    },
+    /// A lifecycle write (DIA-60-7) in the canvas's own queue: it waits for
+    /// the edits before it and clears the cached state once it commits.
+    Exclusive {
+        run: Pin<Box<dyn Future<Output = (Response, bool)> + Send>>,
         queued_at: Instant,
         reply: oneshot::Sender<Response>,
         _busy: Busy,
@@ -552,6 +562,37 @@ impl CanvasOwner {
         }
     }
 
+    /// Runs `work` in the canvas's queue, after the edits already queued and
+    /// before the next ones. `work` gets the moment it entered the queue and
+    /// answers its response and whether the cached state must be dropped.
+    /// `None` when the queue refuses the operation or the owner stops.
+    pub(crate) async fn exclusive(
+        &self,
+        canvas: &str,
+        work: impl FnOnce(Instant) -> Pin<Box<dyn Future<Output = (Response, bool)> + Send>>,
+    ) -> Option<Response> {
+        let receiver = match Inner::submit(&self.inner, canvas, |busy, queued_at, reply| {
+            Command::Exclusive {
+                run: work(queued_at),
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => return None,
+        };
+        match receiver.await {
+            Ok(response) => Some(response),
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                None
+            }
+        }
+    }
+
     pub(crate) async fn frame_canvas(&self, frame: &str) -> Result<Option<String>, Failure> {
         let rows = self
             .inner
@@ -914,6 +955,19 @@ impl CanvasActor {
                     self.note_wait(queued_at);
                     let answer = self.frame_read(&frame_id, headers, queued_at).await;
                     self.settle(busy, reply, answer);
+                }
+                Command::Exclusive {
+                    run,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let (response, drop_state) = run.await;
+                    if drop_state {
+                        self.clear_state();
+                    }
+                    self.settle(busy, reply, response);
                 }
             }
         }

@@ -5,7 +5,8 @@ import { nanoid } from 'nanoid'
 import { canvasPages, copyPageName, pageFrames, samePages } from '../shared/pages.ts'
 import { canvasChanged } from './canvasVersions.ts'
 import * as persist from './db/persist.ts'
-import type { LinkAccess } from '../shared/canvasRole.ts'
+import { storedLinkAccess, type LinkAccess } from '../shared/canvasRole.ts'
+import { isCommunityCategory } from '../shared/types.ts'
 import { MAX_GUIDES } from '../shared/guides.ts'
 import { remapCompositionRefs, type Composition } from '../shared/motion.ts'
 import { remapFrameTargets } from '../shared/prototype.ts'
@@ -912,6 +913,86 @@ class Store {
     c.updatedAt = Date.now()
     persist.saveCanvas(c)
     return c
+  }
+
+  /** A canvas Rust created or copied (canvas owner trial, DIA-60-7): its
+   *  answer carries the whole canvas, so memory holds it without a read.
+   *  The rows are Rust's; nothing is mirrored back. */
+  adoptCanvas(raw: Canvas): Canvas {
+    const known = this.canvases.get(raw.id)
+    for (const f of known?.frames ?? []) this.frameIndex.delete(f.id)
+    const c: Canvas = {
+      ...(known?.library ? { library: known.library } : {}),
+      ...raw,
+      frames: [...(raw.frames ?? [])].sort(byStack),
+    }
+    c.pages = canvasPages(c)
+    this.canvases.set(c.id, c)
+    for (const f of c.frames) this.frameIndex.set(f.id, c.id)
+    if (c.frames.every(htmlLoaded)) this.loaded.set(c.id, Date.now())
+    else this.loaded.delete(c.id)
+    return c
+  }
+
+  /** Fields Rust already committed (canvas owner trial): memory only, no row
+   *  write and no version bump. A missing key is left alone; null clears. */
+  applyCanvasFields(
+    id: string,
+    fields: {
+      name?: string
+      updatedAt?: number
+      ownerId?: string
+      linkAccess?: string
+      workspaceId?: string | null
+      thumbnailFrameId?: string | null
+      publishedAt?: number | null
+      description?: string | null
+      category?: string | null
+    },
+  ): Canvas | undefined {
+    const c = this.canvases.get(id)
+    if (!c) return undefined
+    if (fields.name !== undefined) c.name = fields.name
+    if (fields.updatedAt !== undefined) c.updatedAt = fields.updatedAt
+    if (fields.ownerId !== undefined) c.ownerId = fields.ownerId
+    if ('linkAccess' in fields) {
+      const link = storedLinkAccess(fields.linkAccess)
+      if (link) c.linkAccess = link
+      else delete c.linkAccess
+    }
+    if ('workspaceId' in fields) {
+      if (fields.workspaceId) c.workspaceId = fields.workspaceId
+      else delete c.workspaceId
+    }
+    if ('thumbnailFrameId' in fields) {
+      if (fields.thumbnailFrameId) c.thumbnailFrameId = fields.thumbnailFrameId
+      else delete c.thumbnailFrameId
+    }
+    if ('publishedAt' in fields) {
+      if (fields.publishedAt != null) c.publishedAt = fields.publishedAt
+      else delete c.publishedAt
+    }
+    if ('description' in fields) {
+      if (fields.description) c.description = fields.description
+      else delete c.description
+    }
+    if ('category' in fields) {
+      if (isCommunityCategory(fields.category)) c.category = fields.category
+      else delete c.category
+    }
+    return c
+  }
+
+  addMemberInMemory(id: string, userId: string): void {
+    const c = this.canvases.get(id)
+    if (!c || c.ownerId === userId) return
+    if (!(c.memberIds ??= []).includes(userId)) c.memberIds.push(userId)
+  }
+
+  removeMemberInMemory(id: string, userId: string): void {
+    const c = this.canvases.get(id)
+    const idx = c?.memberIds?.indexOf(userId) ?? -1
+    if (c && idx !== -1) c.memberIds!.splice(idx, 1)
   }
 
   getComponents(canvasId: string): ComponentDef[] {

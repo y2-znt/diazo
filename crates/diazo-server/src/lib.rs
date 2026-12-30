@@ -7,6 +7,7 @@ pub mod backgrounds;
 pub mod canvas_access;
 pub mod canvas_edits;
 pub mod canvas_frames;
+pub mod canvas_lifecycle;
 pub mod canvas_load;
 pub mod canvas_owner;
 pub mod canvas_route;
