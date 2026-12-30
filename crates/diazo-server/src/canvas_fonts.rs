@@ -164,57 +164,51 @@ fn font_face_rule(font: &CustomFont) -> String {
 }
 
 pub(crate) fn decode_quotes(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let bytes = html.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'&' {
-            let rest = &html[at..];
-            let lower5 = rest
-                .get(..5)
-                .filter(|head| head.len() == 5)
-                .map(str::to_ascii_lowercase);
-            if lower5.as_deref() == Some("&quot") && rest.as_bytes().get(5) == Some(&b';') {
-                out.push('"');
-                at += 6;
-                continue;
-            }
-            if lower5.as_deref() == Some("&apos") && rest.as_bytes().get(5) == Some(&b';') {
-                out.push('\'');
-                at += 6;
-                continue;
-            }
-            if rest.starts_with("&#34;") {
-                out.push('"');
-                at += 5;
-                continue;
-            }
-            if rest.starts_with("&#39;") {
-                out.push('\'');
-                at += 5;
-                continue;
-            }
-            if rest
-                .get(..6)
-                .is_some_and(|head| head.eq_ignore_ascii_case("&#x22;"))
-            {
-                out.push('"');
-                at += 6;
-                continue;
-            }
-            if rest
-                .get(..6)
-                .is_some_and(|head| head.eq_ignore_ascii_case("&#x27;"))
-            {
-                out.push('\'');
-                at += 6;
-                continue;
-            }
-        }
-        let (letter, next) = next_char(html, at).expect("char at");
-        out.push(letter);
-        at = next;
+    if !html.as_bytes().contains(&b'&') {
+        return html.to_owned();
     }
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0;
+    let mut search = 0;
+    while let Some(rel) = html[search..].find('&') {
+        let at = search + rel;
+        let rest = &html[at..];
+        let lower5 = rest
+            .get(..5)
+            .filter(|head| head.len() == 5)
+            .map(str::to_ascii_lowercase);
+        let decoded = if lower5.as_deref() == Some("&quot") && rest.as_bytes().get(5) == Some(&b';')
+        {
+            Some(('"', 6))
+        } else if lower5.as_deref() == Some("&apos") && rest.as_bytes().get(5) == Some(&b';') {
+            Some(('\'', 6))
+        } else if rest.starts_with("&#34;") {
+            Some(('"', 5))
+        } else if rest.starts_with("&#39;") {
+            Some(('\'', 5))
+        } else if rest
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("&#x22;"))
+        {
+            Some(('"', 6))
+        } else if rest
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("&#x27;"))
+        {
+            Some(('\'', 6))
+        } else {
+            None
+        };
+        if let Some((letter, len)) = decoded {
+            out.push_str(&html[last..at]);
+            out.push(letter);
+            last = at + len;
+            search = last;
+        } else {
+            search = at + 1;
+        }
+    }
+    out.push_str(&html[last..]);
     out
 }
 
@@ -279,77 +273,167 @@ fn starts_with_ci_ascii(text: &str, at: usize, word: &str) -> bool {
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
+/// JavaScript's case folding for `/i` without `/u`: one code unit to its
+/// uppercase when that is a single character.
+fn fold_char(letter: char) -> char {
+    if letter.is_ascii() {
+        return letter.to_ascii_lowercase();
+    }
+    let mut upper = letter.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(folded), None) => folded,
+        _ => letter,
+    }
+}
+
+fn eq_ci_char(left: char, right: char) -> bool {
+    left == right || fold_char(left) == fold_char(right)
+}
+
+/// `word` at `at`, ignoring case beyond ASCII; returns the end in `text`.
+fn match_ci(text: &str, at: usize, word: &str) -> Option<usize> {
+    let mut left = text.get(at..)?.chars();
+    let mut right = word.chars();
+    let mut end = at;
+    loop {
+        let Some(right) = right.next() else {
+            return Some(end);
+        };
+        let left = left.next()?;
+        if !eq_ci_char(left, right) {
+            return None;
+        }
+        end += left.len_utf8();
+    }
+}
+
 /// Matches `word1\s+word2\s+…` at `at`, returning the end.
 fn match_family_words(text: &str, at: usize, words: &[&str]) -> Option<usize> {
     let first = *words.first()?;
-    if !starts_with_ci_ascii(text, at, first) {
-        return None;
-    }
-    let mut end = at + first.len();
+    let mut end = match_ci(text, at, first)?;
     for word in words.iter().skip(1) {
         let spaced = skip_js_space(text, end);
-        if spaced == end || !starts_with_ci_ascii(text, spaced, word) {
+        if spaced == end {
             return None;
         }
-        end = spaced + word.len();
+        end = match_ci(text, spaced, word)?;
     }
     Some(end)
 }
 
-/// `usesFamily`: which a frame names in CSS, quoted or bare.
-pub(crate) fn uses_family(html: &str, family: &str) -> bool {
-    let words = family_words(family);
-    if words.is_empty() {
+fn prev_char(text: &str, at: usize) -> Option<(char, usize)> {
+    let letter = text.get(..at)?.chars().next_back()?;
+    Some((letter, at - letter.len_utf8()))
+}
+
+fn family_at(html: &str, bytes: &[u8], at: usize, words: &[&str]) -> bool {
+    // quoted: (["'])\s*name\s*\1
+    let mut before = at;
+    let mut quote = None;
+    while let Some((letter, start)) = prev_char(html, before) {
+        if js_space(letter) {
+            before = start;
+            continue;
+        }
+        if letter == '"' || letter == '\'' {
+            quote = Some(letter);
+        }
+        break;
+    }
+    if let Some(quote) = quote
+        && let Some(end) = match_family_words(html, at, words)
+    {
+        let closed = skip_js_space(html, end);
+        if bytes.get(closed) == Some(&(quote as u8)) {
+            return true;
+        }
+    }
+    // bare: (?<![\w-])name(?![\w-])\s*(?=[,;}"'!]|$)
+    let before_ok = match prev_char(html, at) {
+        None => true,
+        Some((letter, _)) => !is_word(letter) && letter != '-',
+    };
+    if !before_ok {
         return false;
     }
+    let Some(end) = match_family_words(html, at, words) else {
+        return false;
+    };
+    let after_ok = next_char(html, end).is_none_or(|(letter, _)| !is_word(letter) && letter != '-');
+    if !after_ok {
+        return false;
+    }
+    let mut cursor = end;
+    loop {
+        if let Some((after, _)) = next_char(html, cursor)
+            && matches!(after, ',' | ';' | '}' | '"' | '\'' | '!')
+        {
+            return true;
+        }
+        let Some((after, after_next)) = next_char(html, cursor) else {
+            return true;
+        };
+        if matches!(after, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            return true;
+        }
+        if !js_space(after) {
+            return false;
+        }
+        cursor = after_next;
+    }
+}
+
+fn uses_family_words(html: &str, ascii_lower: &str, words: &[&str]) -> bool {
+    let Some(first) = words.first().copied() else {
+        return false;
+    };
     let bytes = html.as_bytes();
-    let mut at = 0;
-    while let Some((letter, next)) = next_char(html, at) {
-        // quoted: (["'])\s*name\s*\1
-        if letter == '"' || letter == '\'' {
-            let after = skip_js_space(html, next);
-            if let Some(end) = match_family_words(html, after, &words) {
-                let closed = skip_js_space(html, end);
-                if bytes.get(closed) == Some(&(letter as u8)) {
-                    return true;
-                }
+    if first.is_ascii() {
+        let lower_first = first.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(rel) = ascii_lower
+            .get(from..)
+            .and_then(|rest| rest.find(&lower_first))
+        {
+            let at = from + rel;
+            if family_at(html, bytes, at, words) {
+                return true;
             }
+            from = match next_char(ascii_lower, at) {
+                Some((_, next)) => next,
+                None => break,
+            };
         }
-        // bare: (?<![\w-])name(?![\w-])\s*(?=[,;}"'!]|$)
-        let before_ok = at == 0
-            || html[..at]
-                .chars()
-                .next_back()
-                .is_none_or(|before| !is_word(before) && before != '-');
-        if before_ok && let Some(end) = match_family_words(html, at, &words) {
-            let after_ok = html[end..]
-                .chars()
-                .next()
-                .is_none_or(|after| !is_word(after) && after != '-');
-            if after_ok {
-                let mut cursor = end;
-                loop {
-                    if let Some((after, _)) = next_char(html, cursor)
-                        && matches!(after, ',' | ';' | '}' | '"' | '\'' | '!')
-                    {
-                        return true;
-                    }
-                    let Some((after, after_next)) = next_char(html, cursor) else {
-                        return true;
-                    };
-                    if matches!(after, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                        return true;
-                    }
-                    if !js_space(after) {
-                        break;
-                    }
-                    cursor = after_next;
-                }
-            }
+        return false;
+    }
+    let first_char = first.chars().next().expect("char");
+    for (at, letter) in html.char_indices() {
+        if eq_ci_char(letter, first_char) && family_at(html, bytes, at, words) {
+            return true;
         }
-        at = next;
     }
     false
+}
+
+fn uses_family_with(html: &str, ascii_lower: &str, family: &str) -> bool {
+    let words = family_words(family);
+    if words.first().is_some_and(|first| first.is_ascii()) {
+        uses_family_words(html, ascii_lower, &words)
+    } else {
+        uses_family_words(html, "", &words)
+    }
+}
+
+/// `usesFamily`: which a frame names in CSS, quoted or bare.
+#[cfg(test)]
+pub(crate) fn uses_family(html: &str, family: &str) -> bool {
+    let words = family_words(family);
+    if words.first().is_some_and(|first| first.is_ascii()) {
+        let ascii_lower = html.to_ascii_lowercase();
+        uses_family_words(html, &ascii_lower, &words)
+    } else {
+        uses_family_words(html, "", &words)
+    }
 }
 
 pub(crate) fn with_font_faces(html: &str, library: &[CustomFont]) -> String {
@@ -365,6 +449,7 @@ pub(crate) fn with_font_faces(html: &str, library: &[CustomFont]) -> String {
         },
         None => decoded.clone(),
     };
+    let ascii_lower = design.to_ascii_lowercase();
     let mut used: Vec<(String, bool)> = Vec::new();
     let missing: Vec<&CustomFont> = library
         .iter()
@@ -376,7 +461,7 @@ pub(crate) fn with_font_faces(html: &str, library: &[CustomFont]) -> String {
             match used.iter().find(|(known, _)| *known == key) {
                 Some((_, value)) => *value,
                 None => {
-                    let value = uses_family(&design, &font.family);
+                    let value = uses_family_with(&design, &ascii_lower, &font.family);
                     used.push((key, value));
                     value
                 }
@@ -530,11 +615,12 @@ fn loads_family(html: &str, family: &str) -> bool {
                             break;
                         }
                     }
-                    if !starts_with_ci_ascii(html, end, word) {
+                    if let Some(next_end) = match_ci(html, end, word) {
+                        end = next_end;
+                    } else {
                         ok = false;
                         break;
                     }
-                    end += word.len();
                 }
                 if ok {
                     let look = html[end..].chars().next();
@@ -612,6 +698,7 @@ pub(crate) fn with_web_font_links(html: &str, library: &[CustomFont]) -> String 
         Some((start, end)) => format!("{}{}", &html[..start], &html[end..]),
         None => html.to_owned(),
     });
+    let ascii_lower = design.to_ascii_lowercase();
     let uploaded: Vec<String> = library
         .iter()
         .map(|font| font.family.to_lowercase())
@@ -627,7 +714,8 @@ pub(crate) fn with_web_font_links(html: &str, library: &[CustomFont]) -> String 
                 return false;
             }
             linked.iter().any(|known| known.family == font.family)
-                || (uses_family(&design, font.family) && !loads_family(&design, font.family))
+                || (uses_family_with(&design, &ascii_lower, font.family)
+                    && !loads_family(&design, font.family))
         })
         .collect();
     if wanted.is_empty() {
@@ -689,6 +777,62 @@ mod tests {
             with_web_font_links(&linked, &[font("Inter")]),
             "<html><head></head><body style=\"font-family: Inter\"></body></html>"
         );
+    }
+
+    #[test]
+    fn family_names_match_beyond_ascii_case() {
+        assert!(uses_family(
+            "<p style=\"font-family: 'école'\">x</p>",
+            "École"
+        ));
+        assert!(uses_family(
+            "<p style='font-family: \"ÉCOLE\"'>x</p>",
+            "école"
+        ));
+        assert!(uses_family(
+            "<style>p{font-family: école, sans-serif}</style>",
+            "École"
+        ));
+        assert!(!uses_family(
+            "<p style=\"font-family: 'Écolier'\">x</p>",
+            "École"
+        ));
+        assert!(uses_family(
+            "<p style=\"font-family: 'École primaire'\">x</p>",
+            "école PRIMAIRE"
+        ));
+        let faces = with_font_faces("<p style=\"font-family: 'école'\">x</p>", &[font("École")]);
+        assert!(faces.contains("@font-face{font-family:\"École\""));
+    }
+
+    #[test]
+    fn non_latin_families_render_without_panicking() {
+        let mut library = vec![font("源ノ角ゴシック"), font("Noto Emoji 😀"), font("Inter")];
+        library.sort_by(|a, b| {
+            crate::canvas_tokens::collate_names(
+                &a.family.to_ascii_lowercase(),
+                &b.family.to_ascii_lowercase(),
+            )
+        });
+        assert_eq!(
+            library
+                .iter()
+                .map(|font| font.family.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Inter", "Noto Emoji 😀", "源ノ角ゴシック"]
+        );
+        let html =
+            "<html><head></head><body style=\"font-family: '源ノ角ゴシック'\">x</body></html>";
+        let out = with_font_faces(html, &library);
+        assert!(out.contains("@font-face{font-family:\"源ノ角ゴシック\""));
+        assert!(!out.contains("@font-face{font-family:\"Inter\""));
+        let linked = with_library_faces(
+            html,
+            &[],
+            &[],
+            &[font("源ノ角ゴシック"), font("Noto Emoji 😀")],
+        );
+        assert_eq!(linked, out);
     }
 
     #[test]

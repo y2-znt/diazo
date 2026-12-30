@@ -439,6 +439,57 @@ describe.skipIf(!binary || !real)('Rust design routes on a real Postgres', () =>
     )
   })
 
+  it('restyles a large frame off the async thread, keeping health and other requests responsive', async () => {
+    await addCanvas('pg-large-design', ['p1'])
+    const filler = 'x'.repeat(9_500_000)
+    const big =
+      '<!doctype html><html><head></head><body><p style="color: var(--color-ink)">' + filler + '</p></body></html>'
+    await addFrame('pld-1', 'pg-large-design', 'p1', { html: big, updated_at: 9000 })
+    await addToken('pg-large-design', '--color-ink', '#111111')
+    // Warm the owner's canvas state so the edit itself is what is timed.
+    const warm = await call(rust.port, 'GET', '/api/canvases/pg-large-design/tokens', owner.header())
+    expect(warm.status).toBe(200)
+
+    let running = true
+    const healthLatencies: { at: number; ms: number }[] = []
+    const meLatencies: { at: number; ms: number }[] = []
+    const poller = (async () => {
+      while (running) {
+        const healthStart = performance.now()
+        const health = await call(rust.port, 'GET', '/healthz', undefined)
+        healthLatencies.push({ at: Date.now(), ms: performance.now() - healthStart })
+        expect(health.status).toBe(200)
+        const meStart = performance.now()
+        const me = await call(rust.port, 'GET', '/api/me', owner.header())
+        meLatencies.push({ at: Date.now(), ms: performance.now() - meStart })
+        expect(me.status).toBe(200)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const startedAt = Date.now()
+    const response = await call(rust.port, 'PUT', '/api/canvases/pg-large-design/tokens/--color-ink', owner.header(), {
+      value: '#222222',
+    })
+    const finishedAt = Date.now()
+    running = false
+    await poller
+    expect(response.status).toBe(200)
+    const elapsed = finishedAt - startedAt
+    const duringHealth = healthLatencies.filter((entry) => entry.at >= startedAt && entry.at <= finishedAt)
+    const duringMe = meLatencies.filter((entry) => entry.at >= startedAt && entry.at <= finishedAt)
+    const maxHealth = Math.max(0, ...healthLatencies.map((entry) => entry.ms))
+    const maxMe = Math.max(0, ...meLatencies.map((entry) => entry.ms))
+    expect(duringHealth.length).toBeGreaterThanOrEqual(1)
+    expect(duringMe.length).toBeGreaterThanOrEqual(1)
+    expect(elapsed).toBeLessThan(5000)
+    expect(maxHealth).toBeLessThan(1000)
+    expect(maxMe).toBeLessThan(1000)
+    const frame = await q(`select html from frames where id = 'pld-1'`)
+    expect(String(frame[0]?.html)).toContain('data-doop-tokens')
+    expect(String(frame[0]?.html)).toContain('--color-ink:#222222')
+  })
+
   it('drops memory on a lost commit answer and reloads tokens on the next read', async () => {
     await addCanvas('pg-doubt-design', ['p1'])
     await addToken('pg-doubt-design', '--d', '#111111')

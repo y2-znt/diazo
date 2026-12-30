@@ -290,17 +290,19 @@ fn type_rank(token_type: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// `localeCompare` for token names (ASCII letters, digits, `-`, `_`): by
-/// primary letter order, punctuation and digits before letters, then case.
+/// `localeCompare` for token names and font families: by primary letter order,
+/// spaces then punctuation and digits before letters, then case. Non-ASCII
+/// bytes keep their byte order (never overflowing), after ASCII.
 pub(crate) fn collate_names(a: &str, b: &str) -> std::cmp::Ordering {
-    fn primary(byte: u8) -> u8 {
+    fn primary(byte: u8) -> u16 {
         match byte {
-            b'_' => 0,
-            b'-' => 1,
-            b'0'..=b'9' => 2 + (byte - b'0'),
-            b'a'..=b'z' => 12 + (byte - b'a'),
-            b'A'..=b'Z' => 12 + (byte - b'A'),
-            other => 40 + other,
+            b' ' => 0,
+            b'_' => 1,
+            b'-' => 2,
+            b'0'..=b'9' => 3 + u16::from(byte - b'0'),
+            b'a'..=b'z' => 13 + u16::from(byte - b'a'),
+            b'A'..=b'Z' => 13 + u16::from(byte - b'A'),
+            other => 40 + u16::from(other),
         }
     }
     fn secondary(byte: u8) -> u8 {
@@ -437,7 +439,7 @@ fn rewrite_tailwind_value(
     let mut last = 0;
     let bytes = value.as_bytes();
     let mut at = 0;
-    while let Some(rel) = find_bytes(bytes, at, b"var(") {
+    while let Some(rel) = find_bytes(value, at, "var(") {
         let start = rel;
         let mut cursor = skip_js_space(value, start + 4);
         let name_start = cursor;
@@ -490,14 +492,11 @@ fn rewrite_tailwind_value(
     out
 }
 
-fn find_bytes(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+fn find_bytes(hay: &str, from: usize, needle: &str) -> Option<usize> {
     if needle.is_empty() || from > hay.len() {
         return None;
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|at| at + from)
+    hay.get(from..)?.find(needle).map(|at| at + from)
 }
 
 pub(crate) fn tokens_tailwind(tokens: &[CanvasToken], theme_order: &[String]) -> String {
@@ -607,11 +606,17 @@ pub(crate) fn find_ci(hay: &str, from: usize, needle: &str) -> Option<usize> {
     if from >= bytes.len() || bytes.len() - from < wanted.len() {
         return None;
     }
+    let first = wanted[0];
+    let last = bytes.len() - wanted.len();
     let mut at = from;
-    while at + wanted.len() <= bytes.len() {
-        if bytes[at..at + wanted.len()]
+    while at <= last {
+        let rel = bytes[at..=last]
             .iter()
-            .zip(wanted)
+            .position(|byte| byte.eq_ignore_ascii_case(&first))?;
+        at += rel;
+        if bytes[at + 1..at + wanted.len()]
+            .iter()
+            .zip(&wanted[1..])
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
         {
             return Some(at);
@@ -709,7 +714,7 @@ pub(crate) fn with_token_block(
 pub(crate) fn uses_token(html: &str, name: &str) -> bool {
     let bytes = html.as_bytes();
     let mut at = 0;
-    while let Some(start) = find_bytes(bytes, at, b"var(") {
+    while let Some(start) = find_bytes(html, at, "var(") {
         let mut cursor = skip_js_space(html, start + 4);
         if html[cursor..].starts_with(name) {
             cursor += name.len();
@@ -728,7 +733,7 @@ pub(crate) fn referenced_tokens(value: &str) -> Vec<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;
-    while let Some(start) = find_bytes(bytes, at, b"var(") {
+    while let Some(start) = find_bytes(value, at, "var(") {
         let mut cursor = skip_js_space(value, start + 4);
         let name_start = cursor;
         while cursor < bytes.len() && is_name_byte(bytes[cursor]) {
@@ -744,16 +749,43 @@ pub(crate) fn referenced_tokens(value: &str) -> Vec<String> {
     out
 }
 
+/// Every token name a `var()` in the html names, in one scan.
+fn referenced_token_names(html: &str) -> Vec<String> {
+    let bytes = html.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while let Some(start) = find_bytes(html, at, "var(") {
+        let cursor = skip_js_space(html, start + 4);
+        let name_start = cursor;
+        let mut end = cursor;
+        while end < bytes.len() && is_name_byte(bytes[end]) {
+            end += 1;
+        }
+        let candidate = &html[name_start..end];
+        if candidate.len() >= 3 && candidate.starts_with("--") {
+            let after = skip_js_space(html, end);
+            if matches!(bytes.get(after), Some(b',' | b')'))
+                && !out.iter().any(|name| name == candidate)
+            {
+                out.push(candidate.to_owned());
+            }
+        }
+        at = start + 4;
+    }
+    out
+}
+
 /// `tokensUsedBy`: tokens named by the design, directly or through an alias.
 pub(crate) fn tokens_used_by(html: &str, tokens: &[CanvasToken]) -> Vec<CanvasToken> {
     let design = match token_block(html) {
         Some((start, end)) => format!("{}{}", &html[..start], &html[end..]),
         None => html.to_owned(),
     };
+    let referenced = referenced_token_names(&design);
     let mut wanted: Vec<String> = Vec::new();
     let mut queue: Vec<String> = tokens
         .iter()
-        .filter(|token| uses_token(&design, &token.name))
+        .filter(|token| referenced.iter().any(|name| name == &token.name))
         .map(|token| token.name.clone())
         .collect();
     while let Some(name) = queue.pop() {
@@ -784,7 +816,7 @@ pub(crate) fn rename_token_refs(html: &str, from: &str, to: &str) -> String {
     let bytes = html.as_bytes();
     let mut last = 0;
     let mut at = 0;
-    while let Some(start) = find_bytes(bytes, at, b"var(") {
+    while let Some(start) = find_bytes(html, at, "var(") {
         let name_start = skip_js_space(html, start + 4);
         if html[name_start..].starts_with(from) {
             let name_end = name_start + from.len();
@@ -811,7 +843,7 @@ pub(crate) fn rename_theme_attrs(html: &str, from: &str, to: &str) -> String {
     let mut first = String::with_capacity(html.len());
     let mut last = 0;
     let mut at = 0;
-    while let Some(pos) = find_bytes(bytes, at, THEME_ATTR.as_bytes()) {
+    while let Some(pos) = find_bytes(html, at, THEME_ATTR) {
         let prefix_end = attr_prefix_end(html, pos + THEME_ATTR.len());
         let Some(prefix_end) = prefix_end else {
             at = pos + THEME_ATTR.len();
@@ -845,11 +877,10 @@ pub(crate) fn rename_theme_attrs(html: &str, from: &str, to: &str) -> String {
     first.push_str(&html[last..]);
 
     // Second pass: (attr\s*=\s*)from(?=[\s/>]) → $1"to"
-    let bytes = first.as_bytes();
     let mut out = String::with_capacity(first.len());
     let mut last = 0;
     let mut at = 0;
-    while let Some(pos) = find_bytes(bytes, at, THEME_ATTR.as_bytes()) {
+    while let Some(pos) = find_bytes(&first, at, THEME_ATTR) {
         let Some(prefix_end) = attr_prefix_end(&first, pos + THEME_ATTR.len()) else {
             at = pos + THEME_ATTR.len();
             continue;
@@ -1108,6 +1139,32 @@ mod tests {
         assert_eq!(
             names,
             vec!["--1", "--a", "--A", "--a_b", "--a-b", "--b", "--B"]
+        );
+    }
+
+    #[test]
+    fn collation_orders_spaces_first_and_handles_non_ascii_bytes() {
+        let mut families = vec![
+            "OpenDyslexic",
+            "Open-Face",
+            "Open_Face",
+            "Open Sans",
+            "Inter",
+            "Noto Emoji 😀",
+            "源ノ角ゴシック",
+        ];
+        families.sort_by(|a, b| collate_names(&a.to_ascii_lowercase(), &b.to_ascii_lowercase()));
+        assert_eq!(
+            families,
+            vec![
+                "Inter",
+                "Noto Emoji 😀",
+                "Open Sans",
+                "Open_Face",
+                "Open-Face",
+                "OpenDyslexic",
+                "源ノ角ゴシック",
+            ]
         );
     }
 }

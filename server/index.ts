@@ -114,7 +114,7 @@ import { GuideLimitError, maxPages, PageLimitError, store } from './store.ts'
 import { parseGuide } from '../shared/guides.ts'
 import { getImage, getLayerSvg } from './previews.ts'
 import { LayerNotFoundError, layerRefFromQuery, layerSelector } from './layerExport.ts'
-import { followFrameWrites } from './thumbs.ts'
+import { followFrameWrites, invalidate as invalidateThumbs } from './thumbs.ts'
 import { parsePreviewWidth } from '../shared/framePreview.ts'
 import * as actions from './actions.ts'
 import { changeCardRoute, ROUTE_PROBLEM } from './cardRouting.ts'
@@ -785,6 +785,27 @@ if (versionsFile) {
     if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
     res.json({ streaming: actions.isFrameStreaming(req.params.id) })
   })
+  /* DIA-60-4: previews of frames a token restyle rewrote in Rust are stale,
+     as after Node's own restyle (thumbs.invalidate). */
+  app.post(
+    '/internal/thumbs/invalidate',
+    (req, res, next) => {
+      if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+      next()
+    },
+    express.json({ limit: '1mb' }),
+    (req, res) => {
+      const frames = (req.body as { frames?: unknown } | undefined)?.frames
+      if (
+        !Array.isArray(frames) ||
+        frames.length > 2000 ||
+        !frames.every((id): id is string => typeof id === 'string' && id.length > 0)
+      )
+        return res.status(400).json({ error: 'bad frame list' })
+      for (const id of frames) invalidateThumbs(id)
+      res.status(204).end()
+    },
+  )
   /* DIA-60-3 and 60-4: mutations committed by the Rust owner, told to the room
      Node still holds. Only the messages the owner routes produce; a stack
      arrives as one batch, in order. */

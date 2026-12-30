@@ -723,6 +723,20 @@ impl Inner {
         Ok(receiver)
     }
 
+    /// Node drops the stored previews of restyled frames, as its own restyle
+    /// does; a Node that does not answer costs the previews, not the edit.
+    async fn invalidate_thumbs(&self, frames: &[String]) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        if frames.is_empty() {
+            return;
+        }
+        if let Err(error) = node.invalidate_thumbs(frames).await {
+            eprintln!("frame previews not invalidated: {}", reasons(&*error));
+        }
+    }
+
     /// Queues committed room messages for their canvas and returns at once.
     /// One task per canvas sends them in order; the queue is bounded, so a
     /// stalled Node loses room messages instead of holding the actor or memory.
@@ -1542,9 +1556,16 @@ impl CanvasActor {
             };
         }
         let now = now_ms();
-        let outcome = {
-            let state = self.state.as_ref().expect("loaded canvas");
-            apply_design_route(state, &op, now)
+        let state = self.state.as_ref().expect("loaded canvas").clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || apply_design_route(state, &op, now)).await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("canvas {} design edit failed: {}", self.entry.canvas, error);
+                return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                    .await;
+            }
         };
         let applied = match outcome {
             Ok(applied) => applied,
@@ -1593,6 +1614,7 @@ impl CanvasActor {
                     self.entry.has_state.store(true, Ordering::Release);
                     self.state = Some(applied.state);
                     self.grew = true;
+                    self.inner.invalidate_thumbs(&applied.thumbs).await;
                     self.inner
                         .emit_room_messages(&self.entry.canvas, &applied.messages);
                 }

@@ -133,23 +133,31 @@ pub(crate) enum DesignFailure {
     Random,
 }
 
+struct DesignWrites<'a> {
+    steps: &'a mut Vec<Step>,
+    messages: &'a mut Vec<String>,
+    thumbs: &'a mut Vec<String>,
+}
+
 pub(crate) struct DesignApplied {
     pub state: CanvasState,
     pub steps: Vec<Step>,
     pub body: String,
     pub messages: Vec<String>,
     pub kind: TokenKind,
+    /// Frames restyled by a token or theme edit, whose Node thumbnails drop.
+    pub thumbs: Vec<String>,
 }
 
 /// Applies one public design route request to a copy of the canvas state.
 pub(crate) fn apply_design_route(
-    state: &CanvasState,
+    mut next: CanvasState,
     op: &DesignOp,
     now: i64,
 ) -> Result<DesignApplied, DesignFailure> {
-    let mut next = state.clone();
     let mut steps = Vec::new();
     let mut messages = Vec::new();
+    let mut thumbs = Vec::new();
     let (body, kind) = match op {
         DesignOp::SetPages { body, actor } => (
             apply_set_pages(&mut next, body, actor, now, &mut steps, &mut messages)?,
@@ -220,29 +228,60 @@ pub(crate) fn apply_design_route(
             };
             (body, *kind)
         }
-        DesignOp::SetTokenThemes { body, actor } => (
-            apply_set_token_themes(&mut next, body, actor, now, &mut steps, &mut messages)?,
-            TokenKind::Json,
-        ),
-        DesignOp::CreateTokens { inputs, actor } => (
-            apply_create_tokens(&mut next, inputs, actor, now, &mut steps, &mut messages)?,
-            TokenKind::Json,
-        ),
-        DesignOp::UpdateToken { name, body, actor } => (
-            apply_update_token(&mut next, name, body, actor, now, &mut steps, &mut messages)?,
-            TokenKind::Json,
-        ),
-        DesignOp::DeleteToken { name, actor } => (
-            apply_delete_token(&mut next, name, actor, now, &mut steps, &mut messages)?,
-            TokenKind::Json,
-        ),
+        DesignOp::SetTokenThemes { body, actor } => {
+            let mut writes = DesignWrites {
+                steps: &mut steps,
+                messages: &mut messages,
+                thumbs: &mut thumbs,
+            };
+            (
+                apply_set_token_themes(&mut next, body, actor, now, &mut writes)?,
+                TokenKind::Json,
+            )
+        }
+        DesignOp::CreateTokens { inputs, actor } => {
+            let mut writes = DesignWrites {
+                steps: &mut steps,
+                messages: &mut messages,
+                thumbs: &mut thumbs,
+            };
+            (
+                apply_create_tokens(&mut next, inputs, actor, now, &mut writes)?,
+                TokenKind::Json,
+            )
+        }
+        DesignOp::UpdateToken { name, body, actor } => {
+            let mut writes = DesignWrites {
+                steps: &mut steps,
+                messages: &mut messages,
+                thumbs: &mut thumbs,
+            };
+            (
+                apply_update_token(&mut next, name, body, actor, now, &mut writes)?,
+                TokenKind::Json,
+            )
+        }
+        DesignOp::DeleteToken { name, actor } => {
+            let mut writes = DesignWrites {
+                steps: &mut steps,
+                messages: &mut messages,
+                thumbs: &mut thumbs,
+            };
+            (
+                apply_delete_token(&mut next, name, actor, now, &mut writes)?,
+                TokenKind::Json,
+            )
+        }
     };
+    thumbs.sort();
+    thumbs.dedup();
     Ok(DesignApplied {
         state: next,
         steps,
         body,
         messages,
         kind,
+        thumbs,
     })
 }
 
@@ -1596,6 +1635,7 @@ fn restyle_frames(
     now: i64,
     steps: &mut Vec<Step>,
     messages: &mut Vec<String>,
+    thumbs: &mut Vec<String>,
 ) -> usize {
     let tokens = next.tokens.clone();
     let themes = state_themes(next);
@@ -1624,6 +1664,7 @@ fn restyle_frames(
         let mut frame_steps = owner_frame_steps(&frame, FRAME_UPSERT);
         steps.append(&mut frame_steps);
         steps.push((CANVAS_TOUCH, vec![text(&next.id), bigint(updated_at)]));
+        thumbs.push(frame.id.clone());
         next.frames[index] = frame.clone();
         next.updated_at = updated_at;
         messages.push(message_frame(
@@ -1641,9 +1682,13 @@ fn apply_set_token_themes(
     body: &Value,
     actor: &RouteActor,
     now: i64,
-    steps: &mut Vec<Step>,
-    messages: &mut Vec<String>,
+    out: &mut DesignWrites,
 ) -> Result<String, DesignFailure> {
+    let DesignWrites {
+        steps,
+        messages,
+        thumbs,
+    } = out;
     let empty = serde_json::Map::new();
     let map = body.as_object().unwrap_or(&empty);
     let themes_value = map.get("themes");
@@ -1771,7 +1816,7 @@ fn apply_set_token_themes(
             from: from.clone(),
             to: to.clone(),
         };
-        restyle_frames(next, actor, Some(&rename), now, steps, messages);
+        restyle_frames(next, actor, Some(&rename), now, steps, messages, thumbs);
     }
     if !same {
         let mut touched = false;
@@ -1805,7 +1850,7 @@ fn apply_set_token_themes(
         ));
         next.updated_at = now;
     }
-    restyle_frames(next, actor, None, now, steps, messages);
+    restyle_frames(next, actor, None, now, steps, messages, thumbs);
     messages.push(tokens_message(next, themes_json(&names), actor));
     let body = JsValue::object(vec![
         ("themes", themes_json(&names)),
@@ -1834,9 +1879,13 @@ fn apply_create_tokens(
     inputs: &[Value],
     actor: &RouteActor,
     now: i64,
-    steps: &mut Vec<Step>,
-    messages: &mut Vec<String>,
+    out: &mut DesignWrites,
 ) -> Result<String, DesignFailure> {
+    let DesignWrites {
+        steps,
+        messages,
+        thumbs,
+    } = out;
     let mut results: Vec<JsValue> = Vec::with_capacity(inputs.len());
     let mut accepted: Vec<TokenInsert> = Vec::new();
     let mut pending: Vec<CanvasToken> = next.tokens.clone();
@@ -1953,7 +2002,7 @@ fn apply_create_tokens(
         next.tokens_shown = true;
         next.updated_at = now;
         steps.push((CANVAS_TOUCH, vec![text(&next.id), bigint(now)]));
-        restyle_frames(next, actor, None, now, steps, messages);
+        restyle_frames(next, actor, None, now, steps, messages, thumbs);
         messages.push(tokens_message(
             next,
             themes_json(&state_themes(next)),
@@ -1983,9 +2032,13 @@ fn set_tokens_batch(
     edit: TokenEdit<'_>,
     actor: &RouteActor,
     now: i64,
-    steps: &mut Vec<Step>,
-    messages: &mut Vec<String>,
+    out: &mut DesignWrites,
 ) -> JsValue {
+    let DesignWrites {
+        steps,
+        messages,
+        thumbs,
+    } = out;
     let name = normalize_token_name(Some(&Value::String(edit.name)));
     let Some(token) = next.tokens.iter().find(|token| token.name == name).cloned() else {
         let shown = if name.is_empty() { "?" } else { &name };
@@ -2163,9 +2216,9 @@ fn set_tokens_batch(
     next.updated_at = now;
     steps.push((CANVAS_TOUCH, vec![text(&next.id), bigint(now)]));
     for rename in &renames {
-        restyle_frames(next, actor, Some(rename), now, steps, messages);
+        restyle_frames(next, actor, Some(rename), now, steps, messages, thumbs);
     }
-    restyle_frames(next, actor, None, now, steps, messages);
+    restyle_frames(next, actor, None, now, steps, messages, thumbs);
     messages.push(tokens_message(
         next,
         themes_json(&state_themes(next)),
@@ -2196,8 +2249,7 @@ fn apply_update_token(
     body: &Value,
     actor: &RouteActor,
     now: i64,
-    steps: &mut Vec<Step>,
-    messages: &mut Vec<String>,
+    out: &mut DesignWrites,
 ) -> Result<String, DesignFailure> {
     let map = edit_body_map(body);
     let edit = TokenEdit {
@@ -2210,7 +2262,7 @@ fn apply_update_token(
         order: map.get("order"),
         delete: map.get("delete"),
     };
-    let result = set_tokens_batch(next, edit, actor, now, steps, messages);
+    let result = set_tokens_batch(next, edit, actor, now, out);
     if result.get("result").and_then(JsValue::as_str) == Some("error") {
         return Err(invalid(
             result
@@ -2228,8 +2280,7 @@ fn apply_delete_token(
     name: &str,
     actor: &RouteActor,
     now: i64,
-    steps: &mut Vec<Step>,
-    messages: &mut Vec<String>,
+    out: &mut DesignWrites,
 ) -> Result<String, DesignFailure> {
     let edit = TokenEdit {
         name: name.to_owned(),
@@ -2241,7 +2292,7 @@ fn apply_delete_token(
         order: None,
         delete: Some(&Value::Bool(true)),
     };
-    let result = set_tokens_batch(next, edit, actor, now, steps, messages);
+    let result = set_tokens_batch(next, edit, actor, now, out);
     if result.get("result").and_then(JsValue::as_str) == Some("error") {
         return Err(invalid(
             result

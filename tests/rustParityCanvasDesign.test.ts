@@ -3,7 +3,7 @@
  * DIAZO_TEST_CANVAS_OWNER=1, with the answers, rows and room messages of Node.
  */
 import { createServer, request as httpRequest } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
@@ -36,6 +36,10 @@ const TOKENS_ERRORS = 'design-tokens-errors'
 const ROOM = 'design-room'
 const PRIVATE = 'design-private'
 const LINK_VIEW = 'design-link-view'
+const FONT_ORDER = 'design-font-order'
+const FONT_ACCENT = 'design-font-accent'
+const FONT_UNICODE = 'design-font-unicode'
+const THUMB = 'design-thumb'
 const ALL = [
   PAGES,
   PAGES2,
@@ -54,6 +58,10 @@ const ALL = [
   ROOM,
   PRIVATE,
   LINK_VIEW,
+  FONT_ORDER,
+  FONT_ACCENT,
+  FONT_UNICODE,
+  THUMB,
 ]
 
 const PALETTE = ['#2743EE', '#0E9F6E', '#8B5CF6', '#D0341F', '#C77800', '#D62A7E', '#6B7A0C', '#8E2E5C']
@@ -111,6 +119,10 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
   let otherId: string
   let viewer: Client
   let boss: Client
+  let fontOwner: Client
+  let accentOwner: Client
+  let fontOwnerId: string
+  let accentOwnerId: string
   let secret: string
   const snapshots = new Map<string, Snapshot>()
 
@@ -825,6 +837,49 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     await insertCanvas(LINK_VIEW, { link_access: 'view' })
     await insertFrame('link-1', LINK_VIEW, 'p1', { updated_at: 1210 })
 
+    /* ---- fonts: order, accents and non-Latin families ---- */
+    await insertCanvas(FONT_ORDER, { owner_id: fontOwnerId })
+    await insertFrame('fo-1', FONT_ORDER, 'p1', {
+      html: "<p style=\"font-family: 'Open Sans', 'OpenDyslexic', 'Open-Face', 'Open_Face'; color: var(--color-ink)\">x</p>",
+      created_at: 2100,
+      updated_at: 2101,
+    })
+    await insertToken(FONT_ORDER, { name: '--color-ink', type: 'color', value: '#111111', order: 1 })
+    await insertCanvas(FONT_ACCENT, { owner_id: accentOwnerId })
+    await insertFrame('fa-1', FONT_ACCENT, 'p1', {
+      html: '<p style="font-family: \'école\'; color: var(--color-ink)">x</p>',
+      created_at: 2200,
+      updated_at: 2201,
+    })
+    await insertToken(FONT_ACCENT, { name: '--color-ink', type: 'color', value: '#111111', order: 1 })
+    await insertCanvas(FONT_UNICODE, {
+      owner_id: fontOwnerId,
+      pages: JSON.stringify([
+        { id: `${FONT_UNICODE}:p1`, name: 'One' },
+        { id: `${FONT_UNICODE}:p2`, name: 'Two' },
+      ]),
+    })
+    await insertFrame('fu-1', FONT_UNICODE, 'p1', {
+      html: "<p style=\"font-family: '源ノ角ゴシック', 'Noto Emoji 😀'; color: var(--color-ink)\">x</p>",
+      created_at: 2300,
+      updated_at: 2301,
+    })
+    await insertToken(FONT_UNICODE, { name: '--color-ink', type: 'color', value: '#111111', order: 1 })
+
+    /* ---- thumbnails: a restyle drops the changed frames' stored previews ---- */
+    await insertCanvas(THUMB)
+    await insertFrame('thumb-1', THUMB, 'p1', {
+      html: '<p style="color: var(--color-ink)">a</p>',
+      created_at: 2400,
+      updated_at: 2401,
+    })
+    await insertFrame('thumb-2', THUMB, 'p1', {
+      html: '<p>plain</p>',
+      created_at: 2401,
+      updated_at: 2402,
+    })
+    await insertToken(THUMB, { name: '--color-ink', type: 'color', value: '#111111', order: 1 })
+
     await insertRow('fonts', {
       id: 'font-inter',
       workspace_id: null,
@@ -840,6 +895,32 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
       uploaded_by: ownerId,
       created_at: 5,
     })
+    for (const [id, owner, family, asset, createdAt] of [
+      ['font-owner-inter', fontOwnerId, 'Inter', 'fontownerinter', 5],
+      ['font-open-sans', fontOwnerId, 'Open Sans', 'fontopensans', 10],
+      ['font-open-dyslexic', fontOwnerId, 'OpenDyslexic', 'fontopendyslexic', 20],
+      ['font-open-face', fontOwnerId, 'Open-Face', 'fontopenface', 30],
+      ['font-open-face2', fontOwnerId, 'Open_Face', 'fontopenface2', 40],
+      ['font-cjk', fontOwnerId, '源ノ角ゴシック', 'fontcjk', 50],
+      ['font-emoji', fontOwnerId, 'Noto Emoji 😀', 'fontemoji', 60],
+      ['font-ecole', accentOwnerId, 'École', 'fontecole', 15],
+    ] as const) {
+      await insertRow('fonts', {
+        id,
+        workspace_id: null,
+        owner_id: owner,
+        family,
+        weight: '400',
+        style: 'normal',
+        format: 'woff2',
+        asset_id: asset,
+        ext: 'woff2',
+        file_name: `${family}.woff2`,
+        size: 2048,
+        uploaded_by: owner,
+        created_at: createdAt,
+      })
+    }
     await q(`insert into canvas_members (canvas_id, user_id, added_by, added_at) values ($1, $2, $3, 1)`, [
       ROOM,
       otherId,
@@ -862,6 +943,10 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     otherId = ((await (await other.get('/api/me')).json()) as { id: string }).id
     viewer = await new Client(node).signUp('viewer@design.test', 'Viewer Design')
     boss = await new Client(node).signUp('boss@design.test', 'Boss Design')
+    fontOwner = await new Client(node).signUp('fonts@design.test', 'Font Owner')
+    fontOwnerId = ((await (await fontOwner.get('/api/me')).json()) as { id: string }).id
+    accentOwner = await new Client(node).signUp('accent@design.test', 'Accent Owner')
+    accentOwnerId = ((await (await accentOwner.get('/api/me')).json()) as { id: string }).id
     await seed()
     const dataDir = node.dataDir
     node.stop({ keepData: true })
@@ -2060,6 +2145,101 @@ describe.skipIf(!binary)('Rust owner serves pages, guides and design tokens as N
     // the no-op theme save sent nothing
     expect(byClient(rustOurs, 'tokens', 'tab-noop')).toHaveLength(0)
     expect(byClient(rustOurs, 'frame:updated', 'tab-noop')).toHaveLength(0)
+  })
+
+  it('loads and restyles canvases whose library has CJK and emoji font names as Node', async () => {
+    const script = async (port: number) => {
+      const answers: Answer[] = []
+      answers.push(await call(port, 'GET', `/api/canvases/${FONT_UNICODE}`, fontOwner.header()))
+      answers.push(await call(port, 'GET', `/api/canvases/${FONT_UNICODE}/tokens`, fontOwner.header()))
+      answers.push(await call(port, 'PATCH', '/api/frames/fu-1', fontOwner.header(), { name: 'Renommée 源' }))
+      answers.push(
+        await call(port, 'PUT', `/api/canvases/${FONT_UNICODE}/guides/fu-guide`, fontOwner.header(), {
+          axis: 'v',
+          at: 12.5,
+          pageId: `${FONT_UNICODE}:p1`,
+        }),
+      )
+      answers.push(
+        await call(port, 'PUT', `/api/canvases/${FONT_UNICODE}/tokens/--color-ink`, fontOwner.header(), {
+          value: '#222222',
+        }),
+      )
+      answers.push(await call(port, 'GET', `/api/canvases/${FONT_UNICODE}`, fontOwner.header()))
+      return answers
+    }
+    const { nodeAnswers, rustAnswers, nodeDb, rustDb } = await scenario(FONT_UNICODE, script)
+    for (let i = 0; i < nodeAnswers.length; i++) {
+      expect(writtenBy(rustAnswers[i]!), `answer ${i}`).toBe('rust')
+      expect(rustAnswers[i]!.status, `answer ${i}`).toBe(200)
+      expect(rustAnswers[i]!.status, `answer ${i}`).toBe(nodeAnswers[i]!.status)
+      const label = `answer ${i}: ${textOf(rustAnswers[i]!).slice(0, 200)}`
+      expectJsonParity(nodeAnswers[i]!, rustAnswers[i]!, label)
+    }
+    const rows = rowsMasked(rustDb.frames as Row[])
+    expect(rows).toEqual(rowsMasked(nodeDb.frames as Row[]))
+    const frame = (rustDb.frames as Row[]).find((row) => row.id === 'fu-1')!
+    const html = String(frame.html)
+    expect(html).toContain('@font-face{font-family:"Noto Emoji 😀"')
+    expect(html).toContain('@font-face{font-family:"源ノ角ゴシック"')
+    expect(html).toContain(`${node.base}/a/fontcjk.woff2`)
+    expect(html.indexOf('"Noto Emoji 😀"')).toBeLessThan(html.indexOf('"源ノ角ゴシック"'))
+    expect(html).not.toContain('"Open Sans"')
+    expect(rowsMasked(rustDb.canvases as Row[])).toEqual(rowsMasked(nodeDb.canvases as Row[]))
+  })
+
+  it('orders font faces with spaces before punctuation and accents matching like Node', async () => {
+    const orderScript = async (port: number) => [
+      await call(port, 'PUT', `/api/canvases/${FONT_ORDER}/tokens/--color-ink`, fontOwner.header(), {
+        value: '#333333',
+      }),
+      await call(port, 'GET', `/api/canvases/${FONT_ORDER}`, fontOwner.header()),
+    ]
+    const ordered = await scenario(FONT_ORDER, orderScript)
+    for (let i = 0; i < ordered.nodeAnswers.length; i++) {
+      expect(writtenBy(ordered.rustAnswers[i]!), `order answer ${i}`).toBe('rust')
+      expectJsonParity(ordered.nodeAnswers[i]!, ordered.rustAnswers[i]!, `order answer ${i}`)
+    }
+    expect(rowsMasked(ordered.rustDb.frames as Row[])).toEqual(rowsMasked(ordered.nodeDb.frames as Row[]))
+    const orderHtml = String((ordered.rustDb.frames as Row[]).find((row) => row.id === 'fo-1')!.html)
+    const faces = ['Open Sans', 'Open_Face', 'Open-Face', 'OpenDyslexic']
+    const positions = faces.map((family) => orderHtml.indexOf(`font-family:"${family}"`))
+    for (const position of positions) expect(position).toBeGreaterThan(-1)
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions)
+
+    const accentScript = async (port: number) => [
+      await call(port, 'PUT', `/api/canvases/${FONT_ACCENT}/tokens/--color-ink`, accentOwner.header(), {
+        value: '#444444',
+      }),
+      await call(port, 'GET', `/api/canvases/${FONT_ACCENT}`, accentOwner.header()),
+    ]
+    const accented = await scenario(FONT_ACCENT, accentScript)
+    for (let i = 0; i < accented.nodeAnswers.length; i++) {
+      expect(writtenBy(accented.rustAnswers[i]!), `accent answer ${i}`).toBe('rust')
+      expectJsonParity(accented.nodeAnswers[i]!, accented.rustAnswers[i]!, `accent answer ${i}`)
+    }
+    expect(rowsMasked(accented.rustDb.frames as Row[])).toEqual(rowsMasked(accented.nodeDb.frames as Row[]))
+    const accentHtml = String((accented.rustDb.frames as Row[]).find((row) => row.id === 'fa-1')!.html)
+    expect(accentHtml).toContain('@font-face{font-family:"École"')
+    expect(accentHtml).toContain(`${node.base}/a/fontecole.woff2`)
+  })
+
+  it('drops the stored thumbnails of restyled frames through Node, keeping untouched previews', async () => {
+    const thumbDir = path.join(node.dataDir, 'data', 'assets', 'thumb')
+    mkdirSync(thumbDir, { recursive: true })
+    const restyledThumb = path.join(thumbDir, 'thumb-1.jpg')
+    const untouchedThumb = path.join(thumbDir, 'thumb-2.jpg')
+    writeFileSync(restyledThumb, 'stale preview')
+    writeFileSync(untouchedThumb, 'fresh preview')
+    const answer = await call(rust.port, 'PUT', `/api/canvases/${THUMB}/tokens/--color-ink`, owner.header(), {
+      value: '#454545',
+    })
+    expect(answer.status).toBe(200)
+    expect(writtenBy(answer)).toBe('rust')
+    await until(() => !existsSync(restyledThumb), 'the restyled frame preview dropped', 5000)
+    expect(existsSync(untouchedThumb)).toBe(true)
+    const stored = await q(`select html from frames where id = 'thumb-1'`)
+    expect(String(stored[0]?.html)).toContain('--color-ink:#454545')
   })
 
   it('answers design routes without reading Node memory when Node fails', async () => {
