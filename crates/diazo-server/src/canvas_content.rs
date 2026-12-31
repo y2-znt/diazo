@@ -67,6 +67,12 @@ pub(crate) enum ContentAsked {
     Reply {
         comment: String,
     },
+    ResolveComment {
+        comment: String,
+    },
+    MoveComment {
+        comment: String,
+    },
     ElementId {
         frame: String,
     },
@@ -247,6 +253,50 @@ impl ContentRoutes {
                         body: body.clone(),
                         user_name: viewer.name.clone(),
                         user_id: viewer.user_id.clone(),
+                    },
+                )
+            }
+            ContentAsked::ResolveComment { comment } => {
+                let canvas = match self.resolve_comment(&comment, &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                if let Err(response) = self
+                    .gate_canvas(&viewer, &canvas, &headers, Role::Comment)
+                    .await
+                {
+                    return response;
+                }
+                (
+                    canvas,
+                    ContentOp::ResolveComment {
+                        comment_id: comment,
+                        by: viewer.name.clone(),
+                    },
+                )
+            }
+            ContentAsked::MoveComment { comment } => {
+                let canvas = match self.resolve_comment(&comment, &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                if let Err(response) = self
+                    .gate_canvas(&viewer, &canvas, &headers, Role::Comment)
+                    .await
+                {
+                    return response;
+                }
+                let streaming = match body.get("frameId") {
+                    Some(Value::String(frame)) => self.owner.frame_streaming(frame).await,
+                    _ => false,
+                };
+                (
+                    canvas,
+                    ContentOp::MoveComment {
+                        comment_id: comment,
+                        by: viewer.name.clone(),
+                        body: body.clone(),
+                        streaming,
                     },
                 )
             }
@@ -452,6 +502,20 @@ pub(crate) fn asked(method: &Method, uri: &Uri) -> Option<ContentAsked> {
                 comment: express_route::param(comment)?,
             })
         }
+        (&Method::POST, [_, comments, comment, resolve])
+            if literal(comments, "comments") && literal(resolve, "resolve") =>
+        {
+            Some(ContentAsked::ResolveComment {
+                comment: express_route::param(comment)?,
+            })
+        }
+        (&Method::PATCH, [_, comments, comment, anchor])
+            if literal(comments, "comments") && literal(anchor, "anchor") =>
+        {
+            Some(ContentAsked::MoveComment {
+                comment: express_route::param(comment)?,
+            })
+        }
         (&Method::POST, [_, frames, frame, element])
             if literal(frames, "frames") && literal(element, "element-id") =>
         {
@@ -478,6 +542,8 @@ mod tests {
             (Method::POST, "/api/canvases/c1/comments"),
             (Method::POST, "/api/frames/f1/comments"),
             (Method::POST, "/api/comments/cm1/replies"),
+            (Method::POST, "/api/comments/cm1/resolve"),
+            (Method::PATCH, "/api/comments/cm1/anchor"),
             (Method::POST, "/api/frames/f1/element-id"),
         ] {
             assert!(
@@ -498,6 +564,9 @@ mod tests {
             (Method::PATCH, "/api/frames/f1/element-id"),
             (Method::POST, "/api/frames/f1/element"),
             (Method::POST, "/api/comments/cm1/reply"),
+            (Method::POST, "/api/comments/cm1/anchor"),
+            (Method::PATCH, "/api/comments/cm1/resolve"),
+            (Method::DELETE, "/api/comments/cm1/resolve"),
             (Method::POST, "/api/canvases/c1/comments/x"),
         ] {
             assert!(

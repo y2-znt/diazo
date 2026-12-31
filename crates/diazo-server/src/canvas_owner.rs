@@ -3106,7 +3106,7 @@ impl CanvasActor {
                         self.state = Some(next_state);
                         self.grew = true;
                     }
-                    if let Some(sync) = &sync {
+                    for sync in &sync {
                         self.inner.sync_event(sync).await;
                     }
                     self.entry.room.committed(&messages);
@@ -3607,6 +3607,9 @@ async fn content_failure(headers: &HeaderMap, failure: ContentFailure) -> Respon
         }
         ContentFailure::Conflict(message) => {
             error_message(headers, StatusCode::CONFLICT, &message).await
+        }
+        ContentFailure::Unavailable(message) => {
+            error_message(headers, StatusCode::SERVICE_UNAVAILABLE, &message).await
         }
         ContentFailure::Random => {
             eprintln!("canvas content route failed: no random id");
