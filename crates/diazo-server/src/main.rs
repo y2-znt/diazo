@@ -15,6 +15,7 @@ use diazo_server::{
     access::Access,
     agent_default::AgentDefault,
     agent_keys::AgentKeys,
+    automations::Automations,
     canvas_access::CanvasAccess,
     canvas_chat::ChatRoutes,
     canvas_components::ComponentRoutes,
@@ -388,6 +389,9 @@ async fn serve_http() -> Result<(), Failure> {
                                 core.sessions.clone(),
                                 mailer_configured,
                             )
+                        }),
+                        automations: core.as_ref().map(|core| {
+                            Automations::new(Arc::clone(&core.database), core.sessions.clone())
                         }),
                         local_agents: core.as_ref().map(|core| {
                             LocalAgents::new(
