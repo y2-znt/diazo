@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
 import { boot, Client, until, type Server } from './harness.ts'
 import { rustBinary } from './rustParityRig.ts'
 import { startLocalPostgres, startPostgresDatabase, type LocalPostgres, type TestDatabase } from './realPostgres.ts'
-import { StubModel, StubRefusal } from './stubModel.ts'
+import { hang, StubModel, StubRefusal } from './stubModel.ts'
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 240_000 })
 const binary = rustBinary()
@@ -43,7 +43,7 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
     writeFileSync(file, Buffer.concat([Buffer.from('DIAZOCV1'), SECRET, Buffer.alloc(8 * 65_536)]))
     return file
   }
-  const nodeEnv = (db: TestDatabase, file: string) => ({
+  const nodeEnv = (db: TestDatabase, file: string, extra: Record<string, string> = {}) => ({
     DATABASE_URL: db.pg.url,
     EMBEDDED_POSTGRES_BIN: '',
     SMTP_HOST: '',
@@ -54,6 +54,7 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
     RESIDENT_TASK_LIMIT: '25',
     DOOP_RUNNER_LEASE_MS: '1200',
     ...stub.tierEnv(),
+    ...extra,
   })
   async function signIn(server: Server, email: string, name: string): Promise<Client> {
     const client = new Client(server)
@@ -63,6 +64,29 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
   }
   async function freshDatabase(): Promise<TestDatabase> {
     return startPostgresDatabase(url || local!.url)
+  }
+  async function auditChatWriters(db: TestDatabase) {
+    await db.pg.query('create table writer_audit (tbl text, op text, writer text)')
+    await db.pg.query(
+      `create function record_writer() returns trigger language plpgsql as $$
+       begin
+         insert into writer_audit values (
+           tg_table_name,
+           tg_op,
+           case current_setting('statement_timeout') when '4s' then 'rust' else 'node' end);
+         return coalesce(new, old);
+       end $$`,
+    )
+    await db.pg.query(
+      `create trigger writer_audit after insert or update or delete on chat_messages
+       for each row execute function record_writer()`,
+    )
+  }
+  async function chatWriters(db: TestDatabase): Promise<string[]> {
+    const rows = await db.pg.query<{ writer: string }>(
+      "select distinct writer from writer_audit where tbl = 'chat_messages'",
+    )
+    return rows.map((row) => row.writer)
   }
 
   it('runs a chat ask and its answer through the Node worker without Node writing chat rows', async () => {
@@ -219,6 +243,123 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
         "select distinct writer from writer_audit where tbl = 'chat_messages'",
       )
       expect(authors.map((row) => row.writer)).toEqual(['rust'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('fails a timed-out chat ask through Rust and keeps the server up', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    let server: Server | undefined
+    stub.says(() => hang())
+    try {
+      await auditChatWriters(db)
+      server = await boot(
+        nodeEnv(db, file, { DOOP_RUN_TIMEOUT_MS: '1500', DOOP_RUNNER_GRACE_MS: '0' }),
+        undefined,
+        inject('templateDir'),
+      )
+      const owner = await signIn(server, 'chat-timeout@test.dev', 'Owner')
+      const canvas = (await (await owner.post('/api/canvases', { name: 'Chat timeout' })).json()) as { id: string }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      const asked = await owner.post(chat, { text: 'Take too long' })
+      expect(asked.status, await asked.clone().text()).toBe(200)
+      const root = await asked.json()
+      const failed = await until(async () => {
+        const [row] = await db.pg.query<{ failed_at: number | null; failure_reason: string | null }>(
+          'select failed_at, failure_reason from chat_messages where id=$1',
+          [root.id],
+        )
+        return row?.failed_at ? row : undefined
+      }, 'timed-out ask failed')
+      expect(failed.failure_reason).toMatch(
+        /^Stopped after \d+ seconds?: a run may take at most that long\. Retry when you are ready\.$/,
+      )
+      const [run] = await db.pg.query<{ state: string; error: string | null }>(
+        'select state, error from runs where chat_message_id=$1',
+        [root.id],
+      )
+      expect(run).toMatchObject({ state: 'failed', error: failed.failure_reason })
+      const alive = await owner.get(chat)
+      expect(alive.status).toBe(200)
+      const history = await alive.json()
+      expect(history.find((m: { id: string }) => m.id === root.id)).toMatchObject({
+        id: root.id,
+        failedAt: failed.failed_at,
+        failureReason: failed.failure_reason,
+      })
+      expect(await chatWriters(db)).toEqual(['rust'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('fails a chat ask lost across a restart instead of leaving it claimed', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    let server: Server | undefined
+    let started = false
+    stub.says(() => {
+      started = true
+      return hang()
+    })
+    try {
+      await auditChatWriters(db)
+      const env = nodeEnv(db, file, { DOOP_RUNNER_GRACE_MS: '0' })
+      server = await boot(env, undefined, inject('templateDir'))
+      let owner = await signIn(server, 'chat-restart@test.dev', 'Owner')
+      const canvas = (await (await owner.post('/api/canvases', { name: 'Chat restart' })).json()) as { id: string }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      const asked = await owner.post(chat, { text: 'Survive the restart' })
+      expect(asked.status, await asked.clone().text()).toBe(200)
+      const root = await asked.json()
+      await until(() => started, 'model called')
+      await until(async () => {
+        const [row] = await db.pg.query<{ claimed_by: string | null; state: string }>(
+          `select m.claimed_by, r.state from chat_messages m
+           join runs r on r.chat_message_id = m.id where m.id=$1`,
+          [root.id],
+        )
+        return row?.claimed_by && row.state === 'running' ? row : undefined
+      }, 'ask taken by the worker')
+      const cookies = new Map(owner.cookies)
+      const dataDir = server.dataDir
+      server.stop({ keepData: true })
+      await server.stopped
+      server = await boot(env, dataDir)
+      owner = new Client(server)
+      owner.cookies = cookies
+      const failed = await until(async () => {
+        const [row] = await db.pg.query<{ failed_at: number | null; failure_reason: string | null }>(
+          'select failed_at, failure_reason from chat_messages where id=$1',
+          [root.id],
+        )
+        return row?.failed_at ? row : undefined
+      }, 'lost ask failed')
+      expect(failed.failure_reason).toMatch(/Interrupted by a server restart/)
+      const [run] = await db.pg.query<{ state: string; error: string | null }>(
+        'select state, error from runs where chat_message_id=$1',
+        [root.id],
+      )
+      expect(run).toMatchObject({ state: 'failed', error: failed.failure_reason })
+      const historyResponse = await owner.get(chat)
+      expect(historyResponse.status).toBe(200)
+      const history = await historyResponse.json()
+      expect(history.find((m: { id: string }) => m.id === root.id)).toMatchObject({
+        id: root.id,
+        failedAt: failed.failed_at,
+        failureReason: failed.failure_reason,
+      })
+      expect(await chatWriters(db)).toEqual(['rust'])
     } finally {
       if (server) {
         server.stop()

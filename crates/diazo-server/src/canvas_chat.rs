@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::{
     Json as AxumJson,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::Request,
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -647,16 +647,32 @@ impl ChatRoutes {
             }
             return response;
         }
+        let (parts, answer_body) = response.into_parts();
+        let bytes = match to_bytes(answer_body, usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("chat post answer failed: {error}");
+                return error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+            }
+        };
+        let stored_message = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => value,
+            Err(_) => chat_json_value(&message),
+        };
         let committed = json!({
             "canvasId": canvas,
-            "message": chat_json_value(&message),
+            "message": stored_message,
             "reopened": reopened_json,
             "answerRunIds": answers.iter().map(|(run_id, _)| run_id).collect::<Vec<_>>(),
         });
         if let Err(error) = self.node.chat_committed(&committed).await {
-            eprintln!("chat committed event failed: {error}");
+            eprintln!("chat committed event failed: {error}; retrying");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let Err(error) = self.node.chat_committed(&committed).await {
+                eprintln!("chat committed event retry failed: {error}");
+            }
         }
-        no_store(response)
+        no_store(Response::from_parts(parts, Body::from(bytes)))
     }
 
     pub(crate) async fn internal(

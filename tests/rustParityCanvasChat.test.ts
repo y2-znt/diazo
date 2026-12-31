@@ -123,6 +123,23 @@ describe.skipIf(!available)('Rust canvas chat on Postgres', () => {
     expect(id).toBeTruthy()
   })
 
+  it('keeps timestamps unique when lines arrive together', async () => {
+    const { base } = await canvas('Together')
+    const chat = base + '/chat'
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, (_, index) => commenter.post(chat, { text: `line ${index}` })),
+    )
+    expect(responses.map((response) => response.status)).toEqual(Array(10).fill(200))
+    const created = await Promise.all(responses.map((response) => response.json()))
+    const history = await (await owner.get(chat)).json()
+    expect(history).toHaveLength(10)
+    expect(new Set(history.map((message: { at: number }) => message.at)).size).toBe(10)
+    expect([...history].sort((left, right) => right.at - left.at)).toEqual(history)
+    for (const message of created) {
+      expect(history.find((stored: { id: string }) => stored.id === message.id)?.at).toBe(message.at)
+    }
+  })
+
   it('matches Node on invalid sends, role refusals and the log', async () => {
     const { base } = await canvas('Parity')
     const chat = base + '/chat'

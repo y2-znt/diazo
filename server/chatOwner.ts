@@ -4,6 +4,7 @@ import * as actions from './actions.ts'
 import type { ChatPostInput } from './actions.ts'
 import { askOwner, canvasOwnerRust } from './canvasOwner.ts'
 import * as runLifecycle from './runLifecycle.ts'
+import { getRun } from './runs.ts'
 
 /**
  * The chat calls the Node worker makes under CANVAS_OWNER=rust (DIA-208):
@@ -130,4 +131,18 @@ export async function reviseChatPlans(canvasId: string, rootId: string, exceptId
     return
   }
   await chatCall<ChatMessage[]>('revise-plans', { canvasId, rootId, exceptId })
+}
+
+/** Rust owns the ask: Node must neither write it nor look for it in memory. */
+const rustAsk = (runId: string) => canvasOwnerRust() && Boolean(getRun(runId)?.chatMessageId)
+
+/** An ask lost with its process is not put back in the queue yet: it fails, visibly. */
+export function resumeLostRun(runId: string, reason: string): boolean {
+  return !rustAsk(runId) && actions.resumeLostRun(runId, reason)
+}
+
+export async function failLostRun(runId: string, reason: string): Promise<void> {
+  const run = getRun(runId)
+  if (!rustAsk(runId) || !run?.chatMessageId) return actions.failLostRun(runId, reason)
+  if (run.state === 'running') await failChatAsk(run.chatMessageId, reason)
 }

@@ -2201,10 +2201,14 @@ fn apply_chat_action(
             })
         }
         ChatAction::PostHuman { message, reopen } => {
+            let head = next.chat.iter().map(|chat| chat.at).max().unwrap_or(0);
+            let mut message = message.as_ref().clone();
+            message.at = message.at.max(head.saturating_add(1));
+            let message = &message;
             let new_json = chat_json(message);
             let mut steps = vec![chat_upsert_step(message)];
             let mut messages = vec![chat_message(message)];
-            push_chat(next, message.as_ref().clone());
+            push_chat(next, message.clone());
             for id in reopen {
                 let Some(index) = chat_index(next, id) else {
                     continue;
