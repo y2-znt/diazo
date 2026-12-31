@@ -1,16 +1,18 @@
 /*
- * Scheduled workflows, read by Rust (ADR 0017): the same answers as Node for
- * the list, one automation and its run history. Writes, the scheduler and the
- * runs stay on Node, which keeps the tables.
+ * Scheduled workflows, read and written by Rust (ADR 0017, 0019): the same
+ * answers and rows as Node for the list, one automation, its run history,
+ * create, update, delete and the scheduled tick with its atomic claim. The
+ * durable run engine stays on Node.
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { request, type OutgoingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
-import { boot, Client, type Server } from './harness.ts'
+import { nextRunAt, type Schedule } from '../shared/automations.ts'
+import { boot, Client, until, type Server } from './harness.ts'
 import {
   differences,
   rustBinary,
@@ -225,33 +227,292 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
     await same(`/api/automations/${id}/runs`)
   })
 
-  it('leaves writes to Node', async () => {
-    const body = JSON.stringify({
-      name: 'Written by Node',
-      schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
-      steps: [],
+  const write = (port: number, method: string, url: string, body: unknown, client = owner) =>
+    ask(
+      port,
+      method,
+      url,
+      { cookie: client.header(), 'content-type': 'application/json' },
+      body === undefined ? undefined : JSON.stringify(body),
+    )
+
+  const normalized = (answer: Answer, id: string) =>
+    answer.body.replaceAll(id, '<id>').replace(/"(createdAt|updatedAt)":\d+/g, '"$1":0')
+
+  const automationRow = async (id: string) => {
+    const rows = await database.pg.query<Record<string, unknown>>(
+      `select name, enabled, schedule::text as schedule, steps::text as steps, trigger::text as trigger,
+              next_run_at, created_at, updated_at, approval_since
+       from automations where id = $1`,
+      [id],
+    )
+    return rows[0]!
+  }
+
+  it('creates the same workflow, with the same rows, and refuses bad input alike', async () => {
+    const body = {
+      name: '  Daily review  ',
+      schedule: { kind: 'weekdays', weekday: 9, hour: '7', minute: 30, tz: 'pst' },
+      steps: [
+        {
+          type: 'agent',
+          title: ' Polish ',
+          prompt: '  Tidy every frame.  ',
+          roles: ['bogus', 'polish', 'ux'],
+          canvasId,
+        },
+        { id: 'keep', type: 'pull', accountId: 'act_1', filter: 'all', canvasId },
+        { type: 'slack', canvasId, channelId: 'C123', message: ' Done ' },
+        { type: 'linear', canvasId, teamId: 'team-1', title: ' Ticket ', description: ' Body ' },
+      ],
+    }
+    const byNode = await write(node.port, 'POST', '/api/automations', body)
+    const byRust = await write(rust.port, 'POST', '/api/automations', body)
+    expect(byRust.status).toBe(200)
+    expect(writtenBy(byRust)).toBe('rust')
+    const nodeId = (JSON.parse(byNode.body) as { id: string }).id
+    const rustId = (JSON.parse(byRust.body) as { id: string }).id
+    expect(nodeId).not.toBe(rustId)
+    expect(normalized(byRust, rustId)).toBe(normalized(byNode, nodeId))
+    expect(JSON.parse(byRust.body)).toMatchObject({
+      name: 'Daily review',
+      enabled: true,
+      schedule: { kind: 'weekdays', weekday: 1, hour: 7, minute: 30, tz: 'pst' },
+      trigger: { type: 'schedule' },
+      lastRun: null,
     })
-    const created = await ask(
-      rust.port,
-      'POST',
-      '/api/automations',
-      { cookie: owner.header(), 'content-type': 'application/json' },
-      body,
-    )
+    const nodeRow = await automationRow(nodeId)
+    const rustRow = await automationRow(rustId)
+    expect(rustRow.schedule).toBe(nodeRow.schedule)
+    expect(rustRow.steps).toBe(nodeRow.steps)
+    expect(rustRow.trigger).toBe(nodeRow.trigger)
+    expect(rustRow.next_run_at).toBe(nodeRow.next_run_at)
+    expect(Number(rustRow.approval_since)).toBeGreaterThan(0)
+
+    // Cross-reading: each server sees and lists what the other wrote.
+    const rustRead = await get(rust.port, `/api/automations/${nodeId}`)
+    const nodeRead = await get(node.port, `/api/automations/${rustId}`)
+    expect(writtenBy(rustRead)).toBe('rust')
+    expect(normalized(rustRead, nodeId)).toBe(normalized(nodeRead, rustId))
+
+    const foreign = (await (await other.post('/api/canvases', { name: 'Foreign' })).json()) as { id: string }
+    const approval = (await (await owner.post('/api/canvases', { name: 'Approval canvas' })).json()) as { id: string }
+    const refused = [
+      { name: '   ' },
+      { trigger: null },
+      { trigger: { type: 'approval', canvasId: 'missing' } },
+      { trigger: { type: 'approval', canvasId: foreign.id }, steps: 'no' },
+      { steps: [{ type: 'agent', prompt: 'x', roles: ['ux'], canvasId: foreign.id }] },
+      { steps: 'no' },
+      { steps: Array.from({ length: 7 }, () => ({ type: 'agent', prompt: 'x', canvasId })) },
+      { steps: [{ type: 'webhook' }] },
+      {
+        steps: [
+          { id: 'same', type: 'agent', prompt: 'a', canvasId },
+          { id: 'same', type: 'agent', prompt: 'b', canvasId },
+        ],
+      },
+      {
+        trigger: { type: 'approval', canvasId: approval.id },
+        steps: [{ type: 'agent', prompt: 'x', canvasId }],
+      },
+    ]
+    for (const bad of refused) {
+      const byNode = await write(node.port, 'POST', '/api/automations', bad)
+      const byRust = await write(rust.port, 'POST', '/api/automations', bad)
+      expect(byRust.status, JSON.stringify(bad)).toBe(400)
+      expect(byNode.status, JSON.stringify(bad)).toBe(400)
+      expect(differences(byNode, byRust), JSON.stringify(bad)).toEqual(['header:x-powered-by'])
+    }
+    const count = await database.pg.query<{ n: number }>('select count(*)::int as n from automations where name = $1', [
+      'Untitled automation',
+    ])
+    expect(count[0]?.n).toBe(0)
+  })
+
+  it('patches the same fields, keeps approvalSince and rename semantics', async () => {
+    const completion = {
+      steps: [{ type: 'agent', title: 'Review', prompt: 'Review it.', roles: ['ux'], canvasId }],
+    }
+    const nodeAuto = (await (
+      await owner.post('/api/automations', {
+        name: 'Patch node',
+        schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
+        steps: [],
+      })
+    ).json()) as { id: string }
+    const rustAuto = (await (
+      await owner.post('/api/automations', {
+        name: 'Patch rust',
+        schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
+        steps: [],
+      })
+    ).json()) as { id: string }
+    // Both start from the same row, except for the id and name.
+    await database.pg.query('update automations set approval_since = 111, updated_at = 222 where id = any($1)', [
+      [nodeAuto.id, rustAuto.id],
+    ])
+    const patch = async (label: string, body: unknown, method = 'PATCH') => {
+      const beforeA = await automationRow(nodeAuto.id)
+      const beforeB = await automationRow(rustAuto.id)
+      const url = (id: string) => `/api/automations/${id}`
+      const byNode = await write(node.port, method, url(nodeAuto.id), body)
+      const byRust = await write(rust.port, method, url(rustAuto.id), body)
+      expect(byRust.status, label).toBe(byNode.status)
+      expect(writtenBy(byRust), label).toBe('rust')
+      if (byNode.status === 200) {
+        expect(normalized(byRust, rustAuto.id), label).toBe(
+          normalized(byNode, nodeAuto.id).replace('Patch node', 'Patch rust'),
+        )
+      } else {
+        expect(differences(byNode, byRust), label).toEqual(['header:x-powered-by'])
+      }
+      const a = await automationRow(nodeAuto.id)
+      const b = await automationRow(rustAuto.id)
+      const stable = ({
+        name: _n,
+        created_at: _c,
+        updated_at: _u,
+        approval_since: _a,
+        ...rest
+      }: Record<string, unknown>) => rest
+      expect(stable(b), label).toEqual(stable(a))
+      const changedA = a.approval_since !== beforeA.approval_since
+      const changedB = b.approval_since !== beforeB.approval_since
+      expect(changedB, label).toBe(changedA)
+      return { byNode, byRust, a, b, approvalChanged: changedB }
+    }
+
+    const completed = await patch('complete', completion)
+    expect(completed.b.next_run_at).not.toBeNull()
+    expect(completed.approvalChanged).toBe(true)
+
+    const off = await patch('off', { enabled: false })
+    expect(off.b.next_run_at).toBeNull()
+    expect(off.approvalChanged).toBe(false)
+
+    const renamed = await patch('rename', { name: 'Renamed only' })
+    expect(renamed.b.enabled).toBe(false)
+    expect(renamed.b.next_run_at).toBeNull()
+    expect(renamed.approvalChanged).toBe(false)
+
+    const on = await patch('on', { enabled: true })
+    expect(on.approvalChanged).toBe(true)
+
+    const changed = await patch('trigger', {
+      trigger: { type: 'approval', canvasId },
+      steps: [{ type: 'agent', title: 'Review', prompt: 'Review it.', roles: ['ux'], canvasId }],
+    })
+    expect(changed.approvalChanged).toBe(true)
+
+    await patch('bad', { steps: [{ type: 'webhook' }] })
+    const missingNode = await write(node.port, 'PATCH', '/api/automations/does-not-exist', { name: 'x' })
+    const missingRust = await write(rust.port, 'PATCH', '/api/automations/does-not-exist', { name: 'x' })
+    expect(missingNode.status).toBe(404)
+    expect(missingRust.status).toBe(404)
+
+    const foreignAuto = await write(node.port, 'PATCH', `/api/automations/${nodeAuto.id}`, { name: 'Nope' }, other)
+    const foreignRust = await write(rust.port, 'PATCH', `/api/automations/${rustAuto.id}`, { name: 'Nope' }, other)
+    expect(foreignAuto.status).toBe(404)
+    expect(foreignRust.status).toBe(404)
+  })
+
+  it('deletes the automation, its runs and its approval receipts alike', async () => {
+    const make = async (name: string) => {
+      const res = await owner.post('/api/automations', {
+        name,
+        schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
+        steps: [{ type: 'agent', prompt: 'x', roles: ['doop'], canvasId }],
+      })
+      return ((await res.json()) as { id: string }).id
+    }
+    const nodeId = await make('Delete node')
+    const rustId = await make('Delete rust')
+    for (const id of [nodeId, rustId]) {
+      await database.pg.query(
+        `insert into automation_runs (id, automation_id, started_at, status) values ($1, $2, 1, 'running'), ($3, $2, 2, 'ok')`,
+        [`${id}-r1`, id, `${id}-r2`],
+      )
+      await database.pg.query(
+        'insert into automation_approvals (automation_id, frame_id, approved_at) values ($1, $2, 1)',
+        [id, 'f1'],
+      )
+    }
+    const byNode = await write(node.port, 'DELETE', `/api/automations/${nodeId}`, undefined)
+    const byRust = await write(rust.port, 'DELETE', `/api/automations/${rustId}`, undefined)
+    expect(byRust.status).toBe(200)
+    expect(writtenBy(byRust)).toBe('rust')
+    expect(normalized(byRust, rustId)).toBe(normalized(byNode, nodeId))
+    for (const id of [nodeId, rustId]) {
+      expect((await database.pg.query('select 1 from automations where id = $1', [id])).length).toBe(0)
+      expect((await database.pg.query('select 1 from automation_runs where automation_id = $1', [id])).length).toBe(0)
+      expect(
+        (await database.pg.query('select 1 from automation_approvals where automation_id = $1', [id])).length,
+      ).toBe(0)
+    }
+    const goneNode = await write(node.port, 'DELETE', `/api/automations/${nodeId}`, undefined)
+    const goneRust = await write(rust.port, 'DELETE', `/api/automations/${rustId}`, undefined)
+    expect(goneNode.status).toBe(404)
+    expect(goneRust.status).toBe(404)
+    expect(differences(goneNode, goneRust)).toEqual(['header:x-powered-by'])
+  })
+
+  it('fires a due workflow once under concurrent ticks and moves its next run', async () => {
+    const secret = readFileSync(path.join(dir, 'versions')).subarray(8, 72).toString()
+    const schedule: Schedule = { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'Europe/Berlin' }
+    const created = await write(rust.port, 'POST', '/api/automations', {
+      name: 'Scheduled tick',
+      schedule,
+      steps: [{ type: 'agent', title: 'Run', prompt: 'Do it.', roles: ['doop'], canvasId }],
+    })
     expect(created.status).toBe(200)
-    expect(writtenBy(created)).toBe('node')
     const { id } = JSON.parse(created.body) as { id: string }
-    const patched = await ask(
-      rust.port,
-      'PATCH',
-      `/api/automations/${id}`,
-      { cookie: owner.header(), 'content-type': 'application/json' },
-      JSON.stringify({ name: 'Renamed by Node' }),
-    )
-    expect(patched.status).toBe(200)
-    expect(writtenBy(patched)).toBe('node')
-    const removed = await ask(rust.port, 'DELETE', `/api/automations/${id}`, { cookie: owner.header() })
-    expect(removed.status).toBe(200)
-    expect(writtenBy(removed)).toBe('node')
+    const now = Date.UTC(2027, 0, 15, 12, 0, 0)
+    await database.pg.query('update automations set next_run_at = null')
+    await database.pg.query('update automations set next_run_at = 1000 where id = $1', [id])
+    middle.asked.length = 0
+    const tick = () =>
+      ask(
+        rust.port,
+        'POST',
+        '/internal/test/automations/tick',
+        { 'x-diazo-secret': secret, 'content-type': 'application/json' },
+        JSON.stringify({ now }),
+      )
+    const [one, two] = await Promise.all([tick(), tick()])
+    expect(one.status).toBe(200)
+    expect(two.status).toBe(200)
+    const fired = (JSON.parse(one.body) as { fired: number }).fired + (JSON.parse(two.body) as { fired: number }).fired
+    expect(fired).toBe(1)
+    const run = await until(async () => {
+      const rows = await database.pg.query<{ status: string; error: string | null }>(
+        'select status, error from automation_runs where automation_id = $1',
+        [id],
+      )
+      return rows[0]
+    }, 'the scheduled run to be created')
+    expect(run.status).toBe('failed')
+    expect(run.error).toMatch(/no model account/)
+    expect(
+      middle.asked.filter((url) => url === `/internal/automations/${id}/run`),
+      JSON.stringify(middle.asked),
+    ).toHaveLength(1)
+    const row = await automationRow(id)
+    expect(Number(row.next_run_at)).toBe(nextRunAt(schedule, now))
+
+    const again = await tick()
+    expect((JSON.parse(again.body) as { fired: number }).fired).toBe(0)
+    const runs = await database.pg.query('select id from automation_runs where automation_id = $1', [id])
+    expect(runs).toHaveLength(1)
+
+    // A workflow missing during a restart still fires once on the next tick.
+    await database.pg.query('update automations set next_run_at = 1000 where id = $1', [id])
+    await database.pg.query('delete from automation_runs where automation_id = $1', [id])
+    const afterRestart = await tick()
+    expect((JSON.parse(afterRestart.body) as { fired: number }).fired).toBe(1)
+    await until(async () => {
+      const rows = await database.pg.query('select id from automation_runs where automation_id = $1', [id])
+      return rows.length === 1 ? rows : undefined
+    }, 'the missed run to be created')
   })
 })

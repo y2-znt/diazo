@@ -88,6 +88,9 @@ fn main() -> Result<(), Failure> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--password-worker")) {
         return password::run();
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--next-run")) {
+        return next_run();
+    }
     serve_http()
 }
 
@@ -393,7 +396,11 @@ async fn serve_http() -> Result<(), Failure> {
                             )
                         }),
                         automations: core.as_ref().map(|core| {
-                            Automations::new(Arc::clone(&core.database), core.sessions.clone())
+                            Automations::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
+                            )
                         }),
                         local_agents: core.as_ref().map(|core| {
                             LocalAgents::new(
@@ -468,6 +475,9 @@ async fn serve_http() -> Result<(), Failure> {
                     }
                 });
             }
+            if let Some(automations) = &parts.automations {
+                automations.start();
+            }
             let app = diazo_server::front::router(&url, parts)
                 .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
             (bind_everywhere(port).await?, app)
@@ -489,6 +499,30 @@ async fn serve_http() -> Result<(), Failure> {
     tokio::select! {
         () = server => {},
         () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
+    }
+    Ok(())
+}
+
+/// `diazo-server --next-run`: one schedule per line of stdin, the next run on
+/// stdout, for the Node/Rust comparison of the schedule rules.
+fn next_run() -> Result<(), Failure> {
+    use std::io::{BufRead, Write};
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: serde_json::Value = serde_json::from_str(&line)?;
+        let at = request
+            .get("after")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or("no after in next-run request")?;
+        let schedule: diazo_server::automation_rules::Schedule =
+            serde_json::from_value(request.get("schedule").cloned().unwrap_or_default())?;
+        let next = diazo_server::automation_rules::next_run_at(&schedule, at);
+        writeln!(stdout, "{}", serde_json::json!({ "next": next }))?;
     }
     Ok(())
 }

@@ -158,6 +158,7 @@ import { canvasOwnerInternalRouter } from './canvasOwner.ts'
 import { chatInternalRouter } from './chatInternal.ts'
 import { commentInternalRouter } from './commentInternal.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
+import { automationsInternalRouter } from './automationsInternal.ts'
 import { startMcpTokenPrune } from './mcpTokens.ts'
 import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
 import { extensions } from './extensions.ts'
@@ -206,7 +207,13 @@ import { exportComposition } from './motionTools.ts'
 import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
-import { ModelAccountsUnavailable, canvasRoleFromRust, rustAway, type RustCanvasRole } from './rustOwned.ts'
+import {
+  ModelAccountsUnavailable,
+  automationsAway,
+  canvasRoleFromRust,
+  rustAway,
+  type RustCanvasRole,
+} from './rustOwned.ts'
 import { CANVAS_NOT_AVAILABLE, RUST_CANVAS_OFF, RustCanvasUnavailable, canvasGate } from './canvasOwnerMode.ts'
 import { RustOwnedTableWrite } from './db/writeAudit.ts'
 import * as mcpConnections from './mcpConnections.ts'
@@ -808,6 +815,7 @@ if (versionsFile) {
   app.use('/internal/canvas-owner', canvasOwnerInternalRouter({ refreshRoomRoles }))
   app.use('/internal/chat', chatInternalRouter())
   app.use('/internal/comments', commentInternalRouter())
+  app.use('/internal/automations', automationsInternalRouter())
   if (!canvasOwnerRust) {
     app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
     app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
@@ -2213,7 +2221,14 @@ app.post('/api/frames/:id/code/write', async (req, res) => {
 
 app.use('/api/admin', adminRouter)
 app.use('/api/community', communityRouter)
-app.use('/api/automations', automationsRouter)
+app.use(
+  '/api/automations',
+  (req, res, next) => {
+    if (automationsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+    next()
+  },
+  automationsRouter,
+)
 app.use('/api/agent-preferences', agentPreferencesRouter)
 app.use('/api/integrations', integrationsRouter)
 app.use('/api/workspaces', workspaces.workspacesRouter)

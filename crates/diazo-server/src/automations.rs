@@ -1,9 +1,11 @@
-//! Scheduled workflows, read by Rust (ADR 0017):
-//! `GET /api/automations`, `GET /api/automations/<id>` and
-//! `GET /api/automations/<id>/runs`. Writes, the scheduler and the runs stay on
-//! Node until the next slices; same hand-back as `preferences.rs`.
+//! Scheduled workflows, owned by Rust (ADR 0017, 0019):
+//! `GET`, `POST /api/automations`, `GET`, `PATCH`, `DELETE /api/automations/<id>`,
+//! `GET /api/automations/<id>/runs` and the scheduled tick with its atomic
+//! claim. Node keeps the durable run engine, approval ticks and the routes of
+//! `/run`; Rust asks it over `/internal/automations/` for a claimed run and the
+//! cleanup after a delete.
 
-use std::{error::Error, sync::Arc};
+use std::{error::Error, sync::Arc, time::Duration};
 
 use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -11,14 +13,20 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use tokio::time::sleep;
 use tokio_postgres::Row;
 
 use crate::{
-    database::{Database, reasons},
+    automation_rules::{
+        CurrentInput, ParsedInput, Schedule, Trigger, check_trigger_steps, incomplete_reason,
+        parse_head, parse_tail, schedule_next, steps_from_value, steps_values,
+    },
+    database::{Database, Param, reasons},
     express_route,
     json::Json,
-    preferences::fail,
-    session::Sessions,
+    node::Node,
+    preferences::{fail, parsed_body},
+    session::{Sessions, now_ms},
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -28,10 +36,24 @@ const GET: &str = include_str!("../queries/automation_get.sql");
 const OWNED: &str = include_str!("../queries/automation_owned.sql");
 const RUNS: &str = include_str!("../queries/automation_runs_list.sql");
 const RUNS_BEFORE: &str = include_str!("../queries/automation_runs_before.sql");
+const CURRENT: &str = include_str!("../queries/automation_current.sql");
+const CREATE: &str = include_str!("../queries/automation_create.sql");
+const UPDATE: &str = include_str!("../queries/automation_update.sql");
+const DELETE: &str = include_str!("../queries/automation_delete.sql");
+const CANVAS_ACCESS: &str = include_str!("../queries/automation_canvas_access.sql");
+const DUE: &str = include_str!("../queries/automations_due.sql");
+const CLAIM: &str = include_str!("../queries/automation_claim.sql");
 
+const TICK: Duration = Duration::from_secs(60);
+
+/// The letters of `nanoid`, as used for automation and run ids.
+const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
+
+#[derive(Clone)]
 pub struct Automations {
     database: Arc<Database>,
     sessions: Sessions,
+    node: Arc<Node>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,6 +61,9 @@ pub enum Asked {
     List,
     Get(String),
     Runs { id: String, before: Option<f64> },
+    Create,
+    Update(String),
+    Delete(String),
 }
 
 #[derive(Serialize)]
@@ -80,9 +105,24 @@ struct Run {
     failure: Option<String>,
 }
 
+#[derive(Serialize)]
+struct Done {
+    ok: bool,
+}
+
+struct CurrentRow {
+    input: CurrentInput,
+    approval_since: i64,
+    version: String,
+}
+
 impl Automations {
-    pub fn new(database: Arc<Database>, sessions: Sessions) -> Self {
-        Self { database, sessions }
+    pub fn new(database: Arc<Database>, sessions: Sessions, node: Arc<Node>) -> Self {
+        Self {
+            database,
+            sessions,
+            node,
+        }
     }
 
     /// The user of a request this server may answer, or `None` when the
@@ -91,42 +131,111 @@ impl Automations {
         self.sessions.writer(headers).await
     }
 
-    /// Answers a request this server owns. It never writes.
+    pub fn permits(&self, headers: &HeaderMap) -> bool {
+        self.node.permits(headers)
+    }
+
+    pub fn start(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(TICK).await;
+                if let Err(error) = this.tick(now_ms()).await {
+                    eprintln!("[automations] tick failed: {}", reasons(&*error));
+                }
+            }
+        });
+    }
+
+    /// Fire every scheduled workflow whose time has come. The conditional
+    /// update moves `next_run_at` only if it still holds the value read, so
+    /// several replicas on one database let exactly one of them run each
+    /// occurrence.
+    pub async fn tick(&self, now: i64) -> Result<usize, Failure> {
+        let now_text = now.to_string();
+        let due = self.database.owned_rows(DUE, &[&now_text]).await?;
+        let mut fired = 0;
+        for row in &due {
+            let id: String = row.try_get("id")?;
+            let Some(old) = row.try_get::<_, Option<i64>>("next_run_at")? else {
+                continue;
+            };
+            let schedule: Schedule =
+                match serde_json::from_str(&row.try_get::<_, String>("schedule")?) {
+                    Ok(schedule) => schedule,
+                    Err(_) => continue,
+                };
+            let steps_text: String = row.try_get("steps")?;
+            let steps = serde_json::from_str::<Value>(&steps_text)
+                .map(|value| steps_from_value(&value))
+                .unwrap_or_default();
+            let trigger_text: String = row.try_get("trigger")?;
+            let trigger = serde_json::from_str::<Value>(&trigger_text)
+                .ok()
+                .and_then(|value| Trigger::from_value(&value));
+            let Some(trigger) = trigger else {
+                continue;
+            };
+            let next = schedule_next(true, &trigger, &schedule, &steps, now);
+            let claimed = self
+                .database
+                .write_owned_steps(&[(
+                    CLAIM,
+                    vec![
+                        Param::Text(id.clone()),
+                        Param::Bigint(old),
+                        Param::NullableBigint(next),
+                    ],
+                )])
+                .await?;
+            if claimed.first().is_some_and(|rows| !rows.is_empty()) {
+                fired += 1;
+                let node = Arc::clone(&self.node);
+                let id = id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = node.automation_run(&id).await {
+                        eprintln!(
+                            "[automations] run not started for {id}: {}",
+                            reasons(&*error)
+                        );
+                    }
+                });
+            }
+        }
+        Ok(fired)
+    }
+
+    /// Answers a request this server owns. A refused or broken request writes
+    /// nothing.
     pub async fn answer(
         &self,
         asked: Asked,
         user: &str,
         headers: &HeaderMap,
-        _body: &[u8],
+        body: &[u8],
     ) -> Response {
         match asked {
             Asked::List => self.list(user, headers).await,
             Asked::Get(id) => match self.get(user, &id).await {
-                Ok(Some(automation)) => match Json::of(&automation).await {
-                    Ok(json) => json.answer(headers).await,
-                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                },
+                Ok(Some(automation)) => said(&automation, headers, false).await,
                 Ok(None) => not_found(headers).await,
                 Err(error) => unavailable(headers, &*error).await,
             },
             Asked::Runs { id, before } => match self.runs(user, &id, before).await {
-                Ok(Some(runs)) => match Json::of(&runs).await {
-                    Ok(json) => json.answer(headers).await,
-                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                },
+                Ok(Some(runs)) => said(&runs, headers, false).await,
                 Ok(None) => not_found(headers).await,
                 Err(error) => unavailable(headers, &*error).await,
             },
+            Asked::Create => self.create(user, headers, body).await,
+            Asked::Update(id) => self.update(user, &id, headers, body).await,
+            Asked::Delete(id) => self.delete(user, &id, headers).await,
         }
     }
 
     async fn list(&self, user: &str, headers: &HeaderMap) -> Response {
         match self.database.owned_rows(LIST, &[user]).await {
             Ok(rows) => match rows_of(&rows) {
-                Ok(items) => match Json::of(&items).await {
-                    Ok(json) => json.answer(headers).await,
-                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                },
+                Ok(items) => said(&items, headers, false).await,
                 Err(error) => unavailable(headers, &*error).await,
             },
             Err(error) => unavailable(headers, &*error).await,
@@ -162,6 +271,289 @@ impl Automations {
         let runs = rows.iter().map(run_of).collect::<Result<Vec<_>, _>>()?;
         Ok(Some(runs))
     }
+
+    async fn create(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+        let value = match parsed_body(headers, body) {
+            Ok(value) => value,
+            Err((status, message)) => return fail(headers, status, message).await,
+        };
+        let parsed = match self.parse(&value, None, user).await {
+            Ok(parsed) => parsed,
+            Err(ParseError::Refused(message)) => {
+                return fail(headers, StatusCode::BAD_REQUEST, &message).await;
+            }
+            Err(ParseError::Failed(error)) => return unavailable(headers, &*error).await,
+        };
+        let now = now_ms();
+        let id = match random_id() {
+            Ok(id) => id,
+            Err(error) => return unavailable(headers, &*error).await,
+        };
+        let next = schedule_next(
+            parsed.enabled,
+            &parsed.trigger,
+            &parsed.schedule,
+            &parsed.steps,
+            now,
+        );
+        let (schedule, steps, trigger) = match encoded_parts(&parsed) {
+            Ok(parts) => parts,
+            Err(error) => return unavailable(headers, &*error).await,
+        };
+        let statements = vec![(
+            CREATE,
+            vec![
+                Param::Text(id.clone()),
+                Param::Text(user.to_owned()),
+                Param::Text(parsed.name.clone()),
+                Param::Bool(parsed.enabled),
+                Param::Text(schedule.clone()),
+                Param::Text(steps.clone()),
+                Param::Text(trigger.clone()),
+                Param::Bigint(now),
+                Param::NullableBigint(next),
+                Param::Bigint(now),
+                Param::Bigint(now),
+            ],
+        )];
+        if let Err(error) = self.database.write_owned_steps(&statements).await {
+            return unavailable(headers, &*error).await;
+        }
+        let automation = Automation {
+            id,
+            name: parsed.name,
+            enabled: parsed.enabled,
+            trigger: parsed.trigger.to_value(),
+            schedule: match serde_json::to_value(&parsed.schedule) {
+                Ok(value) => value,
+                Err(error) => return unavailable(headers, &error).await,
+            },
+            steps: steps_values(&parsed.steps),
+            next_run_at: next,
+            last_run: None,
+            created_at: now,
+            updated_at: now,
+        };
+        said(&automation, headers, true).await
+    }
+
+    async fn update(&self, user: &str, id: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+        let value = match parsed_body(headers, body) {
+            Ok(value) => value,
+            Err((status, message)) => return fail(headers, status, message).await,
+        };
+        /* A save computes from the row it read; the update succeeds only while
+        that row still has the same xid. A concurrent save makes it retry on
+        the new row, as a row lock would serialize the two on Node. */
+        for _ in 0..32 {
+            let rows = match self.database.owned_rows(CURRENT, &[id, user]).await {
+                Ok(rows) => rows,
+                Err(error) => return unavailable(headers, &*error).await,
+            };
+            let Some(row) = rows.first() else {
+                return not_found(headers).await;
+            };
+            let current = match current_of(row) {
+                Ok(current) => current,
+                Err(error) => return unavailable(headers, &*error).await,
+            };
+            let parsed = match self.parse(&value, Some(&current.input), user).await {
+                Ok(parsed) => parsed,
+                Err(ParseError::Refused(message)) => {
+                    return fail(headers, StatusCode::BAD_REQUEST, &message).await;
+                }
+                Err(ParseError::Failed(error)) => return unavailable(headers, &*error).await,
+            };
+            let now = now_ms();
+            let next = schedule_next(
+                parsed.enabled,
+                &parsed.trigger,
+                &parsed.schedule,
+                &parsed.steps,
+                now,
+            );
+            let incomplete_before =
+                incomplete_reason(&current.input.steps, Some(&current.input.trigger)).is_some();
+            let incomplete_after =
+                incomplete_reason(&parsed.steps, Some(&parsed.trigger)).is_some();
+            let approval_since = if current.input.trigger != parsed.trigger
+                || (!current.input.enabled && parsed.enabled)
+                || (incomplete_before && !incomplete_after)
+            {
+                now
+            } else {
+                current.approval_since
+            };
+            let (schedule, steps, trigger) = match encoded_parts(&parsed) {
+                Ok(parts) => parts,
+                Err(error) => return unavailable(headers, &*error).await,
+            };
+            let statements = vec![(
+                UPDATE,
+                vec![
+                    Param::Text(id.to_owned()),
+                    Param::Text(user.to_owned()),
+                    Param::Text(parsed.name),
+                    Param::Bool(parsed.enabled),
+                    Param::Text(schedule),
+                    Param::Text(steps),
+                    Param::Text(trigger),
+                    Param::Bigint(approval_since),
+                    Param::NullableBigint(next),
+                    Param::Bigint(now),
+                    Param::Text(current.version),
+                ],
+            )];
+            let updated = match self.database.write_owned_steps(&statements).await {
+                Ok(rows) => rows,
+                Err(error) => return unavailable(headers, &*error).await,
+            };
+            if updated.first().is_some_and(|rows| !rows.is_empty()) {
+                return match self.get(user, id).await {
+                    Ok(Some(automation)) => said(&automation, headers, true).await,
+                    Ok(None) => not_found(headers).await,
+                    Err(error) => unavailable(headers, &*error).await,
+                };
+            }
+        }
+        fail(
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the automation changed while saving, try again",
+        )
+        .await
+    }
+
+    async fn delete(&self, user: &str, id: &str, headers: &HeaderMap) -> Response {
+        let deleted = match self
+            .database
+            .write_owned_steps(&[(
+                DELETE,
+                vec![Param::Text(id.to_owned()), Param::Text(user.to_owned())],
+            )])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return unavailable(headers, &*error).await,
+        };
+        if deleted.first().is_none_or(|rows| rows.is_empty()) {
+            return not_found(headers).await;
+        }
+        if let Err(error) = self.node.automation_cleanup(id).await {
+            eprintln!(
+                "[automations] cleanup after deleting {id} left to Node: {}",
+                reasons(&*error)
+            );
+        }
+        said(&Done { ok: true }, headers, true).await
+    }
+
+    async fn parse(
+        &self,
+        body: &Value,
+        current: Option<&CurrentInput>,
+        owner: &str,
+    ) -> Result<ParsedInput, ParseError> {
+        let (name, enabled, trigger) = parse_head(body, current).map_err(ParseError::Refused)?;
+        if let Trigger::Approval { canvas_id } = &trigger
+            && !canvas_id.is_empty()
+            && !self
+                .canvas_allowed(owner, canvas_id)
+                .await
+                .map_err(ParseError::Failed)?
+        {
+            return Err(ParseError::Refused(
+                "the approval canvas is not yours".to_owned(),
+            ));
+        }
+        let (schedule, steps) = parse_tail(body, current).map_err(ParseError::Refused)?;
+        for step in &steps {
+            let canvas_id = step.canvas_id();
+            if canvas_id.is_empty() {
+                continue;
+            }
+            if !self
+                .canvas_allowed(owner, canvas_id)
+                .await
+                .map_err(ParseError::Failed)?
+            {
+                return Err(ParseError::Refused(
+                    "one of the canvases is not yours".to_owned(),
+                ));
+            }
+        }
+        let parsed = ParsedInput {
+            name,
+            enabled,
+            trigger,
+            schedule,
+            steps,
+        };
+        check_trigger_steps(&parsed).map_err(ParseError::Refused)?;
+        Ok(parsed)
+    }
+
+    async fn canvas_allowed(&self, owner: &str, canvas: &str) -> Result<bool, Failure> {
+        let rows = self
+            .database
+            .owned_rows(CANVAS_ACCESS, &[owner, canvas])
+            .await?;
+        Ok(rows
+            .first()
+            .map(|row| row.try_get("allowed"))
+            .transpose()?
+            .unwrap_or(false))
+    }
+}
+
+enum ParseError {
+    Refused(String),
+    Failed(Failure),
+}
+
+fn encoded_parts(parsed: &ParsedInput) -> Result<(String, String, String), Failure> {
+    let schedule = serde_json::to_string(&parsed.schedule)?;
+    let steps = serde_json::to_string(&steps_values(&parsed.steps))?;
+    let trigger = serde_json::to_string(&parsed.trigger.to_value())?;
+    Ok((schedule, steps, trigger))
+}
+
+fn random_id() -> Result<String, Failure> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes
+        .iter()
+        .map(|byte| char::from(LETTERS[usize::from(byte % 64)]))
+        .collect())
+}
+
+fn current_of(row: &Row) -> Result<CurrentRow, Failure> {
+    let schedule_text: String = row.try_get("schedule")?;
+    let steps_text: String = row.try_get("steps")?;
+    let trigger_text: String = row.try_get("trigger")?;
+    let schedule: Schedule = serde_json::from_str(&schedule_text)?;
+    let steps = steps_from_value(&serde_json::from_str::<Value>(&steps_text)?);
+    let trigger: Value = serde_json::from_str(&trigger_text)?;
+    let trigger = Trigger::from_value(&trigger).ok_or("unknown automation trigger")?;
+    Ok(CurrentRow {
+        input: CurrentInput {
+            name: row.try_get("name")?,
+            enabled: row.try_get("enabled")?,
+            trigger,
+            schedule,
+            steps,
+        },
+        approval_since: row.try_get("approval_since")?,
+        version: row.try_get("version")?,
+    })
+}
+
+async fn said<T: Serialize>(value: &T, headers: &HeaderMap, changed: bool) -> Response {
+    match Json::of(value).await {
+        Ok(json) if changed => json.changed_status(headers, StatusCode::OK).await,
+        Ok(json) => json.answer_status(headers, StatusCode::OK).await,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn not_found(headers: &HeaderMap) -> Response {
@@ -169,7 +561,7 @@ async fn not_found(headers: &HeaderMap) -> Response {
 }
 
 async fn unavailable(headers: &HeaderMap, error: &(dyn Error + Send + Sync + 'static)) -> Response {
-    eprintln!("automations not read: {}", reasons(error));
+    eprintln!("automations failed: {}", reasons(error));
     fail(
         headers,
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -233,9 +625,6 @@ fn reconnect(value: Option<String>) -> Option<String> {
 
 /// What is asked for, when it is written as the app writes it.
 pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
-    if *method != Method::GET {
-        return None;
-    }
     let parts = express_route::segments(uri)?;
     let [api, base, rest @ ..] = parts.as_slice() else {
         return None;
@@ -243,10 +632,13 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
     if !express_route::literal(api, "api") || !express_route::literal(base, "automations") {
         return None;
     }
-    match rest {
-        [] => Some(Asked::List),
-        [id] => Some(Asked::Get(express_route::param(id)?)),
-        [id, runs] if express_route::literal(runs, "runs") => Some(Asked::Runs {
+    match (method, rest) {
+        (&Method::GET, []) => Some(Asked::List),
+        (&Method::POST, []) => Some(Asked::Create),
+        (&Method::GET, [id]) => Some(Asked::Get(express_route::param(id)?)),
+        (&Method::PATCH, [id]) => Some(Asked::Update(express_route::param(id)?)),
+        (&Method::DELETE, [id]) => Some(Asked::Delete(express_route::param(id)?)),
+        (&Method::GET, [id, runs]) if express_route::literal(runs, "runs") => Some(Asked::Runs {
             id: express_route::param(id)?,
             before: before_of(uri.query())?,
         }),
@@ -322,7 +714,6 @@ fn js_number(text: &str) -> Option<Option<f64>> {
     if text == "NaN" || text == "+NaN" || text == "-NaN" {
         return Some(None);
     }
-    // Rust reads `inf`, JavaScript does not.
     if text.eq_ignore_ascii_case("inf")
         || text.eq_ignore_ascii_case("+inf")
         || text.eq_ignore_ascii_case("-inf")
@@ -350,6 +741,15 @@ mod tests {
         let asked =
             |method: Method, uri: &'static str| super::asked(&method, &Uri::from_static(uri));
         assert_eq!(asked(Method::GET, "/api/automations"), Some(Asked::List));
+        assert_eq!(asked(Method::POST, "/api/automations"), Some(Asked::Create));
+        assert_eq!(
+            asked(Method::PATCH, "/api/automations/a1"),
+            Some(Asked::Update("a1".to_owned()))
+        );
+        assert_eq!(
+            asked(Method::DELETE, "/api/automations/a1"),
+            Some(Asked::Delete("a1".to_owned()))
+        );
         assert_eq!(asked(Method::GET, "/api/automations/"), Some(Asked::List));
         assert_eq!(
             asked(Method::GET, "/API/Automations?x=1"),
@@ -381,14 +781,13 @@ mod tests {
             })
         );
         for (method, uri) in [
-            (Method::POST, "/api/automations"),
-            (Method::PATCH, "/api/automations/a1"),
-            (Method::DELETE, "/api/automations/a1"),
             (Method::POST, "/api/automations/a1/run"),
+            (Method::PUT, "/api/automations/a1"),
             (Method::GET, "/api/automations/a1/unknown"),
             (Method::GET, "/api/automations/a1/runs/more"),
             (Method::GET, "/api/automation"),
             (Method::GET, "/api/%61utomations"),
+            (Method::POST, "/api/automations/a1"),
         ] {
             assert_eq!(
                 super::asked(&method, &Uri::from_static(uri)),

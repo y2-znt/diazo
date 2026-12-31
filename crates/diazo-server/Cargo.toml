@@ -17,6 +17,10 @@ getrandom = "0.4.4"
 hmac = "0.13.0"
 httpdate = "1.0.4"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+# jiff 0.2.43 and jiff-tzdb 0.1.9 carry tzdata 2026e, the version Node's
+# ICU carries; jiff-tzdb 0.1.10 carries 2026f and differs on America/Havana.
+jiff = { version = "=0.2.43", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff-tzdb = "=0.1.9"
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
 percent-encoding = "2.3.2"
 ring = "0.17.14"

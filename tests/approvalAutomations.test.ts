@@ -12,6 +12,7 @@ import {
 } from '../server/db/schema.ts'
 import {
   advanceRun,
+  cleanupDeletedAutomation,
   createAutomation,
   deleteAutomation,
   listRuns,
@@ -314,6 +315,19 @@ it('stops queued design work when its workflow is deleted', async () => {
   await deleteAutomation(owner.id, a.id)
   expect(actions.getTasks(canvas.id).find((t) => t.id === run.state?.taskId)?.failedAt).toBeTruthy()
   expect(await db.select().from(automationApprovals)).toHaveLength(0)
+  expect(sent).toHaveLength(0)
+})
+
+it('cleans up its runs and queued card after Rust deleted the automation', async () => {
+  const a = await workflow([agent(), slack()])
+  approve()
+  await tickWorkflows()
+  const run = await rawRun(a.id)
+  await db.delete(automations).where(eq(automations.id, a.id))
+  await cleanupDeletedAutomation(a.id)
+  expect(actions.getTasks(canvas.id).find((t) => t.id === run.state?.taskId)?.failedAt).toBeTruthy()
+  expect(await db.select().from(automationRuns).where(eq(automationRuns.automationId, a.id))).toHaveLength(0)
+  expect(await db.select().from(automationApprovals).where(eq(automationApprovals.automationId, a.id))).toHaveLength(0)
   expect(sent).toHaveLength(0)
 })
 
