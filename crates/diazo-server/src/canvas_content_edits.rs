@@ -86,6 +86,16 @@ pub(crate) enum ContentOp {
         user_name: String,
         user_id: String,
     },
+    ResolveComment {
+        comment_id: String,
+        by: String,
+    },
+    MoveComment {
+        comment_id: String,
+        by: String,
+        body: Value,
+        streaming: bool,
+    },
     ElementId {
         frame_id: String,
         body: Value,
@@ -120,7 +130,7 @@ pub(crate) struct ContentApplied {
     pub body: String,
     pub kind: ContentKind,
     pub messages: Vec<String>,
-    pub sync: Option<String>,
+    pub sync: Vec<String>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -480,7 +490,7 @@ fn apply_set_guideline(
             body: ok_json(),
             kind: ContentKind::Json { read: false },
             messages: vec![guideline_message(&slug, Some(doc.clone()), actor)],
-            sync: Some(guideline_sync(&canvas, &slug, Some(doc), None)),
+            sync: vec![guideline_sync(&canvas, &slug, Some(doc), None)],
         });
     }
     let raw_markdown = js_string_or_empty(field(body, "markdown"));
@@ -526,7 +536,7 @@ fn apply_set_guideline(
                 .to_json(),
                 kind: ContentKind::Json { read: false },
                 messages: Vec::new(),
-                sync: None,
+                sync: Vec::new(),
             });
         };
         next.guidelines.remove(index);
@@ -556,7 +566,7 @@ fn apply_set_guideline(
             .to_json(),
             kind: ContentKind::Json { read: false },
             messages: vec![guideline_message(&slug, None, actor)],
-            sync: Some(guideline_sync(&canvas, &slug, None, Some(now))),
+            sync: vec![guideline_sync(&canvas, &slug, None, Some(now))],
         });
     }
     let existing = find_guideline(next, &slug);
@@ -624,7 +634,7 @@ fn apply_set_guideline(
         body: JsValue::object(vec![("ok", JsValue::Bool(true)), ("doc", doc.clone())]).to_json(),
         kind: ContentKind::Json { read: false },
         messages: vec![guideline_message(&slug, Some(doc.clone()), actor)],
-        sync: Some(guideline_sync(&canvas, &slug, Some(doc), Some(now))),
+        sync: vec![guideline_sync(&canvas, &slug, Some(doc), Some(now))],
     })
 }
 
@@ -1054,6 +1064,15 @@ fn comment_message(comment: &JsValue) -> String {
     .to_json()
 }
 
+fn comments_sync(canvas: &str, comments: &[JsValue]) -> String {
+    JsValue::object(vec![
+        ("kind", JsValue::from("comments-updated")),
+        ("canvasId", JsValue::from(canvas)),
+        ("comments", JsValue::Array(comments.to_vec())),
+    ])
+    .to_json()
+}
+
 fn annotation_sync(canvas: &str, comment: Option<&JsValue>, frame: Option<&str>) -> String {
     let mut fields = vec![
         ("kind", JsValue::from("annotation")),
@@ -1140,7 +1159,7 @@ fn insert_comment(state: &mut CanvasState, comment: CanvasComment) {
 
 /// Whether a comment sits in Node's memory window: the newest 100, plus every
 /// comment of a review not yet done.
-fn window_comment<'a>(state: &'a CanvasState, id: &str) -> Option<&'a CanvasComment> {
+fn window_comment_index(state: &CanvasState, id: &str) -> Option<usize> {
     let live: HashSet<&str> = state
         .reviews
         .iter()
@@ -1159,7 +1178,11 @@ fn window_comment<'a>(state: &'a CanvasState, id: &str) -> Option<&'a CanvasComm
                         .as_deref()
                         .is_some_and(|review| live.contains(review)))
         })
-        .map(|(_, comment)| comment)
+        .map(|(index, _)| index)
+}
+
+fn window_comment<'a>(state: &'a CanvasState, id: &str) -> Option<&'a CanvasComment> {
+    window_comment_index(state, id).map(|index| &state.comments[index])
 }
 
 fn is_canvas_comment(comment: &CanvasComment) -> bool {
@@ -1387,11 +1410,11 @@ fn apply_frame_comment(
         body: comment_json.to_json(),
         kind: ContentKind::Json { read: false },
         messages,
-        sync: Some(annotation_sync(
+        sync: vec![annotation_sync(
             &canvas,
             Some(&comment_json),
             stamped.then_some(frame_id),
-        )),
+        )],
     })
 }
 
@@ -1473,7 +1496,7 @@ fn apply_canvas_comment(
         body: comment_json.to_json(),
         kind: ContentKind::Json { read: false },
         messages: vec![comment_message(&comment_json)],
-        sync: Some(annotation_sync(&canvas, Some(&comment_json), None)),
+        sync: vec![annotation_sync(&canvas, Some(&comment_json), None)],
     })
 }
 
@@ -1553,7 +1576,224 @@ fn apply_reply(
         body: comment_json.to_json(),
         kind: ContentKind::Json { read: false },
         messages: vec![comment_message(&comment_json)],
-        sync: Some(annotation_sync(&canvas, Some(&comment_json), None)),
+        sync: vec![annotation_sync(&canvas, Some(&comment_json), None)],
+    })
+}
+
+fn apply_resolve_comment(
+    next: &mut CanvasState,
+    comment_id: &str,
+    by: &str,
+    now: i64,
+) -> Result<ContentApplied, ContentFailure> {
+    let Some(found) = window_comment_index(next, comment_id) else {
+        return Err(ContentFailure::NotFound("comment not found".to_owned()));
+    };
+    if next.comments[found].resolved_at.is_some() {
+        return Ok(ContentApplied {
+            state: None,
+            steps: Vec::new(),
+            body: comment_json(&next.comments[found]).to_json(),
+            kind: ContentKind::Json { read: false },
+            messages: Vec::new(),
+            sync: Vec::new(),
+        });
+    }
+    let root_id = next.comments[found].id.clone();
+    let closing: Vec<usize> = if next.comments[found].parent_id.is_some() {
+        vec![found]
+    } else {
+        next.comments
+            .iter()
+            .enumerate()
+            .filter(|(_, comment)| {
+                comment.resolved_at.is_none()
+                    && (comment.id == root_id
+                        || comment.parent_id.as_deref() == Some(root_id.as_str()))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let mut steps = Vec::new();
+    let mut messages = Vec::new();
+    let mut updated = Vec::new();
+    for index in closing {
+        let comment = &mut next.comments[index];
+        comment.resolved_by = Some(by.to_owned());
+        comment.resolved_at = Some(now);
+        steps.push(comment_upsert_step(comment));
+        let json = comment_json(comment);
+        messages.push(comment_message(&json));
+        updated.push(json);
+    }
+    let body = comment_json(&next.comments[found]).to_json();
+    Ok(ContentApplied {
+        state: Some(next.clone()),
+        steps,
+        body,
+        kind: ContentKind::Json { read: false },
+        messages,
+        sync: vec![comments_sync(&next.id, &updated)],
+    })
+}
+
+fn apply_move_comment(
+    next: &mut CanvasState,
+    comment_id: &str,
+    by: &str,
+    body: &Value,
+    streaming: bool,
+    now: i64,
+) -> Result<ContentApplied, ContentFailure> {
+    let Some(found) = window_comment_index(next, comment_id) else {
+        return Err(ContentFailure::NotFound("comment not found".to_owned()));
+    };
+    if next.comments[found]
+        .ink
+        .as_ref()
+        .is_some_and(JsValue::truthy)
+    {
+        return Err(ContentFailure::Invalid(
+            "a mark stays where it was drawn".to_owned(),
+        ));
+    }
+    let root = match &next.comments[found].parent_id {
+        Some(parent) => match window_comment_index(next, parent) {
+            Some(index) => index,
+            None => {
+                return Err(ContentFailure::NotFound(
+                    "frame or page not found".to_owned(),
+                ));
+            }
+        },
+        None => found,
+    };
+    let mut anchor_steps = Vec::new();
+    let mut anchor_messages = Vec::new();
+    let mut frame_id: Option<String> = None;
+    let mut element_id: Option<String> = None;
+    let mut page_id: Option<String> = None;
+    let mut snippet = String::new();
+    let point: (f64, f64);
+    let mut element_origin: Option<(f64, f64)> = None;
+    if let Some(Value::String(target)) = field(body, "frameId") {
+        let (Some(x), Some(y)) = (
+            finite_number(field(body, "x")),
+            finite_number(field(body, "y")),
+        ) else {
+            return Err(ContentFailure::Invalid(
+                "x and y must be numbers".to_owned(),
+            ));
+        };
+        let Some(frame_index) = next.frames.iter().position(|frame| frame.id == *target) else {
+            return Err(ContentFailure::NotFound(
+                "frame or page not found".to_owned(),
+            ));
+        };
+        frame_id = Some(target.clone());
+        point = (x, y);
+        element_origin = element_origin_of(body, Some(point));
+        snippet = slice_utf16(&js_string_or_empty(field(body, "snippet")), 400).to_owned();
+        let selector = match field(body, "selector") {
+            Some(Value::String(selector)) => js_trim(selector).to_owned(),
+            _ => String::new(),
+        };
+        let element_input = match field(body, "elementId") {
+            Some(Value::String(id)) if is_element_id(id) => Some(id.clone()),
+            _ => None,
+        };
+        element_id = element_input.filter(|id| has_element_id(&next.frames[frame_index].html, id));
+        if element_id.is_none() {
+            let on_element = !selector.is_empty() && selector != FRAME_COMMENT_SELECTOR;
+            let ensured = on_element.then(|| {
+                let actor = RouteActor {
+                    name: by.to_owned(),
+                    kind: "user",
+                    run_id: None,
+                    client_id: None,
+                };
+                let like = (!snippet.is_empty()).then_some(snippet.as_str());
+                ensure_element_id(next, frame_index, &selector, like, &actor, now, streaming)
+            });
+            match ensured.flatten() {
+                Some(ensured) => {
+                    anchor_steps = ensured.steps;
+                    anchor_messages = ensured.messages;
+                    element_id = Some(ensured.id);
+                }
+                None => {
+                    snippet.clear();
+                    element_origin = None;
+                }
+            }
+        }
+    } else if let Some(Value::String(target)) = field(body, "pageId") {
+        let (Some(x), Some(y)) = (
+            finite_number(field(body, "x")),
+            finite_number(field(body, "y")),
+        ) else {
+            return Err(ContentFailure::Invalid(
+                "x and y must be numbers".to_owned(),
+            ));
+        };
+        if !next.pages.ids.contains(target) {
+            return Err(ContentFailure::NotFound(
+                "frame or page not found".to_owned(),
+            ));
+        }
+        page_id = Some(target.clone());
+        point = (x, y);
+    } else {
+        return Err(ContentFailure::Invalid(
+            "frameId or pageId required".to_owned(),
+        ));
+    }
+    let root_id = next.comments[root].id.clone();
+    let origin = element_origin
+        .map(|(x, y)| JsValue::object(vec![("x", JsValue::from(x)), ("y", JsValue::from(y))]));
+    let targets: Vec<usize> = next
+        .comments
+        .iter()
+        .enumerate()
+        .filter(|(_, comment)| {
+            comment.id == root_id || comment.parent_id.as_deref() == Some(root_id.as_str())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let stamped = !anchor_steps.is_empty();
+    let mut steps = anchor_steps;
+    let mut messages = anchor_messages;
+    let mut updated = Vec::new();
+    let mut moved = String::new();
+    for index in targets {
+        let comment = &mut next.comments[index];
+        comment.frame_id = frame_id.clone();
+        comment.element_id = element_id.clone();
+        comment.element_origin = origin.clone();
+        comment.page_id = page_id.clone();
+        comment.snippet = snippet.clone();
+        comment.x = Some(point.0);
+        comment.y = Some(point.1);
+        steps.push(comment_upsert_step(comment));
+        let json = comment_json(comment);
+        messages.push(comment_message(&json));
+        if index == root {
+            moved = json.to_json();
+        }
+        updated.push(json);
+    }
+    let mut sync = Vec::new();
+    if stamped {
+        sync.push(annotation_sync(&next.id, None, frame_id.as_deref()));
+    }
+    sync.push(comments_sync(&next.id, &updated));
+    Ok(ContentApplied {
+        state: Some(next.clone()),
+        steps,
+        body: moved,
+        kind: ContentKind::Json { read: false },
+        messages,
+        sync,
     })
 }
 
@@ -1601,7 +1841,7 @@ fn apply_element_id(
         body,
         kind: ContentKind::Json { read: false },
         messages: ensured.messages,
-        sync: Some(annotation_sync(&next.id, None, Some(frame_id))),
+        sync: vec![annotation_sync(&next.id, None, Some(frame_id))],
     })
 }
 
@@ -1624,7 +1864,7 @@ pub(crate) fn apply_content_route(
                 body,
                 kind: ContentKind::Markdown,
                 messages: Vec::new(),
-                sync: None,
+                sync: Vec::new(),
             })
         }
         ContentOp::CreateFrameComment {
@@ -1645,6 +1885,15 @@ pub(crate) fn apply_content_route(
             user_name,
             user_id,
         } => apply_reply(&mut next, comment_id, body, user_name, user_id, now),
+        ContentOp::ResolveComment { comment_id, by } => {
+            apply_resolve_comment(&mut next, comment_id, by, now)
+        }
+        ContentOp::MoveComment {
+            comment_id,
+            by,
+            body,
+            streaming,
+        } => apply_move_comment(&mut next, comment_id, by, body, *streaming, now),
         ContentOp::ElementId {
             frame_id,
             body,

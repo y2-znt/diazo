@@ -2792,7 +2792,7 @@ impl CanvasActor {
                         self.state = Some(next_state);
                         self.grew = true;
                     }
-                    if let Some(sync) = &sync {
+                    for sync in &sync {
                         self.inner.sync_event(sync).await;
                     }
                     self.entry.room.committed(&messages);

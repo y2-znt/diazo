@@ -1432,6 +1432,16 @@ export function rustCommentAdded(canvasId: string, comment: ElementComment): voi
   commentLog.set(canvasId, list)
 }
 
+/** Comments changed by the Rust owner (DIA-61): memory only, same window. */
+export function rustCommentsUpdated(canvasId: string, comments: readonly ElementComment[]): void {
+  const list = commentLog.get(canvasId)
+  if (!list) return
+  for (const comment of comments) {
+    const index = list.findIndex((c) => c.id === comment.id)
+    if (index >= 0) list[index] = comment
+  }
+}
+
 export function getReviews(canvasId: string): Review[] {
   return reviewLog.get(canvasId) ?? []
 }

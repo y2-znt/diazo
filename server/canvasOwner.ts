@@ -10,6 +10,7 @@ import {
   forgetRustDeletedCanvas,
   resolveActor,
   rustCommentAdded,
+  rustCommentsUpdated,
   rustRenamedCanvas,
   rustSetCanvasThumbnail,
 } from './actions.ts'
@@ -61,6 +62,7 @@ interface CanvasOwnerEvent {
   tokens?: DesignToken[]
   doc?: GuidelineDoc | null
   comment?: ElementComment
+  comments?: ElementComment[]
 }
 
 interface Hooks {
@@ -250,6 +252,12 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
         }
       }
       if (event.comment) rustCommentAdded(id, event.comment)
+      return
+    }
+    case 'comments-updated': {
+      const id = event.canvasId ?? ''
+      if (!id || !Array.isArray(event.comments)) return
+      rustCommentsUpdated(id, event.comments)
       return
     }
     case 'resync': {
