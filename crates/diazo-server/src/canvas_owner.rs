@@ -40,9 +40,9 @@ use crate::{
     canvas_state::{
         self, CANVAS, CHAT, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FONTS, FRAME_HTML,
         FRAMES, GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS,
-        Repairs, SKILLS, TOKENS, attach_chat, attach_fonts, attach_history, column, content_stale,
-        frame_json, is_sign_off, opt_text, parse_base, refusal_json_text, requested_status,
-        statuses_from_db, text,
+        Repairs, SKILLS, TASKS, TOKENS, attach_chat, attach_fonts, attach_history, column,
+        content_stale, frame_json, is_sign_off, opt_text, parse_base, refusal_json_text,
+        requested_status, statuses_from_db, text,
     },
     database::{Database, pool_wait, reasons},
     jsjson::JsValue,
@@ -61,6 +61,8 @@ const PENDING_VERSIONS: &str = include_str!("../queries/canvas_load_pending_vers
 const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
 const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas.sql");
 const CHAT_MESSAGE_CANVAS: &str = include_str!("../queries/chat_message_canvas.sql");
+const TASK_CANVAS: &str = include_str!("../queries/task_canvas.sql");
+const TASK_RUN_KIND: &str = include_str!("../queries/task_run_kind.sql");
 const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
 const FRAME_VERSION: &str = include_str!("../queries/frame_version.sql");
 const FRAME_STATUSES: &str = include_str!("../queries/canvas_frame_statuses.sql");
@@ -1222,6 +1224,27 @@ impl CanvasOwner {
         Ok(Some(text(row, "canvas_id")?))
     }
 
+    pub(crate) async fn task_canvas(&self, task: &str) -> Result<Option<String>, Failure> {
+        let rows = self.inner.database.owned_rows(TASK_CANVAS, &[task]).await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(text(row, "canvas_id")?))
+    }
+
+    pub(crate) async fn task_is_duel(&self, canvas: &str, task: &str) -> Result<bool, Failure> {
+        let rows = self
+            .inner
+            .database
+            .owned_rows(TASK_RUN_KIND, &[canvas, task])
+            .await?;
+        Ok(rows
+            .first()
+            .map(|row| text(row, "kind").map(|kind| kind == "duel"))
+            .transpose()?
+            .unwrap_or(false))
+    }
+
     /// Runs `work` in the canvas's queue, after the edits already queued and
     /// before the next ones. `work` gets the moment it entered the queue and
     /// answers its response and whether the cached state must be dropped.
@@ -1942,10 +1965,11 @@ impl CanvasActor {
                 (GUIDELINES, &[canvas.as_str()]),
                 (REVIEWS, &[canvas.as_str()]),
                 (COMMENTS, &[canvas.as_str()]),
+                (TASKS, &[canvas.as_str()]),
             ])
             .await
         {
-            Ok(rows) if rows.len() == 3 => rows,
+            Ok(rows) if rows.len() == 4 => rows,
             Ok(_) => return true,
             Err(error) => {
                 eprintln!(
@@ -1958,7 +1982,7 @@ impl CanvasActor {
         let Some(state) = self.state.as_ref() else {
             return true;
         };
-        match content_stale(state, &rows[0], &rows[1], &rows[2]) {
+        match content_stale(state, &rows[0], &rows[1], &rows[2], &rows[3]) {
             Ok(stale) => stale,
             Err(error) => {
                 eprintln!(
@@ -3202,6 +3226,10 @@ impl CanvasActor {
                     .await;
                 }
             }
+        } else {
+            for sync in &sync {
+                self.inner.sync_event(sync).await;
+            }
         }
         match kind {
             ContentKind::Json { read } => json_answer(&headers, body, read).await,
@@ -3589,7 +3617,7 @@ async fn load_canvas(
     canvas: &str,
     base_url: &str,
 ) -> Result<LoadedCanvas, Failure> {
-    let statements: [(&str, &[&str]); 19] = [
+    let statements: [(&str, &[&str]); 20] = [
         (CANVAS, &[canvas]),
         (FRAMES, &[canvas]),
         (FRAME_HTML, &[canvas]),
@@ -3609,6 +3637,7 @@ async fn load_canvas(
         (PENDING_VERSIONS, &[canvas]),
         (FONTS, &[canvas]),
         (CHAT, &[canvas]),
+        (TASKS, &[canvas]),
     ];
     let rows = database.owned_snapshot(&statements).await?;
     match parse_base(&rows[..14], true)? {
@@ -3616,6 +3645,7 @@ async fn load_canvas(
             attach_history(&mut state, &rows[14], &rows[15], &rows[16])?;
             attach_fonts(&mut state, &rows[17], base_url)?;
             attach_chat(&mut state, &rows[18])?;
+            crate::canvas_tasks::attach_tasks(&mut state, &rows[19])?;
             Ok(LoadedCanvas::State(state))
         }
         LoadedCanvas::Refused(repairs) => Ok(LoadedCanvas::Refused(repairs)),

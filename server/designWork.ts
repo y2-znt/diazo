@@ -2,9 +2,10 @@ import type { RunAsk } from '../shared/runs.ts'
 import type { Actor, AgentTask, ChatMessage } from '../shared/types.ts'
 import { framePageId } from '../shared/pages.ts'
 import { canEditCanvas } from './access.ts'
-import * as actions from './actions.ts'
+import { findChatMessage, getTasks } from './actions.ts'
 import { postAgentChat, postLastLine } from './agentChat.ts'
 import * as chat from './chatOwner.ts'
+import * as task from './taskOwner.ts'
 import { contextPage } from './askContext.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as runs from './runs.ts'
@@ -49,12 +50,22 @@ export function cardJob(canvasId: string, card: AgentTask, actor: Actor): Design
     runId,
     label: `the card “${cutText(card.status, LABEL_CHARS)}”`,
     text: card.status,
-    over: () => Boolean(card.failedAt || card.endedAt),
+    /* Rust gives the worker a copy: read the card Node keeps in step. */
+    over: () => {
+      const current = getTasks(canvasId).find((item) => item.id === card.id)
+      return Boolean(current?.failedAt || current?.endedAt)
+    },
     ask: (question) => runLifecycle.agentAsked([runId], question),
-    wait: () => void actions.awaitCardAnswer(canvasId, card.id, actor.name),
+    wait: async () => {
+      await task.awaitCardAnswer(canvasId, card.id, actor.name)
+    },
     /* a card moves to the next agent in its pipeline, or finishes here */
-    done: () => void actions.advanceCard(canvasId, card.id, actor),
-    fail: (reason) => void actions.failCard(canvasId, card.id, reason),
+    done: async () => {
+      await task.advanceCard(canvasId, card.id, actor)
+    },
+    fail: async (reason) => {
+      await task.failCard(canvasId, card.id, reason)
+    },
   }
 }
 
@@ -68,7 +79,10 @@ export function askJob(ask: ChatMessage, actor: Actor, revived = false): DesignJ
     runId,
     label: `the ask “${cutText(ask.text, LABEL_CHARS)}”`,
     text: [ask.text, ask.design?.brief ?? ''].join('\n'),
-    over: () => Boolean(ask.failedAt || ask.answeredAt),
+    over: () => {
+      const current = findChatMessage(ask.id)
+      return Boolean(current?.failedAt || current?.answeredAt)
+    },
     ask: async (question) => {
       const line = await postAgentChat(canvasId, actor, ask, question.payload.text)
       runLifecycle.agentAsked(

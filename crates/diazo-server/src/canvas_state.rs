@@ -29,6 +29,7 @@ pub(crate) const TOKENS: &str = include_str!("../queries/canvas_load_tokens.sql"
 pub(crate) const REVIEWS: &str = include_str!("../queries/canvas_load_reviews.sql");
 pub(crate) const COMMENTS: &str = include_str!("../queries/canvas_load_comments.sql");
 pub(crate) const CHAT: &str = include_str!("../queries/canvas_load_chat.sql");
+pub(crate) const TASKS: &str = include_str!("../queries/canvas_load_tasks.sql");
 pub(crate) const LIBRARY: &str = include_str!("../queries/canvas_load_library.sql");
 pub(crate) const LIBRARY_COUNTS: &str = include_str!("../queries/canvas_load_library_counts.sql");
 pub(crate) const FRAME_VERSIONS_LIST: &str = include_str!("../queries/frame_versions_list.sql");
@@ -338,6 +339,7 @@ pub(crate) struct CanvasState {
     pub comments: Vec<CanvasComment>,
     pub reviews: Vec<CanvasReview>,
     pub chat: Vec<CanvasChat>,
+    pub tasks: Vec<crate::canvas_tasks::CanvasTask>,
     pub library: Option<JsValue>,
     pub versions: Vec<VersionRow>,
     pub latest_versions: HashMap<String, LatestVersion>,
@@ -649,6 +651,11 @@ impl CanvasState {
             .map(|(frame, ids)| {
                 32 + frame.len() + ids.iter().map(|id| 24 + id.len()).sum::<usize>()
             })
+            .sum::<usize>();
+        bytes += self
+            .tasks
+            .iter()
+            .map(crate::canvas_tasks::task_bytes)
             .sum::<usize>();
         bytes
     }
@@ -1195,6 +1202,7 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         comments,
         reviews,
         chat: Vec::new(),
+        tasks: Vec::new(),
         library,
         versions: Vec::new(),
         latest_versions: HashMap::new(),
@@ -1238,6 +1246,7 @@ pub(crate) fn content_stale(
     guideline_rows: &[Row],
     review_rows: &[Row],
     comment_rows: &[Row],
+    task_rows: &[Row],
 ) -> Result<bool, Failure> {
     if guidelines_of(guideline_rows)? != state.guidelines {
         return Ok(true);
@@ -1253,7 +1262,11 @@ pub(crate) fn content_stale(
     }
     let mut repairs = Repairs::default();
     let comments = parse_comments_window(&reviews, comment_rows, &mut repairs, true)?;
-    Ok(comments_json(&comments) != comments_json(&state.comments))
+    if comments_json(&comments) != comments_json(&state.comments) {
+        return Ok(true);
+    }
+    let tasks = crate::canvas_tasks::parse_tasks(task_rows)?;
+    Ok(crate::canvas_tasks::tasks_json(&tasks) != crate::canvas_tasks::tasks_json(&state.tasks))
 }
 
 pub(crate) fn attach_history(

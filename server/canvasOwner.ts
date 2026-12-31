@@ -18,6 +18,7 @@ import {
   rustRenamedCanvas,
   rustReviewRemoved,
   rustReviewSaved,
+  rustTaskAction,
   rustSetCanvasThumbnail,
   wakeAgent,
 } from './actions.ts'
@@ -55,7 +56,7 @@ interface CanvasOwnerEvent {
   copiedFrom?: string | null
   name?: string
   updatedAt?: number
-  actor?: { name?: string; clientId?: string }
+  actor?: { name?: string; clientId?: string } | import('../shared/types.ts').Actor
   linkAccess?: string
   frameId?: string | null
   frameName?: string | null
@@ -83,6 +84,11 @@ interface CanvasOwnerEvent {
   frame?: Frame
   wake?: boolean
   chatMessage?: ChatMessage
+  tasks?: import('../shared/types.ts').AgentTask[]
+  task?: import('../shared/types.ts').AgentTask
+  context?: { threadId?: string; pageId?: string; kind?: import('../shared/runs.ts').RunKind }
+  reason?: string
+  status?: string
   chatThread?: ChatMessage[]
   planMessage?: ChatMessage
   planThread?: ChatMessage[]
@@ -344,6 +350,23 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
     case 'comment-action':
       await applyCommentAction(event)
       return
+    case 'task-action': {
+      const id = event.canvasId ?? ''
+      if (!id || !event.action || !Array.isArray(event.tasks)) return
+      rustTaskAction({
+        canvasId: id,
+        action: event.action as Parameters<typeof rustTaskAction>[0]['action'],
+        tasks: event.tasks,
+        ...(event.task ? { task: event.task } : {}),
+        ...(event.context ? { context: event.context } : {}),
+        ...(typeof event.by === 'string' ? { by: event.by } : {}),
+        ...(event.actor && 'kind' in event.actor ? { actor: event.actor as import('../shared/types.ts').Actor } : {}),
+        ...(typeof event.reason === 'string' ? { reason: event.reason } : {}),
+        ...(typeof event.status === 'string' ? { status: event.status } : {}),
+        ...(typeof event.created === 'boolean' ? { created: event.created } : {}),
+      })
+      return
+    }
     case 'chat-action': {
       const id = event.canvasId ?? ''
       if (!id || !event.chatMessage || !event.action) return
@@ -404,7 +427,9 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
 export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.delete(t.chatMessages).where(eq(t.chatMessages.canvasId, canvasId))
-    await tx.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))
+    if (env.CANVAS_OWNER !== 'rust' && !env.DIAZO_TEST_CANVAS_OWNER) {
+      await tx.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))
+    }
     await tx.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId))
     await tx.delete(t.activity).where(eq(t.activity.canvasId, canvasId))
     if (env.CANVAS_OWNER !== 'rust') {
@@ -525,9 +550,24 @@ export function canvasOwnerRust(): boolean {
   return env.CANVAS_OWNER === 'rust'
 }
 
+let ownerDownAt = 0
+
+function noteOwnerDown(): void {
+  ownerDownAt = Date.now()
+}
+
+/** Rust did not answer a call moments ago: the worker settles its run in
+ *  memory instead of waiting on one more timeout. */
+export function ownerRecentlyUnavailable(ms = 5_000): boolean {
+  return ownerDownAt > 0 && Date.now() - ownerDownAt < ms
+}
+
 export async function askOwner<T>(method: string, path: string, body?: unknown): Promise<T> {
   const secret = versionsSecret()
-  if (!secret || !rustIsInFront()) throw new CanvasOwnerError(0, OWNER_UNAVAILABLE)
+  if (!secret || !rustIsInFront()) {
+    noteOwnerDown()
+    throw new CanvasOwnerError(0, OWNER_UNAVAILABLE)
+  }
   const headers: Record<string, string> = { 'x-diazo-secret': secret }
   if (body !== undefined) headers['content-type'] = 'application/json'
   let answer: Response
@@ -539,8 +579,10 @@ export async function askOwner<T>(method: string, path: string, body?: unknown):
       signal: AbortSignal.timeout(OWNER_ANSWER_TIMEOUT_MS),
     })
   } catch {
+    noteOwnerDown()
     throw new CanvasOwnerError(0, OWNER_UNAVAILABLE)
   }
+  ownerDownAt = 0
   const text = await answer.text()
   let parsed: unknown
   try {
@@ -549,6 +591,7 @@ export async function askOwner<T>(method: string, path: string, body?: unknown):
     parsed = undefined
   }
   if (!answer.ok) {
+    if (answer.status === 503) noteOwnerDown()
     const said = parsed && typeof parsed === 'object' && 'error' in parsed ? (parsed as { error: unknown }).error : ''
     const message =
       typeof said === 'string' && said

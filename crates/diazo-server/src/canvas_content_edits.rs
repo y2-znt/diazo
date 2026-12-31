@@ -122,6 +122,7 @@ pub(crate) enum ContentOp {
     },
     Chat(ChatAction),
     Review(ReviewAction),
+    Task(Box<crate::canvas_tasks::TaskAction>),
 }
 
 pub(crate) enum CommentCheck {
@@ -212,23 +213,33 @@ pub(crate) enum ChatAction {
         waiting: bool,
         plan_id: Option<String>,
     },
+    LaunchPlan {
+        id: String,
+        launcher_name: String,
+        launcher_user_id: String,
+    },
 }
 
 impl ContentOp {
     pub(crate) fn is_read(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Styleguide
-                | Self::ListMedia { .. }
-                | Self::CommentPrecheck { .. }
-                | Self::Chat(
-                    ChatAction::List
-                        | ChatAction::Waiting { .. }
-                        | ChatAction::DesignWaiting { .. }
-                        | ChatAction::Message { .. }
-                        | ChatAction::Thread { .. }
-                )
-        )
+            | Self::ListMedia { .. }
+            | Self::CommentPrecheck { .. }
+            | Self::Chat(
+                ChatAction::List
+                | ChatAction::Waiting { .. }
+                | ChatAction::DesignWaiting { .. }
+                | ChatAction::Message { .. }
+                | ChatAction::Thread { .. },
+            ) => true,
+            Self::Task(task) => matches!(
+                task.as_ref(),
+                crate::canvas_tasks::TaskAction::Waiting { .. }
+                    | crate::canvas_tasks::TaskAction::Board { .. }
+            ),
+            _ => false,
+        }
     }
 
     pub(crate) fn needs_state(&self) -> bool {
@@ -2624,7 +2635,7 @@ fn clean_plan_reference(value: &Value) -> Option<JsValue> {
     Some(JsValue::object(fields))
 }
 
-fn clean_plan_references(value: Option<&Value>) -> Vec<JsValue> {
+pub(crate) fn clean_plan_references(value: Option<&Value>) -> Vec<JsValue> {
     value
         .and_then(Value::as_array)
         .map(|items| {
@@ -2807,6 +2818,36 @@ fn chat_action_sync(
         fields.push(("by", JsValue::from(by)));
     }
     JsValue::object(fields).to_json()
+}
+
+fn launch_plan_value(
+    plan: &JsValue,
+    cards: &[crate::canvas_tasks::CanvasTask],
+    launcher_name: &str,
+    launcher_user_id: &str,
+    now: i64,
+) -> JsValue {
+    let mut next = set_plan_status(plan, "launched");
+    let set_or_push = |fields: &mut Vec<(String, JsValue)>, key: &str, value: JsValue| {
+        if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| name == key) {
+            *existing = value;
+        } else {
+            fields.push((key.to_owned(), value));
+        }
+    };
+    if let JsValue::Object(fields) = &mut next {
+        let ids = JsValue::Array(
+            cards
+                .iter()
+                .map(|card| JsValue::from(card.id.clone()))
+                .collect(),
+        );
+        set_or_push(fields, "taskIds", ids);
+        set_or_push(fields, "launchedBy", JsValue::from(launcher_name));
+        set_or_push(fields, "launchedByUserId", JsValue::from(launcher_user_id));
+        set_or_push(fields, "launchedAt", JsValue::from(now));
+    }
+    next
 }
 
 fn apply_chat_action(
@@ -3423,6 +3464,138 @@ fn apply_chat_action(
                 sync: vec![sync],
             })
         }
+        ChatAction::LaunchPlan {
+            id,
+            launcher_name,
+            launcher_user_id,
+        } => {
+            let Some(index) = chat_index(next, id) else {
+                return Err(ContentFailure::NotFound("plan not found".to_owned()));
+            };
+            let Some(plan) = next.chat[index].plan.clone() else {
+                return Err(ContentFailure::NotFound("plan not found".to_owned()));
+            };
+            if !open_plan(&plan) {
+                return Err(ContentFailure::Conflict(
+                    "plan is no longer open".to_owned(),
+                ));
+            }
+            let chat = next.chat[index].clone();
+            let root_id = chat_thread_id(&chat).to_owned();
+            let plan_value = crate::canvas_tasks::js_to_value(&plan);
+            let screens = crate::canvas_tasks::plan_screens(&plan_value);
+            let runner = chat.runner.as_ref().map(crate::canvas_tasks::js_to_value);
+            let mut cards = Vec::new();
+            let mut added = Vec::new();
+            let mut steps = Vec::new();
+            let mut messages = Vec::new();
+            for screen in &screens {
+                let title = crate::canvas_tasks::chat_plan_card_title(&plan_value, screen);
+                let input = crate::canvas_tasks::AddCardInput {
+                    title,
+                    from: launcher_name.clone(),
+                    agents: None,
+                    attachments: None,
+                    from_user_id: Some(launcher_user_id.clone()),
+                    scope: None,
+                    runner: runner.clone(),
+                    references: screen.get("references").cloned(),
+                    route: None,
+                    held_task: None,
+                };
+                let result = crate::canvas_tasks::add_queued_card(next, input, now)?;
+                if result.fresh {
+                    steps.push(crate::canvas_tasks::task_upsert_step(
+                        &next.id,
+                        &result.task,
+                    ));
+                    messages.push(crate::canvas_tasks::task_message(&result.task));
+                    added.push(result.task.clone());
+                }
+                cards.push(result.task);
+            }
+            if cards.is_empty() {
+                return Err(ContentFailure::Conflict(
+                    "plan is no longer open".to_owned(),
+                ));
+            }
+            let updated_plan =
+                launch_plan_value(&plan, &cards, launcher_name, launcher_user_id, now);
+            next.chat[index].plan = Some(updated_plan);
+            let plan_json = chat_json(&next.chat[index]);
+            steps.push(chat_upsert_step(&next.chat[index]));
+            messages.push(chat_message(&next.chat[index]));
+            let names = crate::canvas_tasks::plan_screen_names(&plan_value);
+            let listed = names
+                .iter()
+                .map(|name| format!("“{name}”"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let confirmation_text = format!(
+                "Go design — queued {} card{} on the board: {}. The plan above says where each one stands.",
+                cards.len(),
+                if cards.len() == 1 { "" } else { "s" },
+                listed
+            );
+            let confirmation = CanvasChat {
+                id: random_id::<8>().map_err(|_| ContentFailure::Random)?,
+                canvas_id: next.id.clone(),
+                thread_id: Some(root_id.clone()),
+                from_name: chat.from_name.clone(),
+                from_user_id: None,
+                agent: true,
+                text: slice_utf16(js_trim(&confirmation_text), 4000).to_owned(),
+                context: None,
+                design: None,
+                plan: None,
+                runner: None,
+                at: next_chat_at(next, now),
+                for_agent: false,
+                target_agent: None,
+                claimed_by: None,
+                claimed_at: None,
+                answered_at: None,
+                failed_at: None,
+                failure_reason: None,
+            };
+            steps.push(chat_upsert_step(&confirmation));
+            messages.push(chat_message(&confirmation));
+            push_chat(next, confirmation);
+            let mut sync = Vec::new();
+            if !added.is_empty() {
+                sync.push(crate::canvas_tasks::queued_sync(
+                    next,
+                    &added,
+                    Some(&root_id),
+                ));
+            }
+            let thread = chat_thread_json(next, &root_id);
+            sync.push(chat_action_sync(
+                &next.id,
+                "plan-launched",
+                &plan_json,
+                Some(&thread),
+                None,
+                None,
+                Some(launcher_name),
+            ));
+            let body = JsValue::object(vec![
+                ("message", plan_json),
+                (
+                    "cards",
+                    JsValue::Array(cards.iter().map(crate::canvas_tasks::task_json).collect()),
+                ),
+            ])
+            .to_json();
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps,
+                body,
+                kind: ContentKind::Json { read: false },
+                messages,
+                sync,
+            })
+        }
         ChatAction::Message { id } => {
             let body = chat_index(next, id)
                 .map(|index| chat_json_text(&next.chat[index]).to_json())
@@ -3581,6 +3754,7 @@ pub(crate) fn apply_content_route(
         ContentOp::Review(action) => {
             crate::canvas_review_edits::apply_review_action(&mut next, action, now)
         }
+        ContentOp::Task(action) => crate::canvas_tasks::apply_task_action(next, action, now),
         ContentOp::ListMedia { .. }
         | ContentOp::SaveMedia { .. }
         | ContentOp::DeleteMedia { .. } => {

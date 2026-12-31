@@ -5,6 +5,7 @@ import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import { prepareChunk, prepareFrameHtml, referencesComponent } from './components.ts'
 import { COMPONENT_ATTR, type ComponentDef, type ComponentIssue } from '../shared/components.ts'
 import { maxPages, PageLimitError, store } from './store.ts'
+import { env } from './env.ts'
 import * as persist from './db/persist.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as externalRuns from './externalRuns.ts'
@@ -221,6 +222,22 @@ function resumes(run: Run | undefined): boolean {
   return run?.state === 'running' && isResumable(run)
 }
 
+export interface InterruptedTaskWrite {
+  canvasId: string
+  id: string
+  endedAt?: number
+  failedAt?: number
+  failureReason?: string
+}
+
+let interruptedTaskWrites: InterruptedTaskWrite[] = []
+
+export function takeInterruptedTaskWrites(): InterruptedTaskWrite[] {
+  const writes = interruptedTaskWrites
+  interruptedTaskWrites = []
+  return writes
+}
+
 /** Work that was mid-flight when the process last died (deploy, crash,
  *  dev restart) and that nothing will resume: at boot it becomes a visible,
  *  retryable failure instead of sitting "in progress" forever. A card or an
@@ -241,7 +258,17 @@ function failInterruptedWork() {
         /* a live status row from the dead process — just close it out */
         t.endedAt = now
       }
-      persist.saveTask(canvasId, t)
+      if (env.CANVAS_OWNER === 'rust') {
+        interruptedTaskWrites.push({
+          canvasId,
+          id: t.id,
+          ...(t.endedAt !== undefined ? { endedAt: t.endedAt } : {}),
+          ...(t.failedAt !== undefined ? { failedAt: t.failedAt } : {}),
+          ...(t.failureReason !== undefined ? { failureReason: t.failureReason } : {}),
+        })
+      } else {
+        persist.saveTask(canvasId, t)
+      }
     }
   }
   for (const [, list] of feedbackLog) {
@@ -1966,7 +1993,7 @@ export function rustChatCommitted(
  *  run lifecycle follow, without writing a chat row. */
 export interface RustChatAction {
   canvasId: string
-  action: 'plan-edited' | 'plan-referenced' | 'plan-canceled' | 'ask-retried' | 'ask-stopped'
+  action: 'plan-edited' | 'plan-referenced' | 'plan-canceled' | 'plan-launched' | 'ask-retried' | 'ask-stopped'
   chatMessage: ChatMessage
   chatThread?: ChatMessage[]
   planMessage?: ChatMessage
@@ -1996,6 +2023,10 @@ export function rustChatAction(event: RustChatAction): void {
     runLifecycle.planDecided(chatMessage, event.chatThread ?? [chatMessage], 'stopped', by ?? '')
     return
   }
+  if (action === 'plan-launched') {
+    runLifecycle.planDecided(chatMessage, event.chatThread ?? [chatMessage], 'done', by ?? '')
+    return
+  }
   if (action === 'ask-retried') {
     runLifecycle.chatRetried(chatMessage)
     wakeAgent(canvasId)
@@ -2012,6 +2043,132 @@ export function rustChatAction(event: RustChatAction): void {
       `stopped a chat ask: “${chatMessage.text.slice(0, 120)}”`,
     )
     tellCardStopped(canvasId)
+  }
+}
+
+export interface RustTaskAction {
+  canvasId: string
+  action:
+    | 'queued'
+    | 'claimed'
+    | 'handed-off'
+    | 'done'
+    | 'failed'
+    | 'stopped'
+    | 'retried'
+    | 'route-changed'
+    | 'waits'
+    | 'status'
+  tasks: AgentTask[]
+  task?: AgentTask
+  context?: { threadId?: string; pageId?: string; kind?: RunKind }
+  by?: string
+  actor?: Actor
+  reason?: string
+  status?: string
+  created?: boolean
+}
+
+/** A task change committed by the Rust owner (DIA-209): Node's memory, runs
+ *  and events follow, without writing a `tasks` row. */
+export function rustTaskAction(event: RustTaskAction): void {
+  const { canvasId, action, tasks, task, by, actor } = event
+  let list = taskLog.get(canvasId) ?? []
+  for (const changed of tasks) {
+    const index = list.findIndex((item) => item.id === changed.id)
+    if (index >= 0) list[index] = changed
+    else list.unshift(changed)
+  }
+  list = trimTaskLog(list)
+  taskLog.set(canvasId, list)
+  if (action === 'queued') {
+    for (const queued of tasks) {
+      const run = runLifecycle.cardQueued(canvasId, queued, event.context ?? {})
+      setRunRoute(run.id, queued.route)
+      logActivity(
+        canvasId,
+        resolveActor({ name: queued.queuedBy, kind: 'user' }),
+        queued.route
+          ? `left a card for ${queued.route.agent ?? 'an outside agent'}: “${queued.status}”`
+          : `queued a card for ${pipelineOf(queued).map(roleName).join(' → ')}: “${queued.status}”`,
+      )
+    }
+    if (tasks.length) wakeAgent(canvasId)
+    return
+  }
+  if (action === 'claimed') {
+    for (const claimed of tasks) runLifecycle.cardClaimed(canvasId, claimed)
+    return
+  }
+  if (action === 'handed-off') {
+    if (!task) return
+    runLifecycle.cardHandedOff(canvasId, task)
+    const pipeline = pipelineOf(task)
+    logActivity(
+      canvasId,
+      actor ?? resolveActor({ name: by ?? '', kind: 'agent' }),
+      `handed “${task.status}” to ${roleName(pipeline[task.stage ?? 0])}`,
+    )
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'done') {
+    if (!task) return
+    runLifecycle.cardDone(canvasId, task)
+    emitCanvasEvent(canvasId, { type: 'task.completed', task })
+    return
+  }
+  if (action === 'failed') {
+    if (!task) return
+    const reason = event.reason ?? ''
+    runLifecycle.cardFailed(canvasId, task, reason)
+    emitCanvasEvent(canvasId, { type: 'task.failed', task, reason })
+    tellCardStopped(canvasId)
+    return
+  }
+  if (action === 'stopped') {
+    if (!task) return
+    const who = by ?? ''
+    const reason = event.reason ?? task.failureReason ?? `Stopped by ${who}.`
+    runLifecycle.cardStopped(canvasId, task, who)
+    runLifecycle.cardFailed(canvasId, task, reason)
+    emitCanvasEvent(canvasId, { type: 'task.failed', task, reason })
+    logActivity(canvasId, resolveActor({ name: who, kind: 'user' }), `stopped a card: “${task.status}”`)
+    tellCardStopped(canvasId)
+    return
+  }
+  if (action === 'retried') {
+    if (!task) return
+    runLifecycle.cardRetried(canvasId, task, by ?? '')
+    logActivity(canvasId, resolveActor({ name: by ?? '', kind: 'user' }), `retried a card: “${task.status}”`)
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'route-changed') {
+    if (!task) return
+    const run = runLifecycle.cardRun(canvasId, task)
+    setRunRoute(run.id, task.route)
+    logActivity(
+      canvasId,
+      resolveActor({ name: by ?? '', kind: 'user' }),
+      task.route
+        ? `left “${task.status}” for ${task.route.agent ?? 'an outside agent'}`
+        : `gave “${task.status}” back to ${stageAgent(task)}`,
+    )
+    if (!task.route) wakeAgent(canvasId)
+    return
+  }
+  if (action === 'waits') {
+    if (!task) return
+    runLifecycle.cardWaits(canvasId, task)
+    logActivity(canvasId, resolveActor({ name: by ?? '', kind: 'agent' }), `has a question about “${task.status}”`)
+    return
+  }
+  if (action === 'status') {
+    if (!actor) return
+    const clean = (event.status ?? '').trim()
+    agentTouch(canvasId, actor.name, undefined, clean || null, actor.owner)
+    if (event.created && clean) logActivity(canvasId, actor, `is working on: ${clean}`)
   }
 }
 

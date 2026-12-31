@@ -117,6 +117,7 @@ import { LayerNotFoundError, layerRefFromQuery, layerSelector } from './layerExp
 import { followFrameWrites, invalidate as invalidateThumbs } from './thumbs.ts'
 import { parsePreviewWidth } from '../shared/framePreview.ts'
 import * as actions from './actions.ts'
+import * as taskOwner from './taskOwner.ts'
 import { changeCardRoute, ROUTE_PROBLEM } from './cardRouting.ts'
 import { messageWithoutCost, pageWithoutCost, withoutCost } from './runCost.ts'
 import { parseRunListQuery, runList, RunListError } from './runList.ts'
@@ -5786,9 +5787,16 @@ listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
   /* a run reads its canvas from Rust: started any earlier, or without it, a queued run fails at once */
   if (canvasOwnerRust && rustIsInFront()) {
-    pickUpQueuedWork()
-    agentRunner.start()
-    console.log(`⟡ agent runner      inline, ${agentRunner.cap} at once (canvas owner: rust)`)
+    void (async () => {
+      try {
+        await taskOwner.reconcileInterruptedTasks()
+      } catch (err) {
+        console.error('[resident] interrupted tasks not reconciled', err)
+      }
+      pickUpQueuedWork()
+      agentRunner.start()
+      console.log(`⟡ agent runner      inline, ${agentRunner.cap} at once (canvas owner: rust)`)
+    })()
   }
   /* frame HTML is loaded per canvas; a canvas nobody has used for
      CANVAS_IDLE_MS gives it back, unless a room, agent or stream is on it.

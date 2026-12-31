@@ -89,6 +89,7 @@ import { answerContexts, answersNote } from './runAnswers.ts'
 import { SaidSteps, STEP_TOOLS } from './runSteps.ts'
 import { askLine, postAgentChat, postLastLine, threadSections } from './agentChat.ts'
 import * as chat from './chatOwner.ts'
+import * as task from './taskOwner.ts'
 import { describeTarget } from './askContext.ts'
 import { contextImages } from './askImages.ts'
 import {
@@ -253,12 +254,12 @@ async function takeLeasedCards(
   runnerFilter: string,
   runner: Runner,
 ): Promise<AgentTask[]> {
-  const waiting = actions.waitingCardsFor(canvasId, agentName, payer, runnerFilter)
+  const waiting = await task.waitingCardsFor(canvasId, agentName, payer, runnerFilter)
   if (waiting.length === 0) return []
   const runIds = new Map(waiting.map((card) => [card.id, runLifecycle.cardRun(canvasId, card).id]))
   const leased = new Set(await runner.adopt(canvasId, [...runIds.values()]))
   const only = new Set(waiting.filter((card) => leased.has(runIds.get(card.id)!)).map((card) => card.id))
-  const taken = actions.takeQueuedCardsFor(canvasId, agentName, payer, runnerFilter, only)
+  const taken = await task.takeQueuedCardsFor(canvasId, agentName, payer, runnerFilter, only)
   const takenRuns = new Set(taken.map((card) => runIds.get(card.id)))
   for (const id of leased) if (!takenRuns.has(id)) runner.letGo(id)
   return taken
@@ -820,7 +821,7 @@ function sessionBase(
   if (!saved) {
     trace.attach(picked, meter.id)
     actions.agentOnFrame(canvasId, actor, null)
-  } else if (saved.status) actions.setAgentStatus(canvasId, actor, saved.status)
+  } else if (saved.status) task.setAgentStatus(canvasId, actor, saved.status)
   /* latched: Retry clears a stopped card's or ask's failure on this same
      object, and the old run, still letting go, must not take the retried one
      for its own */
@@ -862,7 +863,7 @@ function sessionBase(
       if (checks.size === 0) stopChecks.delete(canvasId)
       clearInterval(heartbeat)
       /* clear the status — this completes the agent's task in the panel */
-      actions.setAgentStatus(canvasId, actor, '')
+      task.setAgentStatus(canvasId, actor, '')
     },
   }
 }
@@ -1002,7 +1003,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         about: tasks.find((t) => t.id === f.taskId)?.status ?? 'a task on this canvas',
       }))
 
-      actions.setAgentStatus(
+      task.setAgentStatus(
         canvasId,
         actor,
         drawing
@@ -1245,11 +1246,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
 
     interrupted(attempt) {
       interruptedStatus ??= currentStatus(canvasId, actor)
-      actions.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
+      task.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
     },
 
     turn({ content, usage }) {
-      if (interruptedStatus !== undefined) actions.setAgentStatus(canvasId, actor, interruptedStatus)
+      if (interruptedStatus !== undefined) task.setAgentStatus(canvasId, actor, interruptedStatus)
       interruptedStatus = undefined
       trace.turnEnded(content)
       trace.usage(usage)
@@ -1315,9 +1316,9 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
          fix is a different tier in Settings, and a retry on the same one
          would only fail the same way */
       const unavailableModel = error?.kind === 'unavailable' && !!picked.userId
-      if (refused) actions.setAgentStatus(canvasId, actor, "Couldn't address that feedback")
+      if (refused) task.setAgentStatus(canvasId, actor, "Couldn't address that feedback")
       if (error) {
-        actions.setAgentStatus(
+        task.setAgentStatus(
           canvasId,
           actor,
           accountError ??
@@ -1348,11 +1349,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       const undone = nothingChanged.filter((job) => !waits(job))
       const noMutation = undone.length > 0
       const exhausted = !finished && !refused && !crashed
-      if (exhausted) actions.setAgentStatus(canvasId, actor, 'Ran out of turns — waiting for a retry')
+      if (exhausted) task.setAgentStatus(canvasId, actor, 'Ran out of turns — waiting for a retry')
       if (blockedWebsiteAccess && !staleAccount) {
-        actions.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots')
+        task.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots')
       }
-      if (noMutation) actions.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry')
+      if (noMutation) task.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry')
       console.log(
         `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} verified=${runState.verifiedFrames.size} lintBlocked=${lintBlockedFrameIds(runState).length}`,
       )
@@ -1573,7 +1574,8 @@ async function runAgent(
       actions.failTaskFeedback(f.id, NO_ACCOUNT)
     for (const c of actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter))
       actions.failComment(c.id, NO_ACCOUNT)
-    for (const c of actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter)) failUnpaidCard(canvasId, c)
+    for (const c of await task.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter))
+      await failUnpaidCard(canvasId, c)
     stalled.add(key)
     return 'no-model'
   }
@@ -1655,10 +1657,11 @@ async function workDesign(claim: DesignClaim): Promise<'done' | 'owner-down'> {
          failure outside any card, so none stays claimed forever */
       console.error('[resident] repo cards errored', err)
       for (const c of repoCards)
-        actions.failCard(canvasId, c.id, 'Diazo hit a snag before finishing. Retry when you are ready.')
+        await task.failCard(canvasId, c.id, 'Diazo hit a snag before finishing. Retry when you are ready.')
     }
     if (claim.feedback.length === 0 && claim.comments.length === 0 && session.runIds.length === 0) {
-      session.close(repoCards.every((c) => c.endedAt) ? 'done' : 'failed')
+      const current = actions.getTasks(canvasId)
+      session.close(repoCards.every((c) => current.some((t) => t.id === c.id && t.endedAt)) ? 'done' : 'failed')
       return 'done'
     }
   }
@@ -1687,7 +1690,7 @@ async function waitingWork(run: Run): Promise<WaitingWork | undefined> {
   const { canvasId } = run
   const role = roleByAgentName(run.agent) ?? roleById(DEFAULT_ROLE_ID)!
   if (run.taskId) {
-    const card = actions.waitingCardsFor(canvasId, role.name).find((c) => c.id === run.taskId)
+    const card = (await task.waitingCardsFor(canvasId, role.name)).find((c) => c.id === run.taskId)
     return card && { role, payer: card.queuedByUserId ?? '', pick: card.runner, card }
   }
   if (run.chatMessageId) {
@@ -1730,7 +1733,7 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
 
   const actor = actions.resolveActor({ name: role.name, kind: 'agent' })
   const connection = runnerKey(pick)
-  const cards = card ? actions.takeQueuedCardsFor(canvasId, role.name, payer, connection, new Set([card.id])) : []
+  const cards = card ? await task.takeQueuedCardsFor(canvasId, role.name, payer, connection, new Set([card.id])) : []
   const drawing = ask?.design ? await chat.takeDesignAsk(ask.id, role.name) : undefined
   const asks =
     ask && !ask.design ? await chat.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
@@ -1741,7 +1744,7 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
   if (alone) runs.moveRun(run.id, 'running')
 
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
-    for (const c of cards) failUnpaidCard(canvasId, c)
+    for (const c of cards) await failUnpaidCard(canvasId, c)
     for (const m of asks) await failUnpaidAsk(m)
     if (drawing) await refuseAsk(drawing, actor, NO_ACCOUNT)
     for (const c of comments) actions.failComment(c.id, NO_ACCOUNT)
@@ -1865,12 +1868,12 @@ async function closeIdleReviews(canvasId: string) {
   for (const run of runs.openRuns(canvasId)) if (runs.isReviewRun(run)) await closeIfIdle(run.id)
 }
 
-function failUnpaidCard(canvasId: string, card: AgentTask) {
+async function failUnpaidCard(canvasId: string, card: AgentTask) {
   runs.emit(runLifecycle.cardRun(canvasId, card).id, {
     type: 'error',
     payload: { reason: NO_ACCOUNT, retryable: false },
   })
-  actions.failCard(canvasId, card.id, NO_ACCOUNT)
+  await task.failCard(canvasId, card.id, NO_ACCOUNT)
 }
 
 async function failUnpaidAsk(ask: ChatMessage) {
@@ -2484,7 +2487,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
       console.log(
         `[resident] chat run start canvas=${canvasId} agent=${role.name} model=${picked.label}${picked.userId ? ` on=${picked.userId}` : ''} asks=${asks.length}`,
       )
-      actions.setAgentStatus(canvasId, actor, 'Reading the chat…')
+      task.setAgentStatus(canvasId, actor, 'Reading the chat…')
       const repoUserId = payer || canvas?.ownerId
       const repoLink = repoUserId ? await linkFor(repoUserId, canvasId).catch(() => undefined) : undefined
       if (repoLink && repoUserId) runState.repoUserId = repoUserId
@@ -2592,7 +2595,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
     text: trace.onText,
 
     interrupted(attempt) {
-      actions.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
+      task.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
     },
 
     turn({ content, usage }) {
@@ -2614,8 +2617,8 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
       const finished = end === 'finished'
       const refused = end === 'refused'
       const crashed = end === 'crashed'
-      if (refused) actions.setAgentStatus(canvasId, actor, 'Could not take that ask')
-      if (error) actions.setAgentStatus(canvasId, actor, 'Hit a snag — waiting for a retry')
+      if (refused) task.setAgentStatus(canvasId, actor, 'Could not take that ask')
+      if (error) task.setAgentStatus(canvasId, actor, 'Hit a snag — waiting for a retry')
       close(canceled() ? 'stopped' : finished ? 'done' : 'failed')
       if (canceled()) return
       console.log(
