@@ -2696,7 +2696,7 @@ fn js_number(value: f64) -> String {
     JsValue::Number(value).to_json()
 }
 
-fn js_truthy(value: &Value) -> bool {
+pub(crate) fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,

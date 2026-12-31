@@ -154,7 +154,8 @@ impl<'a> Own<'a> {
         {
             return Some(Self::Notifications(part, asked));
         }
-        if let Some(part) = &parts.automations
+        if (!parts.strict_canvas || method == Method::GET)
+            && let Some(part) = &parts.automations
             && let Some(asked) = automations::asked(method, uri)
         {
             return Some(Self::Automations(part, asked));
@@ -293,6 +294,9 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             "/internal/canvas-owner/purge-user/{user}",
             post(canvas_purge_user).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
         );
+    }
+    if cfg!(debug_assertions) && !front.parts.strict_canvas && front.parts.automations.is_some() {
+        router = router.route("/internal/test/automations/tick", post(automations_tick));
     }
     if front.parts.workspaces.is_some() {
         router = router
@@ -557,6 +561,41 @@ fn owner_pin(
         _ => return StatusCode::NOT_FOUND.into_response(),
     }
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn automations_tick(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(automations) = front.parts.automations.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !automations.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let now = if body.is_empty() {
+        crate::session::now_ms()
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value.get("now").and_then(serde_json::Value::as_i64))
+        {
+            Some(now) => now,
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+    match automations.tick(now).await {
+        Ok(fired) => Json(serde_json::json!({ "fired": fired })).into_response(),
+        Err(error) => {
+            eprintln!(
+                "automations tick failed: {}",
+                crate::database::reasons(&*error)
+            );
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
 
 async fn canvas_purge_user(

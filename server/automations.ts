@@ -1,5 +1,5 @@
 import express from 'express'
-import { and, desc, eq, inArray, isNotNull, lte, ne } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
 import { writesSealed } from './db/writeLog.ts'
@@ -16,6 +16,7 @@ import { getUserName, isBanned } from './auth.ts'
 import { roleName } from '../shared/agents.ts'
 import type { AgentTask } from '../shared/types.ts'
 import { env } from './env.ts'
+import { rustOwnsAutomations } from './rustOwned.ts'
 import {
   MAX_NAME,
   incompleteReason,
@@ -260,6 +261,25 @@ export async function deleteAutomation(ownerId: string, id: string): Promise<boo
     if (step && run.state?.taskId) actions.failCard(step.canvasId, run.state.taskId, 'The automation was deleted')
   }
   return true
+}
+
+/** After Rust deleted the automation row: cancel its active runs, drop its log
+ *  and receipts, and stop any queued card. Calls Node-owned tables only. */
+export async function cleanupDeletedAutomation(id: string): Promise<void> {
+  const canceled = await db.transaction(async (tx) => {
+    const active = await tx
+      .update(automationRuns)
+      .set({ status: 'failed', endedAt: Date.now() })
+      .where(and(eq(automationRuns.automationId, id), eq(automationRuns.status, 'running')))
+      .returning()
+    await tx.delete(automationRuns).where(eq(automationRuns.automationId, id))
+    await tx.delete(automationApprovals).where(eq(automationApprovals.automationId, id))
+    return active
+  })
+  for (const run of canceled) {
+    const step = run.state?.steps[run.state.stepIndex]
+    if (step && run.state?.taskId) actions.failCard(step.canvasId, run.state.taskId, 'The automation was deleted')
+  }
 }
 
 export async function listRuns(ownerId: string, id: string, before?: number): Promise<AutomationRun[] | undefined> {
@@ -664,6 +684,26 @@ function enqueueWorkflow(id: string): Promise<void> {
   return completion
 }
 
+let nextCleanup = 0
+
+/** Recover a missed cleanup after a restart or an unavailable Node. */
+async function cleanupOrphans(): Promise<void> {
+  const now = Date.now()
+  if (now < nextCleanup) return
+  nextCleanup = now + TICK_MS
+  const ids = new Set<string>()
+  for (const table of [automationRuns, automationApprovals]) {
+    const orphans = await db
+      .selectDistinct({ id: table.automationId })
+      .from(table)
+      .leftJoin(automations, eq(automations.id, table.automationId))
+      .where(isNull(automations.id))
+      .limit(50)
+    for (const row of orphans) ids.add(row.id)
+  }
+  for (const id of ids) await cleanupDeletedAutomation(id)
+}
+
 export async function tickWorkflows(): Promise<void> {
   if (writesSealed()) return
   const release = beginCanvasWork()
@@ -681,6 +721,7 @@ export async function tickWorkflows(): Promise<void> {
       ...enabled.filter((row) => row.trigger.type === 'approval').map((row) => row.id),
     ])
     await Promise.all([...ids].map(enqueueWorkflow))
+    await cleanupOrphans()
   } finally {
     release()
   }
@@ -740,10 +781,15 @@ export async function tick(now = Date.now()): Promise<number> {
 }
 
 let timer: NodeJS.Timeout | undefined
+let started = false
 
 export function startScheduler(): void {
-  if (timer) return
+  if (started) return
+  started = true
+  /* The scheduled trigger moves to Rust when it is in front. Approval
+     workflows keep running here until their runner moves too. */
   timer = setInterval(() => {
+    if (rustOwnsAutomations()) return
     tick().catch((err) => console.error('[automations] tick failed', err))
   }, TICK_MS)
   timer.unref()

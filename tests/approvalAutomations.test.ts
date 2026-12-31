@@ -12,6 +12,7 @@ import {
 } from '../server/db/schema.ts'
 import {
   advanceRun,
+  cleanupDeletedAutomation,
   createAutomation,
   deleteAutomation,
   listRuns,
@@ -315,6 +316,38 @@ it('stops queued design work when its workflow is deleted', async () => {
   expect(actions.getTasks(canvas.id).find((t) => t.id === run.state?.taskId)?.failedAt).toBeTruthy()
   expect(await db.select().from(automationApprovals)).toHaveLength(0)
   expect(sent).toHaveLength(0)
+})
+
+it('cleans up its runs and queued card after Rust deleted the automation', async () => {
+  const a = await workflow([agent(), slack()])
+  approve()
+  await tickWorkflows()
+  const run = await rawRun(a.id)
+  await db.delete(automations).where(eq(automations.id, a.id))
+  await cleanupDeletedAutomation(a.id)
+  expect(actions.getTasks(canvas.id).find((t) => t.id === run.state?.taskId)?.failedAt).toBeTruthy()
+  expect(await db.select().from(automationRuns).where(eq(automationRuns.automationId, a.id))).toHaveLength(0)
+  expect(await db.select().from(automationApprovals).where(eq(automationApprovals.automationId, a.id))).toHaveLength(0)
+  expect(sent).toHaveLength(0)
+})
+
+it('reclaims orphaned logs and receipts when Node missed cleanup', async () => {
+  const a = await workflow()
+  approve()
+  await tickWorkflows()
+  expect(await db.select().from(automationApprovals).where(eq(automationApprovals.automationId, a.id))).toHaveLength(1)
+  await db.delete(automations).where(eq(automations.id, a.id))
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 61_000)
+  try {
+    await tickWorkflows()
+    expect(await db.select().from(automationRuns).where(eq(automationRuns.automationId, a.id))).toHaveLength(0)
+    expect(await db.select().from(automationApprovals).where(eq(automationApprovals.automationId, a.id))).toHaveLength(
+      0,
+    )
+  } finally {
+    clock.mockRestore()
+  }
 })
 
 it('does not dispatch work when the task allowance is unavailable', async () => {

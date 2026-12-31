@@ -14,7 +14,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes, to_bytes},
-    http::{HeaderName, HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE},
     response::Response,
 };
 use hyper::body::Incoming;
@@ -26,6 +26,8 @@ use percent_encoding::{NON_ALPHANUMERIC, PercentEncode, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::timeout;
+
+use crate::preferences::secret_matches;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -184,6 +186,36 @@ impl Node {
             .get("streaming")
             .and_then(Value::as_bool)
             .ok_or_else(|| "node answered without streaming".into())
+    }
+
+    /// Whether a request carries the shared secret of the versions file.
+    pub(crate) fn permits(&self, headers: &HeaderMap) -> bool {
+        secret_matches(&self.versions, headers)
+    }
+
+    /// Node's durable run engine fires a scheduled workflow Rust claimed.
+    pub(crate) async fn automation_run(&self, id: &str) -> Result<StatusCode, Failure> {
+        let path = format!("automations/{}/run", encoded(id));
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, &path, &serde_json::json!({})),
+        )
+        .await??;
+        Ok(response.status())
+    }
+
+    /// Node cancels the runs and cards of an automation Rust has deleted.
+    pub(crate) async fn automation_cleanup(&self, id: &str) -> Result<(), Failure> {
+        let path = format!("automations/{}/cleanup", encoded(id));
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, &path, &serde_json::json!({})),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
     }
 
     /// Node learns of a workspace change from Rust before the write answers.

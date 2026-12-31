@@ -17,6 +17,18 @@ export function rustOwnsSettings(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
 }
 
+/** Automations, read and written by Rust under the same rules as the settings.
+ *  Node keeps the run engine, approval ticks and an internal call from Rust for
+ *  the scheduled trigger and the cleanup after a delete. */
+export function rustOwnsAutomations(): boolean {
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
+}
+
+/** Node holds the public port while Rust owns the automation routes. */
+export function automationsAway(): boolean {
+  return rustOwnsAutomations() && !rustIsInFront()
+}
+
 /** Workspaces, their members and invites, written by Rust under the same rules as the settings. */
 export function rustOwnsWorkspaces(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
