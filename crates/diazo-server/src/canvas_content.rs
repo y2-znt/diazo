@@ -619,13 +619,24 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                if let Err(response) = self.consume(&viewer.user_id, &headers).await {
-                    return response;
-                }
+                let metered = match self.consume(&viewer.user_id, &headers).await {
+                    Ok(metered) => metered,
+                    Err(response) => return response,
+                };
                 let op = ContentOp::RetryComment {
                     comment_id: comment,
                 };
-                self.owner.content_route(&canvas, op, headers).await
+                let response = self.owner.content_route(&canvas, op, headers).await;
+                /* Until DIA-215 the agent's failures live in Node memory, so a
+                comment Rust has no failure for is not relaunched: give the
+                task back instead of charging for nothing. */
+                if response.status().is_success()
+                    && metered
+                    && pre.get("failed").and_then(Value::as_bool) != Some(true)
+                {
+                    self.refund(&viewer.user_id).await;
+                }
+                response
             }
             ContentAsked::ElementId { frame } => {
                 let (canvas, _role) = match self

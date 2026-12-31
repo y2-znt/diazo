@@ -337,12 +337,15 @@ describe.skipIf(!available)('Rust canvas comments on Postgres', () => {
     const plain = await (
       await owner.post(`/api/canvases/${c.id}/comments`, { pageId: c.pageId, x: 3, y: 4, text: 'Plain note' })
     ).json()
+    const stillOpen = await owner.post(`/api/comments/${plain.id}/retry`)
+    expect(stillOpen.status).toBe(200)
+    expect((await allowance(owner)).used).toBe(before.used + 3)
     const resolved = await owner.post(`/api/comments/${plain.id}/resolve`)
     expect(resolved.status).toBe(200)
     const empty = await owner.post(`/api/comments/${plain.id}/retry`)
     expect(empty.status).toBe(200)
     expect(await empty.text()).toBe('')
-    expect((await allowance(owner)).used).toBe(before.used + 4)
+    expect((await allowance(owner)).used).toBe(before.used + 3)
   })
 
   it('returns 403 resident_limit when the free task meter is spent', async () => {

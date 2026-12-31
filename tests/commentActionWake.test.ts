@@ -152,4 +152,24 @@ describe('comment events committed by Rust', () => {
     expect(seen).toEqual([])
     expect(actions.getComments(CANVAS.id)).toEqual([retried])
   })
+
+  it.each(['claimed', 'failed', 'resolved'])(
+    'keeps a %s request away from the agent after a reply or a move',
+    async (end) => {
+      const root = comment({ forAgent: true, targetAgent: 'Diazo' })
+      const reply = comment({ id: 'cm2', parentId: root.id, text: 'thanks', at: 11 })
+      const event = { kind: 'comment-action', canvasId: CANVAS.id }
+      await applyCommentAction({ ...event, action: 'created', comment: { ...root }, thread: [{ ...root }] })
+      expect(actions.takeAgentCommentsFor(CANVAS.id, 'Diazo')).toHaveLength(1)
+      if (end === 'failed') actions.failComment(root.id, 'boom')
+      if (end === 'resolved') actions.resolveComment(root.id, 'Diazo')
+
+      /* Rust never saw what the agent did: Node may not write comments */
+      await applyCommentAction({ ...event, action: 'replied', comment: reply, thread: [{ ...root }, reply] })
+      expect(actions.pendingWorkAgents(CANVAS.id)).toEqual([])
+      actions.rustCommentsUpdated(CANVAS.id, [{ ...root, x: 50, y: 60 }])
+      expect(actions.findComment(root.id)).toMatchObject({ x: 50, y: 60, claimedBy: 'Diazo' })
+      expect(actions.pendingWorkAgents(CANVAS.id)).toEqual([])
+    },
+  )
 })

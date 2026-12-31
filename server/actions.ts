@@ -1439,8 +1439,17 @@ export function rustCommentsUpdated(canvasId: string, comments: readonly Element
   if (!list) return
   for (const comment of comments) {
     const index = list.findIndex((c) => c.id === comment.id)
-    if (index >= 0) list[index] = comment
+    const current = list[index]
+    if (current) list[index] = keepAgentState(current, comment)
   }
+}
+
+/** Until DIA-215, only Node knows what the agent did with a comment: a pin
+ *  Rust moved keeps it, so finished work is not asked for again. */
+function keepAgentState(current: ElementComment, next: ElementComment): ElementComment {
+  if (isMark(next) || next.resolvedAt) return next
+  const { forAgent, targetAgent, claimedBy, claimedAt, failedAt, failureReason, resolvedBy, resolvedAt } = current
+  return { ...next, forAgent, targetAgent, claimedBy, claimedAt, failedAt, failureReason, resolvedBy, resolvedAt }
 }
 
 /** Comments the Rust owner committed (DIA-207): memory only, updating or

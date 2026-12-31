@@ -9,6 +9,7 @@ import { store } from './store.ts'
 import {
   forgetRustDeletedCanvas,
   resolveActor,
+  getComments,
   rustCommentAdded,
   rustCommentsRemoved,
   rustCommentsUpdated,
@@ -128,7 +129,12 @@ export async function applyCommentAction(event: CanvasOwnerEvent): Promise<void>
   const thread = Array.isArray(event.thread) ? event.thread : []
   const changed = Array.isArray(event.comments) ? event.comments : []
   const comment = event.comment
-  rustCommentsUpserted(id, [...(comment ? [comment] : []), ...thread, ...changed])
+  /* Node still holds the agent's claims and endings (DIA-215): a thread Rust
+     read adds what is missing here, and never replaces what is known */
+  const known = new Set(getComments(id).map((item) => item.id))
+  const replaces = event.action === 'retried' || event.action === 'resolved'
+  const missing = [...(comment ? [comment] : []), ...thread].filter((item) => !known.has(item.id))
+  rustCommentsUpserted(id, [...missing, ...(comment && replaces ? [comment] : []), ...changed])
   if (event.action === 'retried') {
     if (event.wake === true) wakeAgent(id)
     return

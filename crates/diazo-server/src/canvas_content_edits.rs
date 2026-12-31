@@ -2122,13 +2122,19 @@ fn apply_comment_precheck(
                 ),
             ])
         }
-        CommentCheck::Retry { comment_id } => JsValue::object(vec![
-            ("canvas", canvas),
-            (
-                "exists",
-                JsValue::Bool(window_comment_index(next, comment_id).is_some()),
-            ),
-        ]),
+        CommentCheck::Retry { comment_id } => {
+            let comment = window_comment(next, comment_id);
+            JsValue::object(vec![
+                ("canvas", canvas),
+                ("exists", JsValue::Bool(comment.is_some())),
+                (
+                    "failed",
+                    JsValue::Bool(comment.is_some_and(|comment| {
+                        comment.resolved_at.is_none() && comment.failed_at.is_some()
+                    })),
+                ),
+            ])
+        }
     };
     Ok(ContentApplied {
         state: None,
