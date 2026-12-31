@@ -123,6 +123,7 @@ pub(crate) enum ContentOp {
     Chat(ChatAction),
     Review(ReviewAction),
     Task(Box<crate::canvas_tasks::TaskAction>),
+    Feedback(Box<crate::canvas_feedback::FeedbackAction>),
 }
 
 pub(crate) enum CommentCheck {
@@ -3755,6 +3756,9 @@ pub(crate) fn apply_content_route(
             crate::canvas_review_edits::apply_review_action(&mut next, action, now)
         }
         ContentOp::Task(action) => crate::canvas_tasks::apply_task_action(next, action, now),
+        ContentOp::Feedback(action) => {
+            crate::canvas_feedback::apply_feedback_action(next, action, now)
+        }
         ContentOp::ListMedia { .. }
         | ContentOp::SaveMedia { .. }
         | ContentOp::DeleteMedia { .. } => {

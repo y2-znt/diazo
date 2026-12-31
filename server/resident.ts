@@ -90,6 +90,7 @@ import { SaidSteps, STEP_TOOLS } from './runSteps.ts'
 import { askLine, postAgentChat, postLastLine, threadSections } from './agentChat.ts'
 import * as chat from './chatOwner.ts'
 import * as task from './taskOwner.ts'
+import * as feedbackOwner from './feedbackOwner.ts'
 import { describeTarget } from './askContext.ts'
 import { contextImages } from './askImages.ts'
 import {
@@ -943,7 +944,8 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
     if (run.id !== reviewRun?.id || run.state !== 'failed') return
     const reason = run.error ?? 'The run did not finish.'
     for (const c of comments) if (c.claimedBy && !c.failedAt) actions.failComment(c.id, reason)
-    for (const f of claimed) if (!f.completedAt && !f.failedAt) actions.failTaskFeedback(f.id, reason)
+    for (const f of claimed)
+      if (!f.completedAt && !f.failedAt) void feedbackOwner.failTaskFeedback(f.id, reason).catch(() => {})
   })
   /** the status showing when the connection dropped, so a recovered run picks
    *  its narration back up instead of staying "reconnecting" */
@@ -1373,7 +1375,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
          page that can only be reverted */
       if (finished && !blockedWebsiteAccess && !noMutation) {
         delivered = true
-        for (const f of claimed) actions.completeTaskFeedback(f.id)
+        for (const f of claimed) await feedbackOwner.completeTaskFeedback(f.id)
         settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
         for (const job of settling) await job.done(summary)
         if (reviewRun) runs.moveRun(reviewRun.id, 'done')
@@ -1405,7 +1407,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
           !staleAccount && !unavailableModel && !blockedWebsiteAccess,
           reviewRun ? [reviewRun.id] : failing.map((job) => job.runId),
         )
-        for (const f of claimed) actions.failTaskFeedback(f.id, reason)
+        for (const f of claimed) await feedbackOwner.failTaskFeedback(f.id, reason)
         settleComments(canvasId, comments, actor, { ok: false, reason }, runState)
         for (const job of settling) {
           if (failing.includes(job)) await job.fail(reason)
@@ -1570,8 +1572,8 @@ async function runAgent(
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
     const waitingAsk = work.design ? await chat.waitingDesignAsk(work.design) : undefined
     if (waitingAsk) await refuseAsk(waitingAsk, actor, NO_ACCOUNT)
-    for (const f of actions.takeFeedbackFor(canvasId, role.name, payer, runnerFilter))
-      actions.failTaskFeedback(f.id, NO_ACCOUNT)
+    for (const f of await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, runnerFilter))
+      await feedbackOwner.failTaskFeedback(f.id, NO_ACCOUNT)
     for (const c of actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter))
       actions.failComment(c.id, NO_ACCOUNT)
     for (const c of await task.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter))
@@ -1587,7 +1589,7 @@ async function runAgent(
   const drawing = work.design ? await takeLeasedDesignAsk(work.design, role.name, queueRunner) : undefined
   const alone = work.design !== undefined
   const allCards = alone ? [] : await takeLeasedCards(canvasId, role.name, payer, runnerFilter, queueRunner)
-  const claimed = alone ? [] : actions.takeFeedbackFor(canvasId, role.name, payer, runnerFilter)
+  const claimed = alone ? [] : await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, runnerFilter)
   const comments = alone ? [] : actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter)
   if (claimed.length === 0 && comments.length === 0 && allCards.length === 0 && !drawing) {
     /* nothing actually claimable for this payer — do not re-pick them */
@@ -1739,7 +1741,7 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
     ask && !ask.design ? await chat.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
   const alone = !card && !ask
   const comments = alone ? actions.takeAgentCommentsFor(canvasId, role.name, payer, connection) : []
-  const feedback = alone ? actions.takeFeedbackFor(canvasId, role.name, payer, connection) : []
+  const feedback = alone ? await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, connection) : []
   if (!cards.length && !drawing && !asks.length && !comments.length && !feedback.length) return nothing()
   if (alone) runs.moveRun(run.id, 'running')
 
@@ -1748,7 +1750,7 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
     for (const m of asks) await failUnpaidAsk(m)
     if (drawing) await refuseAsk(drawing, actor, NO_ACCOUNT)
     for (const c of comments) actions.failComment(c.id, NO_ACCOUNT)
-    for (const f of feedback) actions.failTaskFeedback(f.id, NO_ACCOUNT)
+    for (const f of feedback) await feedbackOwner.failTaskFeedback(f.id, NO_ACCOUNT)
     if (alone) runs.moveRun(run.id, 'failed', { error: NO_ACCOUNT })
     return { status: 'nothing' }
   }

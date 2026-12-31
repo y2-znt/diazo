@@ -23,6 +23,7 @@ use diazo_server::{
     canvas_content::ContentRoutes,
     canvas_design::DesignRoutes,
     canvas_edits::CanvasEdits,
+    canvas_feedback_routes::FeedbackRoutes,
     canvas_frames::FrameRoutes,
     canvas_lifecycle::{CanvasLifecycle, Events},
     canvas_load::CanvasLoad,
@@ -337,6 +338,14 @@ async fn serve_http() -> Result<(), Failure> {
                         )),
                         _ => None,
                     };
+                    let feedback_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => Some(FeedbackRoutes::new(
+                            Arc::clone(owner),
+                            Arc::clone(access),
+                            Arc::clone(&node),
+                        )),
+                        _ => None,
+                    };
                     let load_trial = !owner_mode
                         && cfg!(debug_assertions)
                         && !production
@@ -422,6 +431,7 @@ async fn serve_http() -> Result<(), Failure> {
                         review_routes,
                         chat_routes,
                         card_routes,
+                        feedback_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {

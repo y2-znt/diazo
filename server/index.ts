@@ -118,6 +118,7 @@ import { followFrameWrites, invalidate as invalidateThumbs } from './thumbs.ts'
 import { parsePreviewWidth } from '../shared/framePreview.ts'
 import * as actions from './actions.ts'
 import * as taskOwner from './taskOwner.ts'
+import * as feedbackOwner from './feedbackOwner.ts'
 import { changeCardRoute, ROUTE_PROBLEM } from './cardRouting.ts'
 import { messageWithoutCost, pageWithoutCost, withoutCost } from './runCost.ts'
 import { parseRunListQuery, runList, RunListError } from './runList.ts'
@@ -888,6 +889,8 @@ if (versionsFile) {
     'guidelines',
     'comment',
     'chat',
+    'task',
+    'feedback',
   ])
   const isOwnerRoomMessage = (value: unknown) =>
     !!value &&
@@ -5792,6 +5795,11 @@ listen(() => {
         await taskOwner.reconcileInterruptedTasks()
       } catch (err) {
         console.error('[resident] interrupted tasks not reconciled', err)
+      }
+      try {
+        await feedbackOwner.reconcileInterruptedFeedback()
+      } catch (err) {
+        console.error('[resident] interrupted feedback not reconciled', err)
       }
       pickUpQueuedWork()
       agentRunner.start()

@@ -222,6 +222,21 @@ function resumes(run: Run | undefined): boolean {
   return run?.state === 'running' && isResumable(run)
 }
 
+export interface InterruptedFeedbackWrite {
+  canvasId: string
+  id: string
+  failedAt: number
+  failureReason: string
+}
+
+let interruptedFeedbackWrites: InterruptedFeedbackWrite[] = []
+
+export function takeInterruptedFeedbackWrites(): InterruptedFeedbackWrite[] {
+  const writes = interruptedFeedbackWrites
+  interruptedFeedbackWrites = []
+  return writes
+}
+
 export interface InterruptedTaskWrite {
   canvasId: string
   id: string
@@ -271,12 +286,16 @@ function failInterruptedWork() {
       }
     }
   }
-  for (const [, list] of feedbackLog) {
+  for (const [canvasId, list] of feedbackLog) {
     for (const f of list) {
       if (f.deliveredAt && !f.completedAt && !f.failedAt) {
         f.failedAt = now
         f.failureReason = reason
-        persist.saveFeedback(f)
+        if (env.CANVAS_OWNER === 'rust') {
+          interruptedFeedbackWrites.push({ canvasId, id: f.id, failedAt: now, failureReason: reason })
+        } else {
+          persist.saveFeedback(f)
+        }
       }
     }
   }
@@ -2169,6 +2188,53 @@ export function rustTaskAction(event: RustTaskAction): void {
     const clean = (event.status ?? '').trim()
     agentTouch(canvasId, actor.name, undefined, clean || null, actor.owner)
     if (event.created && clean) logActivity(canvasId, actor, `is working on: ${clean}`)
+  }
+}
+
+export interface RustFeedbackAction {
+  canvasId: string
+  action: 'added' | 'claimed' | 'failed' | 'completed' | 'retried'
+  feedbacks: TaskFeedback[]
+  feedback?: TaskFeedback
+  by?: string
+}
+
+/** A feedback change committed by the Rust owner (DIA-209): Node's memory,
+ *  decisions and activity follow, without writing a `feedback` row. */
+export function rustFeedbackAction(event: RustFeedbackAction): void {
+  const { canvasId, action, feedbacks } = event
+  const list = feedbackLog.get(canvasId) ?? []
+  for (const changed of feedbacks) {
+    const index = list.findIndex((item) => item.id === changed.id)
+    if (index >= 0) list[index] = changed
+    else list.unshift(changed)
+  }
+  if (list.length > 100) list.length = 100
+  feedbackLog.set(canvasId, list)
+  const feedback = event.feedback ?? feedbacks[0]
+  if (action === 'added') {
+    if (!feedback) return
+    logActivity(
+      canvasId,
+      resolveActor({ name: feedback.from, kind: 'user' }),
+      `left feedback on ${feedback.agentName}’s task: “${feedback.text}”`,
+    )
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'completed') {
+    if (!feedback) return
+    captureDecision(canvasId, {
+      text: feedback.text,
+      source: 'feedback',
+      from: feedback.from,
+      agentName: feedback.claimedBy,
+    })
+    return
+  }
+  if (action === 'retried') {
+    logActivity(canvasId, resolveActor({ name: event.by ?? '', kind: 'user' }), 'retried agent feedback')
+    wakeAgent(canvasId)
   }
 }
 
