@@ -729,6 +729,95 @@ fn is_table_part(tag: &str) -> bool {
     )
 }
 
+fn is_special_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "applet"
+            | "area"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "img"
+            | "input"
+            | "keygen"
+            | "li"
+            | "link"
+            | "listing"
+            | "main"
+            | "marquee"
+            | "menu"
+            | "meta"
+            | "nav"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "p"
+            | "param"
+            | "plaintext"
+            | "pre"
+            | "script"
+            | "search"
+            | "section"
+            | "select"
+            | "source"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+            | "wbr"
+            | "xmp"
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     BeforeHtml,
@@ -897,6 +986,21 @@ impl<'a> Tree<'a> {
                 return Some(index);
             }
             if stops.contains(&tag) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn list_item_scope_index(&self, tags: &[&str], stops: &[&str]) -> Option<usize> {
+        for (index, id) in self.stack.iter().enumerate().rev() {
+            let tag = self.doc.tag(*id);
+            if tags.contains(&tag) {
+                return Some(index);
+            }
+            if stops.contains(&tag)
+                || (is_special_element(tag) && !matches!(tag, "address" | "div" | "p"))
+            {
                 return None;
             }
         }
@@ -1213,12 +1317,13 @@ impl<'a> Tree<'a> {
         }
         match name {
             "li" => {
-                if let Some(at) = self.scope_index(&["li"], &["ul", "ol", "menu", "html"]) {
+                if let Some(at) = self.list_item_scope_index(&["li"], &["ul", "ol", "menu", "html"])
+                {
                     self.pop_through(at);
                 }
             }
             "dd" | "dt" => {
-                if let Some(at) = self.scope_index(&["dd", "dt"], &["dl", "html"]) {
+                if let Some(at) = self.list_item_scope_index(&["dd", "dt"], &["dl", "html"]) {
                     self.pop_through(at);
                 }
             }
@@ -1460,7 +1565,11 @@ impl<'a> Tree<'a> {
                 if name == "body" || name == "html" {
                     return;
                 }
-                self.end_body(&name);
+                if is_table_part(&name) && self.table_index().is_none() {
+                    self.close_tag_if_open(&name);
+                } else {
+                    self.end_body(&name);
+                }
             }
         }
     }
@@ -1609,6 +1718,104 @@ fn resolve(doc: &Document, selector: &str) -> Option<ElementId> {
     }
     let body = doc.nth_of_type(html, "body", 1)?;
     walk_path(doc, Some(body), &steps)
+}
+
+/* ------------------------------------------------------------------ */
+/* Component templates                                                */
+/* ------------------------------------------------------------------ */
+
+pub(crate) struct TemplateElement {
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+}
+
+impl TemplateElement {
+    pub(crate) fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// The elements of a component template in the order `partsOf` visits them:
+/// the root, then each sibling from the last to the first, depth first.
+pub(crate) fn template_elements(template: &str) -> Vec<TemplateElement> {
+    let mut context_doc = Document {
+        nodes: Vec::new(),
+        roots: Vec::new(),
+        html: 0,
+        head: 0,
+        body: 0,
+    };
+    let context = new_node(&mut context_doc, "body", Namespace::Html, None);
+    let fragment = parse_fragment(template, context, &context_doc);
+    let Some(root) = fragment.element_children(fragment.html).first().copied() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let element = fragment.element(id);
+        out.push(TemplateElement {
+            tag: adjusted_tag_name(element.namespace, &element.tag),
+            attrs: element
+                .attrs
+                .iter()
+                .map(|attr| (attr.name.clone(), attr.value.clone()))
+                .collect(),
+        });
+        stack.extend(fragment.element_children(id));
+    }
+    out
+}
+
+fn adjusted_tag_name(namespace: Namespace, tag: &str) -> String {
+    if namespace != Namespace::Svg {
+        return tag.to_owned();
+    }
+    const SVG_NAMES: [(&str, &str); 36] = [
+        ("altglyph", "altGlyph"),
+        ("altglyphdef", "altGlyphDef"),
+        ("altglyphitem", "altGlyphItem"),
+        ("animatecolor", "animateColor"),
+        ("animatemotion", "animateMotion"),
+        ("animatetransform", "animateTransform"),
+        ("clippath", "clipPath"),
+        ("feblend", "feBlend"),
+        ("fecolormatrix", "feColorMatrix"),
+        ("fecomponenttransfer", "feComponentTransfer"),
+        ("fecomposite", "feComposite"),
+        ("feconvolvematrix", "feConvolveMatrix"),
+        ("fediffuselighting", "feDiffuseLighting"),
+        ("fedisplacementmap", "feDisplacementMap"),
+        ("fedistantlight", "feDistantLight"),
+        ("feflood", "feFlood"),
+        ("fefunca", "feFuncA"),
+        ("fefuncb", "feFuncB"),
+        ("fefuncg", "feFuncG"),
+        ("fefuncr", "feFuncR"),
+        ("fegaussianblur", "feGaussianBlur"),
+        ("feimage", "feImage"),
+        ("femerge", "feMerge"),
+        ("femergenode", "feMergeNode"),
+        ("femorphology", "feMorphology"),
+        ("feoffset", "feOffset"),
+        ("fepointlight", "fePointLight"),
+        ("fespecularlighting", "feSpecularLighting"),
+        ("fespotlight", "feSpotLight"),
+        ("fetile", "feTile"),
+        ("feturbulence", "feTurbulence"),
+        ("foreignobject", "foreignObject"),
+        ("glyphref", "glyphRef"),
+        ("lineargradient", "linearGradient"),
+        ("radialgradient", "radialGradient"),
+        ("textpath", "textPath"),
+    ];
+    SVG_NAMES
+        .iter()
+        .find(|(lower, _)| *lower == tag)
+        .map_or_else(|| tag.to_owned(), |(_, name)| (*name).to_owned())
 }
 
 /* ------------------------------------------------------------------ */
