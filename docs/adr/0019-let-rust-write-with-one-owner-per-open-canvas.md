@@ -75,7 +75,21 @@ Read so far, on 2026-12-25 evening (20 h since the start, 13.8 h measured; measu
 - p95 `edit` of Rust against the Node-only twin: +68.4 ms over the whole period so far, and +73.9 ms on the comparable periods so far (outside the heavy test load and the Mac crash). The threshold of +5 ms is missed on both readings today; the final figures are added on 2026-12-31, and Yoni accepted the decision while the week continues;
 - periods of heavy test load and the Mac crash of the week: to detail on 2026-12-31, with the numbers with and without them. They were not fixed as exclusions before the week.
 
-The final numbers are added here on 2026-12-31.
+### Final read, 2026-12-31
+
+From 2026-12-24 21:41 to 2026-12-31 21:35 UTC (168 h; measures in the DIA-48 folder, `week-diazo.jsonl` and `week-twin.jsonl`, thresholds in `SEUILS.md`):
+
+- coverage: 17,244 readings recorded, including 9 failed probe starts, so 17,235 measurements for 20,148 expected (85.5 %, about 144 h); 19 wake-ups from sleep (18 on the twin);
+- 0 lost edits: held, on both sides; 0 dropped connections and 0 edits not received live;
+- 0 unexpected stops of Rust: held; Rust was absent from no measure. Three Mac restarts stopped both instances with their databases and are set aside, as their cause is outside Diazo: the panic of 2026-12-25 around 00:25, a restart on 2026-12-25 at 10:27 and an abrupt one on 2026-12-30 at 17:59, not explained further (Paris time). They account for the 9 failed probe starts (5, 1 and 3). The planned SIGKILL of 2026-12-24 21:28 UTC came before the week;
+- 0 unexplained errors: held, on this reading: timeouts and connection errors hit both sides on the morning of 2026-12-25 (Paris time), in two groups. From 03:26 to 03:43 the Mac was awake, but its disk was very slow: both separate Postgres servers took about 33 s to sync a checkpoint around 03:28. What slowed the disk is not known. From 04:02 to 10:26 the errors surround the Mac's sleep and wake-up (one socket error on Rust, one name lookup failure on Node). Rust's log counts 9 sessions left to Node because the database did not answer; none lost an edit;
+- p95 `edit` at most 5 ms above the Node-only twin: missed. 18.8 ms against 9.6 ms over the whole week (+9.2 ms), and 18.4 ms against 9.4 ms on the comparable periods (+9.0 ms, outside the heavy test load of DIA-54 and the Mac panic). The threshold is missed with and without those periods.
+
+Other readings: p95 `open` 8.9 ms Rust against 15.3 ms Node (Rust faster), `openAfterEdit` 8.3 against 8.6, `live` 16.4 against 10.1, `home` 7.4 against 5.2; medians `open` 4.2 against 8.6, `edit` 10.3 against 5.0, `live` 8.8 against 5.3, `home` 3.6 against 2.1. Rust adds a median 10 MB (p95 11) to Node's 180 MB (p95 182); the Node-only twin uses 177 MB. Memory is not one of the thresholds.
+
+Limits: the probe was the only load, once every 30 s; the application logs are almost empty, so the week shows no real use outside the probe. The week before was not measured: the Node-only twin is the reference. The heavy test load of DIA-54 (2026-12-24 22:50 to 2026-12-25 01:00, Paris time) and the Mac panic (2026-12-25 around 00:25) were not fixed as exclusions before the week; both readings are above. Coverage depends on the time the Mac was awake. The week only tests Rust in front for reads and rooms while Node writes everything: it does not test Rust writing nor a handover of ownership.
+
+Read against the stop clause below, the p95 `edit` threshold is missed on the comparable periods too, so the clause applies: as written, it stops the migration and turns the Rust routes off. Only an amendment of this decision by Yoni changes that, including to keep Rust in front on the DIA-48 instance.
 
 ## What would make us change our mind
 
