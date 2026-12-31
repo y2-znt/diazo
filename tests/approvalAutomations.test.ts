@@ -331,6 +331,25 @@ it('cleans up its runs and queued card after Rust deleted the automation', async
   expect(sent).toHaveLength(0)
 })
 
+it('reclaims orphaned logs and receipts when Node missed cleanup', async () => {
+  const a = await workflow()
+  approve()
+  await tickWorkflows()
+  expect(await db.select().from(automationApprovals).where(eq(automationApprovals.automationId, a.id))).toHaveLength(1)
+  await db.delete(automations).where(eq(automations.id, a.id))
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 61_000)
+  try {
+    await tickWorkflows()
+    expect(await db.select().from(automationRuns).where(eq(automationRuns.automationId, a.id))).toHaveLength(0)
+    expect(await db.select().from(automationApprovals).where(eq(automationApprovals.automationId, a.id))).toHaveLength(
+      0,
+    )
+  } finally {
+    clock.mockRestore()
+  }
+})
+
 it('does not dispatch work when the task allowance is unavailable', async () => {
   vi.mocked(consumeResidentTask).mockResolvedValue({ ok: false } as Awaited<ReturnType<typeof consumeResidentTask>>)
   const a = await workflow([agent(), slack()])

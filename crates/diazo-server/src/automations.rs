@@ -44,6 +44,8 @@ const CANVAS_ACCESS: &str = include_str!("../queries/automation_canvas_access.sq
 const DUE: &str = include_str!("../queries/automations_due.sql");
 const CLAIM: &str = include_str!("../queries/automation_claim.sql");
 
+const RELEASE: &str = include_str!("../queries/automation_release.sql");
+
 const TICK: Duration = Duration::from_secs(60);
 
 /// The letters of `nanoid`, as used for automation and run ids.
@@ -188,16 +190,39 @@ impl Automations {
                     ],
                 )])
                 .await?;
-            if claimed.first().is_some_and(|rows| !rows.is_empty()) {
+            if let Some(claim) = claimed.first().and_then(|rows| rows.first()) {
+                let version: String = claim.try_get("version")?;
                 fired += 1;
                 let node = Arc::clone(&self.node);
-                let id = id.clone();
+                let database = Arc::clone(&self.database);
                 tokio::spawn(async move {
-                    if let Err(error) = node.automation_run(&id).await {
-                        eprintln!(
-                            "[automations] run not started for {id}: {}",
+                    match node.automation_run(&id).await {
+                        Ok(StatusCode::ACCEPTED) => {}
+                        // Node refused before dispatch. Do not undo a later PATCH,
+                        // or retry a timeout whose outcome is unknown.
+                        Ok(StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE) => {
+                            if let Err(error) = database
+                                .write_owned_steps(&[(
+                                    RELEASE,
+                                    vec![
+                                        Param::Text(id.clone()),
+                                        Param::Bigint(old),
+                                        Param::Text(version),
+                                    ],
+                                )])
+                                .await
+                            {
+                                eprintln!(
+                                    "[automations] release failed for {id}: {}",
+                                    reasons(&*error)
+                                );
+                            }
+                        }
+                        Ok(status) => eprintln!("[automations] Node answered {status} for {id}"),
+                        Err(error) => eprintln!(
+                            "[automations] run not confirmed for {id}: {}",
                             reasons(&*error)
-                        );
+                        ),
                     }
                 });
             }

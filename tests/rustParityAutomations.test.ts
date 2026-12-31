@@ -457,6 +457,69 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
     expect(differences(goneNode, goneRust)).toEqual(['header:x-powered-by'])
   })
 
+  it('returns the due time when Node refuses a claimed run with 409 or 503', async () => {
+    const secret = readFileSync(path.join(dir, 'versions')).subarray(8, 72).toString()
+    const created = await write(rust.port, 'POST', '/api/automations', {
+      name: 'Refused tick',
+      schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
+      steps: [{ type: 'agent', title: 'Run', prompt: 'Do it.', roles: ['doop'], canvasId }],
+    })
+    const { id } = JSON.parse(created.body) as { id: string }
+    const now = Date.UTC(2027, 0, 15, 12, 0, 0)
+    const tick = () =>
+      ask(
+        rust.port,
+        'POST',
+        '/internal/test/automations/tick',
+        { 'x-diazo-secret': secret, 'content-type': 'application/json' },
+        JSON.stringify({ now }),
+      )
+    const askedRuns = () =>
+      middle.asked.filter((url) => {
+        try {
+          return decodeURIComponent(url) === `/internal/automations/${id}/run`
+        } catch {
+          return false
+        }
+      })
+    try {
+      for (const status of [503, 409]) {
+        await database.pg.query('update automations set next_run_at = null')
+        await database.pg.query('delete from automation_runs where automation_id = $1', [id])
+        await database.pg.query('update automations set next_run_at = 1000 where id = $1', [id])
+        middle.asked.length = 0
+        middle.failsWith = status
+        const answer = await tick()
+        expect(answer.status).toBe(200)
+        expect((JSON.parse(answer.body) as { fired: number }).fired).toBe(1)
+        await until(async () => askedRuns().length === 1 || undefined, `Node asked for the run (${status})`)
+        await until(async () => {
+          const row = await automationRow(id)
+          return Number(row.next_run_at) === 1000 || undefined
+        }, `the claim released after ${status}`)
+        const runs = await database.pg.query('select id from automation_runs where automation_id = $1', [id])
+        expect(runs, `no run after ${status}`).toHaveLength(0)
+      }
+      middle.failsWith = undefined
+      await database.pg.query('delete from automation_runs where automation_id = $1', [id])
+      const answer = await tick()
+      expect((JSON.parse(answer.body) as { fired: number }).fired).toBe(1)
+      await until(async () => {
+        const rows = await database.pg.query<{ status: string }>(
+          'select status from automation_runs where automation_id = $1',
+          [id],
+        )
+        return rows[0] && rows[0].status !== 'running' ? rows : undefined
+      }, 'the retried run to finish')
+      const row = await automationRow(id)
+      expect(Number(row.next_run_at)).toBe(nextRunAt({ kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' }, now))
+    } finally {
+      middle.failsWith = undefined
+      await database.pg.query('update automations set next_run_at = null where id = $1', [id])
+      await database.pg.query('delete from automation_runs where automation_id = $1', [id])
+    }
+  })
+
   it('fires a due workflow once under concurrent ticks and moves its next run', async () => {
     const secret = readFileSync(path.join(dir, 'versions')).subarray(8, 72).toString()
     const schedule: Schedule = { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'Europe/Berlin' }

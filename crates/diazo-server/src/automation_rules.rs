@@ -717,6 +717,9 @@ fn offset_zone(name: &str) -> Option<TimeZone> {
         b'-' => -1,
         _ => return None,
     };
+    if !name.is_ascii() {
+        return None;
+    }
     let rest = &name[1..];
     let (hours, minutes) = match rest.len() {
         2 => (&rest[..2], "0"),
@@ -856,6 +859,11 @@ pub fn next_run_at(schedule: &Schedule, after: i64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_ascii_offset_as_invalid() {
+        assert_eq!(normalize_schedule(&json!({"tz": "+０1"})).tz, "UTC");
+    }
 
     #[test]
     fn normalizes_a_schedule_like_node() {

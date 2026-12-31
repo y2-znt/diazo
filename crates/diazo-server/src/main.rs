@@ -475,7 +475,7 @@ async fn serve_http() -> Result<(), Failure> {
                     }
                 });
             }
-            if let Some(automations) = &parts.automations {
+            if !owner_mode && let Some(automations) = &parts.automations {
                 automations.start();
             }
             let app = diazo_server::front::router(&url, parts)

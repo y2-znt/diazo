@@ -194,17 +194,14 @@ impl Node {
     }
 
     /// Node's durable run engine fires a scheduled workflow Rust claimed.
-    pub(crate) async fn automation_run(&self, id: &str) -> Result<(), Failure> {
+    pub(crate) async fn automation_run(&self, id: &str) -> Result<StatusCode, Failure> {
         let path = format!("automations/{}/run", encoded(id));
         let response = timeout(
             EVENT_TIMEOUT,
             self.send_json(Method::POST, &path, &serde_json::json!({})),
         )
         .await??;
-        if response.status() != StatusCode::ACCEPTED {
-            return Err(format!("node answered {}", response.status()).into());
-        }
-        Ok(())
+        Ok(response.status())
     }
 
     /// Node cancels the runs and cards of an automation Rust has deleted.

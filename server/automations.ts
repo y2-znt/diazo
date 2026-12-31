@@ -1,5 +1,5 @@
 import express from 'express'
-import { and, desc, eq, inArray, isNotNull, lte, ne } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
 import { writesSealed } from './db/writeLog.ts'
@@ -684,6 +684,26 @@ function enqueueWorkflow(id: string): Promise<void> {
   return completion
 }
 
+let nextCleanup = 0
+
+/** Recover a missed cleanup after a restart or an unavailable Node. */
+async function cleanupOrphans(): Promise<void> {
+  const now = Date.now()
+  if (now < nextCleanup) return
+  nextCleanup = now + TICK_MS
+  const ids = new Set<string>()
+  for (const table of [automationRuns, automationApprovals]) {
+    const orphans = await db
+      .selectDistinct({ id: table.automationId })
+      .from(table)
+      .leftJoin(automations, eq(automations.id, table.automationId))
+      .where(isNull(automations.id))
+      .limit(50)
+    for (const row of orphans) ids.add(row.id)
+  }
+  for (const id of ids) await cleanupDeletedAutomation(id)
+}
+
 export async function tickWorkflows(): Promise<void> {
   if (writesSealed()) return
   const release = beginCanvasWork()
@@ -701,6 +721,7 @@ export async function tickWorkflows(): Promise<void> {
       ...enabled.filter((row) => row.trigger.type === 'approval').map((row) => row.id),
     ])
     await Promise.all([...ids].map(enqueueWorkflow))
+    await cleanupOrphans()
   } finally {
     release()
   }
@@ -767,12 +788,11 @@ export function startScheduler(): void {
   started = true
   /* The scheduled trigger moves to Rust when it is in front. Approval
      workflows keep running here until their runner moves too. */
-  if (!rustOwnsAutomations()) {
-    timer = setInterval(() => {
-      tick().catch((err) => console.error('[automations] tick failed', err))
-    }, TICK_MS)
-    timer.unref()
-  }
+  timer = setInterval(() => {
+    if (rustOwnsAutomations()) return
+    tick().catch((err) => console.error('[automations] tick failed', err))
+  }, TICK_MS)
+  timer.unref()
   void tickWorkflows().catch((err) => console.error('[automations] workflow tick failed', err))
   const workTimer = setInterval(() => {
     void tickWorkflows().catch((err) => console.error('[automations] workflow tick failed', err))

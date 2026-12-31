@@ -154,7 +154,8 @@ impl<'a> Own<'a> {
         {
             return Some(Self::Notifications(part, asked));
         }
-        if let Some(part) = &parts.automations
+        if (!parts.strict_canvas || method == Method::GET)
+            && let Some(part) = &parts.automations
             && let Some(asked) = automations::asked(method, uri)
         {
             return Some(Self::Automations(part, asked));
@@ -294,7 +295,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             post(canvas_purge_user).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
         );
     }
-    if cfg!(debug_assertions) && front.parts.automations.is_some() {
+    if cfg!(debug_assertions) && !front.parts.strict_canvas && front.parts.automations.is_some() {
         router = router.route("/internal/test/automations/tick", post(automations_tick));
     }
     if front.parts.workspaces.is_some() {
