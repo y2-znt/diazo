@@ -33,7 +33,7 @@ use crate::{
     canvas_design_edits::{DesignFailure, DesignOp, TokenKind, apply_design_route},
     canvas_edits::{
         ApplyError, Burst, EditTarget, FrameRouteOp, FrameVersionData, ParsedEdit, RouteActor,
-        RouteApplied, RouteFailure, apply_frame_route, apply_frame_update, apply_on_state,
+        RouteApplied, RouteFailure, Step, apply_frame_route, apply_frame_update, apply_on_state,
         edit_creates_frame, edit_target, frame_id_taken, parse_edit,
     },
     canvas_lifecycle::Events,
@@ -1554,7 +1554,15 @@ struct CanvasActor {
 
 impl CanvasActor {
     async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
-        while let Some(command) = receiver.recv().await {
+        let mut deferred: VecDeque<Command> = VecDeque::new();
+        loop {
+            let command = match deferred.pop_front() {
+                Some(command) => command,
+                None => match receiver.recv().await {
+                    Some(command) => command,
+                    None => break,
+                },
+            };
             match command {
                 Command::ForgetWorkspace {
                     workspace,
@@ -1642,9 +1650,17 @@ impl CanvasActor {
                     reply,
                     _busy: busy,
                 } => {
-                    self.note_wait(queued_at);
-                    let answer = self.frame(*op, streaming, headers, queued_at).await;
-                    self.settle(busy, reply, answer);
+                    self.frame_queued(
+                        *op,
+                        streaming,
+                        headers,
+                        queued_at,
+                        reply,
+                        busy,
+                        &mut receiver,
+                        &mut deferred,
+                    )
+                    .await;
                 }
                 Command::FrameRead {
                     frame_id,
@@ -1984,6 +2000,292 @@ impl CanvasActor {
         Ok(())
     }
 
+    /// A metadata-only frame update that can share one commit with the next
+    /// ones waiting in the queue: no HTML, size, expected stamp or missing frame.
+    fn batchable_update<'a>(
+        &self,
+        op: &'a FrameRouteOp,
+        state: &CanvasState,
+    ) -> Option<(&'a str, &'a serde_json::Value, &'a RouteActor)> {
+        if !self.inner.owner_mode {
+            return None;
+        }
+        let FrameRouteOp::UpdateFrame {
+            frame_id,
+            expected,
+            body,
+            actor,
+        } = op
+        else {
+            return None;
+        };
+        if expected.is_some() {
+            return None;
+        }
+        let map = body.as_object()?;
+        if ["html", "width", "height"]
+            .iter()
+            .any(|field| map.contains_key(*field))
+        {
+            return None;
+        }
+        state
+            .frames
+            .iter()
+            .any(|frame| frame.id == *frame_id)
+            .then_some((frame_id.as_str(), body, actor))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one queued frame request passes its parts straight through"
+    )]
+    async fn frame_queued(
+        &mut self,
+        op: FrameRouteOp,
+        streaming: Option<Result<bool, Failure>>,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        busy: Busy,
+        receiver: &mut mpsc::UnboundedReceiver<Command>,
+        deferred: &mut VecDeque<Command>,
+    ) {
+        let can_batch = self
+            .state
+            .as_ref()
+            .is_some_and(|state| self.batchable_update(&op, state).is_some());
+        if can_batch {
+            self.frame_batch(op, headers, queued_at, reply, busy, receiver, deferred)
+                .await;
+            return;
+        }
+        self.note_wait(queued_at);
+        let answer = self.frame(op, streaming, headers, queued_at).await;
+        self.settle(busy, reply, answer);
+    }
+
+    /// Queued metadata-only frame updates are applied in order and committed
+    /// together: one transaction, one fsync and one round trip for the batch.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one queued frame request passes its parts straight through"
+    )]
+    async fn frame_batch(
+        &mut self,
+        op: FrameRouteOp,
+        headers: HeaderMap,
+        queued_at: Instant,
+        reply: oneshot::Sender<Response>,
+        busy: Busy,
+        receiver: &mut mpsc::UnboundedReceiver<Command>,
+        deferred: &mut VecDeque<Command>,
+    ) {
+        struct Entry {
+            op: FrameRouteOp,
+            headers: HeaderMap,
+            body: String,
+            reply: oneshot::Sender<Response>,
+            busy: Busy,
+            queued_at: Instant,
+        }
+        const MAX_BATCH: usize = 16;
+        let burst_idle_ms = self.inner.burst_idle_ms;
+        let mut state = self.state.take().expect("loaded canvas");
+        let mut bursts = std::mem::take(&mut self.bursts);
+        let mut steps: Vec<Step> = Vec::new();
+        let mut messages: Vec<String> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        let FrameRouteOp::UpdateFrame {
+            frame_id,
+            body,
+            actor,
+            ..
+        } = &op
+        else {
+            unreachable!("only update commands are batched");
+        };
+        self.note_wait(queued_at);
+        match apply_frame_update(
+            &mut state,
+            &mut bursts,
+            frame_id,
+            body,
+            actor,
+            now_ms(),
+            burst_idle_ms,
+        ) {
+            Ok((done_steps, response, sent, _filed)) => {
+                steps.extend(done_steps);
+                messages.extend(sent);
+                entries.push(Entry {
+                    op,
+                    headers,
+                    body: response,
+                    reply,
+                    busy,
+                    queued_at,
+                });
+            }
+            Err(_) => {
+                self.state = Some(state);
+                self.bursts = bursts;
+                let answer = self.frame(op, None, headers, queued_at).await;
+                self.settle(busy, reply, answer);
+                return;
+            }
+        }
+        while entries.len() < MAX_BATCH {
+            let Ok(command) = receiver.try_recv() else {
+                break;
+            };
+            match command {
+                Command::Frame {
+                    op: next_op,
+                    streaming,
+                    headers,
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    let eligible = self.batchable_update(&next_op, &state).is_some();
+                    if !eligible {
+                        deferred.push_back(Command::Frame {
+                            op: next_op,
+                            streaming,
+                            headers,
+                            queued_at,
+                            reply,
+                            _busy: busy,
+                        });
+                        break;
+                    }
+                    let FrameRouteOp::UpdateFrame {
+                        frame_id,
+                        body,
+                        actor,
+                        ..
+                    } = &*next_op
+                    else {
+                        unreachable!("eligible updates are update commands");
+                    };
+                    self.note_wait(queued_at);
+                    match apply_frame_update(
+                        &mut state,
+                        &mut bursts,
+                        frame_id,
+                        body,
+                        actor,
+                        now_ms(),
+                        burst_idle_ms,
+                    ) {
+                        Ok((done_steps, response, sent, _filed)) => {
+                            steps.extend(done_steps);
+                            messages.extend(sent);
+                            entries.push(Entry {
+                                op: *next_op,
+                                headers,
+                                body: response,
+                                reply,
+                                busy,
+                                queued_at,
+                            });
+                        }
+                        Err(failure) => {
+                            let answer = route_failure(&headers, failure).await;
+                            self.settle(busy, reply, answer);
+                        }
+                    }
+                }
+                other => {
+                    deferred.push_back(other);
+                    break;
+                }
+            }
+        }
+        let first_queued = entries
+            .iter()
+            .map(|entry| entry.queued_at)
+            .min()
+            .expect("at least one update");
+        self.last_filed = None;
+        let wrote = self
+            .inner
+            .database
+            .write_owner_steps(
+                Some((CANVAS_LOCK, &self.entry.canvas)),
+                &steps,
+                first_queued.into(),
+            )
+            .await;
+        match wrote {
+            Ok(_) => {
+                let bytes = state.bytes();
+                self.entry.bytes.store(bytes, Ordering::Release);
+                self.entry.has_state.store(true, Ordering::Release);
+                self.state = Some(state);
+                self.bursts = bursts;
+                self.grew = true;
+                self.entry.room.committed(&messages);
+                self.inner.emit_room_messages(&self.entry.canvas, &messages);
+                for entry in entries {
+                    let answer = match Json::from_text(entry.body) {
+                        Ok(json) => json.changed_status(&entry.headers, StatusCode::OK).await,
+                        Err(_) => {
+                            error_response(
+                                &entry.headers,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                EDIT_UNAVAILABLE,
+                            )
+                            .await
+                        }
+                    };
+                    self.settle(entry.busy, entry.reply, answer);
+                }
+            }
+            Err(error) if pool_wait(&*error) => {
+                eprintln!(
+                    "canvas {} edit waited too long for a connection",
+                    self.entry.canvas
+                );
+                for entry in entries {
+                    let answer = error_response(
+                        &entry.headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                    self.settle(entry.busy, entry.reply, answer);
+                }
+            }
+            // Postgres refused the batch before any COMMIT: nothing was kept.
+            // Replay each edit alone, so that only the faulty one fails.
+            Err(error)
+                if entries.len() > 1 && error.downcast_ref::<tokio_postgres::Error>().is_some() =>
+            {
+                self.clear_state();
+                for entry in entries {
+                    let answer = self
+                        .frame(entry.op, None, entry.headers, entry.queued_at)
+                        .await;
+                    self.settle(entry.busy, entry.reply, answer);
+                }
+            }
+            Err(error) => {
+                self.doubt(&*error);
+                for entry in entries {
+                    let answer = error_response(
+                        &entry.headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        EDIT_UNAVAILABLE,
+                    )
+                    .await;
+                    self.settle(entry.busy, entry.reply, answer);
+                }
+            }
+        }
+    }
+
     async fn frame(
         &mut self,
         mut op: FrameRouteOp,
@@ -2212,7 +2514,19 @@ impl CanvasActor {
             FrameRouteOp::RestoreRequest { .. } | FrameRouteOp::Restore { .. } => true,
             _ => false,
         };
+        // Pending versions only protect a version from the 50-per-frame purge.
+        let may_purge = self.state.as_ref().is_some_and(|state| {
+            op.pending_frame().is_some_and(|frame_id| {
+                state
+                    .versions
+                    .iter()
+                    .filter(|version| version.frame_id == frame_id)
+                    .count()
+                    >= 50
+            })
+        });
         if pending_needed
+            && may_purge
             && let Some(frame_id) = op.pending_frame().map(str::to_owned)
             && let Err(error) = self.refresh_pending(&frame_id).await
         {
@@ -3238,6 +3552,24 @@ async fn done() -> Response {
     match Json::of(&Done { ok: true }).await {
         Ok(json) => json.answer_status(&HeaderMap::new(), StatusCode::OK).await,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn route_failure(headers: &HeaderMap, failure: RouteFailure) -> Response {
+    match failure {
+        RouteFailure::Invalid(message) => {
+            error_response(headers, StatusCode::BAD_REQUEST, message).await
+        }
+        RouteFailure::Conflict(message) => {
+            error_response(headers, StatusCode::CONFLICT, message).await
+        }
+        RouteFailure::FrameNotFound => {
+            error_response(headers, StatusCode::NOT_FOUND, "frame not found").await
+        }
+        RouteFailure::Random => {
+            eprintln!("canvas edit failed: no random id");
+            error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await
+        }
     }
 }
 
