@@ -8,6 +8,7 @@ import type { AgentRunOutcome } from '../shared/agentRuns.ts'
 import { roleAllows } from '../shared/canvasRole.ts'
 import { canvasRole } from './access.ts'
 import * as actions from './actions.ts'
+import * as chat from './chatOwner.ts'
 import type { CallAnswer, LoopJob } from './agentLoop.ts'
 import { isBanned } from './auth.ts'
 import { loggable, WriteLost } from './db/failure.ts'
@@ -342,7 +343,7 @@ async function reviveOnce(row: JobRow): Promise<Live | undefined> {
   if (!run) return undefined
   await store.load(run.canvasId)
   const release = store.hold(run.canvasId)
-  const session = reviveSession(run, stored.session)
+  const session = await reviveSession(run, stored.session)
   if (!session) {
     /* the process before this one may have died in the middle of settling it */
     await runFrames.runFrameRecords(run.id)
@@ -593,7 +594,7 @@ async function settle(job: Live, request: SettleRequest): Promise<void> {
       } catch (err) {
         /* it may have told a part already, and would tell it twice */
         console.error(`[jobs] run ${job.runId} could not be settled`, loggable(err))
-        actions.failLostRun(job.runId, NOT_SETTLED)
+        await chat.failLostRun(job.runId, NOT_SETTLED)
       }
       letGo(job)
     }
@@ -603,7 +604,7 @@ async function settle(job: Live, request: SettleRequest): Promise<void> {
 
 /** End the run at once, failed, whatever its worker is waiting for. */
 async function fail(job: Live, reason: string): Promise<void> {
-  actions.failLostRun(job.runId, reason)
+  await chat.failLostRun(job.runId, reason)
   leave(job)
   await runs.landed(job.runId)
 }

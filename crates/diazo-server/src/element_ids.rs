@@ -1947,6 +1947,69 @@ pub(crate) fn has_element_id(html: &str, id: &str) -> bool {
     parse(html).find_by_element_id(id).is_some()
 }
 
+fn clip_label(text: &str) -> String {
+    let trimmed = js_trim(text);
+    let units = trimmed.encode_utf16().count();
+    if units <= 60 {
+        return trimmed.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for letter in trimmed.chars() {
+        let width = letter.len_utf16();
+        if used + width > 59 {
+            break;
+        }
+        out.push(letter);
+        used += width;
+    }
+    out.push('…');
+    out
+}
+
+/// How the Layers panel names the element a selector resolves to.
+pub(crate) fn element_label(html: &str, selector: &str) -> Option<String> {
+    let doc = parse(html);
+    let id = resolve(&doc, selector)?;
+    let named = doc
+        .attr(id, "data-doop-name")
+        .map(js_trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            doc.attr(id, "data-name")
+                .map(js_trim)
+                .filter(|value| !value.is_empty())
+        });
+    if let Some(named) = named {
+        return Some(clip_label(named));
+    }
+    let leaf = doc
+        .children_of(id)
+        .iter()
+        .all(|child| match &doc.nodes[*child] {
+            Node::Element(_) => false,
+            Node::Text(_) => true,
+        });
+    if leaf {
+        let text = doc.text_of(id);
+        let text = js_trim(&text);
+        if !text.is_empty() {
+            return Some(clip_label(text));
+        }
+    }
+    let tag = doc.tag(id);
+    let id_attr = doc.attr(id, "id");
+    let first_class = doc
+        .attr(id, "class")
+        .and_then(|value| value.split_whitespace().next());
+    let suffix = match (id_attr, first_class) {
+        (Some(id), _) => format!("#{id}"),
+        (None, Some(class)) => format!(".{class}"),
+        (None, None) => String::new(),
+    };
+    Some(clip_label(&format!("{tag}{suffix}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

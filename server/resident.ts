@@ -88,6 +88,7 @@ import { RunTrace, toolCall } from './runTrace.ts'
 import { answerContexts, answersNote } from './runAnswers.ts'
 import { SaidSteps, STEP_TOOLS } from './runSteps.ts'
 import { askLine, postAgentChat, postLastLine, threadSections } from './agentChat.ts'
+import * as chat from './chatOwner.ts'
 import { describeTarget } from './askContext.ts'
 import { contextImages } from './askImages.ts'
 import {
@@ -198,7 +199,7 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
     if (rustIsInFront()) setTimeout(() => onFeedback(canvasId), 5_000).unref()
   }
   try {
-    closeIdleReviews(canvasId)
+    await closeIdleReviews(canvasId)
     /* only a canvas with work is loaded: wake() sweeps every canvas a person
        can edit, and loading them all would undo the per-canvas load */
     if (!actions.pendingWorkAgents(canvasId).length) return
@@ -234,7 +235,7 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
          payable work in front of an agent that had nothing a moment ago */
       idle.clear()
     }
-    closeIdleReviews(canvasId)
+    await closeIdleReviews(canvasId)
   } finally {
     release()
   }
@@ -271,12 +272,12 @@ async function takeLeasedAsks(
   runnerFilter: string,
   runner: Runner,
 ): Promise<ChatMessage[]> {
-  const waiting = actions.waitingAsksFor(canvasId, agentName, payer, runnerFilter)
+  const waiting = await chat.waitingAsksFor(canvasId, agentName, payer, runnerFilter)
   if (waiting.length === 0) return []
   const runIds = new Map(waiting.map((ask) => [ask.id, runLifecycle.chatRun(ask).id]))
   const leased = new Set(await runner.adopt(canvasId, [...runIds.values()]))
   const only = new Set(waiting.filter((ask) => leased.has(runIds.get(ask.id)!)).map((ask) => ask.id))
-  const taken = actions.takeChatAsksFor(canvasId, agentName, payer, runnerFilter, only)
+  const taken = await chat.takeChatAsksFor(canvasId, agentName, payer, runnerFilter, only)
   const takenRuns = new Set(taken.map((ask) => runIds.get(ask.id)))
   for (const id of leased) if (!takenRuns.has(id)) runner.letGo(id)
   return taken
@@ -285,11 +286,11 @@ async function takeLeasedAsks(
 /** The ask that draws, leased then claimed (takeLeasedCards). Undefined when
  *  another process holds it, or somebody stopped it meanwhile. */
 async function takeLeasedDesignAsk(id: string, agentName: string, runner: Runner): Promise<ChatMessage | undefined> {
-  const waiting = actions.waitingDesignAsk(id)
+  const waiting = await chat.waitingDesignAsk(id)
   if (!waiting) return undefined
   const runId = runLifecycle.chatRun(waiting).id
   const leased = (await runner.adopt(waiting.canvasId, [runId])).includes(runId)
-  const taken = leased ? actions.takeDesignAsk(id, agentName) : undefined
+  const taken = leased ? await chat.takeDesignAsk(id, agentName) : undefined
   if (leased && !taken) runner.letGo(runId)
   return taken
 }
@@ -964,7 +965,10 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       () => runState.mutatedFrames,
       () => execTool(block, canvasId, actor, runState),
     )
-    for (const { about, ask } of runState.asked?.splice(0) ?? []) jobs.find((job) => job.id === about)?.ask(ask)
+    for (const { about, ask } of runState.asked?.splice(0) ?? []) {
+      const job = jobs.find((job) => job.id === about)
+      if (job) await job.ask(ask)
+    }
     return result
   }
 
@@ -1336,7 +1340,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       const said = summary || (reminded.saidBefore ?? '')
       if (nothingChanged.length > 0 && said && !canceled()) {
         const question = questionAsk(said.slice(0, MAX_CHAT_TEXT_CHARS))
-        for (const job of nothingChanged) if (askable.includes(job) && !waits(job)) job.ask(question)
+        for (const job of nothingChanged) if (askable.includes(job) && !waits(job)) await job.ask(question)
       }
       const waiting = jobs.filter(waits)
       /* what is settled below: the work that did not end on a question */
@@ -1361,7 +1365,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       if (canceled()) return
       settled = true
       /* however the run ended after it, its question is asked */
-      for (const job of waiting) job.wait()
+      for (const job of waiting) await job.wait()
       /* work that was drawn is for a person to judge. What a check still says
          about it, or that nobody looked at one of its frames, was put to the
          agent once (next): refusing the whole run for it would leave a good
@@ -1370,7 +1374,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         delivered = true
         for (const f of claimed) actions.completeTaskFeedback(f.id)
         settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
-        for (const job of settling) job.done(summary)
+        for (const job of settling) await job.done(summary)
         if (reviewRun) runs.moveRun(reviewRun.id, 'done')
       } else if (settling.length || claimed.length || comments.length) {
         let reason: string
@@ -1403,8 +1407,8 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         for (const f of claimed) actions.failTaskFeedback(f.id, reason)
         settleComments(canvasId, comments, actor, { ok: false, reason }, runState)
         for (const job of settling) {
-          if (failing.includes(job)) job.fail(reason)
-          else job.done(summary)
+          if (failing.includes(job)) await job.fail(reason)
+          else await job.done(summary)
         }
         if (reviewRun) runs.moveRun(reviewRun.id, 'failed', { error: reason })
       }
@@ -1563,8 +1567,8 @@ async function runAgent(
      plan, or start_design, which brings the ask back here to be drawn */
   if (work.chat) return runChat(canvasId, role, payer, picked, actor, stalled, key, runnerFilter, queueRunner)
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
-    const waitingAsk = work.design ? actions.waitingDesignAsk(work.design) : undefined
-    if (waitingAsk) refuseAsk(waitingAsk, actor, NO_ACCOUNT)
+    const waitingAsk = work.design ? await chat.waitingDesignAsk(work.design) : undefined
+    if (waitingAsk) await refuseAsk(waitingAsk, actor, NO_ACCOUNT)
     for (const f of actions.takeFeedbackFor(canvasId, role.name, payer, runnerFilter))
       actions.failTaskFeedback(f.id, NO_ACCOUNT)
     for (const c of actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter))
@@ -1591,7 +1595,7 @@ async function runAgent(
   /* whoever asked may have lost the right to edit since the chat turn */
   const refusal = drawing && drawRefusal(drawing)
   if (refusal) {
-    refuseAsk(drawing, actor, refusal)
+    await refuseAsk(drawing, actor, refusal)
     return 'ran'
   }
   /* comments and feedback alone report to a review run, opened as they are
@@ -1679,7 +1683,7 @@ interface WaitingWork {
   ask?: ChatMessage
 }
 
-function waitingWork(run: Run): WaitingWork | undefined {
+async function waitingWork(run: Run): Promise<WaitingWork | undefined> {
   const { canvasId } = run
   const role = roleByAgentName(run.agent) ?? roleById(DEFAULT_ROLE_ID)!
   if (run.taskId) {
@@ -1688,8 +1692,8 @@ function waitingWork(run: Run): WaitingWork | undefined {
   }
   if (run.chatMessageId) {
     const ask =
-      actions.waitingDesignAsk(run.chatMessageId) ??
-      actions.waitingAsksFor(canvasId, role.name).find((m) => m.id === run.chatMessageId)
+      (await chat.waitingDesignAsk(run.chatMessageId)) ??
+      (await chat.waitingAsksFor(canvasId, role.name)).find((m) => m.id === run.chatMessageId)
     return ask && { role, payer: ask.fromUserId ?? '', pick: ask.runner, ask }
   }
   /* the comments of its own person only: it runs with their rights */
@@ -1709,11 +1713,11 @@ export type ClaimedRun =
  *  canvas is loaded. `here`: this process works it, whatever it runs on. */
 export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun> {
   const run = runs.getRun(runId)
-  const nothing = (): ClaimedRun => {
-    closeIfIdle(runId)
+  const nothing = async (): Promise<ClaimedRun> => {
+    await closeIfIdle(runId)
     return { status: 'nothing' }
   }
-  const work = run?.state === 'queued' ? waitingWork(run) : undefined
+  const work = run?.state === 'queued' ? await waitingWork(run) : undefined
   if (!run || !work) return nothing()
   const { role, payer, pick, card, ask } = work
   const { canvasId } = run
@@ -1727,9 +1731,9 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
   const actor = actions.resolveActor({ name: role.name, kind: 'agent' })
   const connection = runnerKey(pick)
   const cards = card ? actions.takeQueuedCardsFor(canvasId, role.name, payer, connection, new Set([card.id])) : []
-  const drawing = ask?.design ? actions.takeDesignAsk(ask.id, role.name) : undefined
+  const drawing = ask?.design ? await chat.takeDesignAsk(ask.id, role.name) : undefined
   const asks =
-    ask && !ask.design ? actions.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
+    ask && !ask.design ? await chat.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
   const alone = !card && !ask
   const comments = alone ? actions.takeAgentCommentsFor(canvasId, role.name, payer, connection) : []
   const feedback = alone ? actions.takeFeedbackFor(canvasId, role.name, payer, connection) : []
@@ -1738,8 +1742,8 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
 
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
     for (const c of cards) failUnpaidCard(canvasId, c)
-    for (const m of asks) failUnpaidAsk(m)
-    if (drawing) refuseAsk(drawing, actor, NO_ACCOUNT)
+    for (const m of asks) await failUnpaidAsk(m)
+    if (drawing) await refuseAsk(drawing, actor, NO_ACCOUNT)
     for (const c of comments) actions.failComment(c.id, NO_ACCOUNT)
     for (const f of feedback) actions.failTaskFeedback(f.id, NO_ACCOUNT)
     if (alone) runs.moveRun(run.id, 'failed', { error: NO_ACCOUNT })
@@ -1748,7 +1752,7 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
   /* whoever asked may have lost the right to edit since the chat turn */
   const refusal = drawing && drawRefusal(drawing)
   if (refusal) {
-    refuseAsk(drawing, actor, refusal)
+    await refuseAsk(drawing, actor, refusal)
     return { status: 'nothing' }
   }
   const claim = { canvasId, role, payer, picked, actor }
@@ -1795,11 +1799,11 @@ export async function workRun({ id, canvasId }: Pick<LeaseRow, 'id' | 'canvasId'
 
 /** The session of a run at work when this process stopped, as it was saved.
  *  Undefined when there is nothing left to go on with. */
-export function reviveSession(run: Run, saved: SavedSession): Session | undefined {
+export async function reviveSession(run: Run, saved: SavedSession): Promise<Session | undefined> {
   if (run.state !== 'running') return undefined
   const { canvasId } = run
   const card = run.taskId ? actions.getTasks(canvasId).find((t) => t.id === run.taskId && t.queuedBy) : undefined
-  const ask = run.chatMessageId ? actions.findChatMessage(run.chatMessageId) : undefined
+  const ask = run.chatMessageId ? await chat.findChatMessage(run.chatMessageId) : undefined
   const role = roleByAgentName(run.agent) ?? roleById(DEFAULT_ROLE_ID)!
   const claim = {
     canvasId,
@@ -1844,21 +1848,21 @@ function queueReviews(canvasId: string) {
 
 /** A queued run whose work is over leaves the queue: its comments were taken or
  *  withdrawn, or its card or ask ended and the run was not told. */
-function closeIfIdle(runId: string) {
+async function closeIfIdle(runId: string) {
   const run = runs.getRun(runId)
   if (run?.state !== 'queued') return
   const card = run.taskId ? actions.getTasks(run.canvasId).find((t) => t.id === run.taskId) : undefined
-  const ask = run.chatMessageId ? actions.findChatMessage(run.chatMessageId) : undefined
+  const ask = run.chatMessageId ? await chat.findChatMessage(run.chatMessageId) : undefined
   const waits = runs.isReviewRun(run)
-    ? waitingWork(run) !== undefined
+    ? (await waitingWork(run)) !== undefined
     : (card && !card.endedAt && !card.failedAt) || (ask && !ask.answeredAt && !ask.failedAt)
   if (!waits) runs.moveRun(runId, 'stopped', { reason: 'Nothing was left to look at.' })
 }
 
 /** Inline opens a review run as it starts it. One still queued was left by
  *  separate mode: it is worked with its comments, and closed without them. */
-function closeIdleReviews(canvasId: string) {
-  for (const run of runs.openRuns(canvasId)) if (runs.isReviewRun(run)) closeIfIdle(run.id)
+async function closeIdleReviews(canvasId: string) {
+  for (const run of runs.openRuns(canvasId)) if (runs.isReviewRun(run)) await closeIfIdle(run.id)
 }
 
 function failUnpaidCard(canvasId: string, card: AgentTask) {
@@ -1869,9 +1873,9 @@ function failUnpaidCard(canvasId: string, card: AgentTask) {
   actions.failCard(canvasId, card.id, NO_ACCOUNT)
 }
 
-function failUnpaidAsk(ask: ChatMessage) {
+async function failUnpaidAsk(ask: ChatMessage) {
   runs.emit(runLifecycle.chatRun(ask).id, { type: 'error', payload: { reason: NO_ACCOUNT, retryable: false } })
-  actions.failChatAsk(ask.id, NO_ACCOUNT)
+  await chat.failChatAsk(ask.id, NO_ACCOUNT)
 }
 
 /** The definitions of these tools, whichever loop offers them. */
@@ -2220,7 +2224,11 @@ function endChatTurn(runState: RunState) {
 
 /** Take an ask on as design work: checked, kept with the ask, and drawn by
  *  the design loop once the chat turn ends. The text answers the tool call. */
-function startDesign(canvasId: string, runState: RunState, input: Record<string, unknown>): string | Error {
+async function startDesign(
+  canvasId: string,
+  runState: RunState,
+  input: Record<string, unknown>,
+): Promise<string | Error> {
   const open = (runState.chatAsks ?? []).filter((m) => !m.design)
   const ask = open.find((m) => m.id === input.message_id) ?? (open.length === 1 ? open[0] : undefined)
   if (!ask)
@@ -2239,7 +2247,7 @@ function startDesign(canvasId: string, runState: RunState, input: Record<string,
   const missing = named.filter((id) => store.getFrame(id)?.canvasId !== canvasId)
   if (missing.length) return new Error(`no such frame on this canvas: ${missing.join(', ')}`)
   const frameIds = [...new Set(named.length ? named : contextFrameIds(ask.context))].slice(0, MAX_CONTEXT_FRAMES)
-  if (!actions.planAskDesign(ask.id, { brief, frameIds })) return new Error('that ask was stopped meanwhile')
+  if (!(await chat.planAskDesign(ask.id, { brief, frameIds }))) return new Error('that ask was stopped meanwhile')
   endChatTurn(runState)
   return 'design started: your design run takes over from this brief. Your turn is done, say nothing more about it.'
 }
@@ -2274,14 +2282,14 @@ export async function execChatTool(
       }
       const refError = await planReferenceError(clean.screens, runState)
       if (refError) return fail(refError)
-      const message = postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), clean.summary, {
+      const message = await postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), clean.summary, {
         ...clean,
         status: 'proposed',
       })
       if (!message) return fail('could not post to the chat')
       const root = chatThreadId(message)
       /* the new plan supersedes every still-open plan in the thread */
-      actions.reviseChatPlans(canvasId, root, message.id)
+      await chat.reviseChatPlans(canvasId, root, message.id)
       runState.planProposed = true
       askedInChat(runState, root, {
         type: 'plan',
@@ -2292,14 +2300,14 @@ export async function execChatTool(
     case 'ask_in_chat': {
       const question = String(input.question ?? '').trim()
       if (!question) return fail('question required')
-      const message = postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), question)
+      const message = await postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), question)
       if (!message) return fail('could not post to the chat')
       const ask = questionAsk(message.text, input)
       askedInChat(runState, chatThreadId(message), { ...ask, payload: { ...ask.payload, messageId: message.id } })
       return ok('question posted — a human answers in chat; your turn is done')
     }
     case 'start_design': {
-      const started = startDesign(canvasId, runState, input)
+      const started = await startDesign(canvasId, runState, input)
       return started instanceof Error ? fail(started.message) : ok(started)
     }
     case 'find_references': {
@@ -2620,25 +2628,25 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
         /* taken on as design work, however the turn ended after it: the same run
        goes on in the design loop */
         if (m.design) {
-          actions.handAskToDesign(m.id)
+          await chat.handAskToDesign(m.id)
           continue
         }
         if (runLifecycle.openAskOf(askRunIds[i]!)) {
           /* its question or plan is in the thread, however the run ended after it */
-          actions.awaitChatAnswer(m.id)
+          await chat.awaitChatAnswer(m.id)
           continue
         }
         const root = chatThreadId(m)
         if (closing && !posted.has(root)) {
-          postLastLine(canvasId, actor, m, closing, saved !== undefined)
+          await postLastLine(canvasId, actor, m, closing, saved !== undefined)
           posted.add(root)
         }
         if (finished) {
-          actions.answerChatAsk(m.id)
+          await chat.answerChatAsk(m.id)
           continue
         }
         runs.emit(askRunIds[i]!, { type: 'error', payload: { reason, retryable: true } })
-        actions.failChatAsk(m.id, reason)
+        await chat.failChatAsk(m.id, reason)
       }
     },
 
@@ -2670,7 +2678,7 @@ async function runChat(
   /* With no free tier the server's key never pays — the asks still fail
      visibly with the fix, like claimed cards do. */
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
-    for (const m of asks) failUnpaidAsk(m)
+    for (const m of asks) await failUnpaidAsk(m)
     stalled.add(key)
     return 'no-model'
   }

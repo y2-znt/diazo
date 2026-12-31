@@ -27,6 +27,8 @@ vi.mock('../server/resident.ts', async (importOriginal) => {
 })
 
 const actions = await import('../server/actions.ts')
+const runs = await import('../server/runs.ts')
+const runLifecycle = await import('../server/runLifecycle.ts')
 const { store } = await import('../server/store.ts')
 const { execChatTool, chatTools, CHAT_READ_TOOL_NAMES, REPO_TOOLS } = await import('../server/resident.ts')
 const { DEFAULT_ROLE_ID, roleName } = await import('../shared/agents.ts')
@@ -244,6 +246,39 @@ describe('the plan card lifecycle', () => {
   })
 })
 
+describe('a committed answer replayed by Rust', () => {
+  it('counts a repeated answer once and leaves the run working', async () => {
+    const asked = ask('Draw')
+    const run = runs.runForChat(asked.id)!
+    expect(run.state).toBe('queued')
+    actions.takeChatAsksFor(canvasId, AGENT, 'alice', '')
+    runLifecycle.agentAsked([run.id], { type: 'question', payload: { id: 'q1', text: 'One or two?' } })
+    runLifecycle.chatWaits(asked)
+    expect(runs.getRun(run.id)?.state).toBe('needs_input')
+    const events: string[] = []
+    const stop = runs.onRunMoved((moved, from) => events.push(`${from}>${moved.state}`))
+    const answer: ChatMessage = {
+      canvasId,
+      id: 'line-answer',
+      from: 'alice',
+      fromUserId: 'alice',
+      text: 'Two',
+      threadId: asked.id,
+      at: asked.at + 1,
+    }
+    const reopened: ChatMessage = { ...asked, answeredAt: answer.at }
+    actions.rustChatCommitted(answer, [reopened], [run.id])
+    runLifecycle.chatClaimed(asked)
+    actions.rustChatCommitted(answer, [reopened], [run.id])
+    stop()
+    const answers = await runs.readEventsOfTypes(run.id, ['answer'])
+    expect(events).toEqual(['needs_input>queued', 'queued>running'])
+    expect(answers).toHaveLength(1)
+    expect(answers[0]?.payload).toMatchObject({ text: 'Two', by: 'alice', messageId: 'line-answer', questionId: 'q1' })
+    expect(runs.getRun(run.id)?.state).toBe('running')
+  })
+})
+
 describe('a conversation longer than the log', () => {
   /** Lines said in the conversation, by people who ask the agent nothing. */
   const talk = (threadId: string, lines: number) =>
@@ -280,11 +315,11 @@ describe('a conversation longer than the log', () => {
     expect(plans.map(({ id }) => actions.findChatMessage(id)?.plan?.status)).toEqual(['revised', 'proposed'])
   })
 
-  it('does not hear the last word of a run twice when a restart cut it off', () => {
+  it('does not hear the last word of a run twice when a restart cut it off', async () => {
     const first = ask('Start here', 'alice', false)
     const asked = talk(first.id, CHAT_LOG_CAP)
-    postLastLine(canvasId, actor(), asked, 'All done.', false)
-    postLastLine(canvasId, actor(), asked, 'All done.', true)
+    await postLastLine(canvasId, actor(), asked, 'All done.', false)
+    await postLastLine(canvasId, actor(), asked, 'All done.', true)
     expect(actions.getChat(canvasId).filter((line) => line.text === 'All done.')).toHaveLength(1)
   })
 })

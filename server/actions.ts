@@ -16,6 +16,7 @@ import {
   isResumable,
   isReviewRun,
   moveRun,
+  onRunForgotten,
   runForChat,
   runForTask,
   setRunEffort,
@@ -1869,6 +1870,41 @@ function trimChatLog(list: ChatMessage[]): ChatMessage[] {
   const kept = list.filter((m, i) => i < CHAT_LOG_CAP || held.has(m.id))
   for (const m of list.slice(CHAT_LOG_CAP)) if (!held.has(m.id)) chatById.delete(m.id)
   return kept
+}
+
+/** the last line each run was answered with: Rust sends a line again when it
+ *  did not hear back, and a run is answered with it once */
+const answeredWith = new Map<string, string>()
+onRunForgotten((runId) => answeredWith.delete(runId))
+
+/** A chat line and the ask lines reopened by it, committed by the Rust owner
+ *  (DIA-208): Node's memory, runs and wake-up follow, without writing rows. */
+export function rustChatCommitted(
+  message: ChatMessage,
+  reopened: readonly ChatMessage[],
+  answerRunIds: readonly string[],
+): void {
+  const canvasId = message.canvasId
+  const list = chatLog.get(canvasId) ?? []
+  for (const m of [message, ...reopened]) {
+    const index = list.findIndex((item) => item.id === m.id)
+    if (index >= 0) list[index] = m
+    else list.unshift(m)
+    chatById.set(m.id, m)
+  }
+  list.sort((a, b) => b.at - a.at)
+  if (list.length > CHAT_LOG_CAP) {
+    for (const dropped of list.splice(CHAT_LOG_CAP)) chatById.delete(dropped.id)
+  }
+  chatLog.set(canvasId, list)
+  for (const id of answerRunIds) {
+    const run = getRun(id)
+    if (!run || answeredWith.get(id) === message.id) continue
+    answeredWith.set(id, message.id)
+    runLifecycle.answered(run, message)
+  }
+  if (message.forAgent) runLifecycle.chatAsked(message)
+  if (message.forAgent || answerRunIds.length) wakeAgent(canvasId)
 }
 
 /** The ask of an answered run is open again, for the agent to carry on. */

@@ -1,4 +1,4 @@
-import * as actions from './actions.ts'
+import * as chat from './chatOwner.ts'
 import { env } from './env.ts'
 import { Runner, runnerName, type RunExecutor, type RunnerMode } from './runner.ts'
 
@@ -22,9 +22,9 @@ export const residentExecutor: RunExecutor = {
     if (job.run) await workRun(job.run, runner)
     else await sweepCanvas(job.canvasId, runner)
   },
-  timeOut: (runId, reason) => actions.failLostRun(runId, reason),
-  resume: (runId, reason) => actions.resumeLostRun(runId, reason),
-  fail: (runId, reason) => actions.failLostRun(runId, reason),
+  timeOut: (runId, reason) => void chat.failLostRun(runId, reason).catch((err) => console.error('[runner]', err)),
+  resume: (runId, reason) => chat.resumeLostRun(runId, reason),
+  fail: (runId, reason) => void chat.failLostRun(runId, reason).catch((err) => console.error('[runner]', err)),
 }
 
 export const agentRunner = new Runner({

@@ -5,6 +5,7 @@ pub mod agent_default;
 pub mod agent_keys;
 pub mod backgrounds;
 pub mod canvas_access;
+pub mod canvas_chat;
 pub mod canvas_components;
 pub mod canvas_content;
 pub mod canvas_content_edits;

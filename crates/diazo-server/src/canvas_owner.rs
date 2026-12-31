@@ -38,11 +38,11 @@ use crate::{
     },
     canvas_lifecycle::Events,
     canvas_state::{
-        self, CANVAS, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FONTS, FRAME_HTML, FRAMES,
-        GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS, Repairs,
-        SKILLS, TOKENS, attach_fonts, attach_history, column, content_stale, frame_json,
-        is_sign_off, opt_text, parse_base, refusal_json_text, requested_status, statuses_from_db,
-        text,
+        self, CANVAS, CHAT, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FONTS, FRAME_HTML,
+        FRAMES, GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES, REVIEWS,
+        Repairs, SKILLS, TOKENS, attach_chat, attach_fonts, attach_history, column, content_stale,
+        frame_json, is_sign_off, opt_text, parse_base, refusal_json_text, requested_status,
+        statuses_from_db, text,
     },
     database::{Database, pool_wait, reasons},
     jsjson::JsValue,
@@ -60,6 +60,7 @@ const LATEST_VERSIONS: &str = include_str!("../queries/canvas_load_latest_versio
 const PENDING_VERSIONS: &str = include_str!("../queries/canvas_load_pending_versions.sql");
 const FRAME_CANVAS: &str = include_str!("../queries/canvas_edit_frame_canvas.sql");
 const COMMENT_CANVAS: &str = include_str!("../queries/canvas_edit_comment_canvas.sql");
+const CHAT_MESSAGE_CANVAS: &str = include_str!("../queries/chat_message_canvas.sql");
 const PENDING_OF_FRAME: &str = include_str!("../queries/canvas_edit_pending_versions.sql");
 const FRAME_VERSION: &str = include_str!("../queries/frame_version.sql");
 const FRAME_STATUSES: &str = include_str!("../queries/canvas_frame_statuses.sql");
@@ -364,6 +365,11 @@ enum Command {
         reply: oneshot::Sender<OwnerCommentsRead>,
         _busy: Busy,
     },
+    ChatSnapshot {
+        queued_at: Instant,
+        reply: oneshot::Sender<OwnerChatRead>,
+        _busy: Busy,
+    },
     Frame {
         op: Box<FrameRouteOp>,
         streaming: Option<Result<bool, Failure>>,
@@ -446,6 +452,13 @@ pub(crate) enum OwnerCanvasRead {
 
 pub(crate) enum OwnerCommentsRead {
     Answer(String),
+    Refused(Repairs),
+    Missing,
+    Unavailable,
+}
+
+pub(crate) enum OwnerChatRead {
+    State(Box<CanvasState>),
     Refused(Repairs),
     Missing,
     Unavailable,
@@ -1171,6 +1184,40 @@ impl CanvasOwner {
         }
     }
 
+    pub(crate) async fn chat_snapshot(&self, canvas: &str) -> OwnerChatRead {
+        let receiver = match Inner::submit(&self.inner, canvas, false, |busy, queued_at, reply| {
+            Command::ChatSnapshot {
+                queued_at,
+                reply,
+                _busy: busy,
+            }
+        }) {
+            Ok(receiver) => receiver,
+            Err(()) => return OwnerChatRead::Unavailable,
+        };
+        match receiver.await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.inner
+                    .mark_uncertain(canvas, "the canvas owner stopped");
+                self.inner.forget_if_idle(canvas);
+                OwnerChatRead::Unavailable
+            }
+        }
+    }
+
+    pub(crate) async fn chat_canvas(&self, message: &str) -> Result<Option<String>, Failure> {
+        let rows = self
+            .inner
+            .database
+            .owned_rows(CHAT_MESSAGE_CANVAS, &[message])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(text(row, "canvas_id")?))
+    }
+
     /// Runs `work` in the canvas's queue, after the edits already queued and
     /// before the next ones. `work` gets the moment it entered the queue and
     /// answers its response and whether the cached state must be dropped.
@@ -1640,6 +1687,15 @@ impl CanvasActor {
                 } => {
                     self.note_wait(queued_at);
                     let answer = self.comments(queued_at).await;
+                    self.settle(busy, reply, answer);
+                }
+                Command::ChatSnapshot {
+                    queued_at,
+                    reply,
+                    _busy: busy,
+                } => {
+                    self.note_wait(queued_at);
+                    let answer = self.chat_snapshot(queued_at).await;
                     self.settle(busy, reply, answer);
                 }
                 Command::Frame {
@@ -3470,6 +3526,28 @@ impl CanvasActor {
             Err(LoadProblem::Unavailable) => OwnerCommentsRead::Unavailable,
         }
     }
+
+    async fn chat_snapshot(&mut self, queued_at: Instant) -> OwnerChatRead {
+        let mut refreshed = false;
+        loop {
+            if let Err(problem) = self.ensure_loaded(queued_at).await {
+                return match problem {
+                    LoadProblem::Refused(repairs) => OwnerChatRead::Refused(repairs),
+                    LoadProblem::Missing => OwnerChatRead::Missing,
+                    LoadProblem::Unavailable => OwnerChatRead::Unavailable,
+                };
+            }
+            if refreshed || (!self.design_state_stale().await && !self.content_state_stale().await)
+            {
+                break;
+            }
+            refreshed = true;
+            self.clear_state();
+        }
+        OwnerChatRead::State(Box::new(
+            self.state.as_ref().expect("loaded canvas").clone(),
+        ))
+    }
 }
 
 /// Read-only check of every canvas before CANVAS_OWNER=rust flips ownership:
@@ -3499,7 +3577,7 @@ async fn load_canvas(
     canvas: &str,
     base_url: &str,
 ) -> Result<LoadedCanvas, Failure> {
-    let statements: [(&str, &[&str]); 18] = [
+    let statements: [(&str, &[&str]); 19] = [
         (CANVAS, &[canvas]),
         (FRAMES, &[canvas]),
         (FRAME_HTML, &[canvas]),
@@ -3518,12 +3596,14 @@ async fn load_canvas(
         (LATEST_VERSIONS, &[canvas]),
         (PENDING_VERSIONS, &[canvas]),
         (FONTS, &[canvas]),
+        (CHAT, &[canvas]),
     ];
     let rows = database.owned_snapshot(&statements).await?;
     match parse_base(&rows[..14], true)? {
         LoadedCanvas::State(mut state) => {
             attach_history(&mut state, &rows[14], &rows[15], &rows[16])?;
             attach_fonts(&mut state, &rows[17], base_url)?;
+            attach_chat(&mut state, &rows[18])?;
             Ok(LoadedCanvas::State(state))
         }
         LoadedCanvas::Refused(repairs) => Ok(LoadedCanvas::Refused(repairs)),

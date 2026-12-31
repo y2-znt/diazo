@@ -416,7 +416,7 @@ export function canvasOwnerRust(): boolean {
   return env.CANVAS_OWNER === 'rust'
 }
 
-async function askOwner<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function askOwner<T>(method: string, path: string, body?: unknown): Promise<T> {
   const secret = versionsSecret()
   if (!secret || !rustIsInFront()) throw new CanvasOwnerError(0, OWNER_UNAVAILABLE)
   const headers: Record<string, string> = { 'x-diazo-secret': secret }
