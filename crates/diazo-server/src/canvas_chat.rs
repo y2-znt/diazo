@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{
     canvas_access::{CanvasAccess, Role},
-    canvas_content_edits::{ChatAction, ContentOp},
+    canvas_content_edits::{ChatAction, ContentOp, js_to_number},
     canvas_edits::js_string,
     canvas_owner::{CanvasOwner, OwnerChatRead, error_response},
     canvas_state::{CanvasChat, CanvasState},
@@ -50,6 +50,11 @@ pub struct ChatRoutes {
 pub(crate) enum Asked {
     Get { canvas: String },
     Post { canvas: String },
+    EditPlan { message: String },
+    RemovePlanReference { message: String },
+    CancelPlan { message: String },
+    RetryAsk { message: String },
+    StopAsk { message: String },
 }
 
 fn role_denied(need: Role) -> &'static str {
@@ -447,7 +452,213 @@ impl ChatRoutes {
                 no_store(response)
             }
             Asked::Post { canvas } => self.post(&viewer, &canvas, &body, &headers).await,
+            Asked::EditPlan { message } => {
+                let (canvas, _state, _found) = match self.plan_context(&message, &headers).await {
+                    Ok(found) => found,
+                    Err(response) => return response,
+                };
+                if let Err(response) =
+                    gate_role(&self.access, &viewer, &canvas, &headers, Role::Edit).await
+                {
+                    return response;
+                }
+                let op = ContentOp::Chat(ChatAction::EditPlan {
+                    id: message,
+                    body: body.clone(),
+                });
+                self.owner.content_route(&canvas, op, headers).await
+            }
+            Asked::RemovePlanReference { message } => {
+                let (canvas, _state, _found) = match self.plan_context(&message, &headers).await {
+                    Ok(found) => found,
+                    Err(response) => return response,
+                };
+                if let Err(response) =
+                    gate_role(&self.access, &viewer, &canvas, &headers, Role::Edit).await
+                {
+                    return response;
+                }
+                let screen = js_to_number(field(&body, "screen"));
+                let library_id = match field(&body, "libraryId") {
+                    Some(Value::String(id)) if !id.is_empty() => id.clone(),
+                    _ => String::new(),
+                };
+                if !screen.is_finite()
+                    || screen.fract() != 0.0
+                    || screen < 0.0
+                    || library_id.is_empty()
+                {
+                    return fail(
+                        &headers,
+                        StatusCode::BAD_REQUEST,
+                        "screen index and libraryId required",
+                    )
+                    .await;
+                }
+                let op = ContentOp::Chat(ChatAction::RemovePlanReference {
+                    id: message,
+                    screen,
+                    library_id,
+                });
+                self.owner.content_route(&canvas, op, headers).await
+            }
+            Asked::CancelPlan { message } => {
+                let (canvas, _state, _found) = match self.plan_context(&message, &headers).await {
+                    Ok(found) => found,
+                    Err(response) => return response,
+                };
+                if let Err(response) =
+                    gate_role(&self.access, &viewer, &canvas, &headers, Role::Edit).await
+                {
+                    return response;
+                }
+                let op = ContentOp::Chat(ChatAction::CancelPlan {
+                    id: message,
+                    by: viewer.name.clone(),
+                });
+                self.owner.content_route(&canvas, op, headers).await
+            }
+            Asked::RetryAsk { message } => {
+                let (canvas, _found) = match self.ask_context(&message, &headers).await {
+                    Ok(found) => found,
+                    Err(response) => return response,
+                };
+                if let Err(response) =
+                    gate_role(&self.access, &viewer, &canvas, &headers, Role::Edit).await
+                {
+                    return response;
+                }
+                let metered = match self.consume_meter(&viewer.user_id, &headers).await {
+                    Ok(metered) => metered,
+                    Err(response) => return response,
+                };
+                let op = ContentOp::Chat(ChatAction::RetryAsk { id: message });
+                let response = self.owner.content_route(&canvas, op, headers).await;
+                if !response.status().is_success()
+                    && metered
+                    && let Err(error) = self.node.chat_refund(&viewer.user_id).await
+                {
+                    eprintln!("chat allowance refund failed: {error}");
+                }
+                response
+            }
+            Asked::StopAsk { message } => {
+                let (canvas, _found) = match self.ask_context(&message, &headers).await {
+                    Ok(found) => found,
+                    Err(response) => return response,
+                };
+                if let Err(response) =
+                    gate_role(&self.access, &viewer, &canvas, &headers, Role::Edit).await
+                {
+                    return response;
+                }
+                let info = match self.node.chat_stop_info(&message).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("chat stop info failed: {error}");
+                        return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, AWAY)
+                            .await;
+                    }
+                };
+                let waiting = info.get("waiting").and_then(Value::as_bool) == Some(true);
+                let plan_id = info
+                    .get("planMessageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let op = ContentOp::Chat(ChatAction::StopAsk {
+                    id: message,
+                    by: viewer.name.clone(),
+                    waiting,
+                    plan_id,
+                });
+                self.owner.content_route(&canvas, op, headers).await
+            }
         }
+    }
+
+    async fn snapshot(&self, canvas: &str, headers: &HeaderMap) -> Result<CanvasState, Response> {
+        match self.owner.chat_snapshot(canvas).await {
+            OwnerChatRead::State(state) => Ok(*state),
+            OwnerChatRead::Missing => {
+                Err(error_response(headers, StatusCode::NOT_FOUND, "not found").await)
+            }
+            OwnerChatRead::Refused(repairs) => {
+                let body = crate::canvas_state::refusal_json_text(&repairs);
+                match Json::from_text(body) {
+                    Ok(json) => Err(json.changed_status(headers, StatusCode::CONFLICT).await),
+                    Err(_) => Err(StatusCode::CONFLICT.into_response()),
+                }
+            }
+            OwnerChatRead::Unavailable => {
+                Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await)
+            }
+        }
+    }
+
+    async fn message_canvas(
+        &self,
+        id: &str,
+        headers: &HeaderMap,
+        missing: &'static str,
+    ) -> Result<String, Response> {
+        match self.owner.chat_canvas(id).await {
+            Ok(Some(canvas)) => Ok(canvas),
+            Ok(None) => Err(error_response(headers, StatusCode::NOT_FOUND, missing).await),
+            Err(error) => {
+                eprintln!("chat message canvas lookup failed: {error}");
+                Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await)
+            }
+        }
+    }
+
+    async fn plan_context(
+        &self,
+        id: &str,
+        headers: &HeaderMap,
+    ) -> Result<(String, CanvasState, CanvasChat), Response> {
+        let canvas = self.message_canvas(id, headers, "plan not found").await?;
+        let state = self.snapshot(&canvas, headers).await?;
+        let Some(message) = state.chat.iter().find(|chat| chat.id == id).cloned() else {
+            return Err(error_response(headers, StatusCode::NOT_FOUND, "plan not found").await);
+        };
+        if message.plan.is_none() {
+            return Err(error_response(headers, StatusCode::NOT_FOUND, "plan not found").await);
+        }
+        Ok((canvas, state, message))
+    }
+
+    async fn ask_context(
+        &self,
+        id: &str,
+        headers: &HeaderMap,
+    ) -> Result<(String, CanvasChat), Response> {
+        let canvas = self.message_canvas(id, headers, "ask not found").await?;
+        let state = self.snapshot(&canvas, headers).await?;
+        let Some(message) = state
+            .chat
+            .iter()
+            .find(|chat| chat.id == id && chat.for_agent)
+            .cloned()
+        else {
+            return Err(error_response(headers, StatusCode::NOT_FOUND, "ask not found").await);
+        };
+        Ok((canvas, message))
+    }
+
+    async fn consume_meter(&self, user_id: &str, headers: &HeaderMap) -> Result<bool, Response> {
+        let gate = match self.node.chat_consume(user_id).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("chat allowance failed: {error}");
+                return Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await);
+            }
+        };
+        if gate.get("ok").and_then(Value::as_bool) != Some(true) {
+            let used = gate.get("used").and_then(Value::as_u64).unwrap_or(0);
+            let limit = gate.get("limit").and_then(Value::as_u64).unwrap_or(0);
+            return Err(resident_limit_response(headers, used, limit).await);
+        }
+        Ok(gate.get("metered").and_then(Value::as_bool) == Some(true))
     }
 
     async fn post(
@@ -858,6 +1069,52 @@ pub(crate) fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
         {
             Some(Asked::Post {
                 canvas: express_route::param(canvas)?,
+            })
+        }
+        (&Method::PATCH, [api, chat, message, plan])
+            if express_route::literal(api, "api")
+                && express_route::literal(chat, "chat")
+                && express_route::literal(plan, "plan") =>
+        {
+            Some(Asked::EditPlan {
+                message: express_route::param(message)?,
+            })
+        }
+        (&Method::DELETE, [api, chat, message, plan, references])
+            if express_route::literal(api, "api")
+                && express_route::literal(chat, "chat")
+                && express_route::literal(plan, "plan")
+                && express_route::literal(references, "references") =>
+        {
+            Some(Asked::RemovePlanReference {
+                message: express_route::param(message)?,
+            })
+        }
+        (&Method::POST, [api, chat, message, cancel])
+            if express_route::literal(api, "api")
+                && express_route::literal(chat, "chat")
+                && express_route::literal(cancel, "cancel") =>
+        {
+            Some(Asked::CancelPlan {
+                message: express_route::param(message)?,
+            })
+        }
+        (&Method::POST, [api, chat, message, retry])
+            if express_route::literal(api, "api")
+                && express_route::literal(chat, "chat")
+                && express_route::literal(retry, "retry") =>
+        {
+            Some(Asked::RetryAsk {
+                message: express_route::param(message)?,
+            })
+        }
+        (&Method::POST, [api, chat, message, stop])
+            if express_route::literal(api, "api")
+                && express_route::literal(chat, "chat")
+                && express_route::literal(stop, "stop") =>
+        {
+            Some(Asked::StopAsk {
+                message: express_route::param(message)?,
             })
         }
         _ => None,

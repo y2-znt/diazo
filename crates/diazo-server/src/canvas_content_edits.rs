@@ -190,6 +190,28 @@ pub(crate) enum ChatAction {
     Thread {
         root_id: String,
     },
+    EditPlan {
+        id: String,
+        body: Value,
+    },
+    RemovePlanReference {
+        id: String,
+        screen: f64,
+        library_id: String,
+    },
+    CancelPlan {
+        id: String,
+        by: String,
+    },
+    RetryAsk {
+        id: String,
+    },
+    StopAsk {
+        id: String,
+        by: String,
+        waiting: bool,
+        plan_id: Option<String>,
+    },
 }
 
 impl ContentOp {
@@ -293,8 +315,8 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `Number(value)` for the metadata patch of a guideline.
-fn js_to_number(value: Option<&Value>) -> f64 {
+/// `Number(value)` for guideline coordinates, plan sizes and screen indices.
+pub(crate) fn js_to_number(value: Option<&Value>) -> f64 {
     match value {
         None => f64::NAN,
         Some(Value::Null) => 0.0,
@@ -307,11 +329,7 @@ fn js_to_number(value: Option<&Value>) -> f64 {
         }
         Some(Value::Number(number)) => number.as_f64().unwrap_or(f64::NAN),
         Some(Value::String(text)) => parse_js_number(text),
-        Some(Value::Array(items)) => match items.as_slice() {
-            [] => 0.0,
-            [one] => js_to_number(Some(one)),
-            _ => f64::NAN,
-        },
+        Some(array @ Value::Array(_)) => parse_js_number(&js_string(array)),
         Some(Value::Object(_)) => f64::NAN,
     }
 }
@@ -336,10 +354,17 @@ fn parse_js_number(raw: &str) -> f64 {
         ("0B", 2),
     ] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
-            if !rest.is_empty() && rest.bytes().all(|byte| (byte as char).is_digit(radix)) {
-                return f64::from(u32::from_str_radix(rest, radix).unwrap_or(0));
+            if rest.is_empty() {
+                return f64::NAN;
             }
-            return f64::NAN;
+            let mut value = 0.0;
+            for digit in rest.chars() {
+                let Some(n) = digit.to_digit(radix) else {
+                    return f64::NAN;
+                };
+                value = value * f64::from(radix) + f64::from(n);
+            }
+            return value;
         }
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
@@ -2543,6 +2568,247 @@ fn open_plan(plan: &JsValue) -> bool {
     )
 }
 
+fn plan_status(plan: &JsValue) -> &str {
+    plan.get("status")
+        .and_then(JsValue::as_str)
+        .unwrap_or("undefined")
+}
+
+fn js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+fn clean_plan_text(value: Option<&Value>, max: usize) -> Option<String> {
+    match value {
+        Some(Value::String(text)) => {
+            let clean = js_trim(text);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(slice_utf16(clean, max).to_owned())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn nullish<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    first: &str,
+    second: &str,
+) -> Option<&'a Value> {
+    match map.get(first) {
+        None | Some(Value::Null) => map.get(second),
+        Some(value) => Some(value),
+    }
+}
+
+fn clean_plan_reference(value: &Value) -> Option<JsValue> {
+    let raw = value.as_object()?;
+    let canvas_id = clean_plan_text(nullish(raw, "canvas_id", "canvasId"), 60)?;
+    let frame_id = clean_plan_text(nullish(raw, "frame_id", "frameId"), 60)?;
+    let label = clean_plan_text(raw.get("label"), 120)?;
+    let why = clean_plan_text(raw.get("why"), 300)?;
+    let library_id = clean_plan_text(nullish(raw, "library_id", "libraryId"), 60)
+        .unwrap_or_else(|| format!("{canvas_id}:{frame_id}"));
+    let mut fields = vec![
+        ("libraryId", JsValue::from(library_id)),
+        ("canvasId", JsValue::from(canvas_id)),
+        ("frameId", JsValue::from(frame_id)),
+        ("label", JsValue::from(label)),
+        ("why", JsValue::from(why)),
+    ];
+    if let Some(item_id) = clean_plan_text(nullish(raw, "item_id", "itemId"), 60) {
+        fields.push(("itemId", JsValue::from(item_id)));
+    }
+    Some(JsValue::object(fields))
+}
+
+fn clean_plan_references(value: Option<&Value>) -> Vec<JsValue> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(clean_plan_reference)
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn clean_plan_screen(value: &Value) -> Option<JsValue> {
+    let raw = value.as_object()?;
+    let name = clean_plan_text(raw.get("name"), 120)?;
+    let outline = clean_plan_text(raw.get("outline"), 2000)?;
+    let width = js_to_number(raw.get("width"));
+    let height = js_to_number(raw.get("height"));
+    if !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let width = js_round(width).clamp(64.0, 8192.0);
+    let height = js_round(height).clamp(64.0, 8192.0);
+    let reuse: Vec<JsValue> = raw
+        .get("reuse")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| clean_plan_text(Some(item), 300))
+                .take(12)
+                .map(JsValue::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let references = clean_plan_references(raw.get("references"));
+    let mut fields = vec![
+        ("name", JsValue::from(name)),
+        ("outline", JsValue::from(outline)),
+        ("width", JsValue::from(width)),
+        ("height", JsValue::from(height)),
+    ];
+    if !reuse.is_empty() {
+        fields.push(("reuse", JsValue::Array(reuse)));
+    }
+    if !references.is_empty() {
+        fields.push(("references", JsValue::Array(references)));
+    }
+    Some(JsValue::object(fields))
+}
+
+fn clean_chat_plan(value: Option<&Value>) -> Option<JsValue> {
+    let raw = value?.as_object()?;
+    let summary = clean_plan_text(raw.get("summary"), 2000)?;
+    let screens: Vec<JsValue> = raw
+        .get("screens")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(clean_plan_screen)
+                .take(12)
+                .collect()
+        })
+        .unwrap_or_default();
+    if screens.is_empty() {
+        return None;
+    }
+    let questions: Vec<JsValue> = nullish(raw, "open_questions", "openQuestions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| clean_plan_text(Some(item), 500))
+                .take(8)
+                .map(JsValue::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut fields = vec![
+        ("summary", JsValue::from(summary)),
+        ("screens", JsValue::Array(screens)),
+    ];
+    if !questions.is_empty() {
+        fields.push(("openQuestions", JsValue::Array(questions)));
+    }
+    Some(JsValue::object(fields))
+}
+
+fn remove_plan_reference(plan: &JsValue, screen_index: usize, library_id: &str) -> Option<JsValue> {
+    let JsValue::Object(fields) = plan else {
+        return None;
+    };
+    let screens = fields
+        .iter()
+        .find(|(key, _)| key == "screens")
+        .and_then(|(_, value)| value.as_array())?;
+    let screen = screens.get(screen_index)?;
+    let references = screen.get("references").and_then(JsValue::as_array)?;
+    if !references
+        .iter()
+        .any(|reference| reference.get("libraryId").and_then(JsValue::as_str) == Some(library_id))
+    {
+        return None;
+    }
+    let remaining: Vec<JsValue> = references
+        .iter()
+        .filter(|reference| {
+            reference.get("libraryId").and_then(JsValue::as_str) != Some(library_id)
+        })
+        .cloned()
+        .collect();
+    let next_screens: Vec<JsValue> = screens
+        .iter()
+        .enumerate()
+        .map(|(index, screen)| {
+            if index != screen_index {
+                return screen.clone();
+            }
+            let JsValue::Object(mut fields) = screen.clone() else {
+                return screen.clone();
+            };
+            if remaining.is_empty() {
+                fields.retain(|(key, _)| key != "references");
+            } else if let Some((_, value)) = fields.iter_mut().find(|(key, _)| key == "references")
+            {
+                *value = JsValue::Array(remaining.clone());
+            } else {
+                fields.push(("references".to_owned(), JsValue::Array(remaining.clone())));
+            }
+            JsValue::Object(fields)
+        })
+        .collect();
+    let mut next_fields = fields.clone();
+    for (key, value) in &mut next_fields {
+        if key == "status" {
+            *value = JsValue::from("approved");
+        } else if key == "screens" {
+            *value = JsValue::Array(next_screens.clone());
+        }
+    }
+    Some(JsValue::Object(next_fields))
+}
+
+fn chat_thread_json(state: &CanvasState, root_id: &str) -> Vec<JsValue> {
+    let mut thread: Vec<&CanvasChat> = state
+        .chat
+        .iter()
+        .filter(|chat| chat_thread_id(chat) == root_id)
+        .collect();
+    thread.sort_by_key(|chat| chat.at);
+    thread.iter().map(|chat| chat_json(chat)).collect()
+}
+
+fn chat_action_sync(
+    canvas: &str,
+    action: &str,
+    message: &JsValue,
+    thread: Option<&[JsValue]>,
+    plan_message: Option<&JsValue>,
+    plan_thread: Option<&[JsValue]>,
+    by: Option<&str>,
+) -> String {
+    let mut fields = vec![
+        ("kind", JsValue::from("chat-action")),
+        ("canvasId", JsValue::from(canvas)),
+        ("action", JsValue::from(action)),
+        ("chatMessage", message.clone()),
+    ];
+    if let Some(thread) = thread {
+        fields.push(("chatThread", JsValue::Array(thread.to_vec())));
+    }
+    if let Some(plan_message) = plan_message {
+        fields.push(("planMessage", plan_message.clone()));
+    }
+    if let Some(plan_thread) = plan_thread {
+        fields.push(("planThread", JsValue::Array(plan_thread.to_vec())));
+    }
+    if let Some(by) = by {
+        fields.push(("by", JsValue::from(by)));
+    }
+    JsValue::object(fields).to_json()
+}
+
 fn apply_chat_action(
     next: &mut CanvasState,
     action: &ChatAction,
@@ -2936,6 +3202,225 @@ fn apply_chat_action(
                 kind: ContentKind::Json { read: false },
                 messages,
                 sync: Vec::new(),
+            })
+        }
+        ChatAction::EditPlan { id, body } => {
+            let Some(index) = chat_index(next, id) else {
+                return Err(ContentFailure::NotFound("plan not found".to_owned()));
+            };
+            let Some(plan) = next.chat[index].plan.clone() else {
+                return Err(ContentFailure::NotFound("plan not found".to_owned()));
+            };
+            let Some(mut clean) = clean_chat_plan(field(body, "plan")) else {
+                return Err(ContentFailure::Invalid("not a plan".to_owned()));
+            };
+            if !open_plan(&plan) {
+                return Err(ContentFailure::Conflict(format!(
+                    "plan is {}",
+                    plan_status(&plan)
+                )));
+            }
+            if let JsValue::Object(fields) = &mut clean {
+                fields.push(("status".to_owned(), JsValue::from("approved")));
+            }
+            let chat = &mut next.chat[index];
+            chat.plan = Some(clean);
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            let sync = chat_action_sync(&next.id, "plan-edited", &json, None, None, None, None);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: vec![sync],
+            })
+        }
+        ChatAction::RemovePlanReference {
+            id,
+            screen,
+            library_id,
+        } => {
+            let Some(index) = chat_index(next, id) else {
+                return Err(ContentFailure::NotFound(
+                    "reference not found or plan is closed".to_owned(),
+                ));
+            };
+            let Some(plan) = next.chat[index].plan.clone() else {
+                return Err(ContentFailure::NotFound(
+                    "reference not found or plan is closed".to_owned(),
+                ));
+            };
+            if !open_plan(&plan) {
+                return Err(ContentFailure::NotFound(
+                    "reference not found or plan is closed".to_owned(),
+                ));
+            }
+            let valid_index = screen.is_finite()
+                && screen.fract() == 0.0
+                && *screen >= 0.0
+                && *screen <= usize::MAX as f64;
+            let Some(updated) = valid_index
+                .then(|| remove_plan_reference(&plan, *screen as usize, library_id))
+                .flatten()
+            else {
+                return Err(ContentFailure::NotFound(
+                    "reference not found or plan is closed".to_owned(),
+                ));
+            };
+            let chat = &mut next.chat[index];
+            chat.plan = Some(updated);
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            let sync = chat_action_sync(&next.id, "plan-referenced", &json, None, None, None, None);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: vec![sync],
+            })
+        }
+        ChatAction::CancelPlan { id, by } => {
+            let Some(index) = chat_index(next, id) else {
+                return Err(ContentFailure::NotFound("plan not found".to_owned()));
+            };
+            let Some(plan) = next.chat[index].plan.clone() else {
+                return Err(ContentFailure::NotFound("plan not found".to_owned()));
+            };
+            if !open_plan(&plan) {
+                return Err(ContentFailure::Conflict(format!(
+                    "plan is {}",
+                    plan_status(&plan)
+                )));
+            }
+            let root_id = chat_thread_id(&next.chat[index]).to_owned();
+            let chat = &mut next.chat[index];
+            chat.plan = Some(set_plan_status(&plan, "canceled"));
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            let thread = chat_thread_json(next, &root_id);
+            let sync = chat_action_sync(
+                &next.id,
+                "plan-canceled",
+                &json,
+                Some(&thread),
+                None,
+                None,
+                Some(by),
+            );
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: vec![sync],
+            })
+        }
+        ChatAction::RetryAsk { id } => {
+            let Some(index) = chat_index(next, id) else {
+                return Err(ContentFailure::Conflict(
+                    "ask is not waiting for a retry".to_owned(),
+                ));
+            };
+            let eligible = {
+                let chat = &next.chat[index];
+                chat.for_agent && chat.answered_at.is_none() && chat.failed_at.is_some()
+            };
+            if !eligible {
+                return Err(ContentFailure::Conflict(
+                    "ask is not waiting for a retry".to_owned(),
+                ));
+            }
+            let chat = &mut next.chat[index];
+            chat.failed_at = None;
+            chat.failure_reason = None;
+            chat.claimed_by = None;
+            chat.claimed_at = None;
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            let sync = chat_action_sync(&next.id, "ask-retried", &json, None, None, None, None);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: vec![sync],
+            })
+        }
+        ChatAction::StopAsk {
+            id,
+            by,
+            waiting,
+            plan_id,
+        } => {
+            let Some(index) = chat_index(next, id) else {
+                return Err(ContentFailure::Conflict(
+                    "ask is not waiting or running".to_owned(),
+                ));
+            };
+            let eligible = {
+                let chat = &next.chat[index];
+                chat.for_agent
+                    && chat.failed_at.is_none()
+                    && (chat.answered_at.is_none() || *waiting)
+            };
+            if !eligible {
+                return Err(ContentFailure::Conflict(
+                    "ask is not waiting or running".to_owned(),
+                ));
+            }
+            let reason = format!("Stopped by {by}.");
+            let stopped_json = {
+                let chat = &mut next.chat[index];
+                chat.answered_at = None;
+                chat.failed_at = Some(now);
+                chat.failure_reason = Some(reason);
+                chat_json(chat)
+            };
+            let stopped_step = chat_upsert_step(&next.chat[index]);
+            let mut steps = vec![stopped_step];
+            let mut messages = vec![chat_message(&next.chat[index])];
+            let mut plan_message = None;
+            let mut plan_thread = None;
+            if *waiting
+                && let Some(plan_id) = plan_id
+                && let Some(plan_index) = chat_index(next, plan_id)
+                && let Some(plan) = next.chat[plan_index].plan.clone()
+                && open_plan(&plan)
+            {
+                let root_id = chat_thread_id(&next.chat[plan_index]).to_owned();
+                let chat = &mut next.chat[plan_index];
+                chat.plan = Some(set_plan_status(&plan, "canceled"));
+                steps.push(chat_upsert_step(chat));
+                messages.push(chat_message(chat));
+                plan_message = Some(chat_json(chat));
+                plan_thread = Some(chat_thread_json(next, &root_id));
+            }
+            let sync = chat_action_sync(
+                &next.id,
+                "ask-stopped",
+                &stopped_json,
+                None,
+                plan_message.as_ref(),
+                plan_thread.as_deref(),
+                Some(by),
+            );
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps,
+                body: stopped_json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages,
+                sync: vec![sync],
             })
         }
         ChatAction::Message { id } => {
