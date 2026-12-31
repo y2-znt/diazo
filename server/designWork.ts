@@ -2,6 +2,7 @@ import type { RunAsk } from '../shared/runs.ts'
 import type { Actor, AgentTask, ChatMessage } from '../shared/types.ts'
 import { framePageId } from '../shared/pages.ts'
 import { canEditCanvas } from './access.ts'
+import { findChatMessage, getTasks } from './actions.ts'
 import { postAgentChat, postLastLine } from './agentChat.ts'
 import * as chat from './chatOwner.ts'
 import * as task from './taskOwner.ts'
@@ -49,7 +50,11 @@ export function cardJob(canvasId: string, card: AgentTask, actor: Actor): Design
     runId,
     label: `the card “${cutText(card.status, LABEL_CHARS)}”`,
     text: card.status,
-    over: () => Boolean(card.failedAt || card.endedAt),
+    /* Rust gives the worker a copy: read the card Node keeps in step. */
+    over: () => {
+      const current = getTasks(canvasId).find((item) => item.id === card.id)
+      return Boolean(current?.failedAt || current?.endedAt)
+    },
     ask: (question) => runLifecycle.agentAsked([runId], question),
     wait: async () => {
       await task.awaitCardAnswer(canvasId, card.id, actor.name)
@@ -74,7 +79,10 @@ export function askJob(ask: ChatMessage, actor: Actor, revived = false): DesignJ
     runId,
     label: `the ask “${cutText(ask.text, LABEL_CHARS)}”`,
     text: [ask.text, ask.design?.brief ?? ''].join('\n'),
-    over: () => Boolean(ask.failedAt || ask.answeredAt),
+    over: () => {
+      const current = findChatMessage(ask.id)
+      return Boolean(current?.failedAt || current?.answeredAt)
+    },
     ask: async (question) => {
       const line = await postAgentChat(canvasId, actor, ask, question.payload.text)
       runLifecycle.agentAsked(

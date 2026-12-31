@@ -1660,7 +1660,8 @@ async function workDesign(claim: DesignClaim): Promise<'done' | 'owner-down'> {
         await task.failCard(canvasId, c.id, 'Diazo hit a snag before finishing. Retry when you are ready.')
     }
     if (claim.feedback.length === 0 && claim.comments.length === 0 && session.runIds.length === 0) {
-      session.close(repoCards.every((c) => c.endedAt) ? 'done' : 'failed')
+      const current = actions.getTasks(canvasId)
+      session.close(repoCards.every((c) => current.some((t) => t.id === c.id && t.endedAt)) ? 'done' : 'failed')
       return 'done'
     }
   }

@@ -222,6 +222,22 @@ function resumes(run: Run | undefined): boolean {
   return run?.state === 'running' && isResumable(run)
 }
 
+export interface InterruptedTaskWrite {
+  canvasId: string
+  id: string
+  endedAt?: number
+  failedAt?: number
+  failureReason?: string
+}
+
+let interruptedTaskWrites: InterruptedTaskWrite[] = []
+
+export function takeInterruptedTaskWrites(): InterruptedTaskWrite[] {
+  const writes = interruptedTaskWrites
+  interruptedTaskWrites = []
+  return writes
+}
+
 /** Work that was mid-flight when the process last died (deploy, crash,
  *  dev restart) and that nothing will resume: at boot it becomes a visible,
  *  retryable failure instead of sitting "in progress" forever. A card or an
@@ -242,7 +258,17 @@ function failInterruptedWork() {
         /* a live status row from the dead process — just close it out */
         t.endedAt = now
       }
-      if (env.CANVAS_OWNER !== 'rust') persist.saveTask(canvasId, t)
+      if (env.CANVAS_OWNER === 'rust') {
+        interruptedTaskWrites.push({
+          canvasId,
+          id: t.id,
+          ...(t.endedAt !== undefined ? { endedAt: t.endedAt } : {}),
+          ...(t.failedAt !== undefined ? { failedAt: t.failedAt } : {}),
+          ...(t.failureReason !== undefined ? { failureReason: t.failureReason } : {}),
+        })
+      } else {
+        persist.saveTask(canvasId, t)
+      }
     }
   }
   for (const [, list] of feedbackLog) {

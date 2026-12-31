@@ -213,6 +213,13 @@ pub(crate) struct CanvasTask {
     pub run_started_at: Option<i64>,
 }
 
+pub(crate) struct ReconcileTask {
+    pub id: String,
+    pub ended_at: Option<i64>,
+    pub failed_at: Option<i64>,
+    pub failure_reason: Option<String>,
+}
+
 pub(crate) struct AddCardAction {
     pub title: String,
     pub from: String,
@@ -276,6 +283,9 @@ pub(crate) enum TaskAction {
     SetStatus {
         actor: ActorFields,
         status: String,
+    },
+    Reconcile {
+        tasks: Vec<ReconcileTask>,
     },
 }
 
@@ -1471,6 +1481,57 @@ pub(crate) fn apply_task_action(
             })
         }
         TaskAction::SetStatus { actor, status } => apply_set_status(next, actor, status, now),
+        TaskAction::Reconcile { tasks } => {
+            let mut steps = Vec::new();
+            for entry in tasks {
+                let Some(index) = next.tasks.iter().position(|task| task.id == entry.id) else {
+                    continue;
+                };
+                let mut task = next.tasks[index].clone();
+                let mut dirty = false;
+                if let Some(ended_at) = entry.ended_at
+                    && task.ended_at != Some(ended_at)
+                {
+                    task.ended_at = Some(ended_at);
+                    dirty = true;
+                }
+                if let Some(failed_at) = entry.failed_at
+                    && task.failed_at != Some(failed_at)
+                {
+                    task.failed_at = Some(failed_at);
+                    dirty = true;
+                }
+                if let Some(reason) = &entry.failure_reason
+                    && task.failure_reason.as_deref() != Some(reason.as_str())
+                {
+                    task.failure_reason = Some(reason.clone());
+                    dirty = true;
+                }
+                if dirty {
+                    next.tasks[index] = task.clone();
+                    steps.push(task_upsert_step(&next.id, &task));
+                }
+            }
+            if steps.is_empty() {
+                Ok(ContentApplied {
+                    state: None,
+                    steps: Vec::new(),
+                    body: "null".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                })
+            } else {
+                Ok(ContentApplied {
+                    state: Some(next.clone()),
+                    steps,
+                    body: "null".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                })
+            }
+        }
     }
 }
 

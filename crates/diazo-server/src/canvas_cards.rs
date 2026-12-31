@@ -241,6 +241,9 @@ impl CardRoutes {
             Ok(found) => found,
             Err(response) => return response,
         };
+        if let Err(response) = gate_role(&self.access, viewer, &canvas, headers, Role::Edit).await {
+            return response;
+        }
         let plan = message.plan.clone().unwrap_or(JsValue::Null);
         let status = plan
             .get("status")
@@ -250,9 +253,6 @@ impl CardRoutes {
         if !matches!(status.as_str(), "proposed" | "approved") {
             return error_message(headers, StatusCode::CONFLICT, &format!("plan is {status}"))
                 .await;
-        }
-        if let Err(response) = gate_role(&self.access, viewer, &canvas, headers, Role::Edit).await {
-            return response;
         }
         let screen_count = plan
             .get("screens")
@@ -454,11 +454,14 @@ impl CardRoutes {
             Ok(state) => state,
             Err(response) => return response,
         };
-        let outside = state
+        let Some(card) = state
             .tasks
             .iter()
             .find(|task| task.id == card_id && task.queued_by.is_some())
-            .is_some_and(|task| task.route.is_some());
+        else {
+            return error_message(headers, StatusCode::NOT_FOUND, "card not found").await;
+        };
+        let outside = card.route.is_some();
         let mut held_task = None;
         if !outside {
             match self.consume(&viewer.user_id, headers).await {
@@ -577,6 +580,29 @@ impl CardRoutes {
                         thread_id: optional_string(body, "threadId"),
                     },
                 )))
+            }
+            "reconcile" => {
+                let tasks = field(body, "tasks")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                let id = item.get("id")?.as_str()?.to_owned();
+                                Some(crate::canvas_tasks::ReconcileTask {
+                                    id,
+                                    ended_at: item.get("endedAt").and_then(Value::as_i64),
+                                    failed_at: item.get("failedAt").and_then(Value::as_i64),
+                                    failure_reason: item
+                                        .get("failureReason")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                task_op(TaskAction::Reconcile { tasks })
             }
             "set-route" => {
                 let Some(choice) = parse_card_route(field(body, "choice")) else {

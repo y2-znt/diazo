@@ -193,6 +193,11 @@ describe.skipIf(!available)('Rust plan launch and board cards on Postgres', () =
       expect(history.find((message) => message.plan)?.plan?.status).toBe('launched')
       const again = await owner.post('/api/chat/plan-big/launch')
       expect([again.status, await again.json()]).toEqual([409, { error: 'plan is launched' }])
+      const stranger = await other.post('/api/chat/plan-big/launch')
+      expect([stranger.status, await stranger.json()]).toEqual([
+        403,
+        { error: 'this canvas is private — ask the owner for access' },
+      ])
     } finally {
       roomOpen.close()
     }
@@ -282,7 +287,9 @@ describe.skipIf(!available)('Rust plan launch and board cards on Postgres', () =
     expect(await done.json()).toMatchObject({ endedAt: expect.any(Number) })
     expect((await other.post(`${base}/missing/done`)).status).toBe(404)
     expect((await other.post(`${base}/missing/stop`)).status).toBe(404)
+    const beforeMissing = await allowance(other)
     expect((await other.post(`${base}/missing/retry`)).status).toBe(404)
+    expect(await allowance(other)).toEqual(beforeMissing)
   })
 
   it('meters retry back to the resident and keeps held tasks on the card', async () => {

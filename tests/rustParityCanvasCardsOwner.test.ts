@@ -222,4 +222,130 @@ describe.skipIf(!available)('board cards through Rust and the Node worker', () =
       await db.remove()
     }
   })
+
+  it('stops a card that is mid-run and never applies its next edit', async () => {
+    const db = await startPostgresDatabase(url || local!.url)
+    const file = versionsFile()
+    let server: Server | undefined
+    const html = '<!doctype html><html><body><h1>Hello</h1></body></html>'
+    let release = () => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    let entered = () => {}
+    const started = new Promise<void>((resolve) => (entered = resolve))
+    let calls = 0
+    try {
+      await auditTasks(db)
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const owner = await signIn(server, 'cards-stop@test.dev', 'Owner')
+      const created = await owner.post('/api/canvases', { name: 'Stop cards' })
+      expect(created.status).toBe(200)
+      const canvas = (await created.json()) as { id: string }
+      const frame = (await (
+        await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Home', width: 800, height: 600, html })
+      ).json()) as { id: string }
+      stub.says(async (turn) => {
+        calls++
+        if (turn.since.length === 0) {
+          entered()
+          await gate
+          return {
+            calls: [{ name: 'edit_frame_html', args: { frame_id: frame.id, find: 'Hello', replace: 'Hi' } }],
+          }
+        }
+        return { text: 'Done.' }
+      })
+      const queued = await owner.post(`/api/canvases/${canvas.id}/cards`, { title: 'Stop this card' })
+      expect(queued.status, await queued.clone().text()).toBe(200)
+      const card = (await queued.json()) as { id: string }
+      await started
+      const stopped = await owner.post(`/api/canvases/${canvas.id}/cards/${card.id}/stop`)
+      expect(stopped.status, await stopped.clone().text()).toBe(200)
+      release()
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      expect(calls).toBe(1)
+      const [row] = await db.pg.query<{ html: string }>('select html from frames where id=$1', [frame.id])
+      expect(row?.html).toContain('Hello')
+      expect(row?.html).not.toContain('Hi')
+    } finally {
+      release()
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('reconciles interrupted cards and status tasks in Rust at boot', async () => {
+    const db = await startPostgresDatabase(url || local!.url)
+    let first: Server | undefined
+    let second: Server | undefined
+    try {
+      await auditTasks(db)
+      first = await boot(nodeEnv(db, versionsFile()), undefined, inject('templateDir'))
+      const owner = await signIn(first, 'cards-boot@test.dev', 'Owner')
+      const created = await owner.post('/api/canvases', { name: 'Boot tasks' })
+      expect(created.status).toBe(200)
+      const canvas = (await created.json()) as { id: string }
+      const cookies = new Map(owner.cookies)
+      first.stop()
+      await first.stopped
+      first = undefined
+      const now = Date.now()
+      await db.pg.query(
+        `insert into tasks (id, canvas_id, agent_name, color, status, started_at, auto, queued_by, queued_by_user_id, pipeline, stage, claimed_at)
+         values ('boot-task', $1, 'Diazo', '#E8650A', 'Interrupted card', $2, false, 'Owner', 'boot-user', 'doop', 0, $2)`,
+        [canvas.id, now],
+      )
+      await db.pg.query(
+        `insert into runs (id, canvas_id, kind, agent, owner_name, state, title, attempt, tokens_in, tokens_out, created_at, task_id, lease_until)
+         values ('boot-run', $1, 'task', 'Diazo', 'Owner', 'failed', 'Interrupted card', 1, 0, 0, $2, 'boot-task', 0)`,
+        [canvas.id, now - 10],
+      )
+      await db.pg.query(
+        `insert into tasks (id, canvas_id, agent_name, color, status, started_at, auto)
+         values ('boot-status', $1, 'Diazo', '#E8650A', 'Thinking', $2, false)`,
+        [canvas.id, now],
+      )
+      await db.pg.query('delete from writer_audit')
+      second = await boot(nodeEnv(db, versionsFile()), undefined, inject('templateDir'))
+      const again = new Client(second)
+      again.cookies = cookies
+      await until(async () => {
+        const [card] = await db.pg.query<{ failed_at: number | null; failure_reason: string | null }>(
+          'select failed_at, failure_reason from tasks where id = $1',
+          ['boot-task'],
+        )
+        const [status] = await db.pg.query<{ ended_at: number | null }>('select ended_at from tasks where id = $1', [
+          'boot-status',
+        ])
+        return card?.failed_at && status?.ended_at ? { card, status } : undefined
+      }, 'interrupted tasks reconciled')
+      const [card] = await db.pg.query<{ failure_reason: string }>('select failure_reason from tasks where id = $1', [
+        'boot-task',
+      ])
+      expect(card?.failure_reason).toBe('Interrupted by a server restart. Retry when you are ready.')
+      const [status] = await db.pg.query<{ ended_at: number; failed_at: number | null }>(
+        'select ended_at, failed_at from tasks where id = $1',
+        ['boot-status'],
+      )
+      expect(status?.ended_at).toEqual(expect.any(Number))
+      expect(status?.failed_at).toBeNull()
+      const writers = await db.pg.query<{ writer: string }>(
+        "select distinct writer from writer_audit where tbl = 'tasks'",
+      )
+      expect(writers.map((row) => row.writer)).toEqual(['rust'])
+      expect((await again.get('/healthz')).ok).toBe(true)
+    } finally {
+      if (first) {
+        first.stop()
+        await first.stopped
+      }
+      if (second) {
+        second.stop()
+        await second.stopped
+      }
+      await db.remove()
+    }
+  })
 })

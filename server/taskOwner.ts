@@ -196,6 +196,28 @@ export function setAgentStatus(canvasId: string, actor: Actor, status: string): 
   })
 }
 
+export async function reconcileInterruptedTasks(): Promise<void> {
+  if (!ownerTasks()) return
+  const writes = actions.takeInterruptedTaskWrites()
+  if (writes.length === 0) return
+  const byCanvas = new Map<string, typeof writes>()
+  for (const write of writes) {
+    const list = byCanvas.get(write.canvasId) ?? []
+    list.push(write)
+    byCanvas.set(write.canvasId, list)
+  }
+  for (const [canvasId, list] of byCanvas) {
+    await taskCall<null>(canvasId, 'reconcile', {
+      tasks: list.map(({ id, endedAt, failedAt, failureReason }) => ({
+        id,
+        endedAt: endedAt ?? null,
+        failedAt: failedAt ?? null,
+        failureReason: failureReason ?? null,
+      })),
+    })
+  }
+}
+
 export async function taskCanvasId(taskId: string): Promise<string | undefined> {
   if (!ownerTasks()) return actions.taskCanvasId(taskId)
   const answer = await askOwner<string | null>('POST', '/internal/canvas-tasks/task-canvas', { id: taskId })
