@@ -1612,6 +1612,105 @@ fn resolve(doc: &Document, selector: &str) -> Option<ElementId> {
 }
 
 /* ------------------------------------------------------------------ */
+/* Component templates                                                */
+/* ------------------------------------------------------------------ */
+
+pub(crate) struct TemplateElement {
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+}
+
+impl TemplateElement {
+    pub(crate) fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// The elements of a component template in the order `partsOf` visits them:
+/// the root, then each sibling from the last to the first, depth first.
+pub(crate) fn template_elements(template: &str) -> Vec<TemplateElement> {
+    let mut context_doc = Document {
+        nodes: Vec::new(),
+        roots: Vec::new(),
+        html: 0,
+        head: 0,
+        body: 0,
+    };
+    let context = new_node(&mut context_doc, "body", Namespace::Html, None);
+    let fragment = parse_fragment(template, context, &context_doc);
+    let Some(root) = fragment.element_children(fragment.html).first().copied() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let element = fragment.element(id);
+        out.push(TemplateElement {
+            tag: adjusted_tag_name(element.namespace, &element.tag),
+            attrs: element
+                .attrs
+                .iter()
+                .map(|attr| (attr.name.clone(), attr.value.clone()))
+                .collect(),
+        });
+        stack.extend(fragment.element_children(id));
+    }
+    out
+}
+
+fn adjusted_tag_name(namespace: Namespace, tag: &str) -> String {
+    if namespace != Namespace::Svg {
+        return tag.to_owned();
+    }
+    const SVG_NAMES: [(&str, &str); 37] = [
+        ("altglyph", "altGlyph"),
+        ("altglyphdef", "altGlyphDef"),
+        ("altglyphitem", "altGlyphItem"),
+        ("animatecolor", "animateColor"),
+        ("animatemotion", "animateMotion"),
+        ("animatetransform", "animateTransform"),
+        ("clippath", "clipPath"),
+        ("feblend", "feBlend"),
+        ("fecolormatrix", "feColorMatrix"),
+        ("fecomponenttransfer", "feComponentTransfer"),
+        ("fecomposite", "feComposite"),
+        ("feconvolvematrix", "feConvolveMatrix"),
+        ("fediffuselighting", "feDiffuseLighting"),
+        ("fedisplacementmap", "feDisplacementMap"),
+        ("fedistantlight", "feDistantLight"),
+        ("fedropshadow", "feDropShadow"),
+        ("feflood", "feFlood"),
+        ("fefunca", "feFuncA"),
+        ("fefuncb", "feFuncB"),
+        ("fefuncg", "feFuncG"),
+        ("fefuncr", "feFuncR"),
+        ("fegaussianblur", "feGaussianBlur"),
+        ("feimage", "feImage"),
+        ("femerge", "feMerge"),
+        ("femergenode", "feMergeNode"),
+        ("femorphology", "feMorphology"),
+        ("feoffset", "feOffset"),
+        ("fepointlight", "fePointLight"),
+        ("fespecularlighting", "feSpecularLighting"),
+        ("fespotlight", "feSpotLight"),
+        ("fetile", "feTile"),
+        ("feturbulence", "feTurbulence"),
+        ("foreignobject", "foreignObject"),
+        ("glyphref", "glyphRef"),
+        ("lineargradient", "linearGradient"),
+        ("radialgradient", "radialGradient"),
+        ("textpath", "textPath"),
+    ];
+    SVG_NAMES
+        .iter()
+        .find(|(lower, _)| *lower == tag)
+        .map_or_else(|| tag.to_owned(), |(_, name)| (*name).to_owned())
+}
+
+/* ------------------------------------------------------------------ */
 /* Stamping                                                           */
 /* ------------------------------------------------------------------ */
 
