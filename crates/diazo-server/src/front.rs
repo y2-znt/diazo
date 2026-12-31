@@ -36,6 +36,7 @@ use tokio::io::copy_bidirectional;
 use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
+    automations::{self, Automations},
     canvas_access::CanvasAccess,
     canvas_chat::{self, ChatRoutes},
     canvas_components::{self, ComponentRoutes},
@@ -119,6 +120,7 @@ pub struct Parts {
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
+    pub automations: Option<Automations>,
     pub local_agents: Option<LocalAgents>,
     pub agent_default: Option<AgentDefault>,
     pub agent_keys: Option<AgentKeys>,
@@ -133,6 +135,7 @@ pub struct Parts {
 enum Own<'a> {
     Preferences(&'a Preferences, preferences::Asked),
     Notifications(&'a Notifications, notifications::Asked),
+    Automations(&'a Automations, automations::Asked),
     LocalAgents(&'a LocalAgents, local_agents::Asked),
     AgentDefault(&'a AgentDefault),
     AgentKeys(&'a AgentKeys, agent_keys::Asked),
@@ -150,6 +153,11 @@ impl<'a> Own<'a> {
             && let Some(asked) = notifications::asked(method, uri)
         {
             return Some(Self::Notifications(part, asked));
+        }
+        if let Some(part) = &parts.automations
+            && let Some(asked) = automations::asked(method, uri)
+        {
+            return Some(Self::Automations(part, asked));
         }
         if let Some(part) = &parts.local_agents
             && let Some(asked) = local_agents::asked(method, uri)
@@ -179,6 +187,7 @@ impl<'a> Own<'a> {
         match self {
             Self::Preferences(part, _) => part.writer(headers).await,
             Self::Notifications(part, _) => part.writer(headers).await,
+            Self::Automations(part, _) => part.writer(headers).await,
             Self::LocalAgents(part, _) => part.writer(headers).await,
             Self::AgentDefault(part) => part.writer(headers).await,
             Self::AgentKeys(part, _) => part.writer(headers).await,
@@ -190,6 +199,7 @@ impl<'a> Own<'a> {
         match self {
             Self::Preferences(part, asked) => part.answer(asked, user, headers, body).await,
             Self::Notifications(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::Automations(part, asked) => part.answer(asked, user, headers, body).await,
             Self::LocalAgents(part, asked) => part.answer(asked, user, headers, body).await,
             Self::AgentDefault(part) => part.save(user, headers, body).await,
             Self::AgentKeys(part, asked) => part.answer(asked, user, headers, body).await,

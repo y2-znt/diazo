@@ -3,6 +3,7 @@
 pub mod access;
 pub mod agent_default;
 pub mod agent_keys;
+pub mod automations;
 pub mod backgrounds;
 pub mod canvas_access;
 pub mod canvas_chat;
