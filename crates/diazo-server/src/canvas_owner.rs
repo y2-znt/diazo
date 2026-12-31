@@ -3276,6 +3276,9 @@ async fn content_failure(headers: &HeaderMap, failure: ContentFailure) -> Respon
         ContentFailure::Conflict(message) => {
             error_message(headers, StatusCode::CONFLICT, &message).await
         }
+        ContentFailure::Unavailable(message) => {
+            error_message(headers, StatusCode::SERVICE_UNAVAILABLE, &message).await
+        }
         ContentFailure::Random => {
             eprintln!("canvas content route failed: no random id");
             error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE).await

@@ -22,6 +22,7 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
     BETTER_AUTH_SECRET: 'canvas-content-tests-secret-only-for-testing',
     DIAZO_TEST_CANVAS_OWNER: '1',
     DIAZO_TEST_CANVAS_LOAD: '1',
+    RESIDENT_TASK_LIMIT: '100',
   })
   beforeAll(async () => {
     if (!url) local = await startLocalPostgres()
@@ -153,6 +154,9 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
       await new Promise((resolve) => setTimeout(resolve, 100))
       expect(room.messages.length).toBe(before)
       expect((await owner.post(thread + '/replies', { text: 'late' })).status).toBe(404)
+      const nodeResolved = await owner.post('/api/comments/' + root.id + '/retry')
+      expect(nodeResolved.status).toBe(200)
+      expect(await nodeResolved.text()).toBe('')
 
       const root2 = await pin('Second')
       const reply2 = await (await owner.post('/api/comments/' + root2.id + '/replies', { text: 'Only me' })).json()
@@ -251,6 +255,9 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
       })
       expect(pageBody.frameId).toBeUndefined()
       expect(pageBody.elementId).toBeUndefined()
+      const nodeMoved = await owner.post('/api/comments/' + root3.id + '/retry')
+      expect(nodeMoved.status).toBe(200)
+      expect(await nodeMoved.json()).toMatchObject({ id: root3.id, pageId, x: 7, y: 8, snippet: '' })
       type PageRow = {
         id: string
         page_id: string | null
@@ -297,6 +304,101 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
         body: JSON.stringify({ pageId, x: 1, y: 1 }),
       })
       expect([mark.status, await mark.json()]).toEqual([400, { error: 'a mark stays where it was drawn' }])
+      const markResolve = await owner.post('/api/comments/mark1/resolve')
+      expect([markResolve.status, await markResolve.json()]).toEqual([
+        503,
+        { error: 'resolving a mark is not available yet' },
+      ])
+      expect(await db.pg.query('select id from comments where id=$1 and resolved_at is not null', ['mark1'])).toEqual(
+        [],
+      )
+
+      const agentComment = 'agent-' + id
+      await db.pg.query(
+        `insert into comments(id, canvas_id, page_id, x, y, snippet, from_name, text, at, for_agent)
+         values ($1, $2, $3, 0, 0, '', 'Owner', '@agent hello', $4, true)`,
+        [agentComment, id, pageId, Date.now() + 2000],
+      )
+      const agentResolve = await owner.post('/api/comments/' + agentComment + '/resolve')
+      expect([agentResolve.status, await agentResolve.json()]).toEqual([
+        503,
+        { error: 'resolving an agent comment is not available yet' },
+      ])
+      expect(
+        await db.pg.query('select id from comments where id=$1 and resolved_at is not null', [agentComment]),
+      ).toEqual([])
+
+      const timed = 'timed-' + id
+      await db.pg.query(
+        `insert into comments(id, canvas_id, page_id, x, y, snippet, from_name, text, at, time_start, time_end)
+         values ($1, $2, $3, 1, 2, '', 'Owner', 'Timed', $4, 1, 2)`,
+        [timed, id, pageId, Date.now() + 3000],
+      )
+      const timedMove = await owner.req('/api/comments/' + timed + '/anchor', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          frameId: frame.id,
+          selector: 'body > p',
+          snippet: '<p>Hi</p>',
+          x: 9,
+          y: 10,
+          elementOrigin: { x: 1.5, y: 2.5 },
+        }),
+      })
+      expect(timedMove.status).toBe(200)
+      const timedBody = await timedMove.json()
+      expect(timedBody).toMatchObject({
+        id: timed,
+        frameId: frame.id,
+        snippet: '<p>Hi</p>',
+        x: 9,
+        y: 10,
+        timeStart: 1,
+        timeEnd: 2,
+        elementOrigin: { x: 1.5, y: 2.5 },
+      })
+      expect(timedBody.elementId).toMatch(/^[a-z0-9]{6}$/)
+      expect(
+        await db.pg.query<{ element_origin: unknown; time_start: number; time_end: number }>(
+          'select element_origin, time_start, time_end from comments where id=$1',
+          [timed],
+        ),
+      ).toEqual([{ element_origin: { x: 1.5, y: 2.5 }, time_start: 1, time_end: 2 }])
+
+      const root4 = await pin('Fallback')
+      const fallback = await owner.req('/api/comments/' + root4.id + '/anchor', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          frameId: frame.id,
+          selector: '#missing',
+          snippet: '<p>gone</p>',
+          x: 11,
+          y: 12,
+          elementOrigin: { x: 1, y: 1 },
+        }),
+      })
+      expect(fallback.status).toBe(200)
+      const fallbackBody = await fallback.json()
+      expect(fallbackBody).toMatchObject({ id: root4.id, frameId: frame.id, snippet: '', x: 11, y: 12 })
+      expect(fallbackBody.elementId).toBeUndefined()
+      expect(fallbackBody.elementOrigin).toBeUndefined()
+
+      const orphan = 'orphan-' + id
+      await db.pg.query(
+        `insert into comments(id, canvas_id, parent_id, page_id, x, y, snippet, from_name, text, at)
+         values ($1, $2, 'missing-root', $3, 1, 2, '', 'Owner', 'Child', $4)`,
+        [orphan, id, pageId, Date.now() + 4000],
+      )
+      const orphanBadBody = await owner.req('/api/comments/' + orphan + '/anchor', {
+        method: 'PATCH',
+        body: JSON.stringify({}),
+      })
+      expect([orphanBadBody.status, await orphanBadBody.json()]).toEqual([400, { error: 'frameId or pageId required' }])
+      const orphanMove = await owner.req('/api/comments/' + orphan + '/anchor', {
+        method: 'PATCH',
+        body: JSON.stringify({ frameId: frame.id, x: 1, y: 2 }),
+      })
+      expect([orphanMove.status, await orphanMove.json()]).toEqual([404, { error: 'frame or page not found' }])
 
       const anonymous = await new Client(server).post('/api/comments/' + root3.id + '/resolve')
       expect(anonymous.status).toBe(401)

@@ -121,6 +121,7 @@ pub(crate) enum ContentFailure {
     Invalid(String),
     NotFound(String),
     Conflict(String),
+    Unavailable(String),
     Random,
 }
 
@@ -1600,9 +1601,18 @@ fn apply_resolve_comment(
         });
     }
     let root_id = next.comments[found].id.clone();
-    let closing: Vec<usize> = if next.comments[found].parent_id.is_some() {
-        vec![found]
-    } else {
+    let root = next.comments[found].parent_id.is_none();
+    if root
+        && next.comments[found]
+            .ink
+            .as_ref()
+            .is_some_and(JsValue::truthy)
+    {
+        return Err(ContentFailure::Unavailable(
+            "resolving a mark is not available yet".to_owned(),
+        ));
+    }
+    let closing: Vec<usize> = if root {
         next.comments
             .iter()
             .enumerate()
@@ -1613,7 +1623,14 @@ fn apply_resolve_comment(
             })
             .map(|(index, _)| index)
             .collect()
+    } else {
+        vec![found]
     };
+    if closing.iter().any(|index| next.comments[*index].for_agent) {
+        return Err(ContentFailure::Unavailable(
+            "resolving an agent comment is not available yet".to_owned(),
+        ));
+    }
     let mut steps = Vec::new();
     let mut messages = Vec::new();
     let mut updated = Vec::new();
@@ -1645,6 +1662,10 @@ fn apply_move_comment(
     streaming: bool,
     now: i64,
 ) -> Result<ContentApplied, ContentFailure> {
+    enum MoveTarget {
+        Frame { frame: String, point: (f64, f64) },
+        Page { page: String, point: (f64, f64) },
+    }
     let Some(found) = window_comment_index(next, comment_id) else {
         return Err(ContentFailure::NotFound("comment not found".to_owned()));
     };
@@ -1657,6 +1678,37 @@ fn apply_move_comment(
             "a mark stays where it was drawn".to_owned(),
         ));
     }
+    let target = if let Some(Value::String(frame)) = field(body, "frameId") {
+        let (Some(x), Some(y)) = (
+            finite_number(field(body, "x")),
+            finite_number(field(body, "y")),
+        ) else {
+            return Err(ContentFailure::Invalid(
+                "x and y must be numbers".to_owned(),
+            ));
+        };
+        MoveTarget::Frame {
+            frame: frame.clone(),
+            point: (x, y),
+        }
+    } else if let Some(Value::String(page)) = field(body, "pageId") {
+        let (Some(x), Some(y)) = (
+            finite_number(field(body, "x")),
+            finite_number(field(body, "y")),
+        ) else {
+            return Err(ContentFailure::Invalid(
+                "x and y must be numbers".to_owned(),
+            ));
+        };
+        MoveTarget::Page {
+            page: page.clone(),
+            point: (x, y),
+        }
+    } else {
+        return Err(ContentFailure::Invalid(
+            "frameId or pageId required".to_owned(),
+        ));
+    };
     let root = match &next.comments[found].parent_id {
         Some(parent) => match window_comment_index(next, parent) {
             Some(index) => index,
@@ -1668,86 +1720,90 @@ fn apply_move_comment(
         },
         None => found,
     };
-    let mut anchor_steps = Vec::new();
-    let mut anchor_messages = Vec::new();
-    let mut frame_id: Option<String> = None;
-    let mut element_id: Option<String> = None;
-    let mut page_id: Option<String> = None;
-    let mut snippet = String::new();
-    let point: (f64, f64);
-    let mut element_origin: Option<(f64, f64)> = None;
-    if let Some(Value::String(target)) = field(body, "frameId") {
-        let (Some(x), Some(y)) = (
-            finite_number(field(body, "x")),
-            finite_number(field(body, "y")),
-        ) else {
-            return Err(ContentFailure::Invalid(
-                "x and y must be numbers".to_owned(),
-            ));
-        };
-        let Some(frame_index) = next.frames.iter().position(|frame| frame.id == *target) else {
-            return Err(ContentFailure::NotFound(
-                "frame or page not found".to_owned(),
-            ));
-        };
-        frame_id = Some(target.clone());
-        point = (x, y);
-        element_origin = element_origin_of(body, Some(point));
-        snippet = slice_utf16(&js_string_or_empty(field(body, "snippet")), 400).to_owned();
-        let selector = match field(body, "selector") {
-            Some(Value::String(selector)) => js_trim(selector).to_owned(),
-            _ => String::new(),
-        };
-        let element_input = match field(body, "elementId") {
-            Some(Value::String(id)) if is_element_id(id) => Some(id.clone()),
-            _ => None,
-        };
-        element_id = element_input.filter(|id| has_element_id(&next.frames[frame_index].html, id));
-        if element_id.is_none() {
-            let on_element = !selector.is_empty() && selector != FRAME_COMMENT_SELECTOR;
-            let ensured = on_element.then(|| {
-                let actor = RouteActor {
-                    name: by.to_owned(),
-                    kind: "user",
-                    run_id: None,
-                    client_id: None,
-                };
-                let like = (!snippet.is_empty()).then_some(snippet.as_str());
-                ensure_element_id(next, frame_index, &selector, like, &actor, now, streaming)
-            });
-            match ensured.flatten() {
-                Some(ensured) => {
-                    anchor_steps = ensured.steps;
-                    anchor_messages = ensured.messages;
-                    element_id = Some(ensured.id);
-                }
-                None => {
-                    snippet.clear();
-                    element_origin = None;
+    let (
+        frame_id,
+        element_id,
+        page_id,
+        snippet,
+        point,
+        element_origin,
+        anchor_steps,
+        anchor_messages,
+    ) = match target {
+        MoveTarget::Frame { frame, point } => {
+            let Some(frame_index) = next.frames.iter().position(|f| f.id == frame) else {
+                return Err(ContentFailure::NotFound(
+                    "frame or page not found".to_owned(),
+                ));
+            };
+            let mut element_origin = element_origin_of(body, Some(point));
+            let mut snippet =
+                slice_utf16(&js_string_or_empty(field(body, "snippet")), 400).to_owned();
+            let selector = match field(body, "selector") {
+                Some(Value::String(selector)) => js_trim(selector).to_owned(),
+                _ => String::new(),
+            };
+            let element_input = match field(body, "elementId") {
+                Some(Value::String(id)) if is_element_id(id) => Some(id.clone()),
+                _ => None,
+            };
+            let mut element_id =
+                element_input.filter(|id| has_element_id(&next.frames[frame_index].html, id));
+            let mut anchor_steps = Vec::new();
+            let mut anchor_messages = Vec::new();
+            if element_id.is_none() {
+                let on_element = !selector.is_empty() && selector != FRAME_COMMENT_SELECTOR;
+                let ensured = on_element.then(|| {
+                    let actor = RouteActor {
+                        name: by.to_owned(),
+                        kind: "user",
+                        run_id: None,
+                        client_id: None,
+                    };
+                    let like = (!snippet.is_empty()).then_some(snippet.as_str());
+                    ensure_element_id(next, frame_index, &selector, like, &actor, now, streaming)
+                });
+                match ensured.flatten() {
+                    Some(ensured) => {
+                        anchor_steps = ensured.steps;
+                        anchor_messages = ensured.messages;
+                        element_id = Some(ensured.id);
+                    }
+                    None => {
+                        snippet.clear();
+                        element_origin = None;
+                    }
                 }
             }
+            (
+                Some(frame),
+                element_id,
+                None,
+                snippet,
+                point,
+                element_origin,
+                anchor_steps,
+                anchor_messages,
+            )
         }
-    } else if let Some(Value::String(target)) = field(body, "pageId") {
-        let (Some(x), Some(y)) = (
-            finite_number(field(body, "x")),
-            finite_number(field(body, "y")),
-        ) else {
-            return Err(ContentFailure::Invalid(
-                "x and y must be numbers".to_owned(),
-            ));
-        };
-        if !next.pages.ids.contains(target) {
-            return Err(ContentFailure::NotFound(
-                "frame or page not found".to_owned(),
-            ));
+        MoveTarget::Page { page, point } => {
+            if !next.pages.ids.contains(&page) {
+                return Err(ContentFailure::NotFound(
+                    "frame or page not found".to_owned(),
+                ));
+            }
+            (
+                None,
+                None,
+                Some(page),
+                String::new(),
+                point,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
         }
-        page_id = Some(target.clone());
-        point = (x, y);
-    } else {
-        return Err(ContentFailure::Invalid(
-            "frameId or pageId required".to_owned(),
-        ));
-    }
+    };
     let root_id = next.comments[root].id.clone();
     let origin = element_origin
         .map(|(x, y)| JsValue::object(vec![("x", JsValue::from(x)), ("y", JsValue::from(y))]));
