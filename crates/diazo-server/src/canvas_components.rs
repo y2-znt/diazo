@@ -785,6 +785,23 @@ mod tests {
         let td = parts_of(r#"<td data-doop-part="cell">x</td>"#);
         assert_eq!(td.len(), 1);
         assert_eq!(td[0].to_json(), r#"{"key":"cell","tag":"td"}"#);
+        let nested = parts_of(
+            r#"<dd data-doop-part="outer"><section data-doop-part="section"><dd data-doop-part="inner">x</dd><span data-doop-part="after">y</span></section></dd>"#,
+        );
+        let keys: Vec<_> = nested
+            .iter()
+            .map(|part| part.get("key").and_then(JsValue::as_str))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![Some("outer"), Some("section"), Some("after"), Some("inner")]
+        );
+        let shadow =
+            parts_of(r#"<svg><feDropShadow data-doop-part="shadow"></feDropShadow></svg>"#);
+        assert_eq!(
+            shadow[0].to_json(),
+            r#"{"key":"shadow","tag":"fedropshadow"}"#
+        );
     }
 
     #[test]
