@@ -1962,6 +1962,59 @@ export function rustChatCommitted(
   if (message.forAgent || answerRunIds.length) wakeAgent(canvasId)
 }
 
+/** A chat action committed by the Rust owner (DIA-209): Node's memory and
+ *  run lifecycle follow, without writing a chat row. */
+export interface RustChatAction {
+  canvasId: string
+  action: 'plan-edited' | 'plan-referenced' | 'plan-canceled' | 'ask-retried' | 'ask-stopped'
+  chatMessage: ChatMessage
+  chatThread?: ChatMessage[]
+  planMessage?: ChatMessage
+  planThread?: ChatMessage[]
+  by?: string
+}
+
+export function rustChatAction(event: RustChatAction): void {
+  const { canvasId, action, chatMessage, by } = event
+  const list = chatLog.get(canvasId) ?? []
+  const messages = [
+    ...(event.chatThread ?? []),
+    ...(event.planThread ?? []),
+    chatMessage,
+    ...(event.planMessage ? [event.planMessage] : []),
+  ]
+  for (const message of messages) {
+    const index = list.findIndex((item) => item.id === message.id)
+    if (index >= 0) list[index] = message
+    else list.unshift(message)
+    chatById.set(message.id, message)
+  }
+  list.sort((a, b) => b.at - a.at)
+  const kept = trimChatLog(list)
+  chatLog.set(canvasId, kept)
+  if (action === 'plan-canceled') {
+    runLifecycle.planDecided(chatMessage, event.chatThread ?? [chatMessage], 'stopped', by ?? '')
+    return
+  }
+  if (action === 'ask-retried') {
+    runLifecycle.chatRetried(chatMessage)
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'ask-stopped') {
+    runLifecycle.chatStopped(chatMessage, by ?? '')
+    if (event.planMessage) {
+      runLifecycle.planDecided(event.planMessage, event.planThread ?? [event.planMessage], 'stopped', by ?? '')
+    }
+    logActivity(
+      canvasId,
+      resolveActor({ name: by ?? '', kind: 'user' }),
+      `stopped a chat ask: “${chatMessage.text.slice(0, 120)}”`,
+    )
+    tellCardStopped(canvasId)
+  }
+}
+
 /** The ask of an answered run is open again, for the agent to carry on. */
 function reopenAsk(run: Run) {
   const m = run.chatMessageId ? chatById.get(run.chatMessageId) : undefined

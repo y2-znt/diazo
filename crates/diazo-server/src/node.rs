@@ -427,6 +427,13 @@ impl Node {
         Ok(())
     }
 
+    /// Whether a chat ask is waiting on its plan (and which plan message), as
+    /// the Node run registry knows it before Stop.
+    pub(crate) async fn chat_stop_info(&self, id: &str) -> Result<Value, Failure> {
+        self.post_json_answer("chat/stop-info", &serde_json::json!({ "id": id }))
+            .await
+    }
+
     /// Node applies the committed chat line to its memory, runs and wake-up.
     pub(crate) async fn chat_committed(&self, body: &Value) -> Result<(), Failure> {
         let response = timeout(

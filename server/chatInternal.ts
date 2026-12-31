@@ -6,12 +6,22 @@ import * as actions from './actions.ts'
 import * as allowance from './allowance.ts'
 import { readsVersions } from './canvasVersions.ts'
 import * as runLifecycle from './runLifecycle.ts'
+import { runForChat } from './runs.ts'
 
 /**
  * The calls the Rust chat owner makes to Node while Node keeps the runs and
  * the worker (DIA-208): who a line answers, its model pick, the resident
  * task meter, and the committed line's wake-up.
  */
+export function chatStopInfo(id: string): { waiting: boolean; planMessageId: string | null } {
+  const run = runForChat(id)
+  const waiting = run?.state === 'needs_input'
+  const ask = run ? runLifecycle.openAskOf(run.id) : undefined
+  const planMessageId =
+    waiting && ask?.type === 'plan' && typeof ask.payload.messageId === 'string' ? ask.payload.messageId : null
+  return { waiting, planMessageId }
+}
+
 export function chatInternalRouter() {
   const router = express.Router()
   router.use(express.json({ limit: '4mb' }))
@@ -56,6 +66,11 @@ export function chatInternalRouter() {
     } catch (error) {
       next(error)
     }
+  })
+
+  router.post('/stop-info', (req, res) => {
+    const id = typeof (req.body as { id?: unknown })?.id === 'string' ? String((req.body as { id: string }).id) : ''
+    res.json(chatStopInfo(id))
   })
 
   router.post('/refund', async (req, res, next) => {

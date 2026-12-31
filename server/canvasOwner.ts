@@ -10,6 +10,7 @@ import {
   forgetRustDeletedCanvas,
   resolveActor,
   getComments,
+  rustChatAction,
   rustCommentAdded,
   rustCommentsRemoved,
   rustCommentsUpdated,
@@ -33,6 +34,7 @@ import type {
   CanvasPageInfo,
   CommunityCategory,
   ElementComment,
+  ChatMessage,
   Frame,
   GuidelineDoc,
 } from '../shared/types.ts'
@@ -80,6 +82,10 @@ interface CanvasOwnerEvent {
   by?: string
   frame?: Frame
   wake?: boolean
+  chatMessage?: ChatMessage
+  chatThread?: ChatMessage[]
+  planMessage?: ChatMessage
+  planThread?: ChatMessage[]
   review?: Review
   reviewId?: string
   created?: boolean
@@ -338,6 +344,20 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
     case 'comment-action':
       await applyCommentAction(event)
       return
+    case 'chat-action': {
+      const id = event.canvasId ?? ''
+      if (!id || !event.chatMessage || !event.action) return
+      rustChatAction({
+        canvasId: id,
+        action: event.action as Parameters<typeof rustChatAction>[0]['action'],
+        chatMessage: event.chatMessage,
+        ...(event.chatThread ? { chatThread: event.chatThread } : {}),
+        ...(event.planMessage ? { planMessage: event.planMessage } : {}),
+        ...(event.planThread ? { planThread: event.planThread } : {}),
+        ...(typeof event.by === 'string' ? { by: event.by } : {}),
+      })
+      return
+    }
     case 'review-changed': {
       const id = event.canvasId ?? event.review?.canvasId ?? ''
       if (!id || !event.review) return
