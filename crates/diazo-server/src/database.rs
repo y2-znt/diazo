@@ -1,7 +1,16 @@
 //! Reading the Postgres of the Node server, which owns the schema. Each query is
 //! a file of `queries/`, tested on it by `tests/rustParityQueries.test.ts`.
 
-use std::{error::Error, fmt, iter::successors, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    future::Future,
+    iter::successors,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime, Timeouts};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -104,6 +113,21 @@ pub(crate) enum Param {
     NullableBoolArray(Vec<Option<bool>>),
 }
 
+/// Whether this process can keep named statements on its pooled connections.
+/// A shared pooler that moves a connection between backends answers that the
+/// name is unknown or taken; the unnamed path then serves every read.
+static STATEMENT_CACHE: AtomicBool = AtomicBool::new(true);
+
+fn statement_name_lost(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().is_some_and(|db| {
+        matches!(
+            db.code(),
+            &tokio_postgres::error::SqlState::INVALID_SQL_STATEMENT_NAME
+                | &tokio_postgres::error::SqlState::DUPLICATE_PSTATEMENT
+        )
+    })
+}
+
 pub struct Database(Pool);
 
 impl Database {
@@ -180,15 +204,44 @@ impl Database {
         parameters: &[&str],
         limit: Duration,
     ) -> Result<Vec<Row>, Failure> {
-        // Typed here, so one trip and no named statement: behind a shared
-        // pooler, that name could be another client's.
         let typed: Vec<(&(dyn ToSql + Sync), Type)> = parameters
             .iter()
             .map(|parameter| (parameter as _, Type::TEXT))
             .collect();
         let deadline = Instant::now() + limit;
         let client = self.connection(deadline).await?;
-        let Ok(rows) = timeout_at(deadline, client.query_typed(query, &typed)).await else {
+        let ran = timeout_at(deadline, async {
+            // Keep a named statement per connection for the repeated reads, as
+            // long as the database keeps it. A shared pooler may move the next
+            // request to another backend, where that name is unknown: then fall
+            // back to an unnamed statement for good.
+            if !STATEMENT_CACHE.load(Ordering::Relaxed) {
+                return client.query_typed(query, &typed).await;
+            }
+            let types = vec![Type::TEXT; parameters.len()];
+            let statement = match client.prepare_typed_cached(query, &types).await {
+                Ok(statement) => statement,
+                Err(error) if statement_name_lost(&error) => {
+                    STATEMENT_CACHE.store(false, Ordering::Relaxed);
+                    return client.query_typed(query, &typed).await;
+                }
+                Err(error) => return Err(error),
+            };
+            let values: Vec<&(dyn ToSql + Sync)> = parameters
+                .iter()
+                .map(|parameter| parameter as &(dyn ToSql + Sync))
+                .collect();
+            match client.query(&statement, &values).await {
+                Err(error) if statement_name_lost(&error) => {
+                    client.statement_cache.clear();
+                    STATEMENT_CACHE.store(false, Ordering::Relaxed);
+                    client.query_typed(query, &typed).await
+                }
+                other => other,
+            }
+        })
+        .await;
+        let Ok(rows) = ran else {
             // Its other end may be gone without a word: back in the pool, it
             // would make the next requests wait too. One just opened may only
             // have come late: the next request finds it ready.
@@ -343,15 +396,43 @@ impl Database {
             started + OWNED_TIMEOUT
         };
         let ran = timeout_at(statement_by, async {
-            client
-                .batch_execute(if owner_wait { BEGIN_OWNER } else { BEGIN })
-                .await?;
+            // Send the transaction opening, its locks and every statement at
+            // once: Postgres runs them in order on this connection, and one
+            // round trip replaces one per statement. Nothing is committed until
+            // every answer is in.
+            let mut sent: Vec<Sent<'_, PendingRowsResult>> =
+                Vec::with_capacity(1 + locks.len() + statements.len());
+            sent.push(Box::pin(async {
+                client
+                    .batch_execute(if owner_wait { BEGIN_OWNER } else { BEGIN })
+                    .await
+                    .map(|_| Vec::new())
+            }));
             for &(lock, name) in locks {
-                client.execute_typed(lock, &[(&name, Type::TEXT)]).await?;
+                sent.push(Box::pin(async move {
+                    client
+                        .execute_typed(lock, &[(&name, Type::TEXT)])
+                        .await
+                        .map(|_| Vec::new())
+                }));
+            }
+            for (query, parameters) in statements {
+                sent.push(Box::pin(async move {
+                    client.query_typed(query, parameters).await
+                }));
+            }
+            let mut answers = all_ready(sent).await.into_iter();
+            if let Some(answer) = answers.next() {
+                answer?;
+            }
+            for _ in locks {
+                if let Some(answer) = answers.next() {
+                    answer?;
+                }
             }
             let mut results = Vec::with_capacity(statements.len());
-            for (query, parameters) in statements {
-                results.push(client.query_typed(query, parameters).await?);
+            for answer in answers {
+                results.push(answer?);
             }
             Ok::<_, tokio_postgres::Error>(results)
         })
@@ -385,6 +466,35 @@ impl Database {
     }
 }
 
+/// Polls every future to completion in order, sending all requests at once.
+async fn all_ready<T>(mut futures: Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>) -> Vec<T> {
+    let mut ready: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+    let mut left = futures.len();
+    if left == 0 {
+        return Vec::new();
+    }
+    std::future::poll_fn(|cx: &mut Context<'_>| {
+        for (slot, future) in ready.iter_mut().zip(futures.iter_mut()) {
+            if slot.is_none()
+                && let Poll::Ready(value) = future.as_mut().poll(cx)
+            {
+                *slot = Some(value);
+                left -= 1;
+            }
+        }
+        if left == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    ready
+        .into_iter()
+        .map(|value| value.expect("every future completed"))
+        .collect()
+}
+
 /// A connection whose transaction may still be open. Dropped with it, also when
 /// the request is given up midway, it is closed, not returned to the pool.
 struct Open(Option<Object>);
@@ -399,6 +509,8 @@ impl Drop for Open {
 
 type TypedParameter<'a> = &'a (dyn ToSql + Sync);
 type TypedStatement<'a> = (&'a str, Vec<(TypedParameter<'a>, Type)>);
+type Sent<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type PendingRowsResult = Result<Vec<Row>, tokio_postgres::Error>;
 
 fn typed<'a>(parameters: &'a [Value<'_>]) -> Vec<(&'a (dyn ToSql + Sync), Type)> {
     parameters
@@ -479,6 +591,61 @@ mod tests {
         time::sleep,
     };
 
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(((body.len() + 4) as u32).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn ready(status: u8) -> Vec<u8> {
+        message(b'Z', &[status])
+    }
+
+    /// Replies to one frontend message as Postgres does, enough for a prepared
+    /// statement and its execution. Returns the reply bytes and whether the
+    /// connection should stay open.
+    async fn answer(
+        tag: u8,
+        body: &[u8],
+        answers: Duration,
+        open: &mut bool,
+        kept: &mut bool,
+    ) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        match tag {
+            b'P' => out.extend(message(b'1', &[])),
+            b'D' => {
+                if body.first() == Some(&b'S') {
+                    out.extend(message(b't', &[0, 0]));
+                }
+                out.extend(message(b'n', &[]));
+            }
+            b'B' => out.extend(message(b'2', &[])),
+            b'E' => {
+                sleep(answers).await;
+                out.extend(message(b'C', b"SEL\x45CT 0\0"));
+            }
+            b'Q' => {
+                if body.starts_with(b"commit") {
+                    *kept = true;
+                    *open = false;
+                    out.extend(message(b'C', b"COMMIT\0"));
+                } else if body.starts_with(b"begin") {
+                    *open = true;
+                    out.extend(message(b'C', b"BEGIN\0"));
+                } else {
+                    out.extend(message(b'C', b"SEL\x45CT 0\0"));
+                }
+                out.extend(ready(if *open { b'T' } else { b'I' }));
+            }
+            b'S' => out.extend(ready(if *open { b'T' } else { b'I' })),
+            b'X' => return (out, false),
+            _ => {}
+        }
+        (out, true)
+    }
+
     /// A Postgres that takes `opens` to let someone in, then `answers` to find
     /// nothing for each query.
     async fn slow_postgres(opens: Duration, answers: Duration) -> Result<Database, Failure> {
@@ -491,11 +658,18 @@ mod tests {
                     let _ = client.read(&mut asked).await?;
                     sleep(opens).await;
                     client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
-                    while client.read(&mut asked).await? > 0 {
-                        sleep(answers).await;
-                        let nothing = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
-                            C\0\0\0\x0dSELECT 0\0Z\0\0\0\x05I";
-                        client.write_all(nothing).await?;
+                    let (mut open, mut kept) = (false, false);
+                    while let Ok(tag) = client.read_u8().await {
+                        let len = client.read_u32().await? as usize;
+                        let mut body = vec![0; len.saturating_sub(4)];
+                        client.read_exact(&mut body).await?;
+                        let (out, stay) = answer(tag, &body, answers, &mut open, &mut kept).await;
+                        if !out.is_empty() {
+                            let _ = client.write_all(&out).await;
+                        }
+                        if !stay {
+                            break;
+                        }
                     }
                     Ok::<_, std::io::Error>(())
                 });
@@ -581,28 +755,22 @@ mod tests {
             client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
             let (mut open, mut kept) = (false, false);
             while let Ok(tag) = client.read_u8().await {
-                let mut body = vec![0; client.read_u32().await? as usize - 4];
+                let len = client.read_u32().await? as usize;
+                let mut body = vec![0; len.saturating_sub(4)];
                 client.read_exact(&mut body).await?;
-                let answer: &[u8] = match tag {
-                    b'Q' if body.starts_with(b"commit") => {
-                        kept = true;
-                        open = false;
-                        b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I"
-                    }
-                    b'Q' => {
-                        open = true;
-                        b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T"
-                    }
-                    b'S' => {
-                        sleep(OWNED_TIMEOUT + TIMEOUT).await;
-                        kept |= !open;
-                        b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04\
-                            C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T"
-                    }
-                    _ => continue,
+                // A statement inside the transaction outlasts the client's wait;
+                // only an explicit commit keeps anything.
+                let answers = if tag == b'E' {
+                    OWNED_TIMEOUT + TIMEOUT
+                } else {
+                    Duration::ZERO
                 };
+                let (out, stay) = answer(tag, &body, answers, &mut open, &mut kept).await;
                 // The client may have left: what it sent before still counts.
-                let _ = client.write_all(answer).await;
+                let _ = client.write_all(&out).await;
+                if !stay {
+                    break;
+                }
             }
             Ok::<_, std::io::Error>(kept)
         });

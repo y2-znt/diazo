@@ -50,6 +50,44 @@ function split(bytes: Buffer): { messages: Buffer[]; rest: Buffer } {
 
 const typeOf = (msg: Buffer) => String.fromCharCode(msg[0] ?? 0)
 
+/** Prefixes every non-empty statement or portal name, so that two clients of
+    the one PGlite backend do not share its prepared statements as real
+    Postgres sessions do not. */
+function scopedNames(msg: Buffer, prefix: string): Buffer {
+  const tag = typeOf(msg)
+  if (!'PBDCE'.includes(tag)) return msg
+  const body = msg.subarray(5)
+  let parts: Buffer[] = []
+  let at = 0
+  const named = (count: number, withType: boolean) => {
+    parts = []
+    if (withType) {
+      parts.push(body.subarray(0, 1))
+      at = 1
+    }
+    for (let i = 0; i < count; i++) {
+      const end = body.indexOf(0, at)
+      if (end < 0) return false
+      const name = body.subarray(at, end)
+      parts.push(name.length ? Buffer.concat([Buffer.from(prefix), name]) : name, Buffer.from([0]))
+      at = end + 1
+    }
+    parts.push(body.subarray(at))
+    return true
+  }
+  if (tag === 'P' || tag === 'B') {
+    if (tag === 'P' && !named(1, false)) return msg
+    if (tag === 'B' && !named(2, false)) return msg
+  } else if (tag === 'D' || tag === 'C') {
+    if (!named(1, true)) return msg
+  } else if (tag === 'E') {
+    if (!named(1, false)) return msg
+  } else {
+    return msg
+  }
+  return message(tag, Buffer.concat(parts))
+}
+
 export interface PgServer {
   url: string
   /** the same database, read by the test itself */
@@ -66,6 +104,7 @@ export async function startPgServer(dataDir: string): Promise<PgServer> {
   const pg = await PGlite.create(dataDir)
   const clients = new Map<Socket, Set<string>>()
   const silenced = new WeakSet<Socket>()
+  let nextClient = 0
   /** one batch, or one transaction, at a time */
   let turn: Promise<void> = Promise.resolve()
   const takeTurn = (): Promise<() => void> => {
@@ -88,6 +127,9 @@ export async function startPgServer(dataDir: string): Promise<PgServer> {
   }
 
   const serve = (client: Socket) => {
+    // Answer every pipelined request at once instead of waiting on Nagle.
+    client.setNoDelay(true)
+    const scope = `c${++nextClient}_`
     let bytes: Buffer = Buffer.alloc(0)
     let greeted = false
     let batch: Buffer[] = []
@@ -137,7 +179,7 @@ export async function startPgServer(dataDir: string): Promise<PgServer> {
       for (const msg of messages) {
         const type = typeOf(msg)
         if (type === 'X') return void client.end()
-        batch.push(msg)
+        batch.push(scopedNames(msg, scope))
         if (type !== 'Q' && type !== 'S') continue
         const listen = type === 'Q' && /^LISTEN (\w+)/.exec(msg.subarray(5).toString())
         if (listen && listen[1]) clients.get(client)?.add(listen[1])
