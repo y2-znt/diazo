@@ -15,6 +15,7 @@ fn dist(test: &str) -> Result<PathBuf, Box<dyn Error>> {
     let _ = fs::remove_dir_all(&root);
     let dist = root.join("dist");
     fs::create_dir_all(dist.join("assets/sub"))?;
+    fs::create_dir_all(dist.join("assets/.vite"))?;
     fs::write(
         dist.join("index.html"),
         "<!doctype html><title>Diazo</title>",
@@ -27,6 +28,9 @@ fn dist(test: &str) -> Result<PathBuf, Box<dyn Error>> {
     fs::write(dist.join("assets/empty.js"), b"")?;
     fs::write(dist.join("assets/sub/nested.js"), b"nested")?;
     fs::write(dist.join("assets/.hidden.js"), b"hidden")?;
+    fs::write(dist.join("assets/.vite/manifest.json"), b"{}")?;
+    fs::write(dist.join("assets/tone.mp3"), b"mp3")?;
+    fs::write(dist.join("assets/big-Ab12.js"), vec![b'x'; 1024 * 1024 + 1])?;
     fs::write(root.join("outside.js"), b"outside")?;
     Ok(dist)
 }
@@ -160,6 +164,22 @@ async fn built_assets_are_immutable_and_byte_for_byte() -> Result<(), Box<dyn Er
     .expect("a 304 by date");
     assert_eq!(by_date.status(), StatusCode::NOT_MODIFIED);
 
+    let head_not_modified = ask(
+        &web,
+        &Method::HEAD,
+        "/assets/app-Ab12.js",
+        &[("if-none-match", &tag)],
+    )
+    .await?
+    .expect("a HEAD 304");
+    assert_eq!(head_not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        head_not_modified
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .is_none()
+    );
+
     let range = ask(
         &web,
         &Method::GET,
@@ -234,6 +254,9 @@ async fn missing_and_hidden_assets_are_not_found() -> Result<(), Box<dyn Error>>
         "/assets/%",
         "/assets/sub",
         "/ASSETS/app-Ab12.js",
+        "/%61ssets/app-Ab12.js",
+        "/c/../private.js",
+        "/assets/tone.mp3",
     ] {
         assert!(
             ask(&web, &Method::GET, path, &[]).await?.is_none(),
@@ -243,7 +266,10 @@ async fn missing_and_hidden_assets_are_not_found() -> Result<(), Box<dyn Error>>
     let range_cases: &[&[(&str, &str)]] = &[
         &[("range", "bytes=0-1,4-5")],
         &[("range", "bytes=99-")],
+        &[("range", "bytes=-999")],
         &[("range", "bytes=0-3"), ("if-range", "\"tag\"")],
+        &[("if-match", "\"other\"")],
+        &[("if-unmodified-since", "Sun, 20 Dec 2026 10:11:11 GMT")],
     ];
     for headers in range_cases {
         assert!(
@@ -253,6 +279,37 @@ async fn missing_and_hidden_assets_are_not_found() -> Result<(), Box<dyn Error>>
             "{headers:?} go to Node"
         );
     }
+
+    let manifest = ask(&web, &Method::GET, "/assets/.vite/manifest.json", &[])
+        .await?
+        .expect("a dot directory asset");
+    assert_eq!(manifest.status(), StatusCode::OK);
+    assert_eq!(
+        manifest.headers()[header::CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(body(manifest).await?, b"{}");
+
+    let large = ask(&web, &Method::GET, "/assets/big-Ab12.js", &[]).await?;
+    assert!(large.is_none(), "a GET above one MiB streams through Node");
+    let head = ask(&web, &Method::HEAD, "/assets/big-Ab12.js", &[])
+        .await?
+        .expect("HEAD needs no body");
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()[header::CONTENT_LENGTH],
+        (1024 * 1024 + 1).to_string()
+    );
+    let part = ask(
+        &web,
+        &Method::GET,
+        "/assets/big-Ab12.js",
+        &[("range", "bytes=0-3")],
+    )
+    .await?
+    .expect("a small range needs little memory");
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body(part).await?, b"xxxx");
     Ok(())
 }
 

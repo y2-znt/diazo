@@ -15,7 +15,7 @@ use axum::{
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{
             ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-            IF_RANGE, LAST_MODIFIED, RANGE,
+            IF_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE,
         },
     },
     response::{IntoResponse, Response},
@@ -28,6 +28,8 @@ use tokio::{
 
 use crate::fresh::{express_etag, is_fresh};
 
+/// A larger file goes to Node, which streams it: here it would sit in memory.
+const MAX_BUFFERED: u64 = 1024 * 1024;
 const NOT_FOUND: &[u8] = b"Not Found";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const REVALIDATE: &str = "public, max-age=0";
@@ -94,10 +96,18 @@ impl Web {
             return None;
         }
         let decoded = decoded_path(path)?;
+        if decoded
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            // Node normalizes dot segments in its URL parser; its static
+            // middleware owns the answer.
+            return None;
+        }
         if decoded.to_ascii_lowercase().starts_with("/assets/") {
             // Express matches the mount loosely; on a case-insensitive disk a
             // file found under /ASSETS would be served with the wrong cache.
-            if !decoded.starts_with("/assets/") {
+            if !path.starts_with("/assets/") || !decoded.starts_with("/assets/") {
                 return None;
             }
             return self.asset(method, &decoded, headers).await;
@@ -122,16 +132,18 @@ impl Web {
         if rel.is_empty() || rel.ends_with('/') {
             return None;
         }
-        let mut dotfile = false;
         for part in rel.split('/') {
             if part.is_empty() || part == "." || part == ".." {
                 return None;
             }
-            if part.starts_with('.') {
-                dotfile = true;
-            }
         }
-        if dotfile {
+        // serve-static ignores a dotfile only when the last part is one; a
+        // dot directory such as `.vite/manifest.json` is served.
+        if rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with('.'))
+        {
             return Some(not_found(method, headers));
         }
         let file = match open_file(&self.dist.join("assets").join(rel)).await {
@@ -158,9 +170,16 @@ impl Web {
         }
         let rel = path.strip_prefix('/')?;
         for part in rel.split('/') {
-            if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+            if part.is_empty() || part == "." || part == ".." {
                 return None;
             }
+        }
+        if rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            return None;
         }
         let file = match open_file(&self.dist.join(rel)).await {
             Ok(Opened::File(file)) => file,
@@ -181,6 +200,12 @@ impl Web {
         headers: &HeaderMap,
         cache: &'static str,
     ) -> Option<Response> {
+        // `send` answers these with a 412.
+        if headers.contains_key(IF_MATCH) || headers.contains_key(IF_UNMODIFIED_SINCE) {
+            return None;
+        }
+        // A file type this module does not know keeps Node's MIME table.
+        let content_type = mime_for(name)?;
         let etag = file_etag(file.len, file.modified);
         let last_modified = httpdate::fmt_http_date(file.modified);
         let fresh = is_fresh(headers, &etag, Some(file.modified));
@@ -206,7 +231,10 @@ impl Web {
         } else {
             None
         };
-        let content_type = mime_for(name);
+        let sent = range.map_or(file.len, |(start, end)| end - start + 1);
+        if method == Method::GET && sent > MAX_BUFFERED {
+            return None;
+        }
         let (status, length, content_range, body) = match range {
             Some((start, end)) => {
                 let length = end - start + 1;
@@ -375,11 +403,10 @@ fn requested_range(value: &str, len: u64) -> Option<Range> {
     };
     if start.is_empty() {
         let suffix: u64 = end.parse().ok()?;
-        if suffix == 0 {
+        if suffix == 0 || suffix > len {
             return Some(Range::ToNode);
         }
-        let start = len.saturating_sub(suffix);
-        return Some(Range::Single(start, len - 1));
+        return Some(Range::Single(len - suffix, len - 1));
     }
     let start: u64 = start.parse().ok()?;
     if start >= len {
@@ -405,11 +432,12 @@ fn file_etag(length: u64, modified: SystemTime) -> String {
     format!(r#"W/"{length:x}-{millis:x}""#)
 }
 
-/// The value Express sends for the kinds of file a build contains.
-fn mime_for(name: &str) -> &'static str {
+/// The value Express sends for the kinds of file a build contains. Other
+/// extensions go to Node, whose MIME table knows more.
+fn mime_for(name: &str) -> Option<&'static str> {
     let extension = name.rsplit_once('.').map(|(_, extension)| extension);
     let extension = extension.unwrap_or_default().to_ascii_lowercase();
-    match extension.as_str() {
+    Some(match extension.as_str() {
         "html" | "htm" => "text/html; charset=UTF-8",
         "js" | "mjs" => "application/javascript; charset=UTF-8",
         "css" => "text/css; charset=UTF-8",
@@ -434,8 +462,8 @@ fn mime_for(name: &str) -> &'static str {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "webmanifest" => "application/manifest+json",
-        _ => "application/octet-stream",
-    }
+        _ => return None,
+    })
 }
 
 /// Percent-decoded path, only when every escape is well formed.
@@ -580,6 +608,10 @@ mod tests {
         assert!(matches!(
             requested_range("bytes=-5", 20),
             Some(Range::Single(15, 19))
+        ));
+        assert!(matches!(
+            requested_range("bytes=-999", 20),
+            Some(Range::ToNode)
         ));
         assert!(matches!(
             requested_range("bytes=15-99", 20),

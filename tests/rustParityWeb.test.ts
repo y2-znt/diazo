@@ -18,7 +18,7 @@ const LARGE = 'export const label = "Diazo"\n'.repeat(500)
 const SECOND = Date.parse('2026-12-20T10:11:12Z') / 1000
 const BUILT = SECOND + 0.3456
 const IMMUTABLE = 'public, max-age=31536000, immutable'
-const EXTENSIONS = ['js', 'css', 'js.map', 'json', 'wasm', 'woff2', 'svg', 'png', 'jpg', 'webp']
+const EXTENSIONS = ['js', 'css', 'js.map', 'json', 'wasm', 'woff2', 'svg', 'png', 'jpg', 'webp', 'mp4']
 
 describe.skipIf(!binary)('Node and Rust serve the same web app and public files', () => {
   let node: Server | undefined
@@ -62,6 +62,10 @@ describe.skipIf(!binary)('Node and Rust serve the same web app and public files'
     writeFileSync(path.join(folder, 'large-Cd4zW8b2.js'), LARGE)
     writeFileSync(path.join(folder, 'empty.js'), '')
     writeFileSync(path.join(folder, 'sub', 'nested.js'), 'nested')
+    mkdirSync(path.join(folder, '.vite'), { recursive: true })
+    writeFileSync(path.join(folder, '.vite', 'manifest.json'), '{}')
+    writeFileSync(path.join(folder, 'tone.mp3'), 'mp3')
+    writeFileSync(path.join(folder, 'big-Ab1.js'), Buffer.alloc(1024 * 1024 + 1, 0x78))
     for (const name of [
       ...EXTENSIONS.map((extension) => `index-Ab_1.${extension}`),
       'large-Cd4zW8b2.js',
@@ -188,6 +192,29 @@ describe.skipIf(!binary)('Node and Rust serve the same web app and public files'
     expect(through.body).toBe(expected)
   })
 
+  it('serves a dot-directory asset like Node', async () => {
+    const { through } = await answeredByRust('GET', '/assets/.vite/manifest.json')
+    expect(through.status).toBe(200)
+    expect(through.headers['content-type']).toBe('application/json; charset=UTF-8')
+    expect(through.headers['cache-control']).toBe(IMMUTABLE)
+    expect(through.body).toBe('{}')
+  })
+
+  it('streams a large file through Node, but answers its HEAD and small range', async () => {
+    const url = '/assets/big-Ab1.js'
+    const large = await leftToNode('GET', url)
+    expect(large.status).toBe(200)
+    expect(large.body).toHaveLength(1024 * 1024 + 1)
+    const head = (await answeredByRust('HEAD', url)).through
+    expect(head.status).toBe(200)
+    expect(head.headers['content-length']).toBe(String(1024 * 1024 + 1))
+    expect(head.body).toBe('')
+    const part = (await answeredByRust('GET', url, { range: 'bytes=0-3' })).through
+    expect(part.status).toBe(206)
+    expect(part.headers['content-range']).toBe(`bytes 0-3/${1024 * 1024 + 1}`)
+    expect(part.body).toBe('xxxx')
+  })
+
   it('revalidates a copy from Node', async () => {
     const first = (await answeredByRust('GET', SCRIPT)).through
     const tag = first.headers.etag!
@@ -209,6 +236,21 @@ describe.skipIf(!binary)('Node and Rust serve the same web app and public files'
         expect(through.body).toBe('')
       }
     }
+    const head = (await answeredByRust('HEAD', SCRIPT, { 'if-none-match': tag })).through
+    expect(head.status).toBe(304)
+    expect(head.headers['content-length']).toBeUndefined()
+    expect(head.body).toBe('')
+  })
+
+  it.each([
+    ['GET', SCRIPT, { 'if-match': '"other"' }],
+    ['GET', SCRIPT, { 'if-unmodified-since': 'Sun, 20 Dec 2026 10:11:11 GMT' }],
+    ['GET', SCRIPT, { range: 'bytes=-999' }],
+    ['GET', '/assets/tone.mp3', {}],
+    ['GET', '/%61ssets/index-Ab_1.js', {}],
+    ['GET', '/c/../private.js', {}],
+  ])('leaves %s %s %o to Node', async (method, url, headers) => {
+    await leftToNode(method, url, headers)
   })
 
   it('answers a missing or hidden asset with the same 404 as Node', async () => {
