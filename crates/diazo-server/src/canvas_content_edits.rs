@@ -13,9 +13,10 @@ use crate::{
     canvas_edits::{
         RouteActor, Step, canvas_touch, frame_updated_steps, js_string, jsonb_js, message_frame,
     },
+    canvas_review_edits::ReviewAction,
     canvas_state::{
         CanvasChat, CanvasComment, CanvasState, canonical_agent_name, chat_json, chats_json,
-        comment_json, frame_json, js_len, js_space, js_trim,
+        comment_json, frame_json, is_mark, js_len, js_space, js_trim,
     },
     canvas_tokens::{collate_names, tokens_css, tokens_markdown},
     database::Param,
@@ -91,6 +92,7 @@ pub(crate) enum ContentOp {
     ResolveComment {
         comment_id: String,
         by: String,
+        user_id: String,
     },
     MoveComment {
         comment_id: String,
@@ -105,6 +107,7 @@ pub(crate) enum ContentOp {
         streaming: bool,
     },
     Chat(ChatAction),
+    Review(ReviewAction),
 }
 
 pub(crate) enum ChatAction {
@@ -195,6 +198,7 @@ impl ContentOp {
 pub(crate) enum ContentFailure {
     Invalid(String),
     NotFound(String),
+    Forbidden(String),
     Conflict(String),
     Unavailable(String),
     Random,
@@ -1132,7 +1136,7 @@ pub(crate) fn media_delete_step(canvas: &str, media_id: &str, page: &str) -> Ste
 /* Comments                                                           */
 /* ------------------------------------------------------------------ */
 
-fn comment_message(comment: &JsValue) -> String {
+pub(crate) fn comment_message(comment: &JsValue) -> String {
     JsValue::object(vec![
         ("type", JsValue::from("comment")),
         ("comment", comment.clone()),
@@ -1140,7 +1144,7 @@ fn comment_message(comment: &JsValue) -> String {
     .to_json()
 }
 
-fn comments_sync(canvas: &str, comments: &[JsValue]) -> String {
+pub(crate) fn comments_sync(canvas: &str, comments: &[JsValue]) -> String {
     JsValue::object(vec![
         ("kind", JsValue::from("comments-updated")),
         ("canvasId", JsValue::from(canvas)),
@@ -1149,7 +1153,11 @@ fn comments_sync(canvas: &str, comments: &[JsValue]) -> String {
     .to_json()
 }
 
-fn annotation_sync(canvas: &str, comment: Option<&JsValue>, frame: Option<&str>) -> String {
+pub(crate) fn annotation_sync(
+    canvas: &str,
+    comment: Option<&JsValue>,
+    frame: Option<&str>,
+) -> String {
     let mut fields = vec![
         ("kind", JsValue::from("annotation")),
         ("canvasId", JsValue::from(canvas)),
@@ -1163,7 +1171,7 @@ fn annotation_sync(canvas: &str, comment: Option<&JsValue>, frame: Option<&str>)
     JsValue::object(fields).to_json()
 }
 
-fn comment_upsert_step(comment: &CanvasComment) -> Step {
+pub(crate) fn comment_upsert_step(comment: &CanvasComment) -> Step {
     let origin = comment
         .element_origin
         .as_ref()
@@ -1221,12 +1229,12 @@ fn comment_upsert_step(comment: &CanvasComment) -> Step {
     )
 }
 
-fn next_comment_at(state: &CanvasState, now: i64) -> i64 {
+pub(crate) fn next_comment_at(state: &CanvasState, now: i64) -> i64 {
     let head = state.comments.first().map_or(0, |comment| comment.at);
     now.max(head.saturating_add(1))
 }
 
-fn insert_comment(state: &mut CanvasState, comment: CanvasComment) {
+pub(crate) fn insert_comment(state: &mut CanvasState, comment: CanvasComment) {
     state.comments.push(comment);
     state
         .comments
@@ -1235,7 +1243,7 @@ fn insert_comment(state: &mut CanvasState, comment: CanvasComment) {
 
 /// Whether a comment sits in Node's memory window: the newest 100, plus every
 /// comment of a review not yet done.
-fn window_comment_index(state: &CanvasState, id: &str) -> Option<usize> {
+pub(crate) fn window_comment_index(state: &CanvasState, id: &str) -> Option<usize> {
     let live: HashSet<&str> = state
         .reviews
         .iter()
@@ -1257,7 +1265,7 @@ fn window_comment_index(state: &CanvasState, id: &str) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn window_comment<'a>(state: &'a CanvasState, id: &str) -> Option<&'a CanvasComment> {
+pub(crate) fn window_comment<'a>(state: &'a CanvasState, id: &str) -> Option<&'a CanvasComment> {
     window_comment_index(state, id).map(|index| &state.comments[index])
 }
 
@@ -1268,7 +1276,7 @@ fn is_canvas_comment(comment: &CanvasComment) -> bool {
         && comment.y.is_some()
 }
 
-fn empty_comment(
+pub(crate) fn empty_comment(
     id: String,
     canvas_id: &str,
     from: &str,
@@ -1660,6 +1668,7 @@ fn apply_resolve_comment(
     next: &mut CanvasState,
     comment_id: &str,
     by: &str,
+    user_id: &str,
     now: i64,
 ) -> Result<ContentApplied, ContentFailure> {
     let Some(found) = window_comment_index(next, comment_id) else {
@@ -1677,16 +1686,6 @@ fn apply_resolve_comment(
     }
     let root_id = next.comments[found].id.clone();
     let root = next.comments[found].parent_id.is_none();
-    if root
-        && next.comments[found]
-            .ink
-            .as_ref()
-            .is_some_and(JsValue::truthy)
-    {
-        return Err(ContentFailure::Unavailable(
-            "resolving a mark is not available yet".to_owned(),
-        ));
-    }
     let closing: Vec<usize> = if root {
         next.comments
             .iter()
@@ -1701,7 +1700,10 @@ fn apply_resolve_comment(
     } else {
         vec![found]
     };
-    if closing.iter().any(|index| next.comments[*index].for_agent) {
+    if closing
+        .iter()
+        .any(|index| next.comments[*index].for_agent && !is_mark(&next.comments[*index]))
+    {
         return Err(ContentFailure::Unavailable(
             "resolving an agent comment is not available yet".to_owned(),
         ));
@@ -1718,6 +1720,20 @@ fn apply_resolve_comment(
         messages.push(comment_message(&json));
         updated.push(json);
     }
+    let mut sync = vec![comments_sync(&next.id, &updated)];
+    let mark = next.comments[found].clone();
+    if is_mark(&mark) {
+        crate::canvas_review_edits::settle_mark(
+            next,
+            &mark,
+            by,
+            user_id,
+            now,
+            &mut steps,
+            &mut messages,
+            &mut sync,
+        );
+    }
     let body = comment_json(&next.comments[found]).to_json();
     Ok(ContentApplied {
         state: Some(next.clone()),
@@ -1725,7 +1741,7 @@ fn apply_resolve_comment(
         body,
         kind: ContentKind::Json { read: false },
         messages,
-        sync: vec![comments_sync(&next.id, &updated)],
+        sync,
     })
 }
 
@@ -2619,9 +2635,11 @@ pub(crate) fn apply_content_route(
             user_name,
             user_id,
         } => apply_reply(&mut next, comment_id, body, user_name, user_id, now),
-        ContentOp::ResolveComment { comment_id, by } => {
-            apply_resolve_comment(&mut next, comment_id, by, now)
-        }
+        ContentOp::ResolveComment {
+            comment_id,
+            by,
+            user_id,
+        } => apply_resolve_comment(&mut next, comment_id, by, user_id, now),
         ContentOp::MoveComment {
             comment_id,
             by,
@@ -2635,6 +2653,9 @@ pub(crate) fn apply_content_route(
             streaming,
         } => apply_element_id(&mut next, frame_id, body, actor, *streaming, now),
         ContentOp::Chat(action) => apply_chat_action(&mut next, action, now),
+        ContentOp::Review(action) => {
+            crate::canvas_review_edits::apply_review_action(&mut next, action, now)
+        }
         ContentOp::ListMedia { .. }
         | ContentOp::SaveMedia { .. }
         | ContentOp::DeleteMedia { .. } => {

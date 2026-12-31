@@ -17,6 +17,8 @@ pub mod canvas_frames;
 pub mod canvas_lifecycle;
 pub mod canvas_load;
 pub mod canvas_owner;
+mod canvas_review_edits;
+pub mod canvas_reviews;
 pub mod canvas_route;
 mod canvas_state;
 pub mod canvas_tokens;

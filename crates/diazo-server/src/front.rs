@@ -46,6 +46,7 @@ use crate::{
     canvas_lifecycle::{self, CanvasLifecycle},
     canvas_load::CanvasLoad,
     canvas_owner::{CanvasOwner, OwnerCanvasRead},
+    canvas_reviews::{self, ReviewRoutes},
     canvas_route::CanvasRoute,
     local_agents::{self, LocalAgents},
     mcp_connections::McpConnections,
@@ -113,6 +114,7 @@ pub struct Parts {
     pub component_routes: Option<ComponentRoutes>,
     pub design_routes: Option<DesignRoutes>,
     pub content_routes: Option<ContentRoutes>,
+    pub review_routes: Option<ReviewRoutes>,
     pub chat_routes: Option<ChatRoutes>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
@@ -869,6 +871,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         && let Some(asked) = canvas_design::asked(request.method(), request.uri())
     {
         return design.answer(asked, request).await;
+    }
+    if protocol.is_none()
+        && let Some(reviews) = &front.parts.review_routes
+        && let Some(asked) = canvas_reviews::asked(request.method(), request.uri())
+    {
+        return reviews.answer(asked, request).await;
     }
     if protocol.is_none()
         && let Some(chat) = &front.parts.chat_routes

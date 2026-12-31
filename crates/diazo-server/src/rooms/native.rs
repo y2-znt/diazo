@@ -653,7 +653,15 @@ fn initial(state: &CanvasState, msg: &Value, role: Role, guest: bool) -> Option<
     if !guest {
         init["comments"] = serde_json::from_str(&state.comments_json()).ok()?;
         init["chat"] = serde_json::from_str(&crate::canvas_state::chats_json(&state.chat)).ok()?;
-        init["reviews"] = Value::Array(state.reviews.iter().map(|r| r.value.clone()).collect());
+        init["reviews"] = Value::Array(
+            state
+                .reviews
+                .iter()
+                .filter_map(|review| {
+                    serde_json::from_str(&crate::canvas_state::review_json(review).to_json()).ok()
+                })
+                .collect(),
+        );
         init["runs"] = json!([]);
         init["pendingFrames"] = json!([]);
     }

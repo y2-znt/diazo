@@ -3685,6 +3685,9 @@ async fn content_failure(headers: &HeaderMap, failure: ContentFailure) -> Respon
         ContentFailure::NotFound(message) => {
             error_message(headers, StatusCode::NOT_FOUND, &message).await
         }
+        ContentFailure::Forbidden(message) => {
+            error_message(headers, StatusCode::FORBIDDEN, &message).await
+        }
         ContentFailure::Conflict(message) => {
             error_message(headers, StatusCode::CONFLICT, &message).await
         }
