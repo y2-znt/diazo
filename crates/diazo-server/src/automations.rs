@@ -845,8 +845,11 @@ mod tests {
                 before: None
             })
         );
+        assert_eq!(
+            asked(Method::POST, "/api/automations/a1/run"),
+            Some(Asked::Run("a1".to_owned()))
+        );
         for (method, uri) in [
-            (Method::POST, "/api/automations/a1/run"),
             (Method::PUT, "/api/automations/a1"),
             (Method::GET, "/api/automations/a1/unknown"),
             (Method::GET, "/api/automations/a1/runs/more"),
