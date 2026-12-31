@@ -195,6 +195,20 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
       expect(writtenBy(page.byRust), query).toBe('rust')
     }
 
+    const foreign = await same(`/api/automations/${id}/runs`, other)
+    expect(writtenBy(foreign.byRust)).toBe('rust')
+    expect(foreign.byRust.status).toBe(404)
+
+    await database.pg.query(
+      `insert into automation_runs (id, automation_id, started_at, status)
+       select 'old' || n, $1, n, 'ok' from generate_series(1, 25) n`,
+      [id],
+    )
+    for (const query of ['', '?before=1000']) {
+      const page = await same(`/api/automations/${id}/runs${query}`)
+      expect(JSON.parse(page.byRust.body), query).toHaveLength(20)
+    }
+
     const one = await same(`/api/automations/${id}`)
     expect(writtenBy(one.byRust)).toBe('rust')
     expect(JSON.parse(one.byRust.body)).toMatchObject({

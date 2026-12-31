@@ -3,15 +3,13 @@
 //! `GET /api/automations/<id>/runs`. Writes, the scheduler and the runs stay on
 //! Node until the next slices; same hand-back as `preferences.rs`.
 
-use std::{error::Error, str::FromStr, sync::Arc};
+use std::{error::Error, sync::Arc};
 
 use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Datelike, NaiveDate, Offset, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use tokio_postgres::Row;
 
@@ -31,9 +29,6 @@ const OWNED: &str = include_str!("../queries/automation_owned.sql");
 const RUNS: &str = include_str!("../queries/automation_runs_list.sql");
 const RUNS_BEFORE: &str = include_str!("../queries/automation_runs_before.sql");
 
-const DAY_MS: i64 = 86_400_000;
-const DEFAULT_TZ: &str = "UTC";
-
 pub struct Automations {
     database: Arc<Database>,
     sessions: Sessions,
@@ -44,48 +39,6 @@ pub enum Asked {
     List,
     Get(String),
     Runs { id: String, before: Option<f64> },
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ScheduleKind {
-    Daily,
-    Weekdays,
-    Weekly,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct Schedule {
-    pub kind: ScheduleKind,
-    /// weekly only: 0 = Sunday … 6 = Saturday
-    pub weekday: u8,
-    /// wall-clock time in `tz`
-    pub hour: u8,
-    pub minute: u8,
-    /// IANA zone the wall-clock time is read in, e.g. Europe/Berlin
-    pub tz: String,
-}
-
-/// `shared/automations.ts` DEFAULT_SCHEDULE.
-pub fn default_schedule() -> Schedule {
-    Schedule {
-        kind: ScheduleKind::Weekly,
-        weekday: 1,
-        hour: 9,
-        minute: 0,
-        tz: DEFAULT_TZ.to_owned(),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WallClock {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub second: u32,
-    pub weekday: u8,
 }
 
 #[derive(Serialize)]
@@ -344,7 +297,8 @@ fn decode_query(raw: &str) -> Option<String> {
         .map(|text| text.into_owned())
 }
 
-/// `Number(text)` where `None` is NaN. `Err` is data Node refuses to bind.
+/// `Number(text)` where the inner `None` is NaN. The outer `None` is a value
+/// left to Node (infinities that Node would refuse to bind).
 fn js_number(text: &str) -> Option<Option<f64>> {
     let text = text.trim();
     if text.is_empty() {
@@ -387,113 +341,9 @@ fn js_number_text(number: f64) -> String {
     if text == "-0" { "0".to_owned() } else { text }
 }
 
-/// An IANA zone as `Intl.DateTimeFormat` reads it: names are not case-sensitive.
-fn tz_of(tz: &str) -> Option<Tz> {
-    Tz::from_str(tz).ok().or_else(|| {
-        chrono_tz::TZ_VARIANTS
-            .iter()
-            .copied()
-            .find(|known| known.name().eq_ignore_ascii_case(tz))
-    })
-}
-
-/// `isValidTimeZone` of `shared/automations.ts`.
-pub fn is_valid_time_zone(tz: &str) -> bool {
-    tz_of(tz).is_some()
-}
-
-fn zone(tz: &str) -> Tz {
-    tz_of(tz).unwrap_or(chrono_tz::UTC)
-}
-
-fn offset_at(at: i64, tz: Tz) -> Option<i64> {
-    let seconds = at.div_euclid(1000) * 1000;
-    let utc = DateTime::<Utc>::from_timestamp_millis(seconds)?;
-    let offset = tz
-        .offset_from_utc_datetime(&utc.naive_utc())
-        .fix()
-        .local_minus_utc();
-    Some(i64::from(offset) * 1000)
-}
-
-/// The wall clock in `tz` at the instant `at`.
-pub fn wall_clock(at: i64, tz: &str) -> Option<WallClock> {
-    let tz = zone(tz);
-    let seconds = at.div_euclid(1000) * 1000;
-    let local = DateTime::<Utc>::from_timestamp_millis(seconds + offset_at(seconds, tz)?)?;
-    Some(WallClock {
-        year: local.year(),
-        month: local.month(),
-        day: local.day(),
-        hour: local.hour(),
-        minute: local.minute(),
-        second: local.second(),
-        weekday: local.weekday().num_days_from_sunday() as u8,
-    })
-}
-
-/// The instant a wall-clock time in `tz` happens, with the same resolution as
-/// Node around a DST jump: a nonexistent time goes to the instant an hour
-/// later, an ambiguous one to its first occurrence.
-pub fn zoned_time(
-    tz: &str,
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-) -> Option<i64> {
-    let tz = zone(tz);
-    let naive = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, 0)?;
-    let guess = Utc.from_utc_datetime(&naive).timestamp_millis();
-    let offset = offset_at(guess, tz)?;
-    let result = guess - offset;
-    let settled = offset_at(result, tz)?;
-    Some(if settled == offset {
-        result
-    } else {
-        guess - settled
-    })
-}
-
-/// The next instant strictly after `after` that the schedule fires.
-pub fn next_run_at(schedule: &Schedule, after: i64) -> Option<i64> {
-    let tz_name = if is_valid_time_zone(&schedule.tz) {
-        schedule.tz.as_str()
-    } else {
-        DEFAULT_TZ
-    };
-    let now = wall_clock(after, tz_name)?;
-    let today = NaiveDate::from_ymd_opt(now.year, now.month, now.day)?;
-    for ahead in 0..=8 {
-        let date = today.checked_add_signed(chrono::Duration::days(ahead))?;
-        let candidate = zoned_time(
-            tz_name,
-            date.year(),
-            date.month(),
-            date.day(),
-            u32::from(schedule.hour),
-            u32::from(schedule.minute),
-        )?;
-        if candidate <= after {
-            continue;
-        }
-        let weekday = wall_clock(candidate, tz_name)?.weekday;
-        if schedule.kind == ScheduleKind::Weekly && weekday != schedule.weekday {
-            continue;
-        }
-        if schedule.kind == ScheduleKind::Weekdays && (weekday == 0 || weekday == 6) {
-            continue;
-        }
-        return Some(candidate);
-    }
-    Some(after + 7 * DAY_MS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn a_plain_address_is_ours() {
@@ -565,153 +415,8 @@ mod tests {
 
     #[test]
     fn values_are_checked() {
-        let schedule: Schedule = serde_json::from_value(json!({
-            "kind": "daily", "weekday": 0, "hour": 9, "minute": 0, "tz": "UTC"
-        }))
-        .expect("schedule");
-        assert_eq!(schedule.kind, ScheduleKind::Daily);
         assert!(reconnect(Some("reconnect".to_owned())).is_some());
         assert!(reconnect(Some("other".to_owned())).is_none());
         assert!(reconnect(None).is_none());
-    }
-
-    /* Same vectors as tests/automations.test.ts; 2026-09-09 is a Wednesday. */
-    #[test]
-    fn fires_next_monday_0900_in_the_zone_not_utc() {
-        let wed = 1_788_955_200_000; // 2026-09-09T12:00:00Z
-        let at = next_run_at(
-            &Schedule {
-                kind: ScheduleKind::Weekly,
-                weekday: 1,
-                hour: 9,
-                minute: 0,
-                tz: "Europe/Berlin".to_owned(),
-            },
-            wed,
-        )
-        .expect("next run");
-        assert_eq!(at, 1_789_369_200_000); // 2026-09-14T07:00:00Z
-        let wall = wall_clock(at, "Europe/Berlin").expect("wall");
-        assert_eq!((wall.weekday, wall.hour, wall.minute), (1, 9, 0));
-    }
-
-    #[test]
-    fn same_day_when_the_time_is_still_ahead() {
-        let wed = 1_788_955_200_000;
-        let daily = |hour, minute| Schedule {
-            kind: ScheduleKind::Daily,
-            weekday: 0,
-            hour,
-            minute,
-            tz: "UTC".to_owned(),
-        };
-        assert_eq!(
-            next_run_at(&daily(15, 30), wed).expect("next"),
-            1_788_967_800_000
-        );
-        assert_eq!(
-            next_run_at(&daily(15, 30), 1_788_967_800_000).expect("next"),
-            1_789_054_200_000
-        );
-    }
-
-    #[test]
-    fn weekdays_skip_the_weekend() {
-        let fri = 1_789_156_800_000; // 2026-09-11T20:00:00Z
-        let at = next_run_at(
-            &Schedule {
-                kind: ScheduleKind::Weekdays,
-                weekday: 0,
-                hour: 9,
-                minute: 0,
-                tz: "UTC".to_owned(),
-            },
-            fri,
-        )
-        .expect("next");
-        assert_eq!(at, 1_789_376_400_000); // 2026-09-14T09:00:00Z
-    }
-
-    #[test]
-    fn survives_a_dst_change_between_now_and_the_run() {
-        let before = 1_792_756_800_000; // 2026-10-23T12:00:00Z
-        let at = next_run_at(
-            &Schedule {
-                kind: ScheduleKind::Weekly,
-                weekday: 1,
-                hour: 9,
-                minute: 0,
-                tz: "Europe/Berlin".to_owned(),
-            },
-            before,
-        )
-        .expect("next");
-        assert_eq!(at, 1_793_001_600_000); // 2026-10-26T08:00:00Z
-    }
-
-    #[test]
-    fn a_zone_name_ignores_case_like_intl() {
-        assert!(is_valid_time_zone("Europe/Berlin"));
-        assert!(is_valid_time_zone("europe/berlin"));
-        assert!(is_valid_time_zone("utc"));
-        assert!(!is_valid_time_zone("Mars/Olympus"));
-        assert!(!is_valid_time_zone(""));
-        assert_eq!(
-            next_run_at(
-                &Schedule {
-                    kind: ScheduleKind::Daily,
-                    weekday: 0,
-                    hour: 9,
-                    minute: 0,
-                    tz: "europe/berlin".to_owned(),
-                },
-                1_788_955_200_000,
-            ),
-            next_run_at(
-                &Schedule {
-                    kind: ScheduleKind::Daily,
-                    weekday: 0,
-                    hour: 9,
-                    minute: 0,
-                    tz: "Europe/Berlin".to_owned(),
-                },
-                1_788_955_200_000,
-            )
-        );
-    }
-
-    #[test]
-    fn an_unknown_zone_falls_back_to_utc() {
-        let wed = 1_788_955_200_000;
-        assert_eq!(
-            next_run_at(
-                &Schedule {
-                    kind: ScheduleKind::Daily,
-                    weekday: 0,
-                    hour: 9,
-                    minute: 0,
-                    tz: "Mars/Olympus".to_owned(),
-                },
-                wed,
-            )
-            .expect("next"),
-            1_789_030_800_000
-        );
-    }
-
-    #[test]
-    fn nonexistent_and_ambiguous_local_times_follow_node() {
-        // Berlin springs forward on 2026-03-29 at 02:00 local: 02:30 does
-        // not exist and resolves to 03:30 CEST (01:30Z).
-        assert_eq!(
-            zoned_time("Europe/Berlin", 2026, 3, 29, 2, 30),
-            Some(1_774_747_800_000)
-        );
-        // Berlin falls back on 2026-10-25 at 03:00 local: 02:30 happens
-        // twice. Node's offset correction lands on the second, CET (01:30Z).
-        assert_eq!(
-            zoned_time("Europe/Berlin", 2026, 10, 25, 2, 30),
-            Some(1_792_891_800_000)
-        );
     }
 }
