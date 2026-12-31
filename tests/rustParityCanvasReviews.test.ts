@@ -296,7 +296,7 @@ describe.skipIf(!available)('canvas Review Ink under CANVAS_OWNER=rust', () => {
         const sent = await owner.post(`${base}/reviews/${reviewId}/send`)
         expect(sent.status, await sent.clone().text()).toBe(200)
         expect(await sent.json()).toMatchObject({ id: reviewId, status: 'sent', sentAt: expect.any(Number) })
-        expect((await allowance()).used).toBe(usedBefore + 1)
+        expect((await allowance()).used).toBe(usedBefore)
         const marks = await db.pg.query<{ id: string; for_agent: boolean; target_agent: string | null }>(
           'select id, for_agent, target_agent from comments where review_id=$1 order by at',
           [reviewId],

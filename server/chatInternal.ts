@@ -83,15 +83,5 @@ export function chatInternalRouter() {
     res.status(204).end()
   })
 
-  router.post('/wake', (req, res) => {
-    const canvasId =
-      typeof (req.body as { canvasId?: unknown }).canvasId === 'string'
-        ? (req.body as { canvasId: string }).canvasId
-        : ''
-    if (!canvasId) return void res.status(400).end()
-    actions.wakeCanvas(canvasId)
-    res.status(204).end()
-  })
-
   return router
 }

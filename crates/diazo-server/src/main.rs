@@ -302,11 +302,9 @@ async fn serve_http() -> Result<(), Failure> {
                         _ => None,
                     };
                     let review_routes = match (&canvas_owner, &canvas_access) {
-                        (Some(owner), Some(access)) => Some(ReviewRoutes::new(
-                            Arc::clone(owner),
-                            Arc::clone(access),
-                            Arc::clone(&node),
-                        )),
+                        (Some(owner), Some(access)) => {
+                            Some(ReviewRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
                         _ => None,
                     };
                     let chat_routes = match (&canvas_owner, &canvas_access) {

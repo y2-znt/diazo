@@ -168,11 +168,6 @@ function wakeAgent(canvasId: string) {
     .catch(() => {})
 }
 
-/** The Rust owner asks the resident to look at what it just committed. */
-export function wakeCanvas(canvasId: string): void {
-  wakeAgent(canvasId)
-}
-
 /** A card or an ask of this canvas stopped: the resident drops a turn nobody waits for. */
 function tellCardStopped(canvasId: string) {
   loadResident()

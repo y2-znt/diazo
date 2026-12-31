@@ -19,7 +19,7 @@ use crate::{
     canvas_review_edits::ReviewAction,
     database::reasons,
     express_route,
-    node::{AWAY, Node},
+    node::AWAY,
     preferences::{BODY_LIMIT, parsed_body, too_large},
     session::Viewer,
 };
@@ -33,7 +33,6 @@ const ROLE_DENIED_COMMENT: &str =
 pub struct ReviewRoutes {
     owner: Arc<CanvasOwner>,
     access: Arc<CanvasAccess>,
-    node: Arc<Node>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,12 +52,8 @@ fn role_denied(need: Role) -> &'static str {
 }
 
 impl ReviewRoutes {
-    pub fn new(owner: Arc<CanvasOwner>, access: Arc<CanvasAccess>, node: Arc<Node>) -> Self {
-        Self {
-            owner,
-            access,
-            node,
-        }
+    pub fn new(owner: Arc<CanvasOwner>, access: Arc<CanvasAccess>) -> Self {
+        Self { owner, access }
     }
 
     pub(crate) async fn answer(&self, asked: ReviewAsked, request: Request) -> Response {
@@ -154,38 +149,12 @@ impl ReviewRoutes {
                 {
                     return response;
                 }
-                let gate = match self.node.chat_consume(&viewer.user_id).await {
-                    Ok(gate) => gate,
-                    Err(error) => {
-                        eprintln!("review allowance failed: {error}");
-                        return error_response(&headers, StatusCode::SERVICE_UNAVAILABLE, AWAY)
-                            .await;
-                    }
-                };
-                let ok = gate.get("ok").and_then(Value::as_bool) == Some(true);
-                let metered = gate.get("metered").and_then(Value::as_bool) == Some(true);
-                let response = self
-                    .owner
-                    .content_route(
-                        &canvas,
-                        ContentOp::Review(ReviewAction::SendReview {
-                            review_id: review,
-                            by: viewer.name.clone(),
-                            user_id: viewer.user_id.clone(),
-                        }),
-                        headers,
-                    )
-                    .await;
-                if !response.status().is_success() {
-                    if metered && let Err(error) = self.node.chat_refund(&viewer.user_id).await {
-                        eprintln!("review allowance refund failed: {error}");
-                    }
-                    return response;
-                }
-                if ok && let Err(error) = self.node.wake_canvas(&canvas).await {
-                    eprintln!("review wake failed: {error}");
-                }
-                response
+                let op = ContentOp::Review(ReviewAction::SendReview {
+                    review_id: review,
+                    by: viewer.name.clone(),
+                    user_id: viewer.user_id.clone(),
+                });
+                self.owner.content_route(&canvas, op, headers).await
             }
         }
     }
