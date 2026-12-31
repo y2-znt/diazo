@@ -5,7 +5,7 @@
 //! `/run`; Rust asks it over `/internal/automations/` for a claimed run and the
 //! cleanup after a delete.
 
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{collections::HashSet, error::Error, sync::Arc, time::Duration};
 
 use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -13,7 +13,10 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use tokio::time::sleep;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::sleep,
+};
 use tokio_postgres::Row;
 
 use crate::{
@@ -39,7 +42,6 @@ const RUNS_BEFORE: &str = include_str!("../queries/automation_runs_before.sql");
 const CURRENT: &str = include_str!("../queries/automation_current.sql");
 const CREATE: &str = include_str!("../queries/automation_create.sql");
 const UPDATE: &str = include_str!("../queries/automation_update.sql");
-const DELETE: &str = include_str!("../queries/automation_delete.sql");
 const CANVAS_ACCESS: &str = include_str!("../queries/automation_canvas_access.sql");
 const DUE: &str = include_str!("../queries/automations_due.sql");
 const CLAIM: &str = include_str!("../queries/automation_claim.sql");
@@ -53,9 +55,12 @@ const LETTERS: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfg
 
 #[derive(Clone)]
 pub struct Automations {
-    database: Arc<Database>,
-    sessions: Sessions,
-    node: Arc<Node>,
+    pub(crate) database: Arc<Database>,
+    pub(crate) sessions: Sessions,
+    pub(crate) node: Arc<Node>,
+    pub(crate) base_url: String,
+    pub(crate) jobs: Arc<Mutex<HashSet<String>>>,
+    pub(crate) permits: Arc<Semaphore>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +71,7 @@ pub enum Asked {
     Create,
     Update(String),
     Delete(String),
+    Run(String),
 }
 
 #[derive(Serialize)]
@@ -95,16 +101,16 @@ struct Automation {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Run {
-    id: String,
-    automation_id: String,
-    started_at: i64,
-    ended_at: Option<i64>,
-    status: String,
-    summary: Option<String>,
-    error: Option<String>,
-    canvas_id: Option<String>,
-    failure: Option<String>,
+pub(crate) struct Run {
+    pub(crate) id: String,
+    pub(crate) automation_id: String,
+    pub(crate) started_at: i64,
+    pub(crate) ended_at: Option<i64>,
+    pub(crate) status: String,
+    pub(crate) summary: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) canvas_id: Option<String>,
+    pub(crate) failure: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -119,11 +125,19 @@ struct CurrentRow {
 }
 
 impl Automations {
-    pub fn new(database: Arc<Database>, sessions: Sessions, node: Arc<Node>) -> Self {
+    pub fn new(
+        database: Arc<Database>,
+        sessions: Sessions,
+        node: Arc<Node>,
+        base_url: String,
+    ) -> Self {
         Self {
             database,
             sessions,
             node,
+            base_url,
+            jobs: Arc::new(Mutex::new(HashSet::new())),
+            permits: Arc::new(Semaphore::new(4)),
         }
     }
 
@@ -144,6 +158,18 @@ impl Automations {
                 sleep(TICK).await;
                 if let Err(error) = this.tick(now_ms()).await {
                     eprintln!("[automations] tick failed: {}", reasons(&*error));
+                }
+            }
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = this.tick_workflows().await {
+                eprintln!("[automations] workflow tick failed: {}", reasons(&*error));
+            }
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                if let Err(error) = this.tick_workflows().await {
+                    eprintln!("[automations] workflow tick failed: {}", reasons(&*error));
                 }
             }
         });
@@ -193,36 +219,28 @@ impl Automations {
             if let Some(claim) = claimed.first().and_then(|rows| rows.first()) {
                 let version: String = claim.try_get("version")?;
                 fired += 1;
-                let node = Arc::clone(&self.node);
+                let this = self.clone();
                 let database = Arc::clone(&self.database);
+                let id = id.clone();
                 tokio::spawn(async move {
-                    match node.automation_run(&id).await {
-                        Ok(StatusCode::ACCEPTED) => {}
-                        // Node refused before dispatch. Do not undo a later PATCH,
-                        // or retry a timeout whose outcome is unknown.
-                        Ok(StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE) => {
-                            if let Err(error) = database
-                                .write_owned_steps(&[(
-                                    RELEASE,
-                                    vec![
-                                        Param::Text(id.clone()),
-                                        Param::Bigint(old),
-                                        Param::Text(version),
-                                    ],
-                                )])
-                                .await
-                            {
-                                eprintln!(
-                                    "[automations] release failed for {id}: {}",
-                                    reasons(&*error)
-                                );
-                            }
+                    if let Err(error) = this.run_automation(&id, true, false).await {
+                        eprintln!("[automations] run failed for {id}: {}", reasons(&*error));
+                        if let Err(error) = database
+                            .write_owned_steps(&[(
+                                RELEASE,
+                                vec![
+                                    Param::Text(id.clone()),
+                                    Param::Bigint(old),
+                                    Param::Text(version),
+                                ],
+                            )])
+                            .await
+                        {
+                            eprintln!(
+                                "[automations] release failed for {id}: {}",
+                                reasons(&*error)
+                            );
                         }
-                        Ok(status) => eprintln!("[automations] Node answered {status} for {id}"),
-                        Err(error) => eprintln!(
-                            "[automations] run not confirmed for {id}: {}",
-                            reasons(&*error)
-                        ),
                     }
                 });
             }
@@ -254,6 +272,7 @@ impl Automations {
             Asked::Create => self.create(user, headers, body).await,
             Asked::Update(id) => self.update(user, &id, headers, body).await,
             Asked::Delete(id) => self.delete(user, &id, headers).await,
+            Asked::Run(id) => self.run_now(user, &id, headers).await,
         }
     }
 
@@ -450,27 +469,45 @@ impl Automations {
     }
 
     async fn delete(&self, user: &str, id: &str, headers: &HeaderMap) -> Response {
-        let deleted = match self
-            .database
-            .write_owned_steps(&[(
-                DELETE,
-                vec![Param::Text(id.to_owned()), Param::Text(user.to_owned())],
-            )])
-            .await
-        {
+        match self.delete_automation(user, id).await {
+            Ok(true) => said(&Done { ok: true }, headers, true).await,
+            Ok(false) => not_found(headers).await,
+            Err(error) => unavailable(headers, &*error).await,
+        }
+    }
+
+    async fn run_now(&self, user: &str, id: &str, headers: &HeaderMap) -> Response {
+        let rows = match self.database.owned_rows(CURRENT, &[id, user]).await {
             Ok(rows) => rows,
             Err(error) => return unavailable(headers, &*error).await,
         };
-        if deleted.first().is_none_or(|rows| rows.is_empty()) {
+        let Some(row) = rows.first() else {
             return not_found(headers).await;
+        };
+        let enabled: bool = match row.try_get("enabled") {
+            Ok(enabled) => enabled,
+            Err(error) => return unavailable(headers, &error).await,
+        };
+        if !enabled {
+            return fail(
+                headers,
+                StatusCode::BAD_REQUEST,
+                "Turn the automation on before running it",
+            )
+            .await;
         }
-        if let Err(error) = self.node.automation_cleanup(id).await {
-            eprintln!(
-                "[automations] cleanup after deleting {id} left to Node: {}",
-                reasons(&*error)
-            );
+        match self.run_automation(id, false, false).await {
+            Ok(Some(run)) => said(&run, headers, true).await,
+            Ok(None) => {
+                fail(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "Already running, or no unprocessed approved designs. New approvals run automatically.",
+                )
+                .await
+            }
+            Err(error) => unavailable(headers, &*error).await,
         }
-        said(&Done { ok: true }, headers, true).await
     }
 
     async fn parse(
@@ -518,7 +555,7 @@ impl Automations {
         Ok(parsed)
     }
 
-    async fn canvas_allowed(&self, owner: &str, canvas: &str) -> Result<bool, Failure> {
+    pub(crate) async fn canvas_allowed(&self, owner: &str, canvas: &str) -> Result<bool, Failure> {
         let rows = self
             .database
             .owned_rows(CANVAS_ACCESS, &[owner, canvas])
@@ -630,7 +667,7 @@ fn automation_of(row: &Row) -> Result<Automation, Failure> {
     })
 }
 
-fn run_of(row: &Row) -> Result<Run, Failure> {
+pub(crate) fn run_of(row: &Row) -> Result<Run, Failure> {
     Ok(Run {
         id: row.try_get("id")?,
         automation_id: row.try_get("automation_id")?,
@@ -663,6 +700,9 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
         (&Method::GET, [id]) => Some(Asked::Get(express_route::param(id)?)),
         (&Method::PATCH, [id]) => Some(Asked::Update(express_route::param(id)?)),
         (&Method::DELETE, [id]) => Some(Asked::Delete(express_route::param(id)?)),
+        (&Method::POST, [id, run]) if express_route::literal(run, "run") => {
+            Some(Asked::Run(express_route::param(id)?))
+        }
         (&Method::GET, [id, runs]) if express_route::literal(runs, "runs") => Some(Asked::Runs {
             id: express_route::param(id)?,
             before: before_of(uri.query())?,

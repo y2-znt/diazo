@@ -1,5 +1,5 @@
 import express from 'express'
-import { and, desc, eq, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, lte, ne } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
 import { writesSealed } from './db/writeLog.ts'
@@ -263,25 +263,6 @@ export async function deleteAutomation(ownerId: string, id: string): Promise<boo
   return true
 }
 
-/** After Rust deleted the automation row: cancel its active runs, drop its log
- *  and receipts, and stop any queued card. Calls Node-owned tables only. */
-export async function cleanupDeletedAutomation(id: string): Promise<void> {
-  const canceled = await db.transaction(async (tx) => {
-    const active = await tx
-      .update(automationRuns)
-      .set({ status: 'failed', endedAt: Date.now() })
-      .where(and(eq(automationRuns.automationId, id), eq(automationRuns.status, 'running')))
-      .returning()
-    await tx.delete(automationRuns).where(eq(automationRuns.automationId, id))
-    await tx.delete(automationApprovals).where(eq(automationApprovals.automationId, id))
-    return active
-  })
-  for (const run of canceled) {
-    const step = run.state?.steps[run.state.stepIndex]
-    if (step && run.state?.taskId) actions.failCard(step.canvasId, run.state.taskId, 'The automation was deleted')
-  }
-}
-
 export async function listRuns(ownerId: string, id: string, before?: number): Promise<AutomationRun[] | undefined> {
   const row = await getRow(ownerId, id)
   if (!row) return undefined
@@ -313,11 +294,19 @@ class StepError extends Error {
 
 /** A pull reads and writes its canvas's frames: loaded and held for the
  *  length of the pull (store.withCanvas). */
-function runPull(row: AutomationRow, step: Extract<Step, { type: 'pull' }>, actorName: string): Promise<string> {
+function runPull(
+  row: Pick<AutomationRow, 'ownerId' | 'name'>,
+  step: Extract<Step, { type: 'pull' }>,
+  actorName: string,
+): Promise<string> {
   return store.withCanvas(step.canvasId, () => pullInto(row, step, actorName))
 }
 
-async function pullInto(row: AutomationRow, step: Extract<Step, { type: 'pull' }>, actorName: string): Promise<string> {
+async function pullInto(
+  row: Pick<AutomationRow, 'ownerId' | 'name'>,
+  step: Extract<Step, { type: 'pull' }>,
+  actorName: string,
+): Promise<string> {
   const connection = await meta.getConnection(row.ownerId)
   if (!connection) throw new StepError('Meta is not connected', 'reconnect')
   try {
@@ -637,6 +626,126 @@ export async function runAutomation(
   return updated ? toRun(updated) : undefined
 }
 
+/** Runs one agent step's side effect for the Rust engine: meters the resident
+ *  turn, inserts the board card once (idempotent on its id) and wakes the
+ *  workers. The Rust engine owns the run row and its state. */
+export async function dispatchAutomationAgent(input: {
+  taskId: string
+  ownerId: string
+  canvasId: string
+  queuedBy: string
+  pipeline: string[]
+  status: string
+}): Promise<{ ok: true } | { error: string }> {
+  const [existing] = await db.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, input.taskId))
+  if (existing) return { ok: true }
+  const gate = await allowance.consumeResidentTask(input.ownerId)
+  if (!gate.ok) return { error: 'no model account connected — the Diazo Agent has nothing to run on' }
+  let committed = false
+  try {
+    const card: AgentTask = {
+      id: input.taskId,
+      agentName: '',
+      color: '#0177d3',
+      status: input.status,
+      startedAt: Date.now(),
+      queuedBy: input.queuedBy,
+      queuedByUserId: input.ownerId,
+      pipeline: input.pipeline,
+      stage: 0,
+    }
+    await db.insert(tasks).values({
+      id: card.id,
+      canvasId: input.canvasId,
+      agentName: card.agentName,
+      color: card.color,
+      status: card.status,
+      startedAt: card.startedAt,
+      queuedBy: card.queuedBy,
+      queuedByUserId: input.ownerId,
+      pipeline: input.pipeline.join(','),
+      stage: 0,
+    })
+    committed = true
+    actions.publishQueuedCard(input.canvasId, card, 'automation')
+    const { onFeedback } = await import('./resident.ts')
+    onFeedback(input.canvasId)
+    return { ok: true }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    if (!committed) await allowance.refundResidentTask(gate, input.ownerId)
+  }
+}
+
+export async function executeAutomationPull(
+  ownerId: string,
+  name: string,
+  step: Extract<Step, { type: 'pull' }>,
+): Promise<{ summary: string } | { error: string; failure?: 'reconnect' }> {
+  try {
+    const actorName = `${(await getUserName(ownerId)) ?? 'Automation'} · ${name}`
+    return { summary: await runPull({ ownerId, name }, step, actorName) }
+  } catch (error) {
+    return {
+      error: error instanceof Error ? error.message : String(error),
+      failure:
+        error instanceof StepError || error instanceof AutomationPullError ? (error.failure ?? undefined) : undefined,
+    }
+  }
+}
+
+export async function executeAutomationAction(
+  ownerId: string,
+  step: Extract<Step, { type: 'slack' | 'linear' }>,
+  context: string,
+): Promise<{ summary: string; url?: string } | { error: string; failure?: 'reconnect' }> {
+  try {
+    const extension = extensions.find((e) => e.id === step.type)
+    if (!extension?.runAutomationAction) return { error: `No integration handles ${step.type}` }
+    const result = await extension.runAutomationAction(step, { ownerId, context })
+    return result.url ? { summary: result.summary, url: result.url } : { summary: result.summary }
+  } catch (error) {
+    return {
+      error: error instanceof Error ? error.message : String(error),
+      failure: error instanceof AutomationPullError ? error.failure : undefined,
+    }
+  }
+}
+
+export function automationSourcesCurrent(sources: ApprovedSource[]): boolean {
+  return sources.every(sourceIsCurrent)
+}
+
+export function automationApprovalSources(input: {
+  ownerId: string
+  canvasId: string
+  since: number
+  approvedOnly: boolean
+}): { available: false } | { available: true; sources: ApprovedSource[] } {
+  const canvas = store.getCanvas(input.canvasId)
+  if (!canvas || !hasDurableCanvasAccess(input.ownerId, canvas)) return { available: false }
+  const sources: ApprovedSource[] = []
+  for (const frame of canvas.frames) {
+    if (
+      !frame.approval ||
+      approvalCategory(frame.approval) !== 'approved' ||
+      (input.approvedOnly && frame.approval.approvedAt < input.since)
+    )
+      continue
+    sources.push({ id: frame.id, canvasId: frame.canvasId, name: frame.name, approval: { ...frame.approval } })
+  }
+  return { available: true, sources }
+}
+
+export function automationFrameCanvases(ids: string[]): (string | null)[] {
+  return ids.map((id) => store.getFrame(id)?.canvasId ?? null)
+}
+
+export function failAutomationCards(cards: { canvasId: string; taskId: string; reason: string }[]): void {
+  for (const card of cards) actions.failCard(card.canvasId, card.taskId, card.reason)
+}
+
 const WORKFLOW_CONCURRENCY = 4
 const workflowJobs = new Map<string, Promise<void>>()
 const workflowQueue: { id: string; run: () => Promise<void>; done: () => void }[] = []
@@ -684,26 +793,6 @@ function enqueueWorkflow(id: string): Promise<void> {
   return completion
 }
 
-let nextCleanup = 0
-
-/** Recover a missed cleanup after a restart or an unavailable Node. */
-async function cleanupOrphans(): Promise<void> {
-  const now = Date.now()
-  if (now < nextCleanup) return
-  nextCleanup = now + TICK_MS
-  const ids = new Set<string>()
-  for (const table of [automationRuns, automationApprovals]) {
-    const orphans = await db
-      .selectDistinct({ id: table.automationId })
-      .from(table)
-      .leftJoin(automations, eq(automations.id, table.automationId))
-      .where(isNull(automations.id))
-      .limit(50)
-    for (const row of orphans) ids.add(row.id)
-  }
-  for (const id of ids) await cleanupDeletedAutomation(id)
-}
-
 export async function tickWorkflows(): Promise<void> {
   if (writesSealed()) return
   const release = beginCanvasWork()
@@ -721,7 +810,6 @@ export async function tickWorkflows(): Promise<void> {
       ...enabled.filter((row) => row.trigger.type === 'approval').map((row) => row.id),
     ])
     await Promise.all([...ids].map(enqueueWorkflow))
-    await cleanupOrphans()
   } finally {
     release()
   }
@@ -793,8 +881,10 @@ export function startScheduler(): void {
     tick().catch((err) => console.error('[automations] tick failed', err))
   }, TICK_MS)
   timer.unref()
-  void tickWorkflows().catch((err) => console.error('[automations] workflow tick failed', err))
+  if (!rustOwnsAutomations())
+    void tickWorkflows().catch((err) => console.error('[automations] workflow tick failed', err))
   const workTimer = setInterval(() => {
+    if (rustOwnsAutomations()) return
     void tickWorkflows().catch((err) => console.error('[automations] workflow tick failed', err))
   }, 5_000)
   workTimer.unref()

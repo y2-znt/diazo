@@ -459,7 +459,6 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
     await tx.delete(t.libraries).where(eq(t.libraries.canvasId, canvasId))
     /* canvas-scoped rows Node's own delete route does not reach */
     await tx.delete(t.liveActivities).where(eq(t.liveActivities.canvasId, canvasId))
-    await tx.delete(t.automationRuns).where(eq(t.automationRuns.canvasId, canvasId))
     await tx.delete(t.repoLinks).where(eq(t.repoLinks.canvasId, canvasId))
     await tx.delete(t.webhooks).where(eq(t.webhooks.canvasId, canvasId))
     await tx.delete(t.linearSessions).where(eq(t.linearSessions.canvasId, canvasId))

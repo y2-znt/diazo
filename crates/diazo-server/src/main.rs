@@ -404,6 +404,7 @@ async fn serve_http() -> Result<(), Failure> {
                             ))
                         })
                         .transpose()?;
+                    let automations_base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
                     Parts {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
@@ -443,6 +444,7 @@ async fn serve_http() -> Result<(), Failure> {
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
                                 Arc::clone(&node),
+                                automations_base_url.clone(),
                             )
                         }),
                         local_agents: core.as_ref().map(|core| {

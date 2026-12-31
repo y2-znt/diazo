@@ -24,6 +24,12 @@ use hyper_util::{
 };
 use percent_encoding::{NON_ALPHANUMERIC, PercentEncode, utf8_percent_encode};
 use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BridgeError {
+    pub(crate) error: String,
+    pub(crate) failure: Option<String>,
+}
 use serde_json::Value;
 use tokio::time::timeout;
 
@@ -48,6 +54,7 @@ const SHORT_ANSWER: usize = 1024;
 
 /// Bytes of a Settings view: a person may list many models of their own.
 const LARGEST_VIEW: usize = 10 * 1024 * 1024;
+const LARGEST_ANSWER: usize = 4 * 1024 * 1024;
 
 /// Node updates its workspace memory and open rooms; a stuck one must not hold the write.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -193,23 +200,52 @@ impl Node {
         secret_matches(&self.versions, headers)
     }
 
-    /// Node's durable run engine fires a scheduled workflow Rust claimed.
-    pub(crate) async fn automation_run(&self, id: &str) -> Result<StatusCode, Failure> {
-        let path = format!("automations/{}/run", encoded(id));
-        let response = timeout(
-            EVENT_TIMEOUT,
-            self.send_json(Method::POST, &path, &serde_json::json!({})),
-        )
-        .await??;
-        Ok(response.status())
+    async fn automation_post(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<Result<Value, BridgeError>, Failure> {
+        let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, path, body)).await??;
+        let status = response.status();
+        let bytes = to_bytes(Body::new(response.into_body()), LARGEST_ANSWER).await?;
+        if status.is_success() {
+            let value: Value = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)?
+            };
+            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                return Ok(Err(BridgeError {
+                    error: error.to_owned(),
+                    failure: value
+                        .get("failure")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }));
+            }
+            return Ok(Ok(value));
+        }
+        if let Ok(failed) = serde_json::from_slice::<BridgeError>(&bytes) {
+            return Ok(Err(failed));
+        }
+        Err(format!("node answered {status}").into())
     }
 
-    /// Node cancels the runs and cards of an automation Rust has deleted.
-    pub(crate) async fn automation_cleanup(&self, id: &str) -> Result<(), Failure> {
-        let path = format!("automations/{}/cleanup", encoded(id));
+    /// Runs a side effect of the Rust automation engine in Node: an agent
+    /// task, a Meta pull, a Slack or Linear action, a frame check, or a card.
+    pub(crate) async fn automation_bridge(
+        &self,
+        action: &str,
+        body: &Value,
+    ) -> Result<Result<Value, BridgeError>, Failure> {
+        self.automation_post(&format!("automations/{action}"), body)
+            .await
+    }
+
+    pub(crate) async fn automation_fail_cards(&self, body: &Value) -> Result<(), Failure> {
         let response = timeout(
             EVENT_TIMEOUT,
-            self.send_json(Method::POST, &path, &serde_json::json!({})),
+            self.send_json(Method::POST, "automations/fail-cards", body),
         )
         .await??;
         if response.status() != StatusCode::NO_CONTENT {

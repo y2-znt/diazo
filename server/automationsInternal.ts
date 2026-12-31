@@ -1,41 +1,75 @@
 import express from 'express'
-import { cleanupDeletedAutomation, runAutomation } from './automations.ts'
-import { beginCanvasWork, holdCanvasWork } from './canvasDrain.ts'
+import type { Step } from '../shared/automations.ts'
+import {
+  automationApprovalSources,
+  automationFrameCanvases,
+  automationSourcesCurrent,
+  dispatchAutomationAgent,
+  executeAutomationAction,
+  executeAutomationPull,
+  failAutomationCards,
+} from './automations.ts'
 import { readsVersions } from './canvasVersions.ts'
-import { writesSealed } from './db/writeLog.ts'
 
-/** Calls the Rust automation owner makes to Node: fire a claimed scheduled
- *  workflow through the durable run engine, and clean up after a delete. */
+/** Side effects the Rust automation engine asks Node to run: the resident
+ *  task meter and board cards, Meta pulls, Slack/Linear actions, the canvas
+ *  frames it holds in memory, and failing a card when a run stops. */
 export function automationsInternalRouter() {
   const router = express.Router()
+  router.use(express.json({ limit: '4mb' }))
   router.use((req, res, next) => {
     if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
     next()
   })
 
-  router.post('/:id/run', (req, res, next) => {
+  router.post('/agent-task', async (req, res, next) => {
     try {
-      if (writesSealed()) return void res.status(409).end()
-      const release = beginCanvasWork()
-      if (!release) return void res.status(409).end()
-      const releaseRun = holdCanvasWork()
-      void runAutomation(req.params.id, { scheduled: true })
-        .catch((error) => console.error('[automations] run failed', req.params.id, error))
-        .finally(releaseRun)
-      release()
-      res.status(202).end()
+      res.json(await dispatchAutomationAgent(req.body))
     } catch (error) {
       next(error)
     }
   })
 
-  router.post('/:id/cleanup', async (req, res, next) => {
+  router.post('/pull', async (req, res, next) => {
     try {
-      await cleanupDeletedAutomation(req.params.id)
-      res.status(204).end()
+      const body = req.body as { ownerId: string; name: string; step: Extract<Step, { type: 'pull' }> }
+      res.json(await executeAutomationPull(body.ownerId, body.name, body.step))
     } catch (error) {
       next(error)
     }
+  })
+
+  router.post('/action', async (req, res, next) => {
+    try {
+      const body = req.body as { ownerId: string; step: Extract<Step, { type: 'slack' | 'linear' }>; context: string }
+      res.json(await executeAutomationAction(body.ownerId, body.step, body.context))
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  router.post('/sources-current', (req, res) => {
+    const body = req.body as { sources?: Parameters<typeof automationSourcesCurrent>[0] }
+    res.json({ current: automationSourcesCurrent(body.sources ?? []) })
+  })
+
+  router.post('/approval-sources', (req, res) => {
+    res.json(
+      automationApprovalSources(
+        req.body as { ownerId: string; canvasId: string; since: number; approvedOnly: boolean },
+      ),
+    )
+  })
+
+  router.post('/frame-canvases', (req, res) => {
+    const body = req.body as { ids?: string[] }
+    res.json({ canvasIds: automationFrameCanvases(Array.isArray(body.ids) ? body.ids : []) })
+  })
+
+  router.post('/fail-cards', (req, res) => {
+    const body = req.body as { cards?: { canvasId: string; taskId: string; reason: string }[] }
+    failAutomationCards(Array.isArray(body.cards) ? body.cards : [])
+    res.status(204).end()
   })
 
   return router
