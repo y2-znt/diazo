@@ -162,7 +162,7 @@ let resident: Promise<typeof import('./resident.ts')> | undefined
 const loadResident = () => (resident ??= import('./resident.ts'))
 
 /** This canvas has work for the resident agent. */
-function wakeAgent(canvasId: string) {
+export function wakeAgent(canvasId: string) {
   loadResident()
     .then((r) => r.onFeedback(canvasId))
     .catch(() => {})
@@ -1441,6 +1441,21 @@ export function rustCommentsUpdated(canvasId: string, comments: readonly Element
     const index = list.findIndex((c) => c.id === comment.id)
     if (index >= 0) list[index] = comment
   }
+}
+
+/** Comments the Rust owner committed (DIA-207): memory only, updating or
+ *  adding each in the same newest-first window as postComment. */
+export function rustCommentsUpserted(canvasId: string, comments: readonly ElementComment[]): void {
+  if (!comments.length) return
+  const list = commentLog.get(canvasId) ?? []
+  for (const comment of comments) {
+    const index = list.findIndex((c) => c.id === comment.id)
+    if (index >= 0) list[index] = comment
+    else list.push(comment)
+  }
+  list.sort((a, b) => b.at - a.at)
+  trimCommentLog(list)
+  commentLog.set(canvasId, list)
 }
 
 /** Draft marks dropped by the Rust owner (DIA-206): memory only. */

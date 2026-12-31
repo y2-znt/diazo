@@ -399,6 +399,34 @@ impl Node {
         Ok(())
     }
 
+    /// Node resolves who a comment @mentions and which resident role it names.
+    pub(crate) async fn comment_prepare(&self, body: &Value) -> Result<Value, Failure> {
+        self.post_json_answer("comments/prepare", body).await
+    }
+
+    /// Spend one resident task for a comment that @mentions a resident role.
+    pub(crate) async fn comment_consume(&self, user: &str) -> Result<Value, Failure> {
+        self.post_json_answer("comments/consume", &serde_json::json!({ "userId": user }))
+            .await
+    }
+
+    /// Give back a comment ask's resident task that was never written.
+    pub(crate) async fn comment_refund(&self, user: &str) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(
+                Method::POST,
+                "comments/refund",
+                &serde_json::json!({ "userId": user }),
+            ),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// Node applies the committed chat line to its memory, runs and wake-up.
     pub(crate) async fn chat_committed(&self, body: &Value) -> Result<(), Failure> {
         let response = timeout(

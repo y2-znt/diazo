@@ -15,8 +15,8 @@ use crate::{
     },
     canvas_review_edits::ReviewAction,
     canvas_state::{
-        CanvasChat, CanvasComment, CanvasState, canonical_agent_name, chat_json, chats_json,
-        comment_json, frame_json, is_mark, js_len, js_space, js_trim,
+        CanvasChat, CanvasComment, CanvasFrame, CanvasState, canonical_agent_name, chat_json,
+        chats_json, comment_json, frame_json, is_mark, js_len, js_space, js_trim,
     },
     canvas_tokens::{collate_names, tokens_css, tokens_markdown},
     database::Param,
@@ -77,22 +77,36 @@ pub(crate) enum ContentOp {
         actor: RouteActor,
         user_id: String,
         streaming: bool,
+        mentioned: Option<String>,
+        mentions: Vec<String>,
     },
     CreateCanvasComment {
         body: Value,
         user_name: String,
         user_id: String,
+        actor_kind: &'static str,
+        mentioned: Option<String>,
+        mentions: Vec<String>,
     },
     Reply {
         comment_id: String,
         body: Value,
         user_name: String,
         user_id: String,
+        actor_kind: &'static str,
+        mentioned: Option<String>,
+        mentions: Vec<String>,
     },
     ResolveComment {
         comment_id: String,
         by: String,
         user_id: String,
+    },
+    RetryComment {
+        comment_id: String,
+    },
+    CommentPrecheck {
+        check: CommentCheck,
     },
     MoveComment {
         comment_id: String,
@@ -108,6 +122,13 @@ pub(crate) enum ContentOp {
     },
     Chat(ChatAction),
     Review(ReviewAction),
+}
+
+pub(crate) enum CommentCheck {
+    Frame { frame_id: String },
+    Canvas { body: Value },
+    Reply { comment_id: String, body: Value },
+    Retry { comment_id: String },
 }
 
 pub(crate) enum ChatAction {
@@ -177,6 +198,7 @@ impl ContentOp {
             self,
             Self::Styleguide
                 | Self::ListMedia { .. }
+                | Self::CommentPrecheck { .. }
                 | Self::Chat(
                     ChatAction::List
                         | ChatAction::Waiting { .. }
@@ -1171,6 +1193,160 @@ pub(crate) fn annotation_sync(
     JsValue::object(fields).to_json()
 }
 
+fn frame_notice_json(frame: &CanvasFrame) -> JsValue {
+    JsValue::object(vec![
+        ("id", JsValue::from(frame.id.clone())),
+        ("canvasId", JsValue::from(frame.canvas_id.clone())),
+        ("name", JsValue::from(frame.name.clone())),
+        ("x", JsValue::from(frame.x)),
+        ("y", JsValue::from(frame.y)),
+        ("width", JsValue::from(frame.width)),
+        ("height", JsValue::from(frame.height)),
+        ("createdAt", JsValue::from(frame.created_at)),
+        ("updatedAt", JsValue::from(frame.updated_at)),
+        ("updatedBy", JsValue::from(frame.updated_by.clone())),
+    ])
+}
+
+fn mentions_json(mentions: &[String]) -> JsValue {
+    JsValue::Array(
+        mentions
+            .iter()
+            .map(|id| JsValue::from(id.as_str()))
+            .collect(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn comment_action_sync(
+    canvas: &str,
+    action: &str,
+    comment: &JsValue,
+    thread: &[JsValue],
+    frame: Option<&CanvasFrame>,
+    mentions: &[String],
+    actor_kind: Option<&str>,
+    by: Option<&str>,
+    wake: bool,
+) -> String {
+    let mut fields = vec![
+        ("kind", JsValue::from("comment-action")),
+        ("canvasId", JsValue::from(canvas)),
+        ("action", JsValue::from(action)),
+        ("comment", comment.clone()),
+        ("thread", JsValue::Array(thread.to_vec())),
+    ];
+    if let Some(actor_kind) = actor_kind {
+        fields.push(("actorKind", JsValue::from(actor_kind)));
+    }
+    if let Some(frame) = frame {
+        fields.push(("frame", frame_notice_json(frame)));
+    }
+    if !mentions.is_empty() {
+        fields.push(("mentions", mentions_json(mentions)));
+    }
+    if let Some(by) = by {
+        fields.push(("by", JsValue::from(by)));
+    }
+    if wake {
+        fields.push(("wake", JsValue::Bool(true)));
+    }
+    JsValue::object(fields).to_json()
+}
+
+fn comment_thread_json(state: &CanvasState, root_id: &str) -> Vec<JsValue> {
+    let mut thread: Vec<&CanvasComment> = state
+        .comments
+        .iter()
+        .filter(|comment| comment.id == root_id || comment.parent_id.as_deref() == Some(root_id))
+        .collect();
+    thread.sort_by_key(|comment| comment.at);
+    thread.iter().map(|comment| comment_json(comment)).collect()
+}
+
+fn canvas_facts_json(state: &CanvasState) -> JsValue {
+    let mut fields = vec![
+        ("id", JsValue::from(state.id.clone())),
+        (
+            "memberIds",
+            JsValue::Array(
+                state
+                    .members
+                    .iter()
+                    .map(|id| JsValue::from(id.as_str()))
+                    .collect(),
+            ),
+        ),
+    ];
+    if let Some(owner_id) = &state.owner_id {
+        fields.push(("ownerId", JsValue::from(owner_id.as_str())));
+    }
+    if let Some(workspace_id) = &state.workspace_id {
+        fields.push(("workspaceId", JsValue::from(workspace_id.as_str())));
+    }
+    JsValue::object(fields)
+}
+
+struct CanvasCommentInput {
+    page_id: String,
+    x: f64,
+    y: f64,
+    time: Option<(f64, f64)>,
+    text: String,
+}
+
+fn parse_canvas_comment(
+    state: &CanvasState,
+    body: &Value,
+    missing_page_is_conflict: bool,
+) -> Result<CanvasCommentInput, ContentFailure> {
+    let page_id = match field(body, "pageId") {
+        Some(Value::String(page_id)) if state.pages.ids.iter().any(|id| id == page_id) => {
+            page_id.clone()
+        }
+        _ if missing_page_is_conflict => {
+            return Err(ContentFailure::Conflict(
+                "page removed meanwhile".to_owned(),
+            ));
+        }
+        _ => return Err(ContentFailure::Invalid("page not found".to_owned())),
+    };
+    let (Some(x), Some(y)) = (
+        finite_number(field(body, "x")),
+        finite_number(field(body, "y")),
+    ) else {
+        return Err(ContentFailure::Invalid(
+            "x and y must be numbers".to_owned(),
+        ));
+    };
+    let has_time = field(body, "timeStart").is_some() || field(body, "timeEnd").is_some();
+    let time = if has_time {
+        let start = finite_number(field(body, "timeStart"));
+        let end = finite_number(field(body, "timeEnd"));
+        match (start, end) {
+            (Some(start), Some(end)) => Some((start, end)),
+            _ => {
+                return Err(ContentFailure::Invalid(
+                    "timeStart/timeEnd must both be seconds on the page composition".to_owned(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let text = js_trim(&js_string_or_empty(field(body, "text"))).to_owned();
+    if text.is_empty() {
+        return Err(ContentFailure::Invalid("empty text".to_owned()));
+    }
+    Ok(CanvasCommentInput {
+        page_id,
+        x,
+        y,
+        time,
+        text,
+    })
+}
+
 pub(crate) fn comment_upsert_step(comment: &CanvasComment) -> Step {
     let origin = comment
         .element_origin
@@ -1433,6 +1609,7 @@ fn anchor_from_body(
     anchor.point = point;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_frame_comment(
     next: &mut CanvasState,
     frame_id: &str,
@@ -1440,6 +1617,8 @@ fn apply_frame_comment(
     actor: &RouteActor,
     user_id: &str,
     streaming: bool,
+    mentioned: Option<&str>,
+    mentions: &[String],
     now: i64,
 ) -> Result<ContentApplied, ContentFailure> {
     let text = js_trim(&js_string_or_empty(field(body, "text"))).to_owned();
@@ -1480,7 +1659,12 @@ fn apply_frame_comment(
             ("y", JsValue::from(y)),
         ]));
     }
+    if let Some(name) = mentioned {
+        comment.for_agent = true;
+        comment.target_agent = Some(name.to_owned());
+    }
     let comment_json = comment_json(&comment);
+    let root_id = comment.id.clone();
     let stamped = !anchor.steps.is_empty();
     let mut steps = anchor.steps;
     steps.push(comment_upsert_step(&comment));
@@ -1488,66 +1672,53 @@ fn apply_frame_comment(
     messages.push(comment_message(&comment_json));
     insert_comment(next, comment);
     let canvas = next.id.clone();
+    let thread = comment_thread_json(next, &root_id);
+    let frame_notice = next
+        .frames
+        .iter()
+        .find(|frame| frame.id == frame_id)
+        .cloned();
     Ok(ContentApplied {
         state: Some(next.clone()),
         steps,
         body: comment_json.to_json(),
         kind: ContentKind::Json { read: false },
         messages,
-        sync: vec![annotation_sync(
-            &canvas,
-            Some(&comment_json),
-            stamped.then_some(frame_id),
-        )],
+        sync: vec![
+            annotation_sync(&canvas, Some(&comment_json), stamped.then_some(frame_id)),
+            comment_action_sync(
+                &canvas,
+                "created",
+                &comment_json,
+                &thread,
+                frame_notice.as_ref(),
+                mentions,
+                Some(actor.kind),
+                None,
+                false,
+            ),
+        ],
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_canvas_comment(
     next: &mut CanvasState,
     body: &Value,
     user_name: &str,
     user_id: &str,
+    actor_kind: &str,
+    mentioned: Option<&str>,
+    mentions: &[String],
     now: i64,
 ) -> Result<ContentApplied, ContentFailure> {
-    let page_id = match field(body, "pageId") {
-        Some(Value::String(page_id)) if next.pages.ids.iter().any(|id| id == page_id) => {
-            page_id.clone()
-        }
-        _ => return Err(ContentFailure::Invalid("page not found".to_owned())),
-    };
-    let (Some(x), Some(y)) = (
-        finite_number(field(body, "x")),
-        finite_number(field(body, "y")),
-    ) else {
-        return Err(ContentFailure::Invalid(
-            "x and y must be numbers".to_owned(),
-        ));
-    };
-    let has_time = field(body, "timeStart").is_some() || field(body, "timeEnd").is_some();
-    let time = if has_time {
-        let start = finite_number(field(body, "timeStart"));
-        let end = finite_number(field(body, "timeEnd"));
-        match (start, end) {
-            (Some(start), Some(end)) => Some((start, end)),
-            _ => {
-                return Err(ContentFailure::Invalid(
-                    "timeStart/timeEnd must both be seconds on the page composition".to_owned(),
-                ));
-            }
-        }
-    } else {
-        None
-    };
-    let text = js_trim(&js_string_or_empty(field(body, "text"))).to_owned();
-    if text.is_empty() {
-        return Err(ContentFailure::Invalid("empty text".to_owned()));
-    }
-    if let Some((start, end)) = time {
+    let input = parse_canvas_comment(next, body, true)?;
+    if let Some((start, end)) = input.time {
         let duration = next
             .compositions
             .iter()
             .find(|composition| {
-                composition.get("pageId").and_then(JsValue::as_str) == Some(page_id.as_str())
+                composition.get("pageId").and_then(JsValue::as_str) == Some(input.page_id.as_str())
             })
             .and_then(|composition| match composition.get("duration") {
                 Some(JsValue::Number(duration)) => Some(*duration),
@@ -1562,34 +1733,57 @@ fn apply_canvas_comment(
     }
     let id = random_id::<8>().map_err(|_| ContentFailure::Random)?;
     let at = next_comment_at(next, now);
-    let mut comment = empty_comment(id, &next.id, user_name, user_id, &text, at);
-    comment.page_id = Some(page_id);
-    comment.x = Some(x);
-    comment.y = Some(y);
-    if let Some((start, end)) = time {
+    let mut comment = empty_comment(id, &next.id, user_name, user_id, &input.text, at);
+    comment.page_id = Some(input.page_id);
+    comment.x = Some(input.x);
+    comment.y = Some(input.y);
+    if let Some((start, end)) = input.time {
         comment.time_start = Some(start);
         comment.time_end = Some(end);
     }
+    if let Some(name) = mentioned {
+        comment.for_agent = true;
+        comment.target_agent = Some(name.to_owned());
+    }
     let comment_json = comment_json(&comment);
+    let root_id = comment.id.clone();
     let step = comment_upsert_step(&comment);
     insert_comment(next, comment);
     let canvas = next.id.clone();
+    let thread = comment_thread_json(next, &root_id);
     Ok(ContentApplied {
         state: Some(next.clone()),
         steps: vec![step],
         body: comment_json.to_json(),
         kind: ContentKind::Json { read: false },
         messages: vec![comment_message(&comment_json)],
-        sync: vec![annotation_sync(&canvas, Some(&comment_json), None)],
+        sync: vec![
+            annotation_sync(&canvas, Some(&comment_json), None),
+            comment_action_sync(
+                &canvas,
+                "created",
+                &comment_json,
+                &thread,
+                None,
+                mentions,
+                Some(actor_kind),
+                None,
+                false,
+            ),
+        ],
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_reply(
     next: &mut CanvasState,
     comment_id: &str,
     body: &Value,
     user_name: &str,
     user_id: &str,
+    actor_kind: &str,
+    mentioned: Option<&str>,
+    mentions: &[String],
     now: i64,
 ) -> Result<ContentApplied, ContentFailure> {
     let text = js_trim(&js_string_or_empty(field(body, "text"))).to_owned();
@@ -1606,26 +1800,26 @@ fn apply_reply(
         None => Some(found.clone()),
     };
     let Some(root) = root else {
-        return Err(ContentFailure::NotFound(
-            "thread resolved or empty text".to_owned(),
+        return Err(ContentFailure::Conflict(
+            "thread resolved meanwhile".to_owned(),
         ));
     };
     if root.resolved_at.is_some() {
-        return Err(ContentFailure::NotFound(
-            "thread resolved or empty text".to_owned(),
+        return Err(ContentFailure::Conflict(
+            "thread resolved meanwhile".to_owned(),
         ));
     }
     let frame = if is_canvas_comment(&root) {
         None
     } else {
         let Some(frame_id) = root.frame_id.as_deref() else {
-            return Err(ContentFailure::NotFound(
-                "thread resolved or empty text".to_owned(),
+            return Err(ContentFailure::Conflict(
+                "thread resolved meanwhile".to_owned(),
             ));
         };
         let Some(frame) = next.frames.iter().find(|frame| frame.id == frame_id) else {
-            return Err(ContentFailure::NotFound(
-                "thread resolved or empty text".to_owned(),
+            return Err(ContentFailure::Conflict(
+                "thread resolved meanwhile".to_owned(),
             ));
         };
         Some(frame.clone())
@@ -1636,7 +1830,7 @@ fn apply_reply(
     reply.parent_id = Some(root.id.clone());
     reply.review_id = root.review_id.clone();
     if let Some(frame) = frame {
-        reply.frame_id = Some(frame.id);
+        reply.frame_id = Some(frame.id.clone());
         reply.element_id = root.element_id.clone();
         reply.snippet = root.snippet.clone();
         if let (Some(x), Some(y)) = (root.x, root.y) {
@@ -1650,17 +1844,41 @@ fn apply_reply(
         reply.x = root.x;
         reply.y = root.y;
     }
+    if let Some(name) = mentioned {
+        reply.for_agent = true;
+        reply.target_agent = Some(name.to_owned());
+    }
     let comment_json = comment_json(&reply);
     let step = comment_upsert_step(&reply);
+    let root_id = root.id.clone();
+    let frame_id = reply.frame_id.clone();
     insert_comment(next, reply);
     let canvas = next.id.clone();
+    let thread = comment_thread_json(next, &root_id);
+    let frame_notice = frame_id
+        .as_deref()
+        .and_then(|id| next.frames.iter().find(|frame| frame.id == id))
+        .cloned();
     Ok(ContentApplied {
         state: Some(next.clone()),
         steps: vec![step],
         body: comment_json.to_json(),
         kind: ContentKind::Json { read: false },
         messages: vec![comment_message(&comment_json)],
-        sync: vec![annotation_sync(&canvas, Some(&comment_json), None)],
+        sync: vec![
+            annotation_sync(&canvas, Some(&comment_json), None),
+            comment_action_sync(
+                &canvas,
+                "replied",
+                &comment_json,
+                &thread,
+                frame_notice.as_ref(),
+                mentions,
+                Some(actor_kind),
+                None,
+                false,
+            ),
+        ],
     })
 }
 
@@ -1734,7 +1952,29 @@ fn apply_resolve_comment(
             &mut sync,
         );
     }
-    let body = comment_json(&next.comments[found]).to_json();
+    let event_comment = comment_json(&next.comments[found]);
+    let root_id = next.comments[found]
+        .parent_id
+        .clone()
+        .unwrap_or_else(|| comment_id.to_owned());
+    let thread = comment_thread_json(next, &root_id);
+    let frame_notice = next.comments[found]
+        .frame_id
+        .as_deref()
+        .and_then(|id| next.frames.iter().find(|frame| frame.id == id))
+        .cloned();
+    sync.push(comment_action_sync(
+        &next.id,
+        "resolved",
+        &event_comment,
+        &thread,
+        frame_notice.as_ref(),
+        &[],
+        None,
+        Some(by),
+        false,
+    ));
+    let body = event_comment.to_json();
     Ok(ContentApplied {
         state: Some(next.clone()),
         steps,
@@ -1742,6 +1982,161 @@ fn apply_resolve_comment(
         kind: ContentKind::Json { read: false },
         messages,
         sync,
+    })
+}
+
+fn apply_retry_comment(
+    next: &mut CanvasState,
+    comment_id: &str,
+    _now: i64,
+) -> Result<ContentApplied, ContentFailure> {
+    let Some(index) = window_comment_index(next, comment_id) else {
+        return Err(ContentFailure::NotFound("comment not found".to_owned()));
+    };
+    if next.comments[index].resolved_at.is_some() {
+        return Ok(ContentApplied {
+            state: None,
+            steps: Vec::new(),
+            body: String::new(),
+            kind: ContentKind::Json { read: false },
+            messages: Vec::new(),
+            sync: Vec::new(),
+        });
+    }
+    if next.comments[index].failed_at.is_none() {
+        let body = comment_json(&next.comments[index]).to_json();
+        return Ok(ContentApplied {
+            state: None,
+            steps: Vec::new(),
+            body,
+            kind: ContentKind::Json { read: false },
+            messages: Vec::new(),
+            sync: Vec::new(),
+        });
+    }
+    let root_id = {
+        let comment = &mut next.comments[index];
+        comment.claimed_by = None;
+        comment.claimed_at = None;
+        comment.failed_at = None;
+        comment.failure_reason = None;
+        comment
+            .parent_id
+            .clone()
+            .unwrap_or_else(|| comment.id.clone())
+    };
+    let comment = &next.comments[index];
+    let json = comment_json(comment);
+    let step = comment_upsert_step(comment);
+    let thread = comment_thread_json(next, &root_id);
+    let canvas = next.id.clone();
+    let mut sync = vec![annotation_sync(&canvas, Some(&json), None)];
+    sync.push(comment_action_sync(
+        &canvas,
+        "retried",
+        &json,
+        &thread,
+        None,
+        &[],
+        None,
+        None,
+        true,
+    ));
+    Ok(ContentApplied {
+        state: Some(next.clone()),
+        steps: vec![step],
+        body: json.to_json(),
+        kind: ContentKind::Json { read: false },
+        messages: vec![comment_message(&json)],
+        sync,
+    })
+}
+
+fn apply_comment_precheck(
+    next: &CanvasState,
+    check: &CommentCheck,
+) -> Result<ContentApplied, ContentFailure> {
+    let canvas = canvas_facts_json(next);
+    let answer = match check {
+        CommentCheck::Frame { frame_id } => {
+            if !next.frames.iter().any(|frame| frame.id == *frame_id) {
+                return Err(ContentFailure::NotFound(
+                    "frame not found or empty text".to_owned(),
+                ));
+            }
+            JsValue::object(vec![("canvas", canvas)])
+        }
+        CommentCheck::Canvas { body } => {
+            parse_canvas_comment(next, body, false)?;
+            JsValue::object(vec![("canvas", canvas)])
+        }
+        CommentCheck::Reply { comment_id, body } => {
+            let text = js_trim(&js_string_or_empty(field(body, "text"))).to_owned();
+            let found = window_comment(next, comment_id);
+            let mut author_ids: Vec<String> = Vec::new();
+            let mut open = false;
+            if let Some(found) = found {
+                let root = match &found.parent_id {
+                    Some(parent) => window_comment(next, parent),
+                    None => Some(found),
+                };
+                open = !text.is_empty()
+                    && root.is_some_and(|root| {
+                        root.resolved_at.is_none()
+                            && (is_canvas_comment(root)
+                                || root.frame_id.as_deref().is_some_and(|frame_id| {
+                                    next.frames.iter().any(|frame| frame.id == frame_id)
+                                }))
+                    });
+                let root_id = found.parent_id.clone().unwrap_or_else(|| found.id.clone());
+                let mut thread: Vec<&CanvasComment> = next
+                    .comments
+                    .iter()
+                    .filter(|comment| {
+                        comment.id == root_id
+                            || comment.parent_id.as_deref() == Some(root_id.as_str())
+                    })
+                    .collect();
+                thread.sort_by_key(|comment| comment.at);
+                for comment in thread {
+                    if let Some(user_id) = &comment.from_user_id
+                        && !user_id.is_empty()
+                        && !author_ids.iter().any(|seen| seen == user_id)
+                    {
+                        author_ids.push(user_id.clone());
+                    }
+                }
+            }
+            JsValue::object(vec![
+                ("canvas", canvas),
+                ("exists", JsValue::Bool(found.is_some())),
+                ("open", JsValue::Bool(open)),
+                (
+                    "authorIds",
+                    JsValue::Array(
+                        author_ids
+                            .iter()
+                            .map(|id| JsValue::from(id.as_str()))
+                            .collect(),
+                    ),
+                ),
+            ])
+        }
+        CommentCheck::Retry { comment_id } => JsValue::object(vec![
+            ("canvas", canvas),
+            (
+                "exists",
+                JsValue::Bool(window_comment_index(next, comment_id).is_some()),
+            ),
+        ]),
+    };
+    Ok(ContentApplied {
+        state: None,
+        steps: Vec::new(),
+        body: answer.to_json(),
+        kind: ContentKind::Json { read: true },
+        messages: Vec::new(),
+        sync: Vec::new(),
     })
 }
 
@@ -2623,23 +3018,62 @@ pub(crate) fn apply_content_route(
             actor,
             user_id,
             streaming,
-        } => apply_frame_comment(&mut next, frame_id, body, actor, user_id, *streaming, now),
+            mentioned,
+            mentions,
+        } => apply_frame_comment(
+            &mut next,
+            frame_id,
+            body,
+            actor,
+            user_id,
+            *streaming,
+            mentioned.as_deref(),
+            mentions,
+            now,
+        ),
         ContentOp::CreateCanvasComment {
             body,
             user_name,
             user_id,
-        } => apply_canvas_comment(&mut next, body, user_name, user_id, now),
+            actor_kind,
+            mentioned,
+            mentions,
+        } => apply_canvas_comment(
+            &mut next,
+            body,
+            user_name,
+            user_id,
+            actor_kind,
+            mentioned.as_deref(),
+            mentions,
+            now,
+        ),
         ContentOp::Reply {
             comment_id,
             body,
             user_name,
             user_id,
-        } => apply_reply(&mut next, comment_id, body, user_name, user_id, now),
+            actor_kind,
+            mentioned,
+            mentions,
+        } => apply_reply(
+            &mut next,
+            comment_id,
+            body,
+            user_name,
+            user_id,
+            actor_kind,
+            mentioned.as_deref(),
+            mentions,
+            now,
+        ),
         ContentOp::ResolveComment {
             comment_id,
             by,
             user_id,
         } => apply_resolve_comment(&mut next, comment_id, by, user_id, now),
+        ContentOp::RetryComment { comment_id } => apply_retry_comment(&mut next, comment_id, now),
+        ContentOp::CommentPrecheck { check } => apply_comment_precheck(&next, check),
         ContentOp::MoveComment {
             comment_id,
             by,

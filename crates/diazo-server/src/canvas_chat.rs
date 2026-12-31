@@ -369,7 +369,11 @@ async fn context_error_response(headers: &HeaderMap, error: &ContextError) -> Re
     }
 }
 
-async fn resident_limit_response(headers: &HeaderMap, used: u64, limit: u64) -> Response {
+pub(crate) async fn resident_limit_response(
+    headers: &HeaderMap,
+    used: u64,
+    limit: u64,
+) -> Response {
     let body = JsValue::object(vec![
         ("error", JsValue::from("resident_limit")),
         ("used", JsValue::from(used as f64)),

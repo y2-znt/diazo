@@ -14,12 +14,12 @@ use serde_json::Value;
 
 use crate::{
     canvas_access::{CanvasAccess, Role},
-    canvas_content_edits::{ContentOp, MAX_ELEMENT_SELECTOR_CHARS},
+    canvas_content_edits::{CommentCheck, ContentOp, MAX_ELEMENT_SELECTOR_CHARS},
     canvas_frames::{route_actor, user_actor},
     canvas_owner::{CanvasOwner, EDIT_UNAVAILABLE, error_response, error_with_role},
     database::reasons,
     express_route,
-    node::AWAY,
+    node::{AWAY, Node},
     preferences::{BODY_LIMIT, fail, parsed_body, too_large},
     session::Viewer,
 };
@@ -33,6 +33,34 @@ const ROLE_DENIED_COMMENT: &str =
 pub struct ContentRoutes {
     owner: Arc<CanvasOwner>,
     access: Arc<CanvasAccess>,
+    node: Arc<Node>,
+}
+
+struct Prepared {
+    ids: Vec<String>,
+    mentioned: Option<String>,
+}
+
+fn text_of(body: &Value) -> String {
+    let raw = match body.get("text") {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => crate::canvas_edits::js_string(value),
+    };
+    crate::canvas_state::js_trim(&raw).to_owned()
+}
+
+fn ids_of(value: Option<&Value>, key: &str) -> Vec<String> {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +101,9 @@ pub(crate) enum ContentAsked {
     MoveComment {
         comment: String,
     },
+    RetryComment {
+        comment: String,
+    },
     ElementId {
         frame: String,
     },
@@ -87,8 +118,128 @@ fn role_denied(need: Role) -> &'static str {
 }
 
 impl ContentRoutes {
-    pub fn new(owner: Arc<CanvasOwner>, access: Arc<CanvasAccess>) -> Self {
-        Self { owner, access }
+    pub fn new(owner: Arc<CanvasOwner>, access: Arc<CanvasAccess>, node: Arc<Node>) -> Self {
+        Self {
+            owner,
+            access,
+            node,
+        }
+    }
+
+    async fn precheck(
+        &self,
+        canvas: &str,
+        check: CommentCheck,
+        headers: &HeaderMap,
+    ) -> Result<Value, Response> {
+        let response = self
+            .owner
+            .content_route(
+                canvas,
+                ContentOp::CommentPrecheck { check },
+                headers.clone(),
+            )
+            .await;
+        if response.status() != StatusCode::OK {
+            return Err(response);
+        }
+        let bytes = match to_bytes(response.into_body(), BODY_LIMIT).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(error_response(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    EDIT_UNAVAILABLE,
+                )
+                .await);
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                Err(
+                    error_response(headers, StatusCode::SERVICE_UNAVAILABLE, EDIT_UNAVAILABLE)
+                        .await,
+                )
+            }
+        }
+    }
+
+    async fn prepare(
+        &self,
+        canvas: &str,
+        facts: &Value,
+        text: &str,
+        author_ids: &[String],
+        picked: Option<&Value>,
+        headers: &HeaderMap,
+    ) -> Result<Prepared, Response> {
+        let body = serde_json::json!({
+            "canvasId": canvas,
+            "canvas": facts,
+            "text": text,
+            "authorIds": author_ids,
+            "picked": picked.cloned().unwrap_or(Value::Null),
+        });
+        let value = match self.node.comment_prepare(&body).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("comment prepare failed: {error}");
+                return Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await);
+            }
+        };
+        let mentioned = value
+            .get("mentionedName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        Ok(Prepared {
+            ids: ids_of(Some(&value), "ids"),
+            mentioned,
+        })
+    }
+
+    async fn consume(&self, user_id: &str, headers: &HeaderMap) -> Result<bool, Response> {
+        let gate = match self.node.comment_consume(user_id).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("comment allowance failed: {error}");
+                return Err(error_response(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await);
+            }
+        };
+        if gate.get("ok").and_then(Value::as_bool) != Some(true) {
+            let used = gate.get("used").and_then(Value::as_u64).unwrap_or(0);
+            let limit = gate.get("limit").and_then(Value::as_u64).unwrap_or(0);
+            return Err(crate::canvas_chat::resident_limit_response(headers, used, limit).await);
+        }
+        Ok(gate.get("metered").and_then(Value::as_bool) == Some(true))
+    }
+
+    async fn refund(&self, user_id: &str) {
+        if let Err(error) = self.node.comment_refund(user_id).await {
+            eprintln!("comments could not refund a resident task for {user_id}: {error}");
+        }
+    }
+
+    async fn refuse_agent_mention(
+        &self,
+        role: Role,
+        mentioned: bool,
+        headers: &HeaderMap,
+    ) -> Option<Response> {
+        if mentioned && !role.allows(Role::Edit) {
+            Some(
+                fail(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    "asking an agent to change the canvas needs edit access",
+                )
+                .await,
+            )
+        } else {
+            None
+        }
     }
 
     pub(crate) async fn answer(&self, asked: ContentAsked, request: Request) -> Response {
@@ -125,7 +276,7 @@ impl ContentRoutes {
             )
             .await;
         }
-        let (canvas, op) = match asked {
+        match asked {
             ContentAsked::SetGuideline { canvas, name } => {
                 if let Err(response) = self
                     .gate_canvas(&viewer, &canvas, &headers, Role::Edit)
@@ -133,14 +284,12 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                (
-                    canvas.clone(),
-                    ContentOp::SetGuideline {
-                        name,
-                        body: body.clone(),
-                        actor: user_actor(&viewer, &body),
-                    },
-                )
+                let op = ContentOp::SetGuideline {
+                    name,
+                    body: body.clone(),
+                    actor: user_actor(&viewer, &body),
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
             ContentAsked::Styleguide { canvas } => {
                 if let Err(response) = self
@@ -149,7 +298,9 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                (canvas.clone(), ContentOp::Styleguide)
+                self.owner
+                    .content_route(&canvas, ContentOp::Styleguide, headers)
+                    .await
             }
             ContentAsked::ListMedia { canvas, page } => {
                 if let Err(response) = self
@@ -158,7 +309,9 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                (canvas.clone(), ContentOp::ListMedia { page_id: page })
+                self.owner
+                    .content_route(&canvas, ContentOp::ListMedia { page_id: page }, headers)
+                    .await
             }
             ContentAsked::SaveMedia {
                 canvas,
@@ -171,14 +324,12 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                (
-                    canvas.clone(),
-                    ContentOp::SaveMedia {
-                        page_id: page,
-                        asset_id: asset,
-                        body: body.clone(),
-                    },
-                )
+                let op = ContentOp::SaveMedia {
+                    page_id: page,
+                    asset_id: asset,
+                    body: body.clone(),
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
             ContentAsked::DeleteMedia {
                 canvas,
@@ -191,70 +342,213 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                (
-                    canvas.clone(),
-                    ContentOp::DeleteMedia {
-                        page_id: page,
-                        media_id: media,
-                    },
-                )
+                let op = ContentOp::DeleteMedia {
+                    page_id: page,
+                    media_id: media,
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
             ContentAsked::CreateCanvasComment { canvas } => {
-                if let Err(response) = self
+                let role = match self
                     .gate_canvas(&viewer, &canvas, &headers, Role::Comment)
+                    .await
+                {
+                    Ok(role) => role,
+                    Err(response) => return response,
+                };
+                let pre = match self
+                    .precheck(
+                        &canvas,
+                        CommentCheck::Canvas { body: body.clone() },
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let facts = pre.get("canvas").cloned().unwrap_or(Value::Null);
+                let prepared = match self
+                    .prepare(
+                        &canvas,
+                        &facts,
+                        &text_of(&body),
+                        &[],
+                        body.get("mentions"),
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(response) => return response,
+                };
+                if let Some(response) = self
+                    .refuse_agent_mention(role, prepared.mentioned.is_some(), &headers)
                     .await
                 {
                     return response;
                 }
-                (
-                    canvas.clone(),
-                    ContentOp::CreateCanvasComment {
-                        body: body.clone(),
-                        user_name: viewer.name.clone(),
-                        user_id: viewer.user_id.clone(),
-                    },
-                )
+                let mut metered = false;
+                if prepared.mentioned.is_some() {
+                    match self.consume(&viewer.user_id, &headers).await {
+                        Ok(spent) => metered = spent,
+                        Err(response) => return response,
+                    }
+                }
+                let op = ContentOp::CreateCanvasComment {
+                    body,
+                    user_name: viewer.name.clone(),
+                    user_id: viewer.user_id.clone(),
+                    actor_kind: "user",
+                    mentioned: prepared.mentioned,
+                    mentions: prepared.ids,
+                };
+                let response = self.owner.content_route(&canvas, op, headers.clone()).await;
+                if !response.status().is_success() && metered {
+                    self.refund(&viewer.user_id).await;
+                }
+                response
             }
             ContentAsked::CreateFrameComment { frame } => {
-                let canvas = match self
+                let (canvas, role) = match self
                     .gate_frame(&viewer, &frame, &headers, Role::Comment)
                     .await
                 {
-                    Ok(canvas) => canvas,
+                    Ok(found) => found,
                     Err(response) => return response,
                 };
+                let pre = match self
+                    .precheck(
+                        &canvas,
+                        CommentCheck::Frame {
+                            frame_id: frame.clone(),
+                        },
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let facts = pre.get("canvas").cloned().unwrap_or(Value::Null);
+                let prepared = match self
+                    .prepare(
+                        &canvas,
+                        &facts,
+                        &text_of(&body),
+                        &[],
+                        body.get("mentions"),
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(response) => return response,
+                };
+                if let Some(response) = self
+                    .refuse_agent_mention(role, prepared.mentioned.is_some(), &headers)
+                    .await
+                {
+                    return response;
+                }
+                if prepared.mentioned.is_some()
+                    && let Err(response) = self.consume(&viewer.user_id, &headers).await
+                {
+                    return response;
+                }
                 let streaming = self.owner.frame_streaming(&frame).await;
-                (
-                    canvas,
-                    ContentOp::CreateFrameComment {
-                        frame_id: frame,
-                        body: body.clone(),
-                        actor: route_actor(&viewer, None),
-                        user_id: viewer.user_id.clone(),
-                        streaming,
-                    },
-                )
+                let op = ContentOp::CreateFrameComment {
+                    frame_id: frame,
+                    body,
+                    actor: route_actor(&viewer, None),
+                    user_id: viewer.user_id.clone(),
+                    streaming,
+                    mentioned: prepared.mentioned,
+                    mentions: prepared.ids,
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
             ContentAsked::Reply { comment } => {
                 let canvas = match self.resolve_comment(&comment, &headers).await {
                     Ok(canvas) => canvas,
                     Err(response) => return response,
                 };
-                if let Err(response) = self
+                let pre = match self
+                    .precheck(
+                        &canvas,
+                        CommentCheck::Reply {
+                            comment_id: comment.clone(),
+                            body: body.clone(),
+                        },
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                if pre.get("exists").and_then(Value::as_bool) != Some(true) {
+                    return error_response(&headers, StatusCode::NOT_FOUND, "comment not found")
+                        .await;
+                }
+                let role = match self
                     .gate_canvas(&viewer, &canvas, &headers, Role::Comment)
+                    .await
+                {
+                    Ok(role) => role,
+                    Err(response) => return response,
+                };
+                if pre.get("open").and_then(Value::as_bool) != Some(true) {
+                    return error_response(
+                        &headers,
+                        StatusCode::NOT_FOUND,
+                        "thread resolved or empty text",
+                    )
+                    .await;
+                }
+                let facts = pre.get("canvas").cloned().unwrap_or(Value::Null);
+                let author_ids = ids_of(Some(&pre), "authorIds");
+                let prepared = match self
+                    .prepare(
+                        &canvas,
+                        &facts,
+                        &text_of(&body),
+                        &author_ids,
+                        body.get("mentions"),
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(response) => return response,
+                };
+                if let Some(response) = self
+                    .refuse_agent_mention(role, prepared.mentioned.is_some(), &headers)
                     .await
                 {
                     return response;
                 }
-                (
-                    canvas,
-                    ContentOp::Reply {
-                        comment_id: comment,
-                        body: body.clone(),
-                        user_name: viewer.name.clone(),
-                        user_id: viewer.user_id.clone(),
-                    },
-                )
+                let mut metered = false;
+                if prepared.mentioned.is_some() {
+                    match self.consume(&viewer.user_id, &headers).await {
+                        Ok(spent) => metered = spent,
+                        Err(response) => return response,
+                    }
+                }
+                let op = ContentOp::Reply {
+                    comment_id: comment,
+                    body,
+                    user_name: viewer.name.clone(),
+                    user_id: viewer.user_id.clone(),
+                    actor_kind: "user",
+                    mentioned: prepared.mentioned,
+                    mentions: prepared.ids,
+                };
+                let response = self.owner.content_route(&canvas, op, headers.clone()).await;
+                if !response.status().is_success() && metered {
+                    self.refund(&viewer.user_id).await;
+                }
+                response
             }
             ContentAsked::ResolveComment { comment } => {
                 let canvas = match self.resolve_comment(&comment, &headers).await {
@@ -267,14 +561,12 @@ impl ContentRoutes {
                 {
                     return response;
                 }
-                (
-                    canvas,
-                    ContentOp::ResolveComment {
-                        comment_id: comment,
-                        by: viewer.name.clone(),
-                        user_id: viewer.user_id.clone(),
-                    },
-                )
+                let op = ContentOp::ResolveComment {
+                    comment_id: comment,
+                    by: viewer.name.clone(),
+                    user_id: viewer.user_id.clone(),
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
             ContentAsked::MoveComment { comment } => {
                 let canvas = match self.resolve_comment(&comment, &headers).await {
@@ -291,22 +583,56 @@ impl ContentRoutes {
                     Some(Value::String(frame)) => self.owner.frame_streaming(frame).await,
                     _ => false,
                 };
-                (
-                    canvas,
-                    ContentOp::MoveComment {
-                        comment_id: comment,
-                        by: viewer.name.clone(),
-                        body: body.clone(),
-                        streaming,
-                    },
-                )
+                let op = ContentOp::MoveComment {
+                    comment_id: comment,
+                    by: viewer.name.clone(),
+                    body: body.clone(),
+                    streaming,
+                };
+                self.owner.content_route(&canvas, op, headers).await
+            }
+            ContentAsked::RetryComment { comment } => {
+                let canvas = match self.resolve_comment(&comment, &headers).await {
+                    Ok(canvas) => canvas,
+                    Err(response) => return response,
+                };
+                let pre = match self
+                    .precheck(
+                        &canvas,
+                        CommentCheck::Retry {
+                            comment_id: comment.clone(),
+                        },
+                        &headers,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                if pre.get("exists").and_then(Value::as_bool) != Some(true) {
+                    return error_response(&headers, StatusCode::NOT_FOUND, "comment not found")
+                        .await;
+                }
+                if let Err(response) = self
+                    .gate_canvas(&viewer, &canvas, &headers, Role::Edit)
+                    .await
+                {
+                    return response;
+                }
+                if let Err(response) = self.consume(&viewer.user_id, &headers).await {
+                    return response;
+                }
+                let op = ContentOp::RetryComment {
+                    comment_id: comment,
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
             ContentAsked::ElementId { frame } => {
-                let canvas = match self
+                let (canvas, _role) = match self
                     .gate_frame(&viewer, &frame, &headers, Role::Comment)
                     .await
                 {
-                    Ok(canvas) => canvas,
+                    Ok(found) => found,
                     Err(response) => return response,
                 };
                 let selector = match body.get("selector") {
@@ -321,18 +647,15 @@ impl ContentRoutes {
                     return fail(&headers, StatusCode::BAD_REQUEST, "selector required").await;
                 }
                 let streaming = self.owner.frame_streaming(&frame).await;
-                (
-                    canvas,
-                    ContentOp::ElementId {
-                        frame_id: frame,
-                        body: body.clone(),
-                        actor: route_actor(&viewer, None),
-                        streaming,
-                    },
-                )
+                let op = ContentOp::ElementId {
+                    frame_id: frame,
+                    body: body.clone(),
+                    actor: route_actor(&viewer, None),
+                    streaming,
+                };
+                self.owner.content_route(&canvas, op, headers).await
             }
-        };
-        self.owner.content_route(&canvas, op, headers).await
+        }
     }
 
     async fn gate_canvas(
@@ -341,7 +664,7 @@ impl ContentRoutes {
         canvas: &str,
         headers: &HeaderMap,
         need: Role,
-    ) -> Result<(), Response> {
+    ) -> Result<Role, Response> {
         let facts = match self.access.facts_for(viewer, canvas).await {
             Ok(facts) => facts,
             Err(error) => {
@@ -358,7 +681,7 @@ impl ContentRoutes {
         if !role.allows(need) {
             return Err(error_with_role(headers, role_denied(need), role.as_str()).await);
         }
-        Ok(())
+        Ok(role)
     }
 
     async fn gate_frame(
@@ -367,7 +690,7 @@ impl ContentRoutes {
         frame: &str,
         headers: &HeaderMap,
         need: Role,
-    ) -> Result<String, Response> {
+    ) -> Result<(String, Role), Response> {
         let canvas = match self.owner.frame_canvas(frame).await {
             Ok(Some(canvas)) => canvas,
             Ok(None) => {
@@ -401,7 +724,7 @@ impl ContentRoutes {
         if !role.allows(need) {
             return Err(error_with_role(headers, role_denied(need), role.as_str()).await);
         }
-        Ok(canvas)
+        Ok((canvas, role))
     }
 
     async fn resolve_comment(
@@ -517,6 +840,13 @@ pub(crate) fn asked(method: &Method, uri: &Uri) -> Option<ContentAsked> {
                 comment: express_route::param(comment)?,
             })
         }
+        (&Method::POST, [_, comments, comment, retry])
+            if literal(comments, "comments") && literal(retry, "retry") =>
+        {
+            Some(ContentAsked::RetryComment {
+                comment: express_route::param(comment)?,
+            })
+        }
         (&Method::POST, [_, frames, frame, element])
             if literal(frames, "frames") && literal(element, "element-id") =>
         {
@@ -545,6 +875,7 @@ mod tests {
             (Method::POST, "/api/comments/cm1/replies"),
             (Method::POST, "/api/comments/cm1/resolve"),
             (Method::PATCH, "/api/comments/cm1/anchor"),
+            (Method::POST, "/api/comments/cm1/retry"),
             (Method::POST, "/api/frames/f1/element-id"),
         ] {
             assert!(
