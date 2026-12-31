@@ -84,6 +84,39 @@ describe('chat actions committed by Rust', () => {
     expect(actions.findChatMessage(plan.id)?.plan?.status).toBe('canceled')
   })
 
+  it('ends a waiting run done when its plan launches', () => {
+    const asked = ask('plan a launch')
+    const run = runs.runForChat(asked.id)!
+    actions.takeChatAsksFor(canvasId, AGENT, 'alice', '')
+    runLifecycle.agentAsked([run.id], {
+      type: 'plan',
+      payload: { summary: PLAN.summary, screens: ['Profile'], messageId: 'plan-go' },
+    })
+    runLifecycle.chatWaits(asked)
+    const plan: ChatMessage = {
+      ...planMessage(asked.id),
+      id: 'plan-go',
+      plan: { ...PLAN, status: 'launched' },
+    }
+    const confirmation: ChatMessage = {
+      ...planMessage(asked.id),
+      id: 'plan-go-line',
+      threadId: asked.id,
+      plan: undefined,
+      text: 'Go design — queued 1 card on the board: “Profile”. The plan above says where each one stands.',
+    }
+    actions.rustChatAction({
+      canvasId,
+      action: 'plan-launched',
+      chatMessage: plan,
+      chatThread: [asked, plan, confirmation],
+      by: 'Owner',
+    })
+    expect(runs.getRun(run.id)?.state).toBe('done')
+    expect(actions.findChatMessage(plan.id)?.plan?.status).toBe('launched')
+    expect(actions.findChatMessage(confirmation.id)?.text).toContain('Go design')
+  })
+
   it('stops an ask, cancels its waiting plan and leaves it retryable', () => {
     const asked = ask('plan then stop')
     const run = runs.runForChat(asked.id)!

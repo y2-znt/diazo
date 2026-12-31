@@ -17,6 +17,7 @@ use diazo_server::{
     agent_keys::AgentKeys,
     automations::Automations,
     canvas_access::CanvasAccess,
+    canvas_cards::CardRoutes,
     canvas_chat::ChatRoutes,
     canvas_components::ComponentRoutes,
     canvas_content::ContentRoutes,
@@ -324,6 +325,14 @@ async fn serve_http() -> Result<(), Failure> {
                         )),
                         _ => None,
                     };
+                    let card_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => Some(CardRoutes::new(
+                            Arc::clone(owner),
+                            Arc::clone(access),
+                            Arc::clone(&node),
+                        )),
+                        _ => None,
+                    };
                     let load_trial = !owner_mode
                         && cfg!(debug_assertions)
                         && !production
@@ -376,6 +385,7 @@ async fn serve_http() -> Result<(), Failure> {
                         content_routes,
                         review_routes,
                         chat_routes,
+                        card_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {

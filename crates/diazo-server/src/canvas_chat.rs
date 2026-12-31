@@ -318,7 +318,7 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-async fn gate_role(
+pub(crate) async fn gate_role(
     access: &CanvasAccess,
     viewer: &Viewer,
     canvas: &str,

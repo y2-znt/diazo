@@ -113,12 +113,14 @@ export const CANVAS_OWNER_TABLES: readonly string[] = [
   'render_jobs',
   'reviews',
   'scene_media',
+  'tasks',
 ]
 
 /** Node files that may write canvas tables while CANVAS_OWNER=node. */
 export const NODE_CANVAS_WRITERS: readonly string[] = [
   'server/accountDeletion.ts',
   'server/assets.ts',
+  'server/automations.ts',
   'server/canvasOwner.ts',
   'server/db/persist.ts',
   'server/linear/jobs.ts',
@@ -155,6 +157,7 @@ export const RUST_TRIAL_TABLES: string[] = [
   'reviews',
   'scene_media',
   'session',
+  'tasks',
 ]
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */

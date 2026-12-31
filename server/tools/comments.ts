@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import * as actions from '../actions.ts'
+import * as task from '../taskOwner.ts'
 import * as allowance from '../allowance.ts'
 import { commentPeople, resolveCommentMentions, threadAuthorIds } from '../canvasPeople.ts'
 import { recordAgentFeedback } from '../agentFeedback.ts'
@@ -176,7 +177,7 @@ export const COMMENT_TOOLS: ToolDefinition[] = [
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
       const actor = ctx.actor(agent_name)
-      actions.setAgentStatus(canvas.id, actor, status)
+      task.setAgentStatus(canvas.id, actor, status)
       ctx.statusChanged(canvas.id, actor, status)
       if (ctx.surface === 'resident') return textReply('ok')
       const reply = prettyJson({ ok: true, status: status.trim() || null })

@@ -78,6 +78,7 @@ const DELETE_FRAMES: &str = include_str!("../queries/canvas_lifecycle_delete_fra
 const DELETE_FRAME_VERSIONS: &str =
     include_str!("../queries/canvas_lifecycle_delete_frame_versions.sql");
 const DELETE_COMMENTS: &str = include_str!("../queries/canvas_lifecycle_delete_comments.sql");
+const DELETE_TASKS: &str = include_str!("../queries/canvas_lifecycle_delete_tasks.sql");
 const DELETE_REVIEWS: &str = include_str!("../queries/canvas_lifecycle_delete_reviews.sql");
 const DELETE_GUIDELINES: &str = include_str!("../queries/canvas_lifecycle_delete_guidelines.sql");
 const DELETE_GUIDELINE_VERSIONS: &str =
@@ -3162,6 +3163,7 @@ async fn delete_rust_rows(
         (DELETE_FRAMES, id.clone()),
         (DELETE_FRAME_VERSIONS, id.clone()),
         (DELETE_COMMENTS, id.clone()),
+        (DELETE_TASKS, id.clone()),
         (DELETE_REVIEWS, id.clone()),
         (DELETE_GUIDELINES, id.clone()),
         (DELETE_GUIDELINE_VERSIONS, id.clone()),

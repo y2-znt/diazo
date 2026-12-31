@@ -2,9 +2,9 @@ import type { RunAsk } from '../shared/runs.ts'
 import type { Actor, AgentTask, ChatMessage } from '../shared/types.ts'
 import { framePageId } from '../shared/pages.ts'
 import { canEditCanvas } from './access.ts'
-import * as actions from './actions.ts'
 import { postAgentChat, postLastLine } from './agentChat.ts'
 import * as chat from './chatOwner.ts'
+import * as task from './taskOwner.ts'
 import { contextPage } from './askContext.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as runs from './runs.ts'
@@ -51,10 +51,16 @@ export function cardJob(canvasId: string, card: AgentTask, actor: Actor): Design
     text: card.status,
     over: () => Boolean(card.failedAt || card.endedAt),
     ask: (question) => runLifecycle.agentAsked([runId], question),
-    wait: () => void actions.awaitCardAnswer(canvasId, card.id, actor.name),
+    wait: async () => {
+      await task.awaitCardAnswer(canvasId, card.id, actor.name)
+    },
     /* a card moves to the next agent in its pipeline, or finishes here */
-    done: () => void actions.advanceCard(canvasId, card.id, actor),
-    fail: (reason) => void actions.failCard(canvasId, card.id, reason),
+    done: async () => {
+      await task.advanceCard(canvasId, card.id, actor)
+    },
+    fail: async (reason) => {
+      await task.failCard(canvasId, card.id, reason)
+    },
   }
 }
 
