@@ -25,6 +25,7 @@ use diazo_server::{
     canvas_lifecycle::{CanvasLifecycle, Events},
     canvas_load::CanvasLoad,
     canvas_owner::CanvasOwner,
+    canvas_reviews::ReviewRoutes,
     canvas_route::CanvasRoute,
     canvases::Canvases,
     database::Database,
@@ -300,6 +301,14 @@ async fn serve_http() -> Result<(), Failure> {
                         }
                         _ => None,
                     };
+                    let review_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => Some(ReviewRoutes::new(
+                            Arc::clone(owner),
+                            Arc::clone(access),
+                            Arc::clone(&node),
+                        )),
+                        _ => None,
+                    };
                     let chat_routes = match (&canvas_owner, &canvas_access) {
                         (Some(owner), Some(access)) => Some(ChatRoutes::new(
                             Arc::clone(owner),
@@ -357,6 +366,7 @@ async fn serve_http() -> Result<(), Failure> {
                         component_routes,
                         design_routes,
                         content_routes,
+                        review_routes,
                         chat_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,

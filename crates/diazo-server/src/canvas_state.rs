@@ -240,9 +240,45 @@ pub(crate) struct CanvasChat {
 
 #[derive(Clone)]
 pub(crate) struct CanvasReview {
-    pub value: serde_json::Value,
     pub id: String,
+    pub canvas_id: String,
+    pub page_id: String,
     pub status: String,
+    pub author_name: String,
+    pub author_user_id: Option<String>,
+    pub created_at: i64,
+    pub sent_at: Option<i64>,
+    pub done_at: Option<i64>,
+}
+
+pub(crate) fn review_json(review: &CanvasReview) -> JsValue {
+    let mut fields = vec![
+        ("id", JsValue::from(review.id.clone())),
+        ("canvasId", JsValue::from(review.canvas_id.clone())),
+        ("pageId", JsValue::from(review.page_id.clone())),
+        ("status", JsValue::from(review.status.clone())),
+        ("authorName", JsValue::from(review.author_name.clone())),
+    ];
+    if let Some(author_user_id) = &review.author_user_id {
+        fields.push(("authorUserId", JsValue::from(author_user_id.clone())));
+    }
+    fields.push(("createdAt", JsValue::from(review.created_at)));
+    if let Some(sent_at) = review.sent_at {
+        fields.push(("sentAt", JsValue::from(sent_at)));
+    }
+    if let Some(done_at) = review.done_at {
+        fields.push(("doneAt", JsValue::from(done_at)));
+    }
+    JsValue::object(fields)
+}
+
+pub(crate) fn is_mark(comment: &CanvasComment) -> bool {
+    comment.parent_id.is_none()
+        && comment.review_id.is_some()
+        && comment
+            .ink
+            .as_ref()
+            .is_some_and(|ink| *ink != JsValue::Null)
 }
 
 #[derive(Clone)]
@@ -578,7 +614,13 @@ impl CanvasState {
             .reviews
             .iter()
             .map(|review| {
-                32 + review.value.to_string().len() + review.id.len() + review.status.len()
+                32 + review_json(review).to_json().len()
+                    + review.id.len()
+                    + review.canvas_id.len()
+                    + review.page_id.len()
+                    + review.status.len()
+                    + review.author_name.len()
+                    + text(&review.author_user_id)
             })
             .sum::<usize>();
         bytes += self.library.as_ref().map_or(0, JsValue::weight);
@@ -1337,12 +1379,23 @@ fn parse_reviews(rows: &[Row]) -> Result<Vec<CanvasReview>, Failure> {
             } else {
                 "draft".to_owned()
             };
-            let mut value: serde_json::Value = serde_json::from_str(&text(row, "room_review")?)?;
-            value["status"] = serde_json::json!(status);
+            let raw: serde_json::Value = serde_json::from_str(&text(row, "room_review")?)?;
+            let raw_text = |key: &str| {
+                raw.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            let raw_int = |key: &str| raw.get(key).and_then(serde_json::Value::as_i64);
             Ok(CanvasReview {
-                value,
                 id: text(row, "id")?,
+                canvas_id: raw_text("canvasId").unwrap_or_default(),
+                page_id: raw_text("pageId").unwrap_or_default(),
                 status,
+                author_name: raw_text("authorName").unwrap_or_default(),
+                author_user_id: raw_text("authorUserId"),
+                created_at: raw_int("createdAt").unwrap_or(0),
+                sent_at: raw_int("sentAt"),
+                done_at: raw_int("doneAt"),
             })
         })
         .collect()

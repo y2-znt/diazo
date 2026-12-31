@@ -168,6 +168,11 @@ function wakeAgent(canvasId: string) {
     .catch(() => {})
 }
 
+/** The Rust owner asks the resident to look at what it just committed. */
+export function wakeCanvas(canvasId: string): void {
+  wakeAgent(canvasId)
+}
+
 /** A card or an ask of this canvas stopped: the resident drops a turn nobody waits for. */
 function tellCardStopped(canvasId: string) {
   loadResident()
@@ -1441,6 +1446,37 @@ export function rustCommentsUpdated(canvasId: string, comments: readonly Element
     const index = list.findIndex((c) => c.id === comment.id)
     if (index >= 0) list[index] = comment
   }
+}
+
+/** Draft marks dropped by the Rust owner (DIA-206): memory only. */
+export function rustCommentsRemoved(canvasId: string, ids: readonly string[]): void {
+  const list = commentLog.get(canvasId)
+  if (!list?.length || !ids.length) return
+  const gone = new Set(ids)
+  commentLog.set(
+    canvasId,
+    list.filter((comment) => !gone.has(comment.id)),
+  )
+}
+
+/** A review the Rust owner started or changed (DIA-206): memory only. */
+export function rustReviewSaved(review: Review, created: boolean): void {
+  const list = reviewLog.get(review.canvasId) ?? []
+  const index = list.findIndex((item) => item.id === review.id)
+  if (index >= 0) list[index] = review
+  else if (created) list.unshift(review)
+  else list.push(review)
+  reviewLog.set(review.canvasId, list)
+}
+
+/** A review the Rust owner emptied and removed (DIA-206): memory only. */
+export function rustReviewRemoved(canvasId: string, id: string): void {
+  const list = reviewLog.get(canvasId)
+  if (!list) return
+  reviewLog.set(
+    canvasId,
+    list.filter((review) => review.id !== id),
+  )
 }
 
 export function getReviews(canvasId: string): Review[] {

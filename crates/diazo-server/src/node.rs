@@ -399,6 +399,23 @@ impl Node {
         Ok(())
     }
 
+    /// Node wakes the resident for work the Rust owner just committed.
+    pub(crate) async fn wake_canvas(&self, canvas: &str) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(
+                Method::POST,
+                "chat/wake",
+                &serde_json::json!({ "canvasId": canvas }),
+            ),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// Node applies the committed chat line to its memory, runs and wake-up.
     pub(crate) async fn chat_committed(&self, body: &Value) -> Result<(), Failure> {
         let response = timeout(

@@ -272,6 +272,7 @@ impl ContentRoutes {
                     ContentOp::ResolveComment {
                         comment_id: comment,
                         by: viewer.name.clone(),
+                        user_id: viewer.user_id.clone(),
                     },
                 )
             }

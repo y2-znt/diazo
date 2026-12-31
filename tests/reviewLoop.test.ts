@@ -1,7 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it, vi } from 'vitest'
-import type { Frame } from '../shared/types.ts'
+import type { ElementComment, Frame } from '../shared/types.ts'
+import type { Review } from '../shared/reviewInk.ts'
 
 /* The review loop: a sent review asks for changes on every frame with a fix
    mark, resolving a frame's last open mark puts it up for review again, and
@@ -223,5 +224,49 @@ describe('statuses for agents', () => {
     } finally {
       await close()
     }
+  })
+})
+
+describe('Rust-owned reviews in Node memory', () => {
+  it('mirrors review state and removed draft marks', () => {
+    const canvasId = 'rust-review-canvas'
+    const review: Review = {
+      id: 'rust-review',
+      canvasId,
+      pageId: 'p1',
+      status: 'draft',
+      authorName: 'Bryan',
+      createdAt: 1,
+    }
+    actions.rustReviewSaved(review, true)
+    expect(actions.findReview(review.id)).toEqual(review)
+    const sent = { ...review, status: 'sent' as const, sentAt: 2 }
+    actions.rustReviewSaved(sent, false)
+    expect(actions.getReviews(canvasId)).toEqual([sent])
+    const done = { ...sent, status: 'done' as const, doneAt: 3 }
+    actions.rustReviewSaved(done, false)
+    expect(actions.findReview(review.id)?.status).toBe('done')
+    const mark: ElementComment = {
+      id: 'rust-mark',
+      canvasId,
+      pageId: 'p1',
+      x: 1,
+      y: 2,
+      snippet: '',
+      from: 'Bryan',
+      text: '',
+      at: 4,
+      ink: { color: 'red', strokes: [], bbox: { x: 1, y: 2, width: 0, height: 0 } },
+      intent: 'fix',
+      reviewId: review.id,
+    }
+    actions.rustCommentAdded(canvasId, mark)
+    expect(actions.findComment(mark.id)).toEqual(mark)
+    actions.rustCommentsUpdated(canvasId, [{ ...mark, text: 'changed' }])
+    expect(actions.findComment(mark.id)?.text).toBe('changed')
+    actions.rustCommentsRemoved(canvasId, [mark.id])
+    expect(actions.findComment(mark.id)).toBeUndefined()
+    actions.rustReviewRemoved(canvasId, review.id)
+    expect(actions.findReview(review.id)).toBeUndefined()
   })
 })

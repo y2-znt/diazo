@@ -10,10 +10,14 @@ import {
   forgetRustDeletedCanvas,
   resolveActor,
   rustCommentAdded,
+  rustCommentsRemoved,
   rustCommentsUpdated,
   rustRenamedCanvas,
+  rustReviewRemoved,
+  rustReviewSaved,
   rustSetCanvasThumbnail,
 } from './actions.ts'
+import type { Review } from '../shared/reviewInk.ts'
 import { emailShare } from './canvasShares.ts'
 import { notifyUsers } from './userEvents.ts'
 import { copyLibrary } from './libraries.ts'
@@ -63,6 +67,10 @@ interface CanvasOwnerEvent {
   doc?: GuidelineDoc | null
   comment?: ElementComment
   comments?: ElementComment[]
+  commentIds?: string[]
+  review?: Review
+  reviewId?: string
+  created?: boolean
 }
 
 interface Hooks {
@@ -260,6 +268,24 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       rustCommentsUpdated(id, event.comments)
       return
     }
+    case 'comments-removed': {
+      const id = event.canvasId ?? ''
+      if (!id || !Array.isArray(event.commentIds)) return
+      rustCommentsRemoved(id, event.commentIds)
+      return
+    }
+    case 'review-changed': {
+      const id = event.canvasId ?? event.review?.canvasId ?? ''
+      if (!id || !event.review) return
+      rustReviewSaved(event.review, event.created === true)
+      return
+    }
+    case 'review-removed': {
+      const id = event.canvasId ?? ''
+      if (!id || typeof event.reviewId !== 'string') return
+      rustReviewRemoved(id, event.reviewId)
+      return
+    }
     case 'resync': {
       const id = event.canvasId ?? ''
       if (!id) return
@@ -296,7 +322,6 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
     await tx.delete(t.chatMessages).where(eq(t.chatMessages.canvasId, canvasId))
     await tx.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))
     await tx.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId))
-    await tx.delete(t.reviews).where(eq(t.reviews.canvasId, canvasId))
     await tx.delete(t.activity).where(eq(t.activity.canvasId, canvasId))
     if (env.CANVAS_OWNER !== 'rust') {
       await tx.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId))

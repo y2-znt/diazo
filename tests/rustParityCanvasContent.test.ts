@@ -306,12 +306,12 @@ describe.skipIf(!available)('Rust canvas content on Postgres', () => {
       expect([mark.status, await mark.json()]).toEqual([400, { error: 'a mark stays where it was drawn' }])
       const markResolve = await owner.post('/api/comments/mark1/resolve')
       expect([markResolve.status, await markResolve.json()]).toEqual([
-        503,
-        { error: 'resolving a mark is not available yet' },
+        200,
+        expect.objectContaining({ id: 'mark1', resolvedBy: 'Owner', resolvedAt: expect.any(Number) }),
       ])
-      expect(await db.pg.query('select id from comments where id=$1 and resolved_at is not null', ['mark1'])).toEqual(
-        [],
-      )
+      expect(
+        await db.pg.query('select id from comments where id=$1 and resolved_at is not null', ['mark1']),
+      ).toHaveLength(1)
 
       const agentComment = 'agent-' + id
       await db.pg.query(

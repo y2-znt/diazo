@@ -111,6 +111,7 @@ export const CANVAS_OWNER_TABLES: readonly string[] = [
   'guidelines',
   'memory_references',
   'render_jobs',
+  'reviews',
   'scene_media',
 ]
 
@@ -151,6 +152,7 @@ export const RUST_TRIAL_TABLES: string[] = [
   'guidelines',
   'memory_references',
   'render_jobs',
+  'reviews',
   'scene_media',
   'session',
 ]
