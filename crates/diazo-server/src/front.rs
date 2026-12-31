@@ -44,6 +44,7 @@ use crate::{
     canvas_content::{self, ContentRoutes},
     canvas_design::{self, DesignRoutes},
     canvas_edits::CanvasEdits,
+    canvas_feedback_routes::{self, FeedbackRoutes},
     canvas_frames::{self, FrameRoutes},
     canvas_lifecycle::{self, CanvasLifecycle},
     canvas_load::CanvasLoad,
@@ -120,6 +121,7 @@ pub struct Parts {
     pub review_routes: Option<ReviewRoutes>,
     pub chat_routes: Option<ChatRoutes>,
     pub card_routes: Option<CardRoutes>,
+    pub feedback_routes: Option<FeedbackRoutes>,
     pub rooms: Option<Arc<Rooms>>,
     pub connections: Option<Connections>,
     pub preferences: Option<Preferences>,
@@ -297,6 +299,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             .route("/internal/canvas-agent/edit", post(owner_agent_edit))
             .route("/internal/canvas-chat/{action}", post(owner_chat))
             .route("/internal/canvas-tasks/{action}", post(owner_tasks))
+            .route("/internal/canvas-feedback/{action}", post(owner_feedback))
             .route(
                 "/internal/canvas-owner/{canvas}/{pin}",
                 post(owner_pin_add).delete(owner_pin_remove),
@@ -448,6 +451,25 @@ async fn owner_tasks(
         return StatusCode::BAD_REQUEST.into_response();
     };
     cards.internal(&action, &headers, &body).await
+}
+
+async fn owner_feedback(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(feedback) = front.parts.feedback_routes.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !feedback.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    feedback.internal(&action, &headers, &body).await
 }
 
 async fn canvas_drain(
@@ -964,6 +986,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         && let Some(asked) = canvas_cards::asked(request.method(), request.uri())
     {
         return cards.answer(asked, request).await;
+    }
+    if protocol.is_none()
+        && let Some(feedback) = &front.parts.feedback_routes
+        && let Some(asked) = canvas_feedback_routes::asked(request.method(), request.uri())
+    {
+        return feedback.answer(asked, request).await;
     }
     if protocol.is_none()
         && let Some(chat) = &front.parts.chat_routes

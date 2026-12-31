@@ -655,6 +655,8 @@ fn initial(state: &CanvasState, msg: &Value, role: Role, guest: bool) -> Option<
         init["chat"] = serde_json::from_str(&crate::canvas_state::chats_json(&state.chat)).ok()?;
         init["tasks"] =
             serde_json::from_str(&crate::canvas_tasks::tasks_json(&state.tasks)).ok()?;
+        init["feedback"] =
+            serde_json::from_str(&crate::canvas_feedback::feedbacks_json(&state.feedback)).ok()?;
         init["reviews"] = Value::Array(
             state
                 .reviews

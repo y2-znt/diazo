@@ -15,6 +15,8 @@ pub mod canvas_content_edits;
 pub mod canvas_design;
 pub mod canvas_design_edits;
 pub mod canvas_edits;
+pub mod canvas_feedback;
+pub mod canvas_feedback_routes;
 pub mod canvas_fonts;
 pub mod canvas_frames;
 pub mod canvas_lifecycle;

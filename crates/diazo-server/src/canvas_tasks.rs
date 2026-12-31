@@ -93,7 +93,7 @@ pub(crate) struct RunnerPick {
 }
 
 impl RunnerPick {
-    fn json(&self) -> JsValue {
+    pub(crate) fn json(&self) -> JsValue {
         let mut fields = vec![("provider", JsValue::from(self.provider.clone()))];
         if let Some(model) = &self.model {
             fields.push(("model", JsValue::from(model.clone())));
@@ -104,7 +104,7 @@ impl RunnerPick {
         JsValue::object(fields)
     }
 
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!(
             "{}|{}|{}",
             self.provider,
@@ -648,6 +648,10 @@ fn role_by_agent_name(name: &str) -> Option<&'static str> {
         "visual polish" => Some("polish"),
         _ => None,
     }
+}
+
+pub(crate) fn agent_role_name(name: &str) -> Option<&'static str> {
+    role_by_agent_name(name).map(role_name_of)
 }
 
 pub(crate) fn parse_card_route(value: Option<&Value>) -> Option<RouteChoice> {
