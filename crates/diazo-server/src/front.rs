@@ -1150,7 +1150,6 @@ async fn strict_unavailable(headers: &HeaderMap) -> Response {
         .await
 }
 
-/// The head and the body of a request answered here, as far as Express reads.
 /// A body whose announced length fits `limit`; an absent one streams in.
 fn content_length_within(headers: &HeaderMap, limit: usize) -> bool {
     match headers
@@ -1165,6 +1164,7 @@ fn content_length_within(headers: &HeaderMap, limit: usize) -> bool {
     }
 }
 
+/// The head and the body of a request answered here, as far as Express reads.
 async fn whole(request: Request) -> Result<(request::Parts, Bytes), Response> {
     let (parts, body) = request.into_parts();
     match to_bytes(body, BODY_LIMIT).await {

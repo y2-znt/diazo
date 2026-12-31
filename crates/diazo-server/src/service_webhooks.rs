@@ -11,7 +11,7 @@ use axum::{
     body::Body,
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
-        header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, TRANSFER_ENCODING},
+        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, TRANSFER_ENCODING},
     },
     response::{IntoResponse, Response},
 };
@@ -71,7 +71,7 @@ impl ServiceWebhooks {
     }
 
     pub async fn answer(&self, provider: Provider, headers: &HeaderMap, body: &[u8]) -> Answer {
-        if body.len() > BODY_LIMIT {
+        if body.len() > BODY_LIMIT || !read_as_sent(headers, body) {
             return Answer::Pass;
         }
         match provider {
@@ -112,7 +112,7 @@ impl ServiceWebhooks {
                     true,
                 ));
             };
-            if command.text.trim().is_empty() {
+            if js_trim(&command.text).is_empty() {
                 let body = json!({
                     "response_type": "ephemeral",
                     "text": "Add a design brief, for example `/doop design a pricing page for a note-taking app`.",
@@ -144,8 +144,10 @@ impl ServiceWebhooks {
             });
             return Answer::Answered(json_response(StatusCode::OK, &body, true));
         }
+        // JSON.parse accepts bodies serde_json refuses (lone surrogates, deep
+        // nesting, huge exponents): let Node parse and answer them.
         let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
-            return Answer::Answered(said(StatusCode::BAD_REQUEST, "Invalid JSON.", true));
+            return Answer::Pass;
         };
         let Some(event) = slack_event(&parsed) else {
             return Answer::Answered(said(StatusCode::BAD_REQUEST, "Invalid Slack event.", true));
@@ -214,7 +216,7 @@ impl ServiceWebhooks {
             ));
         }
         let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
-            return Answer::Answered(said(StatusCode::BAD_REQUEST, "Invalid JSON.", false));
+            return Answer::Pass;
         };
         let Some(envelope) = linear_envelope(&parsed) else {
             return Answer::Answered(said(
@@ -337,17 +339,14 @@ fn valid_hex64(value: &str) -> bool {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let high = hex(pair[0])?;
-        let low = hex(pair[1])?;
-        out.push((high << 4) | low);
-    }
-    Some(out)
+    pairs
+        .iter()
+        .map(|[high, low]| Some((hex(*high)? << 4) | hex(*low)?))
+        .collect()
 }
 
 fn hex(byte: u8) -> Option<u8> {
@@ -365,6 +364,21 @@ fn header_text(headers: &HeaderMap, name: &str) -> String {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Whether `express.raw` hands over these exact bytes: it inflates an encoded
+/// body and skips one whose Content-Type it cannot parse.
+fn read_as_sent(headers: &HeaderMap, body: &[u8]) -> bool {
+    let typed = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains('/'));
+    !headers.contains_key(CONTENT_ENCODING) && (typed || body.is_empty())
+}
+
+/// `String.prototype.trim`: JavaScript also trims the byte order mark.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
 }
 
 /// Node's `type-is` `hasBody`: a transfer encoding, or any Content-Length.
@@ -392,6 +406,7 @@ fn is_form(headers: &HeaderMap) -> bool {
 
 fn form_values(raw: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let raw = raw.strip_prefix('?').unwrap_or(raw);
     for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = match pair.split_once('=') {
             Some((key, value)) => (form_decode(key), form_decode(value)),
@@ -704,16 +719,47 @@ fn valid_url(input: &str) -> bool {
         return false;
     }
     let lower = scheme.to_ascii_lowercase();
-    if matches!(lower.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
-        let after = rest.trim_start_matches('/');
-        let host = after.split(['/', '?', '#']).next().unwrap_or_default();
-        !host.is_empty()
-            && !host
-                .chars()
-                .any(|ch| ch.is_ascii_whitespace() || matches!(ch, '\\' | '<' | '>' | '"' | '`'))
-    } else {
-        !rest.is_empty()
+    if !matches!(lower.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        return true;
     }
+    let after = rest.trim_start_matches('/');
+    let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((inside, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match tail {
+            "" => "",
+            tail => match tail.strip_prefix(':') {
+                Some(port) => port,
+                None => return false,
+            },
+        };
+        if inside.is_empty() {
+            return false;
+        }
+        (inside, port)
+    } else {
+        if host_port.contains(['[', ']']) {
+            return false;
+        }
+        match host_port.rsplit_once(':') {
+            Some((host, port)) => (host, port),
+            None => (host_port, ""),
+        }
+    };
+    let valid_port = port.is_empty()
+        || (port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok());
+    !host.is_empty()
+        && valid_port
+        && !host.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '\\' | '<' | '>' | '"' | '`' | '{' | '}' | '|' | '^')
+        })
 }
 
 fn json_response(status: StatusCode, value: &Value, slack: bool) -> Response {
