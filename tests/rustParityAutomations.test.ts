@@ -489,14 +489,19 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
         'select status, error from automation_runs where automation_id = $1',
         [id],
       )
-      return rows[0]
-    }, 'the scheduled run to be created')
+      // The row is inserted as running before Node's first step fails it.
+      return rows[0] && rows[0].status !== 'running' ? rows[0] : undefined
+    }, 'the scheduled run to finish')
     expect(run.status).toBe('failed')
     expect(run.error).toMatch(/no model account/)
-    expect(
-      middle.asked.filter((url) => url === `/internal/automations/${id}/run`),
-      JSON.stringify(middle.asked),
-    ).toHaveLength(1)
+    const internalRuns = middle.asked.filter((url) => {
+      try {
+        return decodeURIComponent(url) === `/internal/automations/${id}/run`
+      } catch {
+        return false
+      }
+    })
+    expect(internalRuns, JSON.stringify(middle.asked)).toHaveLength(1)
     const row = await automationRow(id)
     expect(Number(row.next_run_at)).toBe(nextRunAt(schedule, now))
 
@@ -511,8 +516,11 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
     const afterRestart = await tick()
     expect((JSON.parse(afterRestart.body) as { fired: number }).fired).toBe(1)
     await until(async () => {
-      const rows = await database.pg.query('select id from automation_runs where automation_id = $1', [id])
-      return rows.length === 1 ? rows : undefined
-    }, 'the missed run to be created')
+      const rows = await database.pg.query<{ status: string }>(
+        'select status from automation_runs where automation_id = $1',
+        [id],
+      )
+      return rows.length === 1 && rows[0]?.status !== 'running' ? rows : undefined
+    }, 'the missed run to finish')
   })
 })
