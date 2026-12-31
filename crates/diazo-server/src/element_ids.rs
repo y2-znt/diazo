@@ -1460,7 +1460,11 @@ impl<'a> Tree<'a> {
                 if name == "body" || name == "html" {
                     return;
                 }
-                self.end_body(&name);
+                if is_table_part(&name) && self.table_index().is_none() {
+                    self.close_tag_if_open(&name);
+                } else {
+                    self.end_body(&name);
+                }
             }
         }
     }

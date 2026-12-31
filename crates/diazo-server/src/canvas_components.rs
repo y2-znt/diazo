@@ -418,32 +418,47 @@ fn component_detail(canvas: &JsValue, component: &JsValue, origin_rev: Option<f6
 }
 
 fn parts_of(template: &str) -> Vec<JsValue> {
-    let mut parts = Vec::new();
+    let mut entries: Vec<(String, TemplateElement)> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
     for element in template_elements(template) {
-        let Some(key) = element.attr(PART_ATTR).filter(|key| !key.is_empty()) else {
+        let Some(key) = element
+            .attr(PART_ATTR)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+        else {
             continue;
         };
-        let mut fields = vec![
-            ("key".to_owned(), JsValue::from(key)),
-            ("tag".to_owned(), JsValue::from(element.tag.clone())),
-        ];
-        if let Some(class) = element.attr("class").filter(|class| !class.is_empty()) {
-            fields.push(("class".to_owned(), JsValue::from(class)));
+        if let Some(index) = at.get(&key).copied() {
+            entries[index].1 = element;
+        } else {
+            at.insert(key.clone(), entries.len());
+            entries.push((key, element));
         }
-        if let Some(text_prop) = text_prop(&element) {
-            fields.push(("text_prop".to_owned(), JsValue::from(text_prop)));
-        }
-        if let Some(slot) = element.attr(SLOT_ATTR) {
-            fields.push(("slot".to_owned(), JsValue::from(slot)));
-        }
-        if element.tag == "doop-use"
-            && let Some(component) = element.attr("component")
-        {
-            fields.push(("component".to_owned(), JsValue::from(component)));
-        }
-        parts.push(JsValue::Object(fields));
     }
-    parts
+    entries
+        .into_iter()
+        .map(|(key, element)| {
+            let mut fields = vec![
+                ("key".to_owned(), JsValue::from(key)),
+                ("tag".to_owned(), JsValue::from(element.tag.clone())),
+            ];
+            if let Some(class) = element.attr("class").filter(|class| !class.is_empty()) {
+                fields.push(("class".to_owned(), JsValue::from(class)));
+            }
+            if let Some(text_prop) = text_prop(&element) {
+                fields.push(("text_prop".to_owned(), JsValue::from(text_prop)));
+            }
+            if let Some(slot) = element.attr(SLOT_ATTR) {
+                fields.push(("slot".to_owned(), JsValue::from(slot)));
+            }
+            if element.tag == "doop-use"
+                && let Some(component) = element.attr("component")
+            {
+                fields.push(("component".to_owned(), JsValue::from(component)));
+            }
+            JsValue::Object(fields)
+        })
+        .collect()
 }
 
 fn text_prop(element: &TemplateElement) -> Option<String> {
@@ -754,6 +769,22 @@ mod tests {
             parts[2].to_json(),
             r#"{"key":"use","tag":"doop-use","component":"Icon"}"#
         );
+    }
+
+    #[test]
+    fn duplicate_part_keys_and_table_roots_follow_node() {
+        let parts = parts_of(
+            r#"<tr data-doop-part="row"><td data-doop-part="cell" class="a" data-doop-prop="label">One</td><td data-doop-part="cell" class="b">Two</td></tr>"#,
+        );
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].to_json(), r#"{"key":"row","tag":"tr"}"#);
+        assert_eq!(
+            parts[1].to_json(),
+            r#"{"key":"cell","tag":"td","class":"a","text_prop":"label"}"#
+        );
+        let td = parts_of(r#"<td data-doop-part="cell">x</td>"#);
+        assert_eq!(td.len(), 1);
+        assert_eq!(td[0].to_json(), r#"{"key":"cell","tag":"td"}"#);
     }
 
     #[test]

@@ -130,6 +130,12 @@ describe.skipIf(!available)('Rust component reads on Postgres', () => {
       await seed.stopped
     }
 
+    await db.pg.query('update components set template=$1 where canvas_id=$2 and id=$3', [
+      '<tr data-doop-part="row"><td data-doop-part="cell" class="a" data-doop-prop="label">One</td><td data-doop-part="cell" class="b">Two</td></tr>',
+      mainId,
+      tagId,
+    ])
+
     server = await boot(env(true), undefined, inject('templateDir'))
     control = await boot(env(false), undefined, inject('templateDir'))
 
@@ -192,7 +198,10 @@ describe.skipIf(!available)('Rust component reads on Postgres', () => {
     )
     expect(list[0]!.rev).toBeGreaterThan(1)
     expect(list[0]!.instances).toBeGreaterThanOrEqual(2)
-    expect(list[0]!.parts.length).toBeGreaterThan(0)
+    expect(list[0]!.parts).toEqual([
+      { key: 'row', tag: 'tr' },
+      { key: 'cell', tag: 'td', class: 'a', text_prop: 'label' },
+    ])
     expect(list[0]!.versions.length).toBeGreaterThan(0)
     expect(list[0]!.versions[0]).toMatchObject({ saved_by: 'Owner' })
   })
