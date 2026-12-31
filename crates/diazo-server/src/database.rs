@@ -7,7 +7,6 @@ use std::{
     future::Future,
     iter::successors,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -113,21 +112,6 @@ pub(crate) enum Param {
     NullableBoolArray(Vec<Option<bool>>),
 }
 
-/// Whether this process can keep named statements on its pooled connections.
-/// A shared pooler that moves a connection between backends answers that the
-/// name is unknown or taken; the unnamed path then serves every read.
-static STATEMENT_CACHE: AtomicBool = AtomicBool::new(true);
-
-fn statement_name_lost(error: &tokio_postgres::Error) -> bool {
-    error.as_db_error().is_some_and(|db| {
-        matches!(
-            db.code(),
-            &tokio_postgres::error::SqlState::INVALID_SQL_STATEMENT_NAME
-                | &tokio_postgres::error::SqlState::DUPLICATE_PSTATEMENT
-        )
-    })
-}
-
 pub struct Database(Pool);
 
 impl Database {
@@ -210,37 +194,7 @@ impl Database {
             .collect();
         let deadline = Instant::now() + limit;
         let client = self.connection(deadline).await?;
-        let ran = timeout_at(deadline, async {
-            // Keep a named statement per connection for the repeated reads, as
-            // long as the database keeps it. A shared pooler may move the next
-            // request to another backend, where that name is unknown: then fall
-            // back to an unnamed statement for good.
-            if !STATEMENT_CACHE.load(Ordering::Relaxed) {
-                return client.query_typed(query, &typed).await;
-            }
-            let types = vec![Type::TEXT; parameters.len()];
-            let statement = match client.prepare_typed_cached(query, &types).await {
-                Ok(statement) => statement,
-                Err(error) if statement_name_lost(&error) => {
-                    STATEMENT_CACHE.store(false, Ordering::Relaxed);
-                    return client.query_typed(query, &typed).await;
-                }
-                Err(error) => return Err(error),
-            };
-            let values: Vec<&(dyn ToSql + Sync)> = parameters
-                .iter()
-                .map(|parameter| parameter as &(dyn ToSql + Sync))
-                .collect();
-            match client.query(&statement, &values).await {
-                Err(error) if statement_name_lost(&error) => {
-                    client.statement_cache.clear();
-                    STATEMENT_CACHE.store(false, Ordering::Relaxed);
-                    client.query_typed(query, &typed).await
-                }
-                other => other,
-            }
-        })
-        .await;
+        let ran = timeout_at(deadline, client.query_typed(query, &typed)).await;
         let Ok(rows) = ran else {
             // Its other end may be gone without a word: back in the pool, it
             // would make the next requests wait too. One just opened may only
