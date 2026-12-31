@@ -115,6 +115,18 @@ describe.skipIf(!available)('task feedback through Rust and the Node worker', ()
         return row?.failed_at ? row : undefined
       }, 'feedback failed')
       expect(failed.failure_reason).toMatch(/snag|turns|request|Refused/)
+      await until(async () => {
+        const [row] = await db.pg.query<{ state: string }>(
+          "select state from runs where canvas_id=$1 and kind='review' order by created_at desc limit 1",
+          [canvas.id],
+        )
+        return row?.state === 'failed' ? row : undefined
+      }, 'review run failed')
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const updates = await db.pg.query<{ n: number }>(
+        "select count(*)::int as n from writer_audit where tbl='feedback' and op='UPDATE'",
+      )
+      expect(updates[0]?.n).toBe(2)
       stub.says(() => ({ text: 'Done.' }))
       const retried = await owner.post(`/api/feedback/${feedback.id}/retry`)
       expect(retried.status, await retried.clone().text()).toBe(200)
@@ -189,6 +201,105 @@ describe.skipIf(!available)('task feedback through Rust and the Node worker', ()
         "select distinct writer from writer_audit where tbl = 'feedback'",
       )
       expect(writers.map((row) => row.writer)).toEqual(['rust'])
+    } finally {
+      if (first) {
+        first.stop()
+        await first.stopped
+      }
+      if (second) {
+        second.stop()
+        await second.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('works a claimed card when taking feedback fails, then picks the feedback up later', async () => {
+    const db = await startPostgresDatabase(url || local!.url)
+    const html = '<!doctype html><html><body><h1>Hello</h1></body></html>'
+    let first: Server | undefined
+    let second: Server | undefined
+    try {
+      await auditFeedback(db)
+      first = await boot(nodeEnv(db, versionsFile()), undefined, inject('templateDir'))
+      const owner = await signIn(first, 'feedback-refused@test.dev', 'Owner')
+      const created = await owner.post('/api/canvases', { name: 'Feedback refused' })
+      expect(created.status).toBe(200)
+      const canvas = (await created.json()) as { id: string }
+      const frame = (await (
+        await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Home', width: 800, height: 600, html })
+      ).json()) as { id: string }
+      const cookies = new Map(owner.cookies)
+      const [user] = await db.pg.query<{ id: string }>('select id from "user" where email=$1', [
+        'feedback-refused@test.dev',
+      ])
+      const userId = user!.id
+      first.stop()
+      await first.stopped
+      first = undefined
+      const now = Date.now()
+      await db.pg.query(
+        `insert into tasks (id, canvas_id, agent_name, color, status, started_at, auto, queued_by, queued_by_user_id, pipeline, stage)
+         values ('refused-card', $1, '', '#E8650A', 'Edit the frame', $2, false, 'Owner', $3, 'doop', 0)`,
+        [canvas.id, now - 1000, userId],
+      )
+      await db.pg.query(
+        `insert into tasks (id, canvas_id, agent_name, color, status, started_at, auto)
+         values ('refused-task', $1, 'Diazo', '#E8650A', 'Working', $2, false)`,
+        [canvas.id, now - 900],
+      )
+      await db.pg.query(
+        `insert into feedback (id, task_id, canvas_id, agent_name, target_agent, from_name, from_user_id, text, at)
+         values ('refused-feedback', 'refused-task', $1, 'Diazo', 'Diazo', 'Owner', $2, 'Fix the corner', $3)`,
+        [canvas.id, userId, now - 800],
+      )
+      await db.pg.query("delete from writer_audit where writer = 'node'")
+      await db.pg.query(
+        `create function test_refuse_feedback_update() returns trigger language plpgsql as $$
+         begin raise exception 'refused for the test'; end $$`,
+      )
+      await db.pg.query(
+        `create trigger test_refuse_feedback_update before update on feedback
+         for each row execute function test_refuse_feedback_update()`,
+      )
+      stub.says((turn) => {
+        if (turn.since.length === 0) {
+          return {
+            calls: [{ name: 'edit_frame_html', args: { frame_id: frame.id, find: 'Hello', replace: 'Hi' } }],
+          }
+        }
+        return { text: 'Done.' }
+      })
+      second = await boot(nodeEnv(db, versionsFile()), undefined, inject('templateDir'))
+      const again = new Client(second)
+      again.cookies = cookies
+      const cardDone = await until(async () => {
+        const [row] = await db.pg.query<{ ended_at: number | null; failed_at: number | null }>(
+          'select ended_at, failed_at from tasks where id=$1',
+          ['refused-card'],
+        )
+        return row?.ended_at && !row.failed_at ? row : undefined
+      }, 'claimed card finished while feedback take was refused')
+      expect(cardDone.ended_at).toEqual(expect.any(Number))
+      const [updated] = await db.pg.query<{ html: string }>('select html from frames where id=$1', [frame.id])
+      expect(updated?.html).toContain('Hi')
+      const [open] = await db.pg.query<{ delivered_at: number | null; failed_at: number | null }>(
+        'select delivered_at, failed_at from feedback where id=$1',
+        ['refused-feedback'],
+      )
+      expect(open).toEqual({ delivered_at: null, failed_at: null })
+      await db.pg.query('drop trigger test_refuse_feedback_update on feedback')
+      await db.pg.query('drop function test_refuse_feedback_update()')
+      stub.says(() => ({ text: 'Done.' }))
+      const wake = await again.post('/api/tasks/refused-task/feedback', { text: 'Second note' })
+      expect(wake.status, await wake.clone().text()).toBe(200)
+      await until(async () => {
+        const [row] = await db.pg.query<{ completed_at: number | null }>(
+          'select completed_at from feedback where id=$1',
+          ['refused-feedback'],
+        )
+        return row?.completed_at ? row : undefined
+      }, 'refused feedback picked up on the next sweep')
     } finally {
       if (first) {
         first.stop()

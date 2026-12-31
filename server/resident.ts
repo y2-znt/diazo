@@ -944,8 +944,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
     if (run.id !== reviewRun?.id || run.state !== 'failed') return
     const reason = run.error ?? 'The run did not finish.'
     for (const c of comments) if (c.claimedBy && !c.failedAt) actions.failComment(c.id, reason)
-    for (const f of claimed)
-      if (!f.completedAt && !f.failedAt) void feedbackOwner.failTaskFeedback(f.id, reason).catch(() => {})
+    for (const { id } of claimed) {
+      /* under CANVAS_OWNER=rust `claimed` is a copy: the memory says what already ended */
+      const f = actions.findFeedback(id)
+      if (f && !f.completedAt && !f.failedAt) void feedbackOwner.failTaskFeedback(id, reason).catch(() => {})
+    }
   })
   /** the status showing when the connection dropped, so a recovered run picks
    *  its narration back up instead of staying "reconnecting" */
@@ -1589,7 +1592,14 @@ async function runAgent(
   const drawing = work.design ? await takeLeasedDesignAsk(work.design, role.name, queueRunner) : undefined
   const alone = work.design !== undefined
   const allCards = alone ? [] : await takeLeasedCards(canvasId, role.name, payer, runnerFilter, queueRunner)
-  const claimed = alone ? [] : await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, runnerFilter)
+  const claimed = alone
+    ? []
+    : await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, runnerFilter).catch((err: unknown) => {
+        /* the cards are already claimed: work them, the feedback stays open for the next sweep */
+        if (allCards.length === 0) throw err
+        console.error('[resident] feedback not claimed', err)
+        return []
+      })
   const comments = alone ? [] : actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter)
   if (claimed.length === 0 && comments.length === 0 && allCards.length === 0 && !drawing) {
     /* nothing actually claimable for this payer — do not re-pick them */
@@ -1740,8 +1750,8 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
   const asks =
     ask && !ask.design ? await chat.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
   const alone = !card && !ask
-  const comments = alone ? actions.takeAgentCommentsFor(canvasId, role.name, payer, connection) : []
   const feedback = alone ? await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, connection) : []
+  const comments = alone ? actions.takeAgentCommentsFor(canvasId, role.name, payer, connection) : []
   if (!cards.length && !drawing && !asks.length && !comments.length && !feedback.length) return nothing()
   if (alone) runs.moveRun(run.id, 'running')
 
