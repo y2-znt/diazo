@@ -16,6 +16,7 @@ import {
   isResumable,
   isReviewRun,
   moveRun,
+  onRunForgotten,
   runForChat,
   runForTask,
   setRunEffort,
@@ -1871,6 +1872,11 @@ function trimChatLog(list: ChatMessage[]): ChatMessage[] {
   return kept
 }
 
+/** the last line each run was answered with: Rust sends a line again when it
+ *  did not hear back, and a run is answered with it once */
+const answeredWith = new Map<string, string>()
+onRunForgotten((runId) => answeredWith.delete(runId))
+
 /** A chat line and the ask lines reopened by it, committed by the Rust owner
  *  (DIA-208): Node's memory, runs and wake-up follow, without writing rows. */
 export function rustChatCommitted(
@@ -1893,7 +1899,9 @@ export function rustChatCommitted(
   chatLog.set(canvasId, list)
   for (const id of answerRunIds) {
     const run = getRun(id)
-    if (run) runLifecycle.answered(run, message)
+    if (!run || answeredWith.get(id) === message.id) continue
+    answeredWith.set(id, message.id)
+    runLifecycle.answered(run, message)
   }
   if (message.forAgent) runLifecycle.chatAsked(message)
   if (message.forAgent || answerRunIds.length) wakeAgent(canvasId)

@@ -4,7 +4,7 @@ import * as actions from './actions.ts'
 import type { ChatPostInput } from './actions.ts'
 import { askOwner, canvasOwnerRust } from './canvasOwner.ts'
 import * as runLifecycle from './runLifecycle.ts'
-import { getRun } from './runs.ts'
+import { getRun, moveRun } from './runs.ts'
 
 /**
  * The chat calls the Node worker makes under CANVAS_OWNER=rust (DIA-208):
@@ -144,5 +144,11 @@ export function resumeLostRun(runId: string, reason: string): boolean {
 export async function failLostRun(runId: string, reason: string): Promise<void> {
   const run = getRun(runId)
   if (!rustAsk(runId) || !run?.chatMessageId) return actions.failLostRun(runId, reason)
-  if (run.state === 'running') await failChatAsk(run.chatMessageId, reason)
+  if (run.state !== 'running') return
+  const message = await failChatAsk(run.chatMessageId, reason)
+  if (getRun(runId)?.state !== 'running') return
+  /* Rust had the ask answered, or no longer has it: the run still ends */
+  if (!message?.answeredAt) moveRun(runId, 'failed', { error: reason })
+  else if (runLifecycle.openAskOf(runId)) runLifecycle.chatWaits(message)
+  else runLifecycle.chatAnswered(message)
 }

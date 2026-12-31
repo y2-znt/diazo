@@ -27,6 +27,8 @@ vi.mock('../server/resident.ts', async (importOriginal) => {
 })
 
 const actions = await import('../server/actions.ts')
+const runs = await import('../server/runs.ts')
+const runLifecycle = await import('../server/runLifecycle.ts')
 const { store } = await import('../server/store.ts')
 const { execChatTool, chatTools, CHAT_READ_TOOL_NAMES, REPO_TOOLS } = await import('../server/resident.ts')
 const { DEFAULT_ROLE_ID, roleName } = await import('../shared/agents.ts')
@@ -241,6 +243,39 @@ describe('the plan card lifecycle', () => {
     actions.reviseChatPlans(canvasId, first.id, second.id)
     expect(actions.findChatMessage(first.id)?.plan?.status).toBe('revised')
     expect(actions.findChatMessage(second.id)?.plan?.status).toBe('proposed')
+  })
+})
+
+describe('a committed answer replayed by Rust', () => {
+  it('counts a repeated answer once and leaves the run working', async () => {
+    const asked = ask('Draw')
+    const run = runs.runForChat(asked.id)!
+    expect(run.state).toBe('queued')
+    actions.takeChatAsksFor(canvasId, AGENT, 'alice', '')
+    runLifecycle.agentAsked([run.id], { type: 'question', payload: { id: 'q1', text: 'One or two?' } })
+    runLifecycle.chatWaits(asked)
+    expect(runs.getRun(run.id)?.state).toBe('needs_input')
+    const events: string[] = []
+    const stop = runs.onRunMoved((moved, from) => events.push(`${from}>${moved.state}`))
+    const answer: ChatMessage = {
+      canvasId,
+      id: 'line-answer',
+      from: 'alice',
+      fromUserId: 'alice',
+      text: 'Two',
+      threadId: asked.id,
+      at: asked.at + 1,
+    }
+    const reopened: ChatMessage = { ...asked, answeredAt: answer.at }
+    actions.rustChatCommitted(answer, [reopened], [run.id])
+    runLifecycle.chatClaimed(asked)
+    actions.rustChatCommitted(answer, [reopened], [run.id])
+    stop()
+    const answers = await runs.readEventsOfTypes(run.id, ['answer'])
+    expect(events).toEqual(['needs_input>queued', 'queued>running'])
+    expect(answers).toHaveLength(1)
+    expect(answers[0]?.payload).toMatchObject({ text: 'Two', by: 'alice', messageId: 'line-answer', questionId: 'q1' })
+    expect(runs.getRun(run.id)?.state).toBe('running')
   })
 })
 

@@ -280,10 +280,13 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
       expect(failed.failure_reason).toMatch(
         /^Stopped after \d+ seconds?: a run may take at most that long\. Retry when you are ready\.$/,
       )
-      const [run] = await db.pg.query<{ state: string; error: string | null }>(
-        'select state, error from runs where chat_message_id=$1',
-        [root.id],
-      )
+      const run = await until(async () => {
+        const [row] = await db.pg.query<{ state: string; error: string | null }>(
+          'select state, error from runs where chat_message_id=$1',
+          [root.id],
+        )
+        return row?.state === 'failed' ? row : undefined
+      }, 'timed-out run failed')
       expect(run).toMatchObject({ state: 'failed', error: failed.failure_reason })
       const alive = await owner.get(chat)
       expect(alive.status).toBe(200)
@@ -346,10 +349,13 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
         return row?.failed_at ? row : undefined
       }, 'lost ask failed')
       expect(failed.failure_reason).toMatch(/Interrupted by a server restart/)
-      const [run] = await db.pg.query<{ state: string; error: string | null }>(
-        'select state, error from runs where chat_message_id=$1',
-        [root.id],
-      )
+      const run = await until(async () => {
+        const [row] = await db.pg.query<{ state: string; error: string | null }>(
+          'select state, error from runs where chat_message_id=$1',
+          [root.id],
+        )
+        return row?.state === 'failed' ? row : undefined
+      }, 'lost run failed')
       expect(run).toMatchObject({ state: 'failed', error: failed.failure_reason })
       const historyResponse = await owner.get(chat)
       expect(historyResponse.status).toBe(200)
@@ -360,6 +366,73 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
         failureReason: failed.failure_reason,
       })
       expect(await chatWriters(db)).toEqual(['rust'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('finishes a run whose ask Rust answered before Node stopped', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    let server: Server | undefined
+    let started = false
+    stub.says(() => {
+      started = true
+      return hang()
+    })
+    try {
+      const env = nodeEnv(db, file, { DOOP_RUNNER_GRACE_MS: '0' })
+      server = await boot(env, undefined, inject('templateDir'))
+      let owner = await signIn(server, 'chat-answered-restart@test.dev', 'Owner')
+      const canvas = (await (await owner.post('/api/canvases', { name: 'Chat answered restart' })).json()) as {
+        id: string
+      }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      const asked = await owner.post(chat, { text: 'Record the answer' })
+      expect(asked.status, await asked.clone().text()).toBe(200)
+      const root = await asked.json()
+      await until(() => started, 'model called')
+      await until(async () => {
+        const [row] = await db.pg.query<{ claimed_by: string | null; state: string }>(
+          `select m.claimed_by, r.state from chat_messages m
+           join runs r on r.chat_message_id = m.id where m.id=$1`,
+          [root.id],
+        )
+        return row?.claimed_by && row.state === 'running' ? row : undefined
+      }, 'ask taken by the worker')
+      const answeredAt = Date.now()
+      await db.pg.query('update chat_messages set answered_at=$2 where id=$1', [root.id, answeredAt])
+      const cookies = new Map(owner.cookies)
+      const dataDir = server.dataDir
+      server.stop({ keepData: true })
+      await server.stopped
+      server = await boot(env, dataDir)
+      owner = new Client(server)
+      owner.cookies = cookies
+      const done = await until(async () => {
+        const [row] = await db.pg.query<{ state: string; error: string | null }>(
+          'select state, error from runs where chat_message_id=$1',
+          [root.id],
+        )
+        return row?.state === 'done' ? row : undefined
+      }, 'answered run done')
+      expect(done.error).toBeNull()
+      const [message] = await db.pg.query<{ answered_at: number | null; failed_at: number | null }>(
+        'select answered_at, failed_at from chat_messages where id=$1',
+        [root.id],
+      )
+      expect(message).toEqual({ answered_at: answeredAt, failed_at: null })
+      const historyResponse = await owner.get(chat)
+      expect(historyResponse.status).toBe(200)
+      const history = await historyResponse.json()
+      expect(history.find((m: { id: string }) => m.id === root.id)).toMatchObject({
+        id: root.id,
+        answeredAt,
+      })
     } finally {
       if (server) {
         server.stop()
