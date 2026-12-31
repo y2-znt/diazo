@@ -28,6 +28,7 @@ pub(crate) const COMPOSITIONS: &str = include_str!("../queries/canvas_load_compo
 pub(crate) const TOKENS: &str = include_str!("../queries/canvas_load_tokens.sql");
 pub(crate) const REVIEWS: &str = include_str!("../queries/canvas_load_reviews.sql");
 pub(crate) const COMMENTS: &str = include_str!("../queries/canvas_load_comments.sql");
+pub(crate) const CHAT: &str = include_str!("../queries/canvas_load_chat.sql");
 pub(crate) const LIBRARY: &str = include_str!("../queries/canvas_load_library.sql");
 pub(crate) const LIBRARY_COUNTS: &str = include_str!("../queries/canvas_load_library_counts.sql");
 pub(crate) const FRAME_VERSIONS_LIST: &str = include_str!("../queries/frame_versions_list.sql");
@@ -215,6 +216,29 @@ pub(crate) struct CanvasComment {
 }
 
 #[derive(Clone)]
+pub(crate) struct CanvasChat {
+    pub id: String,
+    pub canvas_id: String,
+    pub thread_id: Option<String>,
+    pub from_name: String,
+    pub from_user_id: Option<String>,
+    pub agent: bool,
+    pub text: String,
+    pub context: Option<JsValue>,
+    pub design: Option<JsValue>,
+    pub plan: Option<JsValue>,
+    pub runner: Option<JsValue>,
+    pub at: i64,
+    pub for_agent: bool,
+    pub target_agent: Option<String>,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<i64>,
+    pub answered_at: Option<i64>,
+    pub failed_at: Option<i64>,
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Clone)]
 pub(crate) struct CanvasReview {
     pub value: serde_json::Value,
     pub id: String,
@@ -277,6 +301,7 @@ pub(crate) struct CanvasState {
     pub fonts: Vec<CustomFont>,
     pub comments: Vec<CanvasComment>,
     pub reviews: Vec<CanvasReview>,
+    pub chat: Vec<CanvasChat>,
     pub library: Option<JsValue>,
     pub versions: Vec<VersionRow>,
     pub latest_versions: HashMap<String, LatestVersion>,
@@ -779,6 +804,102 @@ pub(crate) fn comments_json(comments: &[CanvasComment]) -> String {
     JsValue::Array(comments.iter().map(comment_json).collect()).to_json()
 }
 
+fn json_field(raw: Option<String>) -> Option<JsValue> {
+    raw.and_then(|text| JsValue::from_jsonb(&text).ok())
+}
+
+pub(crate) fn chat_json(chat: &CanvasChat) -> JsValue {
+    let mut fields: Vec<(&str, JsValue)> = Vec::new();
+    fields.push(("id", JsValue::from(chat.id.clone())));
+    fields.push(("canvasId", JsValue::from(chat.canvas_id.clone())));
+    if let Some(thread_id) = &chat.thread_id {
+        fields.push(("threadId", JsValue::from(thread_id.clone())));
+    }
+    fields.push(("from", JsValue::from(chat.from_name.clone())));
+    if let Some(from_user_id) = &chat.from_user_id {
+        fields.push(("fromUserId", JsValue::from(from_user_id.clone())));
+    }
+    if chat.agent {
+        fields.push(("agent", JsValue::Bool(true)));
+    }
+    fields.push(("text", JsValue::from(chat.text.clone())));
+    if let Some(context) = &chat.context {
+        fields.push(("context", context.clone()));
+    }
+    if let Some(design) = &chat.design {
+        fields.push(("design", design.clone()));
+    }
+    if let Some(plan) = &chat.plan {
+        fields.push(("plan", plan.clone()));
+    }
+    if let Some(runner) = &chat.runner {
+        fields.push(("runner", runner.clone()));
+    }
+    fields.push(("at", JsValue::from(chat.at)));
+    if chat.for_agent {
+        fields.push(("forAgent", JsValue::Bool(true)));
+    }
+    if let Some(target_agent) = &chat.target_agent {
+        fields.push((
+            "targetAgent",
+            JsValue::from(canonical_agent_name(target_agent)),
+        ));
+    }
+    if let Some(claimed_by) = &chat.claimed_by {
+        fields.push(("claimedBy", JsValue::from(canonical_agent_name(claimed_by))));
+    }
+    if let Some(claimed_at) = chat.claimed_at {
+        fields.push(("claimedAt", JsValue::from(claimed_at)));
+    }
+    if let Some(answered_at) = chat.answered_at {
+        fields.push(("answeredAt", JsValue::from(answered_at)));
+    }
+    if let Some(failed_at) = chat.failed_at {
+        fields.push(("failedAt", JsValue::from(failed_at)));
+    }
+    if let Some(failure_reason) = &chat.failure_reason {
+        fields.push(("failureReason", JsValue::from(failure_reason.clone())));
+    }
+    JsValue::object(fields)
+}
+
+pub(crate) fn chats_json(chat: &[CanvasChat]) -> String {
+    JsValue::Array(chat.iter().map(chat_json).collect()).to_json()
+}
+
+fn parse_chats(rows: &[Row]) -> Result<Vec<CanvasChat>, Failure> {
+    let mut chat = Vec::with_capacity(rows.len());
+    for row in rows {
+        chat.push(CanvasChat {
+            id: text(row, "id")?,
+            canvas_id: text(row, "canvas_id")?,
+            thread_id: opt_text(row, "thread_id")?,
+            from_name: text(row, "from_name")?,
+            from_user_id: opt_text(row, "from_user_id")?,
+            agent: column::<bool>(row, "agent")?,
+            text: text(row, "text")?,
+            context: json_field(opt_text(row, "context")?),
+            design: json_field(opt_text(row, "design")?),
+            plan: json_field(opt_text(row, "plan")?),
+            runner: json_field(opt_text(row, "runner")?),
+            at: column::<i64>(row, "at")?,
+            for_agent: column::<bool>(row, "for_agent")?,
+            target_agent: opt_text(row, "target_agent")?,
+            claimed_by: opt_text(row, "claimed_by")?,
+            claimed_at: opt_column::<i64>(row, "claimed_at")?,
+            answered_at: opt_column::<i64>(row, "answered_at")?,
+            failed_at: opt_column::<i64>(row, "failed_at")?,
+            failure_reason: opt_text(row, "failure_reason")?,
+        });
+    }
+    Ok(chat)
+}
+
+pub(crate) fn attach_chat(state: &mut CanvasState, rows: &[Row]) -> Result<(), Failure> {
+    state.chat = parse_chats(rows)?;
+    Ok(())
+}
+
 pub(crate) fn refusal_json_text(repairs: &Repairs) -> String {
     let codes = repairs.codes().into_iter().map(JsValue::from).collect();
     let value = JsValue::object(vec![
@@ -1031,6 +1152,7 @@ pub(crate) fn parse_base(rows: &[Vec<Row>], owner: bool) -> Result<LoadedCanvas,
         fonts: Vec::new(),
         comments,
         reviews,
+        chat: Vec::new(),
         library,
         versions: Vec::new(),
         latest_versions: HashMap::new(),

@@ -1,0 +1,230 @@
+/*
+ * DIA-208 under CANVAS_OWNER=rust: a real chat turn goes from the Rust route
+ * to the Node worker and back, answers a waiting run, and every row of
+ * chat_messages is written by Rust, never by Node.
+ */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
+import { boot, Client, until, type Server } from './harness.ts'
+import { rustBinary } from './rustParityRig.ts'
+import { startLocalPostgres, startPostgresDatabase, type LocalPostgres, type TestDatabase } from './realPostgres.ts'
+import { StubModel, StubRefusal } from './stubModel.ts'
+
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 240_000 })
+const binary = rustBinary()
+const url = process.env.REVIEW_PG_URL
+const available = Boolean(binary && (url || process.env.EMBEDDED_POSTGRES_BIN))
+const BIN = binary ? path.resolve(binary) : ''
+const AUTH = 'canvas-chat-owner-secret-for-tests'
+const SECRET = Buffer.alloc(64, 'b')
+const PASSWORD = 'password12345'
+
+describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
+  let local: LocalPostgres | undefined
+  let stub: StubModel
+  let dir: string
+
+  beforeAll(async () => {
+    if (!url) local = await startLocalPostgres()
+    stub = await StubModel.start()
+    dir = mkdtempSync(path.join(tmpdir(), 'diazo-chat-owner-'))
+  }, 120_000)
+  afterAll(async () => {
+    await stub?.stop()
+    await local?.stop()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  })
+
+  let fileCount = 0
+  function versionsFile(): string {
+    const file = path.join(dir, `versions-${++fileCount}`)
+    writeFileSync(file, Buffer.concat([Buffer.from('DIAZOCV1'), SECRET, Buffer.alloc(8 * 65_536)]))
+    return file
+  }
+  const nodeEnv = (db: TestDatabase, file: string) => ({
+    DATABASE_URL: db.pg.url,
+    EMBEDDED_POSTGRES_BIN: '',
+    SMTP_HOST: '',
+    BETTER_AUTH_SECRET: AUTH,
+    CANVAS_VERSIONS_FILE: file,
+    CANVAS_OWNER: 'rust',
+    RUST_SERVER_BIN: BIN,
+    RESIDENT_TASK_LIMIT: '25',
+    DOOP_RUNNER_LEASE_MS: '1200',
+    ...stub.tierEnv(),
+  })
+  async function signIn(server: Server, email: string, name: string): Promise<Client> {
+    const client = new Client(server)
+    const res = await client.post('/api/auth/sign-up/email', { email, password: PASSWORD, name })
+    if (res.status !== 200) throw new Error(`sign-up failed: ${res.status} ${await res.text()}`)
+    return client
+  }
+  async function freshDatabase(): Promise<TestDatabase> {
+    return startPostgresDatabase(url || local!.url)
+  }
+
+  it('runs a chat ask and its answer through the Node worker without Node writing chat rows', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    let server: Server | undefined
+    let calls = 0
+    stub.says((turn) => {
+      calls++
+      if (calls === 1) {
+        expect(turn.tools).toContain('ask_in_chat')
+        return {
+          calls: [
+            {
+              name: 'ask_in_chat',
+              args: { question: 'Which colour?', options: ['Blue', 'Green'], suggested: 'Blue', why: 'pick one' },
+            },
+          ],
+        }
+      }
+      expect(turn.kickoff).toContain('Blue')
+      return { text: 'Blue it is.' }
+    })
+    try {
+      await db.pg.query('create table writer_audit (tbl text, op text, writer text)')
+      await db.pg.query(
+        `create function record_writer() returns trigger language plpgsql as $$
+         begin
+           insert into writer_audit values (
+             tg_table_name,
+             tg_op,
+             case current_setting('statement_timeout') when '4s' then 'rust' else 'node' end);
+           return coalesce(new, old);
+         end $$`,
+      )
+      await db.pg.query(
+        `create trigger writer_audit after insert or update or delete on chat_messages
+         for each row execute function record_writer()`,
+      )
+      await db.pg.query(
+        `create trigger writer_audit_runs after insert or update or delete on runs
+         for each row execute function record_writer()`,
+      )
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const owner = await signIn(server, 'chat-owner@test.dev', 'Owner')
+      const created = await owner.post('/api/canvases', { name: 'Chat owner' })
+      expect(created.status).toBe(200)
+      const canvas = (await created.json()) as { id: string }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      const asked = await owner.post(chat, { text: 'Design a header' })
+      expect(asked.status, await asked.clone().text()).toBe(200)
+      const root = await asked.json()
+      expect(root).toMatchObject({ from: 'Owner', text: 'Design a header', forAgent: true, targetAgent: 'Diazo' })
+      await until(async () => {
+        const rows = await db.pg.query<{ text: string; agent: boolean }>(
+          'select text, agent from chat_messages where canvas_id=$1 and agent=true',
+          [canvas.id],
+        )
+        return rows.some((row) => row.text === 'Which colour?')
+      }, 'agent question')
+      const waiting = await until(async () => {
+        const [row] = await db.pg.query<{ state: string }>(
+          `select state from runs where canvas_id=$1 and chat_message_id=$2`,
+          [canvas.id, root.id],
+        )
+        return row?.state === 'needs_input' ? row : undefined
+      }, 'run waiting on the answer')
+      expect(waiting).toEqual({ state: 'needs_input' })
+      const answered = await owner.post(chat, { text: 'Blue', threadId: root.id })
+      expect(answered.status, await answered.clone().text()).toBe(200)
+      const answer = await answered.json()
+      expect(answer.forAgent).toBeUndefined()
+      expect(answer.targetAgent).toBeUndefined()
+      await until(async () => {
+        const rows = await db.pg.query<{ text: string; agent: boolean }>(
+          'select text, agent from chat_messages where canvas_id=$1 order by at',
+          [canvas.id],
+        )
+        return rows.some((row) => row.agent && row.text === 'Blue it is.')
+      }, 'agent closing line')
+      const run = await until(async () => {
+        const [row] = await db.pg.query<{ state: string }>(
+          'select state from runs where canvas_id=$1 and chat_message_id=$2',
+          [canvas.id, root.id],
+        )
+        return row?.state === 'done' ? row : undefined
+      }, 'run done')
+      expect(run).toEqual({ state: 'done' })
+      const history = await (await owner.get(chat)).json()
+      expect(history.map((m: { text: string }) => m.text)).toEqual([
+        'Blue it is.',
+        'Blue',
+        'Which colour?',
+        'Design a header',
+      ])
+      const authors = await db.pg.query<{ writer: string }>(
+        "select distinct writer from writer_audit where tbl = 'chat_messages'",
+      )
+      expect(authors.map((row) => row.writer)).toEqual(['rust'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('marks a failed chat ask through Rust, never Node', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile()
+    let server: Server | undefined
+    stub.says(() => {
+      throw new StubRefusal(400)
+    })
+    try {
+      await db.pg.query('create table writer_audit (tbl text, op text, writer text)')
+      await db.pg.query(
+        `create function record_writer() returns trigger language plpgsql as $$
+         begin
+           insert into writer_audit values (
+             tg_table_name,
+             tg_op,
+             case current_setting('statement_timeout') when '4s' then 'rust' else 'node' end);
+           return coalesce(new, old);
+         end $$`,
+      )
+      await db.pg.query(
+        `create trigger writer_audit after insert or update or delete on chat_messages
+         for each row execute function record_writer()`,
+      )
+      server = await boot(nodeEnv(db, file), undefined, inject('templateDir'))
+      const owner = await signIn(server, 'chat-fail@test.dev', 'Owner')
+      const canvas = (await (await owner.post('/api/canvases', { name: 'Chat fail' })).json()) as { id: string }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      const asked = await owner.post(chat, { text: 'Break please' })
+      expect(asked.status, await asked.clone().text()).toBe(200)
+      const root = await asked.json()
+      const failed = await until(async () => {
+        const [row] = await db.pg.query<{ failed_at: number | null; failure_reason: string | null }>(
+          'select failed_at, failure_reason from chat_messages where id=$1',
+          [root.id],
+        )
+        return row?.failed_at ? row : undefined
+      }, 'failed ask')
+      expect(failed.failure_reason).toMatch(/snag|turns|request/)
+      const history = await (await owner.get(chat)).json()
+      expect(history.find((m: { id: string }) => m.id === root.id)).toMatchObject({
+        id: root.id,
+        failedAt: failed.failed_at,
+        failureReason: failed.failure_reason,
+      })
+      const authors = await db.pg.query<{ writer: string }>(
+        "select distinct writer from writer_audit where tbl = 'chat_messages'",
+      )
+      expect(authors.map((row) => row.writer)).toEqual(['rust'])
+    } finally {
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+})

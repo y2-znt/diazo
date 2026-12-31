@@ -280,11 +280,11 @@ describe('a conversation longer than the log', () => {
     expect(plans.map(({ id }) => actions.findChatMessage(id)?.plan?.status)).toEqual(['revised', 'proposed'])
   })
 
-  it('does not hear the last word of a run twice when a restart cut it off', () => {
+  it('does not hear the last word of a run twice when a restart cut it off', async () => {
     const first = ask('Start here', 'alice', false)
     const asked = talk(first.id, CHAT_LOG_CAP)
-    postLastLine(canvasId, actor(), asked, 'All done.', false)
-    postLastLine(canvasId, actor(), asked, 'All done.', true)
+    await postLastLine(canvasId, actor(), asked, 'All done.', false)
+    await postLastLine(canvasId, actor(), asked, 'All done.', true)
     expect(actions.getChat(canvasId).filter((line) => line.text === 'All done.')).toHaveLength(1)
   })
 })

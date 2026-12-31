@@ -14,7 +14,8 @@ use crate::{
         RouteActor, Step, canvas_touch, frame_updated_steps, js_string, jsonb_js, message_frame,
     },
     canvas_state::{
-        CanvasComment, CanvasState, comment_json, frame_json, js_len, js_space, js_trim,
+        CanvasChat, CanvasComment, CanvasState, canonical_agent_name, chat_json, chats_json,
+        comment_json, frame_json, js_len, js_space, js_trim,
     },
     canvas_tokens::{collate_names, tokens_css, tokens_markdown},
     database::Param,
@@ -33,6 +34,7 @@ const MEDIA_LIST: &str = include_str!("../queries/canvas_content_media_list.sql"
 const MEDIA_UPSERT: &str = include_str!("../queries/canvas_content_scene_media_upsert.sql");
 const MEDIA_DELETE: &str = include_str!("../queries/canvas_content_scene_media_delete.sql");
 const COMMENT_UPSERT: &str = include_str!("../queries/canvas_edit_comment_upsert.sql");
+const CHAT_UPSERT: &str = include_str!("../queries/canvas_edit_chat_upsert.sql");
 
 pub(crate) const MAX_GUIDELINE_CHARS: usize = 24_000;
 pub(crate) const MAX_GUIDELINE_DOCS: usize = 20;
@@ -102,11 +104,84 @@ pub(crate) enum ContentOp {
         actor: RouteActor,
         streaming: bool,
     },
+    Chat(ChatAction),
+}
+
+pub(crate) enum ChatAction {
+    List,
+    Waiting {
+        agent_name: String,
+        payer: Option<String>,
+        runner: Option<String>,
+        only: Option<Vec<String>>,
+    },
+    Take {
+        agent_name: String,
+        payer: Option<String>,
+        runner: Option<String>,
+        only: Option<Vec<String>>,
+    },
+    PostHuman {
+        message: Box<CanvasChat>,
+        reopen: Vec<String>,
+    },
+    AgentPost {
+        from: String,
+        text: String,
+        thread_id: Option<String>,
+        plan: Option<JsValue>,
+        runner: Option<JsValue>,
+    },
+    DesignWaiting {
+        id: String,
+    },
+    DesignTake {
+        id: String,
+        agent_name: String,
+    },
+    PlanDesign {
+        id: String,
+        design: JsValue,
+    },
+    HandDesign {
+        id: String,
+    },
+    Answer {
+        id: String,
+    },
+    Await {
+        id: String,
+    },
+    Fail {
+        id: String,
+        reason: String,
+    },
+    RevisePlans {
+        root_id: String,
+        except_id: String,
+    },
+    Message {
+        id: String,
+    },
+    Thread {
+        root_id: String,
+    },
 }
 
 impl ContentOp {
     pub(crate) fn is_read(&self) -> bool {
-        matches!(self, Self::Styleguide | Self::ListMedia { .. })
+        matches!(
+            self,
+            Self::Styleguide
+                | Self::ListMedia { .. }
+                | Self::Chat(
+                    ChatAction::List
+                        | ChatAction::Waiting { .. }
+                        | ChatAction::DesignWaiting { .. }
+                        | ChatAction::Message { .. }
+                        | ChatAction::Thread { .. }
+                )
+        )
     }
 
     pub(crate) fn needs_state(&self) -> bool {
@@ -1901,6 +1976,605 @@ fn apply_element_id(
     })
 }
 
+/* ------------------------------------------------------------------ */
+/* Chat                                                               */
+/* ------------------------------------------------------------------ */
+
+fn chat_message(chat: &CanvasChat) -> String {
+    JsValue::object(vec![
+        ("type", JsValue::from("chat")),
+        ("message", chat_json(chat)),
+    ])
+    .to_json()
+}
+
+fn chat_thread_id(chat: &CanvasChat) -> &str {
+    chat.thread_id.as_deref().unwrap_or(&chat.id)
+}
+
+fn chat_json_text(chat: &CanvasChat) -> JsValue {
+    chat_json(chat)
+}
+
+fn jsonb_canon(value: &Option<JsValue>) -> Option<JsValue> {
+    value
+        .as_ref()
+        .filter(|value| **value != JsValue::Null)
+        .map(JsValue::canonical)
+}
+
+fn chat_upsert_step(chat: &CanvasChat) -> Step {
+    let context = jsonb_canon(&chat.context);
+    let design = jsonb_canon(&chat.design);
+    let plan = jsonb_canon(&chat.plan);
+    let runner = chat
+        .runner
+        .as_ref()
+        .filter(|value| **value != JsValue::Null)
+        .map(JsValue::to_json);
+    (
+        CHAT_UPSERT,
+        vec![
+            text_param(&chat.id),
+            text_param(&chat.canvas_id),
+            nullable_text(chat.thread_id.clone()),
+            text_param(&chat.from_name),
+            nullable_text(chat.from_user_id.clone()),
+            Param::Bool(chat.agent),
+            text_param(&chat.text),
+            jsonb_js(context.as_ref()),
+            jsonb_js(design.as_ref()),
+            jsonb_js(plan.as_ref()),
+            nullable_text(runner),
+            bigint_param(chat.at),
+            Param::Bool(chat.for_agent),
+            nullable_text(chat.target_agent.clone()),
+            nullable_text(chat.claimed_by.clone()),
+            Param::NullableBigint(chat.claimed_at),
+            Param::NullableBigint(chat.answered_at),
+            Param::NullableBigint(chat.failed_at),
+            nullable_text(chat.failure_reason.clone()),
+        ],
+    )
+}
+
+fn next_chat_at(state: &CanvasState, now: i64) -> i64 {
+    let head = state.chat.iter().map(|chat| chat.at).max().unwrap_or(0);
+    now.max(head.saturating_add(1))
+}
+
+fn chat_index(state: &CanvasState, id: &str) -> Option<usize> {
+    state.chat.iter().position(|chat| chat.id == id)
+}
+
+fn push_chat(state: &mut CanvasState, chat: CanvasChat) {
+    state.chat.push(chat);
+    state.chat.sort_by_key(|left| std::cmp::Reverse(left.at));
+}
+
+fn chat_runner_key(chat: &CanvasChat) -> String {
+    let Some(JsValue::Object(fields)) = &chat.runner else {
+        return String::new();
+    };
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| value.as_str())
+            .unwrap_or("")
+    };
+    format!(
+        "{}|{}|{}",
+        field("provider"),
+        field("model"),
+        field("effort")
+    )
+}
+
+fn waiting_chat_indices(
+    state: &CanvasState,
+    agent_name: &str,
+    payer: Option<&str>,
+    runner: Option<&str>,
+    only: Option<&[String]>,
+) -> Vec<usize> {
+    state
+        .chat
+        .iter()
+        .enumerate()
+        .filter(|(_, chat)| {
+            chat.for_agent
+                && chat.design.is_none()
+                && runner.is_none_or(|runner| chat_runner_key(chat) == runner)
+                && chat.claimed_by.is_none()
+                && chat.failed_at.is_none()
+                && chat.answered_at.is_none()
+                && canonical_agent_name(chat.target_agent.as_deref().unwrap_or("Diazo"))
+                    == agent_name
+                && payer.is_none_or(|payer| chat.from_user_id.as_deref().unwrap_or("") == payer)
+                && only.is_none_or(|only| only.contains(&chat.id))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn design_waiting(chat: &CanvasChat) -> bool {
+    chat.for_agent
+        && chat.design.is_some()
+        && chat.claimed_by.is_none()
+        && chat.failed_at.is_none()
+        && chat.answered_at.is_none()
+}
+
+fn set_plan_status(plan: &JsValue, status: &str) -> JsValue {
+    let JsValue::Object(fields) = plan else {
+        return plan.clone();
+    };
+    let mut next = fields.clone();
+    if let Some((_, value)) = next.iter_mut().find(|(key, _)| key == "status") {
+        *value = JsValue::from(status);
+    } else {
+        next.push(("status".to_owned(), JsValue::from(status)));
+    }
+    JsValue::Object(next)
+}
+
+fn open_plan(plan: &JsValue) -> bool {
+    matches!(
+        plan.get("status").and_then(JsValue::as_str),
+        Some("proposed" | "approved")
+    )
+}
+
+fn apply_chat_action(
+    next: &mut CanvasState,
+    action: &ChatAction,
+    now: i64,
+) -> Result<ContentApplied, ContentFailure> {
+    match action {
+        ChatAction::List => Ok(ContentApplied {
+            state: None,
+            steps: Vec::new(),
+            body: chats_json(&next.chat),
+            kind: ContentKind::Json { read: true },
+            messages: Vec::new(),
+            sync: Vec::new(),
+        }),
+        ChatAction::Waiting {
+            agent_name,
+            payer,
+            runner,
+            only,
+        } => {
+            let waiting: Vec<JsValue> = waiting_chat_indices(
+                next,
+                agent_name,
+                payer.as_deref(),
+                runner.as_deref(),
+                only.as_deref(),
+            )
+            .into_iter()
+            .map(|index| chat_json_text(&next.chat[index]))
+            .collect();
+            Ok(ContentApplied {
+                state: None,
+                steps: Vec::new(),
+                body: JsValue::Array(waiting).to_json(),
+                kind: ContentKind::Json { read: true },
+                messages: Vec::new(),
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::Take {
+            agent_name,
+            payer,
+            runner,
+            only,
+        } => {
+            let pending = waiting_chat_indices(
+                next,
+                agent_name,
+                payer.as_deref(),
+                runner.as_deref(),
+                only.as_deref(),
+            );
+            let mut steps = Vec::new();
+            let mut messages = Vec::new();
+            let mut taken = Vec::new();
+            for index in pending {
+                let chat = &mut next.chat[index];
+                chat.claimed_by = Some(agent_name.clone());
+                chat.claimed_at = Some(now);
+                steps.push(chat_upsert_step(chat));
+                let json = chat_json(chat);
+                messages.push(chat_message(chat));
+                taken.push(json);
+            }
+            taken.reverse();
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps,
+                body: JsValue::Array(taken).to_json(),
+                kind: ContentKind::Json { read: false },
+                messages,
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::PostHuman { message, reopen } => {
+            let new_json = chat_json(message);
+            let mut steps = vec![chat_upsert_step(message)];
+            let mut messages = vec![chat_message(message)];
+            push_chat(next, message.as_ref().clone());
+            for id in reopen {
+                let Some(index) = chat_index(next, id) else {
+                    continue;
+                };
+                let chat = &mut next.chat[index];
+                chat.answered_at = None;
+                chat.claimed_by = None;
+                chat.claimed_at = None;
+                steps.push(chat_upsert_step(chat));
+                messages.push(chat_message(chat));
+            }
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps,
+                body: new_json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages,
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::AgentPost {
+            from,
+            text,
+            thread_id,
+            plan,
+            runner,
+        } => {
+            let clean = slice_utf16(js_trim(text), 4000).to_owned();
+            if clean.is_empty() {
+                return Ok(ContentApplied {
+                    state: None,
+                    steps: Vec::new(),
+                    body: "null".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                });
+            }
+            let root = match thread_id {
+                Some(thread_id) => match chat_index(next, thread_id) {
+                    Some(index) => Some(chat_thread_id(&next.chat[index]).to_owned()),
+                    None => {
+                        return Ok(ContentApplied {
+                            state: None,
+                            steps: Vec::new(),
+                            body: "null".to_owned(),
+                            kind: ContentKind::Json { read: false },
+                            messages: Vec::new(),
+                            sync: Vec::new(),
+                        });
+                    }
+                },
+                None => None,
+            };
+            let id = random_id::<8>().map_err(|_| ContentFailure::Random)?;
+            let chat = CanvasChat {
+                id,
+                canvas_id: next.id.clone(),
+                thread_id: root,
+                from_name: from.clone(),
+                from_user_id: None,
+                agent: true,
+                text: clean,
+                context: None,
+                design: None,
+                plan: plan.clone(),
+                runner: runner.clone(),
+                at: next_chat_at(next, now),
+                for_agent: false,
+                target_agent: None,
+                claimed_by: None,
+                claimed_at: None,
+                answered_at: None,
+                failed_at: None,
+                failure_reason: None,
+            };
+            let json = chat_json(&chat);
+            let step = chat_upsert_step(&chat);
+            let message = chat_message(&chat);
+            push_chat(next, chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::DesignWaiting { id } => {
+            let body = chat_index(next, id)
+                .filter(|index| design_waiting(&next.chat[*index]))
+                .map(|index| chat_json_text(&next.chat[index]).to_json())
+                .unwrap_or_else(|| "null".to_owned());
+            Ok(ContentApplied {
+                state: None,
+                steps: Vec::new(),
+                body,
+                kind: ContentKind::Json { read: true },
+                messages: Vec::new(),
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::DesignTake { id, agent_name } => {
+            let Some(index) =
+                chat_index(next, id).filter(|index| design_waiting(&next.chat[*index]))
+            else {
+                return Ok(ContentApplied {
+                    state: None,
+                    steps: Vec::new(),
+                    body: "null".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                });
+            };
+            let chat = &mut next.chat[index];
+            chat.claimed_by = Some(agent_name.clone());
+            chat.claimed_at = Some(now);
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::PlanDesign { id, design } => {
+            let Some(index) = chat_index(next, id).filter(|index| {
+                let chat = &next.chat[*index];
+                chat.for_agent && chat.answered_at.is_none() && chat.failed_at.is_none()
+            }) else {
+                return Ok(ContentApplied {
+                    state: None,
+                    steps: Vec::new(),
+                    body: "null".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                });
+            };
+            let chat = &mut next.chat[index];
+            chat.design = Some(design.clone());
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::HandDesign { id } => {
+            let Some(index) = chat_index(next, id).filter(|index| {
+                let chat = &next.chat[*index];
+                chat.design.is_some() && chat.answered_at.is_none() && chat.failed_at.is_none()
+            }) else {
+                return Ok(ContentApplied {
+                    state: None,
+                    steps: Vec::new(),
+                    body: "null".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                });
+            };
+            let chat = &mut next.chat[index];
+            chat.claimed_by = None;
+            chat.claimed_at = None;
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: json.to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::Answer { id } => {
+            let Some(index) = chat_index(next, id) else {
+                return Ok(chat_result(None, false, false));
+            };
+            if next.chat[index].answered_at.is_some() || next.chat[index].failed_at.is_some() {
+                return Ok(chat_result(
+                    Some(chat_json_text(&next.chat[index])),
+                    false,
+                    false,
+                ));
+            }
+            let chat = &mut next.chat[index];
+            chat.answered_at = Some(now);
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: JsValue::object(vec![("message", json), ("changed", JsValue::Bool(true))])
+                    .to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::Await { id } => {
+            let Some(index) = chat_index(next, id) else {
+                return Ok(chat_result(None, false, true));
+            };
+            if next.chat[index].answered_at.is_some() || next.chat[index].failed_at.is_some() {
+                return Ok(chat_result(
+                    Some(chat_json_text(&next.chat[index])),
+                    false,
+                    true,
+                ));
+            }
+            let waited = next.chat[index].for_agent;
+            let chat = &mut next.chat[index];
+            chat.answered_at = Some(now);
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: JsValue::object(vec![("message", json), ("waited", JsValue::Bool(waited))])
+                    .to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::Fail { id, reason } => {
+            let Some(index) = chat_index(next, id) else {
+                return Ok(chat_result(None, false, false));
+            };
+            if next.chat[index].answered_at.is_some() {
+                return Ok(chat_result(
+                    Some(chat_json_text(&next.chat[index])),
+                    false,
+                    false,
+                ));
+            }
+            let chat = &mut next.chat[index];
+            chat.failed_at = Some(now);
+            chat.failure_reason = Some(reason.clone());
+            let json = chat_json(chat);
+            let step = chat_upsert_step(chat);
+            let message = chat_message(chat);
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps: vec![step],
+                body: JsValue::object(vec![("message", json), ("changed", JsValue::Bool(true))])
+                    .to_json(),
+                kind: ContentKind::Json { read: false },
+                messages: vec![message],
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::RevisePlans { root_id, except_id } => {
+            let targets: Vec<usize> = next
+                .chat
+                .iter()
+                .enumerate()
+                .filter(|(_, chat)| {
+                    chat.id != *except_id
+                        && chat_thread_id(chat) == root_id
+                        && chat.plan.as_ref().is_some_and(open_plan)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if targets.is_empty() {
+                return Ok(ContentApplied {
+                    state: None,
+                    steps: Vec::new(),
+                    body: "[]".to_owned(),
+                    kind: ContentKind::Json { read: false },
+                    messages: Vec::new(),
+                    sync: Vec::new(),
+                });
+            }
+            let mut steps = Vec::new();
+            let mut messages = Vec::new();
+            let mut updated = Vec::new();
+            for index in targets {
+                let chat = &mut next.chat[index];
+                if let Some(plan) = &chat.plan {
+                    chat.plan = Some(set_plan_status(plan, "revised"));
+                }
+                let json = chat_json(chat);
+                steps.push(chat_upsert_step(chat));
+                messages.push(chat_message(chat));
+                updated.push(json);
+            }
+            Ok(ContentApplied {
+                state: Some(next.clone()),
+                steps,
+                body: JsValue::Array(updated).to_json(),
+                kind: ContentKind::Json { read: false },
+                messages,
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::Message { id } => {
+            let body = chat_index(next, id)
+                .map(|index| chat_json_text(&next.chat[index]).to_json())
+                .unwrap_or_else(|| "null".to_owned());
+            Ok(ContentApplied {
+                state: None,
+                steps: Vec::new(),
+                body,
+                kind: ContentKind::Json { read: true },
+                messages: Vec::new(),
+                sync: Vec::new(),
+            })
+        }
+        ChatAction::Thread { root_id } => {
+            let mut thread: Vec<usize> = next
+                .chat
+                .iter()
+                .enumerate()
+                .filter(|(_, chat)| chat_thread_id(chat) == root_id)
+                .map(|(index, _)| index)
+                .collect();
+            thread.sort_by(|left, right| next.chat[*left].at.cmp(&next.chat[*right].at));
+            let messages: Vec<JsValue> = thread
+                .into_iter()
+                .map(|index| chat_json_text(&next.chat[index]))
+                .collect();
+            Ok(ContentApplied {
+                state: None,
+                steps: Vec::new(),
+                body: JsValue::Array(messages).to_json(),
+                kind: ContentKind::Json { read: true },
+                messages: Vec::new(),
+                sync: Vec::new(),
+            })
+        }
+    }
+}
+
+fn chat_result(message: Option<JsValue>, changed: bool, waited: bool) -> ContentApplied {
+    let message = message.unwrap_or(JsValue::Null);
+    let body = if waited {
+        JsValue::object(vec![("message", message), ("waited", JsValue::Bool(false))])
+    } else {
+        JsValue::object(vec![
+            ("message", message),
+            ("changed", JsValue::Bool(changed)),
+        ])
+    };
+    ContentApplied {
+        state: None,
+        steps: Vec::new(),
+        body: body.to_json(),
+        kind: ContentKind::Json { read: false },
+        messages: Vec::new(),
+        sync: Vec::new(),
+    }
+}
+
 /// Applies one content route to a copy of the owner's canvas state. Media
 /// routes are handled by the owner task directly against Postgres.
 pub(crate) fn apply_content_route(
@@ -1956,6 +2630,7 @@ pub(crate) fn apply_content_route(
             actor,
             streaming,
         } => apply_element_id(&mut next, frame_id, body, actor, *streaming, now),
+        ContentOp::Chat(action) => apply_chat_action(&mut next, action, now),
         ContentOp::ListMedia { .. }
         | ContentOp::SaveMedia { .. }
         | ContentOp::DeleteMedia { .. } => {

@@ -37,6 +37,7 @@ use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
     canvas_access::CanvasAccess,
+    canvas_chat::{self, ChatRoutes},
     canvas_content::{self, ContentRoutes},
     canvas_design::{self, DesignRoutes},
     canvas_edits::CanvasEdits,
@@ -109,6 +110,7 @@ pub struct Parts {
     pub frame_routes: Option<FrameRoutes>,
     pub design_routes: Option<DesignRoutes>,
     pub content_routes: Option<ContentRoutes>,
+    pub chat_routes: Option<ChatRoutes>,
     pub rooms: Option<Arc<Rooms>>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
@@ -264,6 +266,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
                 get(owner_agent_read),
             )
             .route("/internal/canvas-agent/edit", post(owner_agent_edit))
+            .route("/internal/canvas-chat/{action}", post(owner_chat))
             .route(
                 "/internal/canvas-owner/{canvas}/{pin}",
                 post(owner_pin_add).delete(owner_pin_remove),
@@ -376,6 +379,25 @@ async fn owner_emit(
         Err(()) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+async fn owner_chat(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(chat) = front.parts.chat_routes.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !chat.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    chat.internal(&action, &headers, &body).await
+}
+
 async fn canvas_drain(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -828,6 +850,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         && let Some(asked) = canvas_design::asked(request.method(), request.uri())
     {
         return design.answer(asked, request).await;
+    }
+    if protocol.is_none()
+        && let Some(chat) = &front.parts.chat_routes
+        && let Some(asked) = canvas_chat::asked(request.method(), request.uri())
+    {
+        return chat.answer(asked, request).await;
     }
     if protocol.is_none()
         && let Some(content) = &front.parts.content_routes

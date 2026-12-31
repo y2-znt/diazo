@@ -362,6 +362,56 @@ impl Node {
         });
     }
 
+    async fn post_json_answer(&self, path: &str, body: &Value) -> Result<Value, Failure> {
+        let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, path, body)).await??;
+        if response.status() != StatusCode::OK {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        let bytes = to_bytes(Body::new(response.into_body()), LARGEST_VIEW).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Node decides what a chat line answers and parses its model pick.
+    pub(crate) async fn chat_prepare(&self, body: &Value) -> Result<Value, Failure> {
+        self.post_json_answer("chat/prepare", body).await
+    }
+
+    /// Spend one resident task for a chat ask, as Node's own route does.
+    pub(crate) async fn chat_consume(&self, user: &str) -> Result<Value, Failure> {
+        self.post_json_answer("chat/consume", &serde_json::json!({ "userId": user }))
+            .await
+    }
+
+    /// Give back a chat ask's resident task that was never written.
+    pub(crate) async fn chat_refund(&self, user: &str) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(
+                Method::POST,
+                "chat/refund",
+                &serde_json::json!({ "userId": user }),
+            ),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Node applies the committed chat line to its memory, runs and wake-up.
+    pub(crate) async fn chat_committed(&self, body: &Value) -> Result<(), Failure> {
+        let response = timeout(
+            EVENT_TIMEOUT,
+            self.send_json(Method::POST, "chat/committed", body),
+        )
+        .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     async fn tell(&self, path: &str) -> Result<(), Failure> {
         let status = self.send(Method::POST, path).await?.status();
         // Any other success is not the route that answered.

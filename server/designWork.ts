@@ -4,6 +4,7 @@ import { framePageId } from '../shared/pages.ts'
 import { canEditCanvas } from './access.ts'
 import * as actions from './actions.ts'
 import { postAgentChat, postLastLine } from './agentChat.ts'
+import * as chat from './chatOwner.ts'
 import { contextPage } from './askContext.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as runs from './runs.ts'
@@ -34,11 +35,11 @@ export interface DesignJob {
   /** it ended under the loop: a person stopped it, or it failed */
   over: () => boolean
   /** put a question to the person, where they answer it */
-  ask: (question: QuestionAsk) => void
+  ask: (question: QuestionAsk) => void | Promise<void>
   /** the turn ended on that question: the run waits for the answer */
-  wait: () => void
-  done: (summary: string) => void
-  fail: (reason: string) => void
+  wait: () => void | Promise<void>
+  done: (summary: string) => void | Promise<void>
+  fail: (reason: string) => void | Promise<void>
 }
 
 export function cardJob(canvasId: string, card: AgentTask, actor: Actor): DesignJob {
@@ -68,21 +69,23 @@ export function askJob(ask: ChatMessage, actor: Actor, revived = false): DesignJ
     label: `the ask “${cutText(ask.text, LABEL_CHARS)}”`,
     text: [ask.text, ask.design?.brief ?? ''].join('\n'),
     over: () => Boolean(ask.failedAt || ask.answeredAt),
-    ask: (question) => {
-      const line = postAgentChat(canvasId, actor, ask, question.payload.text)
+    ask: async (question) => {
+      const line = await postAgentChat(canvasId, actor, ask, question.payload.text)
       runLifecycle.agentAsked(
         [runId],
         line ? { ...question, payload: { ...question.payload, messageId: line.id } } : question,
       )
     },
-    wait: () => void actions.awaitChatAnswer(ask.id),
-    done: (summary) => {
-      if (summary) postLastLine(canvasId, actor, ask, summary, revived)
-      actions.answerChatAsk(ask.id)
+    wait: async () => {
+      await chat.awaitChatAnswer(ask.id)
     },
-    fail: (reason) => {
-      postLastLine(canvasId, actor, ask, reason, revived)
-      actions.failChatAsk(ask.id, reason)
+    done: async (summary) => {
+      if (summary) await postLastLine(canvasId, actor, ask, summary, revived)
+      await chat.answerChatAsk(ask.id)
+    },
+    fail: async (reason) => {
+      await postLastLine(canvasId, actor, ask, reason, revived)
+      await chat.failChatAsk(ask.id, reason)
     },
   }
 }
@@ -97,10 +100,10 @@ export function drawRefusal(ask: ChatMessage): string | undefined {
 }
 
 /** An ask the loop will not start: it fails in its thread, and its run with it. */
-export function refuseAsk(ask: ChatMessage, actor: Actor, reason: string) {
+export async function refuseAsk(ask: ChatMessage, actor: Actor, reason: string): Promise<void> {
   const job = askJob(ask, actor)
   runs.emit(job.runId, { type: 'error', payload: { reason, retryable: false } })
-  job.fail(reason)
+  await job.fail(reason)
 }
 
 /** The page a new frame of this ask goes on: the one the person was on. */

@@ -342,7 +342,7 @@ async function reviveOnce(row: JobRow): Promise<Live | undefined> {
   if (!run) return undefined
   await store.load(run.canvasId)
   const release = store.hold(run.canvasId)
-  const session = reviveSession(run, stored.session)
+  const session = await reviveSession(run, stored.session)
   if (!session) {
     /* the process before this one may have died in the middle of settling it */
     await runFrames.runFrameRecords(run.id)

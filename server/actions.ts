@@ -1871,6 +1871,34 @@ function trimChatLog(list: ChatMessage[]): ChatMessage[] {
   return kept
 }
 
+/** A chat line and the ask lines reopened by it, committed by the Rust owner
+ *  (DIA-208): Node's memory, runs and wake-up follow, without writing rows. */
+export function rustChatCommitted(
+  message: ChatMessage,
+  reopened: readonly ChatMessage[],
+  answerRunIds: readonly string[],
+): void {
+  const canvasId = message.canvasId
+  const list = chatLog.get(canvasId) ?? []
+  for (const m of [message, ...reopened]) {
+    const index = list.findIndex((item) => item.id === m.id)
+    if (index >= 0) list[index] = m
+    else list.unshift(m)
+    chatById.set(m.id, m)
+  }
+  list.sort((a, b) => b.at - a.at)
+  if (list.length > CHAT_LOG_CAP) {
+    for (const dropped of list.splice(CHAT_LOG_CAP)) chatById.delete(dropped.id)
+  }
+  chatLog.set(canvasId, list)
+  for (const id of answerRunIds) {
+    const run = getRun(id)
+    if (run) runLifecycle.answered(run, message)
+  }
+  if (message.forAgent) runLifecycle.chatAsked(message)
+  if (message.forAgent || answerRunIds.length) wakeAgent(canvasId)
+}
+
 /** The ask of an answered run is open again, for the agent to carry on. */
 function reopenAsk(run: Run) {
   const m = run.chatMessageId ? chatById.get(run.chatMessageId) : undefined
