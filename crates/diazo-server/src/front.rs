@@ -58,6 +58,7 @@ use crate::{
     notifications::{self, Notifications},
     preferences::{self, BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
+    service_webhooks::{self, ServiceWebhooks},
     session::Sessions,
     session_writes::SessionWrites,
     web::Web,
@@ -122,6 +123,7 @@ pub struct Parts {
     pub card_routes: Option<CardRoutes>,
     pub rooms: Option<Arc<Rooms>>,
     pub connections: Option<Connections>,
+    pub service_webhooks: Option<ServiceWebhooks>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
     pub automations: Option<Automations>,
@@ -1016,6 +1018,22 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
     {
         return answer;
     }
+    if protocol.is_none()
+        && let Some(webhooks) = &front.parts.service_webhooks
+        && let Some(provider) = service_webhooks::asked(request.method(), request.uri())
+        && content_length_within(request.headers(), service_webhooks::BODY_LIMIT)
+    {
+        let (parts, body) = match whole(request).await {
+            Ok(whole) => whole,
+            Err(refused) => return refused,
+        };
+        match webhooks.answer(provider, &parts.headers, &body).await {
+            service_webhooks::Answer::Answered(response) => return response,
+            service_webhooks::Answer::Pass => {
+                request = Request::from_parts(parts, Body::from(body));
+            }
+        }
+    }
     if front.parts.strict_canvas
         && protocol.is_none()
         && is_owned_canvas_request(request.method(), request.uri())
@@ -1133,6 +1151,20 @@ async fn strict_unavailable(headers: &HeaderMap) -> Response {
 }
 
 /// The head and the body of a request answered here, as far as Express reads.
+/// A body whose announced length fits `limit`; an absent one streams in.
+fn content_length_within(headers: &HeaderMap, limit: usize) -> bool {
+    match headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+    {
+        None => true,
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|length| length <= limit as u64),
+    }
+}
+
 async fn whole(request: Request) -> Result<(request::Parts, Bytes), Response> {
     let (parts, body) = request.into_parts();
     match to_bytes(body, BODY_LIMIT).await {

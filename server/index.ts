@@ -160,6 +160,7 @@ import { chatInternalRouter } from './chatInternal.ts'
 import { commentInternalRouter } from './commentInternal.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
 import { automationsInternalRouter } from './automationsInternal.ts'
+import { serviceWebhooksInternalRouter } from './serviceWebhooksInternal.ts'
 import { startMcpTokenPrune } from './mcpTokens.ts'
 import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
 import { extensions } from './extensions.ts'
@@ -817,6 +818,7 @@ if (versionsFile) {
   app.use('/internal/chat', chatInternalRouter())
   app.use('/internal/comments', commentInternalRouter())
   app.use('/internal/automations', automationsInternalRouter())
+  app.use('/internal/webhooks', serviceWebhooksInternalRouter())
   if (!canvasOwnerRust) {
     app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
     app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))

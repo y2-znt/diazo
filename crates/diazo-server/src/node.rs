@@ -218,6 +218,16 @@ impl Node {
         Ok(())
     }
 
+    /// A Slack or Linear webhook event, already verified, that Node writes to
+    /// its durable inbox and wakes its worker for.
+    pub(crate) async fn service_webhook(&self, path: &str, body: &Value) -> Result<(), Failure> {
+        let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, path, body)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// Node learns of a workspace change from Rust before the write answers.
     pub(crate) async fn workspace_event(&self, event: &Value) -> Result<(), Failure> {
         let response = timeout(

@@ -47,6 +47,7 @@ pub mod preferences;
 pub mod rooms;
 mod secret_box;
 pub mod serve;
+pub mod service_webhooks;
 pub mod session;
 pub mod session_writes;
 pub mod web;
