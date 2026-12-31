@@ -56,6 +56,7 @@ use crate::{
     rooms::Rooms,
     session::Sessions,
     session_writes::SessionWrites,
+    web::Web,
     workspaces::{self, Workspaces},
 };
 
@@ -123,6 +124,7 @@ pub struct Parts {
     pub workspaces: Option<Workspaces>,
     pub session_preview: Option<Sessions>,
     pub session_writes: Option<SessionWrites>,
+    pub web: Option<Web>,
 }
 
 /// A request on rows this server owns, and the part that answers it.
@@ -840,6 +842,15 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
     let protocol = asked_protocol(request.headers());
     if request.version() == Version::HTTP_10 && protocol.as_ref().is_some_and(is_websocket) {
         return needs_http_11();
+    }
+    if protocol.is_none()
+        && request.body().is_end_stream()
+        && let Some(web) = &front.parts.web
+        && let Some(answer) = web
+            .answer(request.method(), request.uri(), request.headers())
+            .await
+    {
+        return answer;
     }
     if protocol.is_none()
         && let Some(frames) = &front.parts.frame_routes
