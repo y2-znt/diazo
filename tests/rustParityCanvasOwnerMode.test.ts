@@ -923,4 +923,54 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
       }
     })
   }
+
+  it('replays a refused batch one edit at a time', async () => {
+    const db = await freshDatabase()
+    const file = versionsFile('batch-refused')
+    const server = await bootRustOwner(db, file)
+    try {
+      const owner = await new Client(server).signUp('batch-refused@test.dev', 'Batch Owner')
+      const canvasRes = await owner.post('/api/canvases', { name: 'Refused batch' })
+      expect(canvasRes.status, await canvasRes.clone().text()).toBe(200)
+      const canvas = (await canvasRes.json()) as { id: string }
+      const ids: string[] = []
+      for (let i = 0; i < 8; i++) {
+        const res = await owner.post(`/api/canvases/${canvas.id}/frames`, {
+          name: `f${i}`,
+          width: 100,
+          height: 100,
+          html: '<p>x</p>',
+        })
+        expect(res.status, await res.clone().text()).toBe(200)
+        ids.push(((await res.json()) as { id: string }).id)
+      }
+      const holder = new pg.Client({ connectionString: db.pg.url })
+      await holder.connect()
+      try {
+        await holder.query('begin')
+        await holder.query(`select pg_advisory_xact_lock(hashtextextended('canvas:' || $1, 0))`, [canvas.id])
+        const answers = ids.map((id, i) =>
+          owner.patch(`/api/frames/${id}`, i === 4 ? { name: 'bad\u0000name' } : { x: 10 + i }),
+        )
+        await sleep(500)
+        await holder.query('commit')
+        const statuses = (await Promise.all(answers)).map((answer) => answer.status)
+        expect(statuses.filter((status) => status === 200)).toHaveLength(7)
+        expect(statuses.filter((status) => status !== 200)).toHaveLength(1)
+      } finally {
+        await holder.end()
+      }
+      const rows = await db.pg.query<{ id: string; x: number }>('select id, x from frames where canvas_id = $1', [
+        canvas.id,
+      ])
+      for (const [i, id] of ids.entries()) {
+        if (i === 4) continue
+        expect(rows.find((row) => row.id === id)?.x).toBe(10 + i)
+      }
+    } finally {
+      server.stop()
+      await server.stopped
+      await db.remove()
+    }
+  })
 })

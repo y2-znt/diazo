@@ -2082,6 +2082,7 @@ impl CanvasActor {
         deferred: &mut VecDeque<Command>,
     ) {
         struct Entry {
+            op: FrameRouteOp,
             headers: HeaderMap,
             body: String,
             reply: oneshot::Sender<Response>,
@@ -2118,6 +2119,7 @@ impl CanvasActor {
                 steps.extend(done_steps);
                 messages.extend(sent);
                 entries.push(Entry {
+                    op,
                     headers,
                     body: response,
                     reply,
@@ -2181,6 +2183,7 @@ impl CanvasActor {
                             steps.extend(done_steps);
                             messages.extend(sent);
                             entries.push(Entry {
+                                op: *next_op,
                                 headers,
                                 body: response,
                                 reply,
@@ -2252,6 +2255,19 @@ impl CanvasActor {
                         EDIT_UNAVAILABLE,
                     )
                     .await;
+                    self.settle(entry.busy, entry.reply, answer);
+                }
+            }
+            // Postgres refused the batch before any COMMIT: nothing was kept.
+            // Replay each edit alone, so that only the faulty one fails.
+            Err(error)
+                if entries.len() > 1 && error.downcast_ref::<tokio_postgres::Error>().is_some() =>
+            {
+                self.clear_state();
+                for entry in entries {
+                    let answer = self
+                        .frame(entry.op, None, entry.headers, entry.queued_at)
+                        .await;
                     self.settle(entry.busy, entry.reply, answer);
                 }
             }
