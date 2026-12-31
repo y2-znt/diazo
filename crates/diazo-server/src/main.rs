@@ -41,6 +41,7 @@ use diazo_server::{
     serve::{HEADERS_TIMEOUT, serve},
     session::{Sessions, Settings},
     session_writes::SessionWrites,
+    web::Web,
     workspaces::Workspaces,
 };
 use socket2::SockRef;
@@ -161,6 +162,11 @@ async fn serve_http() -> Result<(), Failure> {
                 }
                 None => None,
             };
+            let web = Web::new(
+                "dist",
+                variable("BETTER_AUTH_URL")?.unwrap_or_default(),
+                production,
+            );
             let mut parts = match versions {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
@@ -349,6 +355,7 @@ async fn serve_http() -> Result<(), Failure> {
                         rooms: Some(rooms),
                         session_preview,
                         session_writes,
+                        web: Some(web.clone()),
                         canvas_load,
                         canvas_edits,
                         canvas_lifecycle,
@@ -424,7 +431,10 @@ async fn serve_http() -> Result<(), Failure> {
                         }),
                     }
                 }
-                None => Parts::default(),
+                None => Parts {
+                    web: Some(web),
+                    ..Parts::default()
+                },
             };
             if cfg!(debug_assertions)
                 && !production
@@ -607,14 +617,17 @@ fn bind_both(port: u16) -> io::Result<TcpListener> {
 }
 
 fn app() -> Router {
-    let app = diazo_server::app();
+    let mut app = diazo_server::app();
     // With a bucket the images are not on this disk: only Node can answer.
     let bucket = env::var_os("BUCKET").is_some_and(|name| !name.is_empty());
-    if bucket {
-        app
-    } else {
-        app.merge(diazo_server::backgrounds::router("data/assets"))
+    if !bucket {
+        app = app.merge(diazo_server::backgrounds::router("data/assets"));
     }
+    let production = env::var("NODE_ENV").is_ok_and(|mode| mode == "production");
+    let base_url = env::var("BETTER_AUTH_URL").unwrap_or_default();
+    app.merge(diazo_server::web::router(Web::new(
+        "dist", base_url, production,
+    )))
 }
 
 /// Listens from the moment it is called, and resolves on Ctrl+C or on the

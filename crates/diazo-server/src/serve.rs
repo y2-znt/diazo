@@ -5,7 +5,8 @@ use std::{convert::Infallible, net::SocketAddr, pin::pin, time::Duration};
 use axum::{
     Router,
     extract::ConnectInfo,
-    http::Request,
+    http::{Request, StatusCode, header::CONTENT_LENGTH},
+    response::Response,
     serve::{Listener, ListenerExt},
 };
 use hyper::{
@@ -54,7 +55,7 @@ pub async fn serve(
             () = &mut stop => break,
         };
         let app = app.clone();
-        let answer = service_fn(move |request| answer(&app, peer, request));
+        let answer = service_fn(move |request| answer(app.clone(), peer, request));
         let connection = http
             .serve_connection(TokioIo::new(connection), answer)
             .with_upgrades();
@@ -77,11 +78,20 @@ pub async fn serve(
     stopping.closed().await;
 }
 
-fn answer(
-    app: &TowerToHyperService<Router>,
+async fn answer(
+    app: TowerToHyperService<Router>,
     peer: SocketAddr,
     mut request: Request<Incoming>,
-) -> impl Future<Output = Result<axum::response::Response, Infallible>> + use<> {
+) -> Result<Response, Infallible> {
     request.extensions_mut().insert(ConnectInfo(peer));
-    app.call(request)
+    let mut response = match app.call(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    // Axum adds `content-length: 0` to an empty response; Express sends none
+    // on a 304, and hyper would keep it on a HEAD.
+    if response.status() == StatusCode::NOT_MODIFIED {
+        response.headers_mut().remove(CONTENT_LENGTH);
+    }
+    Ok(response)
 }

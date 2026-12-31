@@ -42,6 +42,7 @@ mod secret_box;
 pub mod serve;
 pub mod session;
 pub mod session_writes;
+pub mod web;
 mod websocket;
 pub mod workspaces;
 

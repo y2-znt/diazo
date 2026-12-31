@@ -1468,7 +1468,9 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   In production the server serves `dist/assets` (only Vite writes there, every file named after
   its content hash) with `Cache-Control: public, max-age=31536000, immutable`; the rest of `dist`
   (`index.html`, favicons, `public/` files) keeps `express.static`'s revalidated default, and a
-  missing asset is a 404, not the app shell. Tests: `builtAssetsCache.test.ts`.
+  missing asset is a 404, not the app shell. The Rust server in front answers the same files,
+  shell, `/robots.txt` and `/sitemap.xml` with the same cache, range and conditional headers.
+  Tests: `builtAssetsCache.test.ts`, `rustParityWeb.test.ts`.
 
 ## 7. Testing Stack
 
