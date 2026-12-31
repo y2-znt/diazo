@@ -118,6 +118,7 @@ import { followFrameWrites, invalidate as invalidateThumbs } from './thumbs.ts'
 import { parsePreviewWidth } from '../shared/framePreview.ts'
 import * as actions from './actions.ts'
 import * as taskOwner from './taskOwner.ts'
+import * as feedbackOwner from './feedbackOwner.ts'
 import { changeCardRoute, ROUTE_PROBLEM } from './cardRouting.ts'
 import { messageWithoutCost, pageWithoutCost, withoutCost } from './runCost.ts'
 import { parseRunListQuery, runList, RunListError } from './runList.ts'
@@ -160,6 +161,7 @@ import { chatInternalRouter } from './chatInternal.ts'
 import { commentInternalRouter } from './commentInternal.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
 import { automationsInternalRouter } from './automationsInternal.ts'
+import { serviceWebhooksInternalRouter } from './serviceWebhooksInternal.ts'
 import { startMcpTokenPrune } from './mcpTokens.ts'
 import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
 import { extensions } from './extensions.ts'
@@ -817,6 +819,7 @@ if (versionsFile) {
   app.use('/internal/chat', chatInternalRouter())
   app.use('/internal/comments', commentInternalRouter())
   app.use('/internal/automations', automationsInternalRouter())
+  app.use('/internal/webhooks', serviceWebhooksInternalRouter())
   if (!canvasOwnerRust) {
     app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
     app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
@@ -888,6 +891,8 @@ if (versionsFile) {
     'guidelines',
     'comment',
     'chat',
+    'task',
+    'feedback',
   ])
   const isOwnerRoomMessage = (value: unknown) =>
     !!value &&
@@ -5779,6 +5784,19 @@ const listen = (ready: () => void) => {
     SECRETS_ENCRYPTION_KEYS: env.SECRETS_ENCRYPTION_KEYS.map(({ id, key }) => `${id}:${key.toString('base64')}`).join(
       ',',
     ),
+    META_APP_ID: env.META_APP_ID,
+    META_APP_SECRET: env.META_APP_SECRET,
+    LINEAR_CLIENT_ID: env.LINEAR_CLIENT_ID,
+    LINEAR_CLIENT_SECRET: env.LINEAR_CLIENT_SECRET,
+    LINEAR_WEBHOOK_SECRET: env.LINEAR_WEBHOOK_SECRET,
+    SLACK_CLIENT_ID: env.SLACK_CLIENT_ID,
+    SLACK_CLIENT_SECRET: env.SLACK_CLIENT_SECRET,
+    SLACK_SIGNING_SECRET: env.SLACK_SIGNING_SECRET,
+    GITHUB_APP_ID: env.GITHUB_APP_ID,
+    GITHUB_APP_SLUG: env.GITHUB_APP_SLUG,
+    GITHUB_APP_CLIENT_ID: env.GITHUB_APP_CLIENT_ID,
+    GITHUB_APP_CLIENT_SECRET: env.GITHUB_APP_CLIENT_SECRET,
+    GITHUB_APP_PRIVATE_KEY: env.GITHUB_APP_PRIVATE_KEY,
   }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared, ownerMode: canvasOwnerRust }, ready)
 }
@@ -5792,6 +5810,11 @@ listen(() => {
         await taskOwner.reconcileInterruptedTasks()
       } catch (err) {
         console.error('[resident] interrupted tasks not reconciled', err)
+      }
+      try {
+        await feedbackOwner.reconcileInterruptedFeedback()
+      } catch (err) {
+        console.error('[resident] interrupted feedback not reconciled', err)
       }
       pickUpQueuedWork()
       agentRunner.start()

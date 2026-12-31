@@ -18,6 +18,7 @@ import {
   rustRenamedCanvas,
   rustReviewRemoved,
   rustReviewSaved,
+  rustFeedbackAction,
   rustTaskAction,
   rustSetCanvasThumbnail,
   wakeAgent,
@@ -86,6 +87,8 @@ interface CanvasOwnerEvent {
   chatMessage?: ChatMessage
   tasks?: import('../shared/types.ts').AgentTask[]
   task?: import('../shared/types.ts').AgentTask
+  feedbacks?: import('../shared/types.ts').TaskFeedback[]
+  feedback?: import('../shared/types.ts').TaskFeedback
   context?: { threadId?: string; pageId?: string; kind?: import('../shared/runs.ts').RunKind }
   reason?: string
   status?: string
@@ -367,6 +370,18 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       })
       return
     }
+    case 'feedback-action': {
+      const id = event.canvasId ?? ''
+      if (!id || !event.action || !Array.isArray(event.feedbacks)) return
+      rustFeedbackAction({
+        canvasId: id,
+        action: event.action as Parameters<typeof rustFeedbackAction>[0]['action'],
+        feedbacks: event.feedbacks,
+        ...(event.feedback ? { feedback: event.feedback } : {}),
+        ...(typeof event.by === 'string' ? { by: event.by } : {}),
+      })
+      return
+    }
     case 'chat-action': {
       const id = event.canvasId ?? ''
       if (!id || !event.chatMessage || !event.action) return
@@ -430,7 +445,9 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
     if (env.CANVAS_OWNER !== 'rust' && !env.DIAZO_TEST_CANVAS_OWNER) {
       await tx.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))
     }
-    await tx.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId))
+    if (env.CANVAS_OWNER !== 'rust' && !env.DIAZO_TEST_CANVAS_OWNER) {
+      await tx.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId))
+    }
     await tx.delete(t.activity).where(eq(t.activity.canvasId, canvasId))
     if (env.CANVAS_OWNER !== 'rust') {
       await tx.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId))

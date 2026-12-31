@@ -59,6 +59,10 @@ const LARGEST_ANSWER: usize = 4 * 1024 * 1024;
 /// Node updates its workspace memory and open rooms; a stuck one must not hold the write.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Slack and Linear give a webhook about three seconds before retrying, so the
+/// hand-back to Node must leave room for Node's own route to answer.
+const WEBHOOK_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// What a person is told when Node does not answer.
 pub(crate) const AWAY: &str = "the server is not available, try again";
 
@@ -248,6 +252,16 @@ impl Node {
             self.send_json(Method::POST, "automations/fail-cards", body),
         )
         .await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// A Slack or Linear webhook event, already verified, that Node writes to
+    /// its durable inbox and wakes its worker for.
+    pub(crate) async fn service_webhook(&self, path: &str, body: &Value) -> Result<(), Failure> {
+        let response = timeout(WEBHOOK_TIMEOUT, self.send_json(Method::POST, path, body)).await??;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(format!("node answered {}", response.status()).into());
         }

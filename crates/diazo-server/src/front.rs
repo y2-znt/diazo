@@ -44,6 +44,7 @@ use crate::{
     canvas_content::{self, ContentRoutes},
     canvas_design::{self, DesignRoutes},
     canvas_edits::CanvasEdits,
+    canvas_feedback_routes::{self, FeedbackRoutes},
     canvas_frames::{self, FrameRoutes},
     canvas_lifecycle::{self, CanvasLifecycle},
     canvas_load::CanvasLoad,
@@ -58,6 +59,7 @@ use crate::{
     notifications::{self, Notifications},
     preferences::{self, BODY_LIMIT, Preferences, too_large},
     rooms::Rooms,
+    service_webhooks::{self, ServiceWebhooks},
     session::Sessions,
     session_writes::SessionWrites,
     web::Web,
@@ -120,8 +122,10 @@ pub struct Parts {
     pub review_routes: Option<ReviewRoutes>,
     pub chat_routes: Option<ChatRoutes>,
     pub card_routes: Option<CardRoutes>,
+    pub feedback_routes: Option<FeedbackRoutes>,
     pub rooms: Option<Arc<Rooms>>,
     pub connections: Option<Connections>,
+    pub service_webhooks: Option<ServiceWebhooks>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
     pub automations: Option<Automations>,
@@ -297,6 +301,7 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             .route("/internal/canvas-agent/edit", post(owner_agent_edit))
             .route("/internal/canvas-chat/{action}", post(owner_chat))
             .route("/internal/canvas-tasks/{action}", post(owner_tasks))
+            .route("/internal/canvas-feedback/{action}", post(owner_feedback))
             .route(
                 "/internal/canvas-owner/{canvas}/{pin}",
                 post(owner_pin_add).delete(owner_pin_remove),
@@ -453,6 +458,25 @@ async fn owner_tasks(
         return StatusCode::BAD_REQUEST.into_response();
     };
     cards.internal(&action, &headers, &body).await
+}
+
+async fn owner_feedback(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(feedback) = front.parts.feedback_routes.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !feedback.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    feedback.internal(&action, &headers, &body).await
 }
 
 async fn canvas_drain(
@@ -988,6 +1012,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         return cards.answer(asked, request).await;
     }
     if protocol.is_none()
+        && let Some(feedback) = &front.parts.feedback_routes
+        && let Some(asked) = canvas_feedback_routes::asked(request.method(), request.uri())
+    {
+        return feedback.answer(asked, request).await;
+    }
+    if protocol.is_none()
         && let Some(chat) = &front.parts.chat_routes
         && let Some(asked) = canvas_chat::asked(request.method(), request.uri())
     {
@@ -1037,6 +1067,22 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         && let Some(answer) = connections.relay(request.method(), request.uri(), request.headers())
     {
         return answer;
+    }
+    if protocol.is_none()
+        && let Some(webhooks) = &front.parts.service_webhooks
+        && let Some(provider) = service_webhooks::asked(request.method(), request.uri())
+        && content_length_within(request.headers(), service_webhooks::BODY_LIMIT)
+    {
+        let (parts, body) = match whole(request).await {
+            Ok(whole) => whole,
+            Err(refused) => return refused,
+        };
+        match webhooks.answer(provider, &parts.headers, &body).await {
+            service_webhooks::Answer::Answered(response) => return response,
+            service_webhooks::Answer::Pass => {
+                request = Request::from_parts(parts, Body::from(body));
+            }
+        }
     }
     if front.parts.strict_canvas
         && protocol.is_none()
@@ -1152,6 +1198,20 @@ fn is_owned_canvas_request(method: &Method, uri: &Uri) -> bool {
 async fn strict_unavailable(headers: &HeaderMap) -> Response {
     crate::canvas_owner::error_response(headers, StatusCode::SERVICE_UNAVAILABLE, crate::node::AWAY)
         .await
+}
+
+/// A body whose announced length fits `limit`; an absent one streams in.
+fn content_length_within(headers: &HeaderMap, limit: usize) -> bool {
+    match headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+    {
+        None => true,
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|length| length <= limit as u64),
+    }
 }
 
 /// The head and the body of a request answered here, as far as Express reads.
