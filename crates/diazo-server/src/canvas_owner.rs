@@ -988,11 +988,15 @@ impl CanvasOwner {
                 .await;
         }
         // Asked before the canvas queue, so a stalled Node only holds this answer.
-        let streaming = match (&op, &self.inner.node) {
-            (FrameRouteOp::ApprovalRequest { frame_id, .. }, Some(node)) => {
-                Some(node.frame_streaming(frame_id).await)
+        let streaming = if self.inner.owner_mode {
+            None
+        } else {
+            match (&op, &self.inner.node) {
+                (FrameRouteOp::ApprovalRequest { frame_id, .. }, Some(node)) => {
+                    Some(node.frame_streaming(frame_id).await)
+                }
+                _ => None,
             }
-            _ => None,
         };
         let receiver = match Inner::submit(&self.inner, canvas, true, |busy, queued_at, reply| {
             Command::Frame {
@@ -2878,11 +2882,16 @@ impl CanvasActor {
                         actor: actor.clone(),
                         user_id: String::new(),
                         streaming: false,
+                        mentioned: None,
+                        mentions: Vec::new(),
                     },
                     None => ContentOp::CreateCanvasComment {
                         body,
                         user_name: actor.name.clone(),
                         user_id: String::new(),
+                        actor_kind: actor.kind,
+                        mentioned: None,
+                        mentions: Vec::new(),
                     },
                 };
                 self.content(op, headers, queued_at).await
@@ -2894,6 +2903,9 @@ impl CanvasActor {
                         body,
                         user_name: actor.name.clone(),
                         user_id: String::new(),
+                        actor_kind: actor.kind,
+                        mentioned: None,
+                        mentions: Vec::new(),
                     },
                     headers,
                     queued_at,

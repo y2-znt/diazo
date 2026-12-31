@@ -9,14 +9,18 @@ import { store } from './store.ts'
 import {
   forgetRustDeletedCanvas,
   resolveActor,
+  getComments,
   rustCommentAdded,
   rustCommentsRemoved,
   rustCommentsUpdated,
+  rustCommentsUpserted,
   rustRenamedCanvas,
   rustReviewRemoved,
   rustReviewSaved,
   rustSetCanvasThumbnail,
+  wakeAgent,
 } from './actions.ts'
+import { emitCanvasEvent } from './events.ts'
 import type { Review } from '../shared/reviewInk.ts'
 import { emailShare } from './canvasShares.ts'
 import { notifyUsers } from './userEvents.ts'
@@ -29,6 +33,7 @@ import type {
   CanvasPageInfo,
   CommunityCategory,
   ElementComment,
+  Frame,
   GuidelineDoc,
 } from '../shared/types.ts'
 
@@ -67,7 +72,14 @@ interface CanvasOwnerEvent {
   doc?: GuidelineDoc | null
   comment?: ElementComment
   comments?: ElementComment[]
+  thread?: ElementComment[]
   commentIds?: string[]
+  action?: string
+  actorKind?: string
+  mentions?: string[]
+  by?: string
+  frame?: Frame
+  wake?: boolean
   review?: Review
   reviewId?: string
   created?: boolean
@@ -107,6 +119,55 @@ function forgetPendingMemberNotice(canvasId: string, userId?: string): void {
  *  never answered, or Rust would send the event again forever. */
 function startLibraryCopy(from: string, to: string): void {
   copyLibrary(from, to).catch((error: unknown) => console.error('[libraries] copying a library failed', to, error))
+}
+
+/** Comments committed by the Rust owner (DIA-207): Node's memory, wake-up
+ *  and the canvas events its email and webhook listeners follow. */
+export async function applyCommentAction(event: CanvasOwnerEvent): Promise<void> {
+  const id = event.canvasId ?? ''
+  if (!id) return
+  const thread = Array.isArray(event.thread) ? event.thread : []
+  const changed = Array.isArray(event.comments) ? event.comments : []
+  const comment = event.comment
+  /* Node still holds the agent's claims and endings (DIA-215): a thread Rust
+     read adds what is missing here, and never replaces what is known */
+  const known = new Set(getComments(id).map((item) => item.id))
+  const replaces = event.action === 'retried' || event.action === 'resolved'
+  const missing = [...(comment ? [comment] : []), ...thread].filter((item) => !known.has(item.id))
+  rustCommentsUpserted(id, [...missing, ...(comment && replaces ? [comment] : []), ...changed])
+  if (event.action === 'retried') {
+    if (event.wake === true) wakeAgent(id)
+    return
+  }
+  if (!store.getCanvas(id)) {
+    const loaded = await loadCanvasForResync(id)
+    if (loaded) store.adoptCanvas(loaded)
+  }
+  if (!comment) return
+  const frame = event.frame
+  const actorKind = event.actorKind === 'agent' ? 'agent' : 'user'
+  const mentions = Array.isArray(event.mentions)
+    ? event.mentions.filter((userId): userId is string => typeof userId === 'string' && userId.length > 0)
+    : []
+  if (event.action === 'created' || event.action === 'replied') {
+    if (comment.forAgent) wakeAgent(id)
+    emitCanvasEvent(id, {
+      type: event.action === 'created' ? 'comment.created' : 'comment.replied',
+      comment,
+      frame,
+      actorKind,
+      ...(mentions.length ? { mentions } : {}),
+    })
+    return
+  }
+  if (event.action === 'resolved') {
+    emitCanvasEvent(id, {
+      type: 'comment.resolved',
+      comment,
+      frame,
+      by: typeof event.by === 'string' && event.by ? event.by : (comment.resolvedBy ?? ''),
+    })
+  }
 }
 
 async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Promise<void> {
@@ -274,6 +335,9 @@ async function applyCanvasOwnerEvent(event: CanvasOwnerEvent, hooks: Hooks): Pro
       rustCommentsRemoved(id, event.commentIds)
       return
     }
+    case 'comment-action':
+      await applyCommentAction(event)
+      return
     case 'review-changed': {
       const id = event.canvasId ?? event.review?.canvasId ?? ''
       if (!id || !event.review) return

@@ -162,7 +162,7 @@ let resident: Promise<typeof import('./resident.ts')> | undefined
 const loadResident = () => (resident ??= import('./resident.ts'))
 
 /** This canvas has work for the resident agent. */
-function wakeAgent(canvasId: string) {
+export function wakeAgent(canvasId: string) {
   loadResident()
     .then((r) => r.onFeedback(canvasId))
     .catch(() => {})
@@ -1439,8 +1439,32 @@ export function rustCommentsUpdated(canvasId: string, comments: readonly Element
   if (!list) return
   for (const comment of comments) {
     const index = list.findIndex((c) => c.id === comment.id)
-    if (index >= 0) list[index] = comment
+    const current = list[index]
+    if (current) list[index] = keepAgentState(current, comment)
   }
+}
+
+/** Until DIA-215, only Node knows what the agent did with a comment: a pin
+ *  Rust moved keeps it, so finished work is not asked for again. */
+function keepAgentState(current: ElementComment, next: ElementComment): ElementComment {
+  if (isMark(next) || next.resolvedAt) return next
+  const { forAgent, targetAgent, claimedBy, claimedAt, failedAt, failureReason, resolvedBy, resolvedAt } = current
+  return { ...next, forAgent, targetAgent, claimedBy, claimedAt, failedAt, failureReason, resolvedBy, resolvedAt }
+}
+
+/** Comments the Rust owner committed (DIA-207): memory only, updating or
+ *  adding each in the same newest-first window as postComment. */
+export function rustCommentsUpserted(canvasId: string, comments: readonly ElementComment[]): void {
+  if (!comments.length) return
+  const list = commentLog.get(canvasId) ?? []
+  for (const comment of comments) {
+    const index = list.findIndex((c) => c.id === comment.id)
+    if (index >= 0) list[index] = comment
+    else list.push(comment)
+  }
+  list.sort((a, b) => b.at - a.at)
+  trimCommentLog(list)
+  commentLog.set(canvasId, list)
 }
 
 /** Draft marks dropped by the Rust owner (DIA-206): memory only. */

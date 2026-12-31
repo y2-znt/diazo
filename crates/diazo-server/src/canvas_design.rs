@@ -291,6 +291,9 @@ pub(crate) async fn text_answer(
 }
 
 pub(crate) async fn json_answer(headers: &HeaderMap, body: String, read: bool) -> Response {
+    if body.is_empty() {
+        return StatusCode::OK.into_response();
+    }
     match Json::from_text(body) {
         Ok(json) if read => json.answer_status(headers, StatusCode::OK).await,
         Ok(json) => json.changed_status(headers, StatusCode::OK).await,

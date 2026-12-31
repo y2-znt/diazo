@@ -255,10 +255,10 @@ async fn serve_http() -> Result<(), Failure> {
                                 Arc::clone(&core.database),
                                 versions.clone(),
                                 idle,
-                                (!owner_mode).then(|| Arc::clone(&node)),
+                                Some(Arc::clone(&node)),
                                 burst_idle,
                                 base_url,
-                                (!owner_mode).then(|| Arc::clone(&events)),
+                                Some(Arc::clone(&events)),
                                 owner_mode,
                             ))
                         })
@@ -303,9 +303,11 @@ async fn serve_http() -> Result<(), Failure> {
                         _ => None,
                     };
                     let content_routes = match (&canvas_owner, &canvas_access) {
-                        (Some(owner), Some(access)) => {
-                            Some(ContentRoutes::new(Arc::clone(owner), Arc::clone(access)))
-                        }
+                        (Some(owner), Some(access)) => Some(ContentRoutes::new(
+                            Arc::clone(owner),
+                            Arc::clone(access),
+                            Arc::clone(&node),
+                        )),
                         _ => None,
                     };
                     let review_routes = match (&canvas_owner, &canvas_access) {
