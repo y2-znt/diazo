@@ -1,0 +1,1 @@
+select i.id, i.email, i.role, i.invited_by, i.created_at, u.name as invited_by_name from workspace_invites i left join "user" u on u.id = i.invited_by where i.workspace_id = $1 order by i.created_at desc

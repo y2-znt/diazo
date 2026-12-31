@@ -26,6 +26,7 @@ vi.mock('../server/db/index.ts', () => {
   })
   return { db: chain }
 })
+vi.mock('../server/accountGone.ts', () => ({ undoIfAccountGone: async () => {} }))
 vi.mock('../server/access.ts', () => ({ hasDurableCanvasAccess: mocks.access }))
 vi.mock('../server/store.ts', () => ({
   store: {
@@ -186,6 +187,19 @@ describe('registry', () => {
     expect(headers['x-doop-signature']).toBe(
       webhooks.sign(secret, Number(headers['x-doop-timestamp']), String(init.body)),
     )
+  })
+
+  it('forgets every hook of a deleted account, one being created included', async () => {
+    await register()
+    const { info: kept } = await register('bob')
+    const creating = register()
+    await webhooks.forgetWebhooks('alice')
+    await creating
+    expect(webhooks.listWebhooks('alice')).toEqual([])
+    expect(webhooks.listWebhooks('bob')).toEqual([kept])
+    webhooks.onCanvasEvent('c1', { type: 'comment.created', comment: COMMENT, frame: FRAME, actorKind: 'user' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
   })
 
   it('only the owner can change, rotate, test or delete a hook', async () => {

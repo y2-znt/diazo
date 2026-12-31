@@ -1,9 +1,9 @@
 import { z } from 'zod'
 import * as actions from '../actions.ts'
-import { MAX_LIBRARY_PAGES } from '../store.ts'
-import { addPage, pageList, savePages } from '../pageTools.ts'
+import { MAX_LIBRARY_PAGES, maxPages } from '../store.ts'
+import { addPage, pageList, pageListText, savePages } from '../pageTools.ts'
 import { prototypeReport, prototypeUrl, setPrototypeStart } from '../prototypeTools.ts'
-import { MAX_CANVAS_NAME, MAX_PAGE_NAME, samePages } from '../../shared/pages.ts'
+import { MAX_CANVAS_NAME, MAX_PAGE_NAME, framePageId, samePages } from '../../shared/pages.ts'
 import type { Actor } from '../../shared/types.ts'
 import { agentName, compactJson, failure, isFailure, prettyJson } from './reply.ts'
 import { READ, WRITE, defineTool } from './define.ts'
@@ -99,12 +99,43 @@ export const CANVAS_TOOLS: ToolDefinition[] = [
         .describe('At most 100 pages, 1,000 on a design library'),
       agent_name: agentName,
     },
-    handler(ctx, { canvas_id, pages, expectedPages, agent_name }) {
+    async handler(ctx, { canvas_id, pages, expectedPages, agent_name }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
       const actor = ctx.actor(agent_name)
       const previous = pageList(canvas)
-      const saved = savePages(canvas, expectedPages, pages, actor)
+      let saved: { ok: true; value: typeof pages } | { ok: false; error: string }
+      if (ctx.owner) {
+        if (!samePages(expectedPages, previous)) {
+          saved = {
+            ok: false,
+            error: `Pages changed. The pages are now: ${pageListText(canvas)}. Retry with that list.`,
+          }
+        } else if (new Set(pages.map((page) => page.id)).size !== pages.length) {
+          saved = { ok: false, error: 'Page IDs must be unique' }
+        } else if (pages.length > maxPages(canvas)) {
+          saved = {
+            ok: false,
+            error: `A canvas holds at most ${maxPages(canvas).toLocaleString('en-US')} pages.`,
+          }
+        } else {
+          const stranded = canvas.frames.find((frame) => !pages.some((page) => page.id === framePageId(canvas, frame)))
+          if (stranded) {
+            saved = {
+              ok: false,
+              error: `Move frames before deleting their page: "${stranded.name}" (${stranded.id}) is still on it — move it with update_frame's pageId`,
+            }
+          } else {
+            try {
+              saved = { ok: true, value: await ctx.owner.setPages(expectedPages, pages) }
+            } catch (error) {
+              saved = { ok: false, error: error instanceof Error ? error.message : 'pages not saved' }
+            }
+          }
+        }
+      } else {
+        saved = savePages(canvas, expectedPages, pages, actor)
+      }
       if (!saved.ok) return failure(saved.error)
       if (!samePages(previous, saved.value)) ctx.run?.arrangeWrite()
       return changed(
@@ -128,11 +159,19 @@ export const CANVAS_TOOLS: ToolDefinition[] = [
       name: z.string().trim().min(1).max(MAX_PAGE_NAME).describe('The page name shown in the Pages panel'),
       agent_name: agentName,
     },
-    handler(ctx, { canvas_id, name, agent_name }) {
+    async handler(ctx, { canvas_id, name, agent_name }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
       const actor = ctx.actor(agent_name)
-      const created = addPage(canvas.id, name, actor)
+      const created = ctx.owner
+        ? await ctx.owner.createPage(name).then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({
+              ok: false as const,
+              error: error instanceof Error ? error.message : 'page not created',
+            }),
+          )
+        : addPage(canvas.id, name, actor)
       if (!created.ok) return failure(created.error)
       ctx.run?.arrangeWrite()
       const { page, pages } = created.value

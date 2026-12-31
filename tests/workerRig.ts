@@ -5,6 +5,7 @@ import path from 'node:path'
 import { inject } from 'vitest'
 import { boot, TSX, until, type Server } from './harness.ts'
 import { startPgServer, type PgServer } from './pgliteServer.ts'
+import { startPostgresDatabase } from './realPostgres.ts'
 import { RUN_ENV } from './runRig.ts'
 
 /**
@@ -22,8 +23,26 @@ export interface Worker {
   stop(): Promise<void>
 }
 
-/** A copy of the migrated database, served to every process that asks. */
-async function startDatabase(): Promise<{ pg: PgServer; remove(): Promise<void> }> {
+/** A copy of the migrated database, served to every process that asks. With
+ *  REVIEW_PG_URL, a fresh database in that real cluster instead. */
+export async function startDatabase(): Promise<{ pg: PgServer; remove(): Promise<void> }> {
+  const real = process.env.REVIEW_PG_URL
+  if (real) {
+    const database = await startPostgresDatabase(real)
+    const closed = (what: string) => () => {
+      throw new Error(`${what} needs the PGlite server, not REVIEW_PG_URL`)
+    }
+    return {
+      pg: {
+        url: database.pg.url,
+        query: database.pg.query,
+        cut: closed('cut'),
+        silence: closed('silence'),
+        stop: database.remove,
+      },
+      remove: database.remove,
+    }
+  }
   const dir = mkdtempSync(path.join(tmpdir(), 'doop-test-pg-'))
   cpSync(path.join(inject('templateDir'), 'data', 'pg'), dir, { recursive: true })
   const pg = await startPgServer(dir)

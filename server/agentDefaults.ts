@@ -60,7 +60,8 @@ export interface Connections {
   default: RunnerProvider | undefined
 }
 
-export async function readConnections(userId: string): Promise<Connections> {
+/** `marked` stands for the stored default, for one about to be stored. */
+export async function readConnections(userId: string, marked?: RunnerProvider): Promise<Connections> {
   const [plan, acp, accounts, stored] = await Promise.all([
     getLocalAgentPreference(userId),
     /* a table that cannot be read leaves the desktop agents off, never the rest */
@@ -70,10 +71,11 @@ export async function readConnections(userId: string): Promise<Connections> {
     }),
     getAccounts(userId),
     /* an unreadable mark is no mark: the fallback order still runs the work */
-    getStoredDefault(userId).catch((err: unknown) => {
-      console.error('[doop-agent] could not read the default connection', err)
-      return undefined
-    }),
+    marked ??
+      getStoredDefault(userId).catch((err: unknown) => {
+        console.error('[doop-agent] could not read the default connection', err)
+        return undefined
+      }),
   ])
   return {
     plan,

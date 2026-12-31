@@ -1,8 +1,10 @@
 import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm'
-import { loggable, refusal } from './db/failure.ts'
+import { loggable, refusal, writeTable } from './db/failure.ts'
 import { db } from './db/index.ts'
+import { blockWrite, writeSlot, writesSealed } from './db/writeLog.ts'
 import { runFrames as table } from './db/schema.ts'
 import { store } from './store.ts'
+import { env } from './env.ts'
 import * as runs from './runs.ts'
 import type { Frame, ServerMessage } from '../shared/types.ts'
 import { FRAME_REVIEWS, isWorkOver, type FrameReview, type PendingFrames, type RunFrame } from '../shared/runs.ts'
@@ -143,7 +145,11 @@ let writes: Promise<void> = Promise.resolve()
 /** run id -> the frames whose record the database refused */
 const refused = new Map<string, Set<string>>()
 
-function enqueue(runId: string, frameIds: readonly string[], write: () => Promise<void>) {
+function enqueue(canvasId: string, runId: string, frameIds: readonly string[], write: () => Promise<void>) {
+  if (writesSealed()) {
+    blockWrite('run_frames', write, writeSlot('run_frames', canvasId, runId, ...frameIds))
+    return
+  }
   writes = writes.then(write).catch((err: unknown) => {
     console.error('[run-frames] could not write', loggable(err))
     refused.set(runId, new Set([...(refused.get(runId) ?? []), ...frameIds]))
@@ -169,6 +175,31 @@ export async function landed(runIds: readonly string[]): Promise<void> {
 /** Settles once every write queued so far has landed. */
 export function flushRunFrames(): Promise<void> {
   return writes
+}
+
+export interface UnlandedRunFrameWrite {
+  table?: string
+  error: unknown
+}
+
+/** A verified drain of the run frame records: what was refused is written
+ *  again, kept for another try when it still refuses. */
+export async function drainRunFrames(): Promise<UnlandedRunFrameWrite[]> {
+  const failures: UnlandedRunFrameWrite[] = []
+  await writes
+  for (const [runId, frameIds] of [...refused]) {
+    for (const frameId of [...frameIds]) {
+      const record = held.get(runId)?.get(frameId)
+      try {
+        await (record ? runFrameDeps.save(record) : runFrameDeps.remove(runId, [frameId]))
+        frameIds.delete(frameId)
+        if (frameIds.size === 0) refused.delete(runId)
+      } catch (err) {
+        failures.push({ table: writeTable(err), error: err })
+      }
+    }
+  }
+  return failures
 }
 
 /* ---- the records ---- */
@@ -213,18 +244,19 @@ function put(record: RunFrameRecord) {
   const before = records.get(record.frameId)?.decision
   held.set(record.runId, records.set(record.frameId, record))
   if (before !== record.decision) tellRoom(record, record.decision === 'pending' ? changeOf(record) : null)
-  enqueue(record.runId, [record.frameId], () => runFrameDeps.save(record))
+  enqueue(record.canvasId, record.runId, [record.frameId], () => runFrameDeps.save(record))
 }
 
 function drop(runId: string, frameIds: readonly string[]) {
   if (!frameIds.length) return
   const records = held.get(runId)
+  const canvasId = frameIds.flatMap((frameId) => records?.get(frameId)?.canvasId ?? [])[0] ?? ''
   for (const frameId of frameIds) {
     const record = records?.get(frameId)
     if (record?.decision === 'pending') tellRoom(record, null)
     records?.delete(frameId)
   }
-  enqueue(runId, frameIds, () => runFrameDeps.remove(runId, frameIds))
+  enqueue(canvasId, runId, frameIds, () => runFrameDeps.remove(runId, frameIds))
 }
 
 /** Read the records of some runs into memory, unless they are there. */
@@ -267,7 +299,7 @@ export function hasPendingFrame(runId: string): boolean {
 
 /** Still to decide: no decision yet, and still on the canvas. */
 export function isUndecided(record: RunFrameRecord): boolean {
-  return record.decision === 'pending' && Boolean(store.getFrame(record.frameId))
+  return record.decision === 'pending' && (env.CANVAS_OWNER === 'rust' || Boolean(store.getFrame(record.frameId)))
 }
 
 export interface DecisionRecord {
@@ -396,7 +428,6 @@ runs.onRunMoved((run, from) => {
 
 runs.onRunForgotten((runId) => {
   held.delete(runId)
-  refused.delete(runId)
 })
 
 /** Boot: the records of the runs the registry just loaded. */

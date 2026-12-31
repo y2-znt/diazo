@@ -14,7 +14,7 @@ import { loggable, WriteLost } from './db/failure.ts'
 import { db } from './db/index.ts'
 import * as persist from './db/persist.ts'
 import { agentJobs, runs as runsTable } from './db/schema.ts'
-import { asJob, follow, unfollow } from './db/writeLog.ts'
+import { asJob, follow, unfollow, writesSealed } from './db/writeLog.ts'
 import { env } from './env.ts'
 import * as externalRuns from './externalRuns.ts'
 import {
@@ -43,6 +43,8 @@ import {
   type Session,
 } from './resident.ts'
 import { agentRunner } from './residentRunner.ts'
+import { getAccount, withFreshToken } from './modelAccounts.ts'
+import { ModelAccountsUnavailable } from './rustOwned.ts'
 import * as runFrames from './runFrames.ts'
 import { serveRunTools, type RunToolAnswer, type RunToolCall } from './runMcp.ts'
 import { LEASE_MS, timeoutReason } from './runner.ts'
@@ -630,7 +632,7 @@ type Handler = (req: Request, res: Response) => Promise<void>
 /** Answer a worker, unless this process is on its way out. */
 function route(handler: Handler) {
   return (req: Request, res: Response) => {
-    if (draining) {
+    if (draining || writesSealed()) {
       res.status(503).json({ error: 'restarting, try again' })
       return
     }
@@ -648,6 +650,23 @@ export function agentJobsRouter(): Router {
     '/:id/open',
     route(async (req, res) => {
       res.json(await open(await authorized(req)))
+    }),
+  )
+  router.post(
+    '/:id/refresh-chatgpt',
+    route(async (req, res) => {
+      const job = await jobFor(await authorized(req))
+      const payer = job.model.payerId
+      if (!payer) throw new Refused(410)
+      try {
+        const account = await getAccount(payer, 'chatgpt')
+        if (!account?.enabled) throw new Error('the connected account changed — reconnect it')
+        await withFreshToken(account)
+        res.json({ result: null })
+      } catch (error) {
+        if (error instanceof ModelAccountsUnavailable) throw error
+        res.json({ error: { message: 'The ChatGPT connection could not be refreshed. Reconnect it in Settings.' } })
+      }
     }),
   )
   router.all(

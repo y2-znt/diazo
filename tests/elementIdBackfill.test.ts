@@ -25,7 +25,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveProposal: () => {},
   saveFrame: () => {},
   saveCanvas: () => {},
-  deleteFrame: (id: string) => {
+  deleteFrame: (_canvasId: string, id: string) => {
     writes.push(`delete:${id}`)
   },
   saveFrameNow: async (f: Frame) => {

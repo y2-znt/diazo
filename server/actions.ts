@@ -117,6 +117,7 @@ import {
 } from '../shared/chat.ts'
 import type {
   Actor,
+  Canvas,
   CanvasGuide,
   ActorKind,
   ActivityItem,
@@ -803,7 +804,7 @@ async function stampSaved(frameId: string, id: string): Promise<boolean> {
       .then(
         () => {
           /* deleted while the write was out: the write must not bring it back */
-          if (!store.getFrame(frameId)) persist.deleteFrame(frameId)
+          if (!store.getFrame(frameId)) persist.deleteFrame(frame.canvasId, frameId)
           for (const stamp of carried) pending.ids.delete(stamp)
           if (!pending.ids.size && unsavedStamps.get(frameId) === pending) unsavedStamps.delete(frameId)
         },
@@ -1421,6 +1422,26 @@ function trimCommentLog(list: ElementComment[]) {
   list.splice(0, list.length, ...kept)
 }
 
+/** A comment row Rust committed (DIA-60-5): memory only, in the same
+ *  newest-first window as postComment. The room message comes from Rust. */
+export function rustCommentAdded(canvasId: string, comment: ElementComment): void {
+  const list = commentLog.get(canvasId) ?? []
+  if (list.some((c) => c.id === comment.id)) return
+  list.unshift(comment)
+  trimCommentLog(list)
+  commentLog.set(canvasId, list)
+}
+
+/** Comments changed by the Rust owner (DIA-61): memory only, same window. */
+export function rustCommentsUpdated(canvasId: string, comments: readonly ElementComment[]): void {
+  const list = commentLog.get(canvasId)
+  if (!list) return
+  for (const comment of comments) {
+    const index = list.findIndex((c) => c.id === comment.id)
+    if (index >= 0) list[index] = comment
+  }
+}
+
 export function getReviews(canvasId: string): Review[] {
   return reviewLog.get(canvasId) ?? []
 }
@@ -1549,7 +1570,7 @@ export function deleteMark(markId: string): boolean {
     list.filter((c) => !gone.includes(c)),
   )
   for (const c of gone) {
-    persist.deleteComment(c.id)
+    persist.deleteComment(mark.canvasId, c.id)
     broadcast(mark.canvasId, { type: 'comment:deleted', id: c.id })
   }
   if (!reviewMarks(review).length) {
@@ -1557,7 +1578,7 @@ export function deleteMark(markId: string): boolean {
       review.canvasId,
       getReviews(review.canvasId).filter((r) => r.id !== review.id),
     )
-    persist.deleteReview(review.id)
+    persist.deleteReview(review.canvasId, review.id)
   }
   return true
 }
@@ -3914,10 +3935,7 @@ export function deleteFrame(
   return frame
 }
 
-/** Remove a canvas with everything attached to it; viewers are told to leave. */
-export function deleteCanvas(canvasId: string): boolean {
-  const c = store.deleteCanvas(canvasId)
-  if (!c) return false
+function forgetCanvas(canvasId: string, c: Canvas) {
   for (const f of c.frames) {
     thumbs.purge(f.id)
     bursts.delete(f.id)
@@ -3931,6 +3949,22 @@ export function deleteCanvas(canvasId: string): boolean {
   activityLog.delete(canvasId)
   decisionLog.delete(canvasId)
   proposalLog.delete(canvasId)
+}
+
+/** Remove a canvas with everything attached to it; viewers are told to leave. */
+export function deleteCanvas(canvasId: string): boolean {
+  const c = store.deleteCanvas(canvasId)
+  if (!c) return false
+  forgetCanvas(canvasId, c)
+  return true
+}
+
+/** Rust deleted the rows (canvas owner trial, DIA-60-7): memory, room and
+ *  logs follow here, nothing is written. */
+export function forgetRustDeletedCanvas(canvasId: string): boolean {
+  const c = store.deleteCanvas(canvasId, false)
+  if (!c) return false
+  forgetCanvas(canvasId, c)
   return true
 }
 
@@ -3960,6 +3994,29 @@ export function renameCanvas(canvasId: string, name: string, actor: Actor) {
   broadcast(canvasId, { type: 'canvas:renamed', name, actor })
   logActivity(canvasId, actor, `renamed the canvas to “${name}”`)
   return canvas
+}
+
+/** Rust renamed the canvas and its memory already has the new name: the
+ *  room and the log follow (canvas owner trial, DIA-60-7). */
+export function rustRenamedCanvas(canvasId: string, name: string, actor: Actor) {
+  broadcast(canvasId, { type: 'canvas:renamed', name, actor })
+  logActivity(canvasId, actor, `renamed the canvas to “${name}”`)
+}
+
+/** Rust set or reset the thumbnail (canvas owner trial, DIA-60-7). */
+export function rustSetCanvasThumbnail(
+  canvasId: string,
+  frameId: string | null,
+  frameName: string | undefined,
+  actor: Actor,
+) {
+  broadcast(canvasId, { type: 'canvas:thumbnail', frameId, actor })
+  logActivity(
+    canvasId,
+    actor,
+    frameName ? `set “${frameName}” as the canvas thumbnail` : 'reset the canvas thumbnail',
+    frameName ? (frameId ?? undefined) : undefined,
+  )
 }
 
 /* ------------------------------------------------------------------ */
@@ -4097,8 +4154,8 @@ export function setSkill(
 
 /** The `# Canvas skills` block an agent's prompt carries: the list it picks
  *  from, then the full text of the skills the ask names as `/name`. */
-export function skillsBrief(canvasId: string, askText: string): string {
-  const skills = store.getSkills(canvasId)
+export function skillsBrief(canvasId: string, askText: string, canvas?: Canvas): string {
+  const skills = canvas ? (canvas.skills ?? []) : store.getSkills(canvasId)
   if (!skills.length) return ''
   const invoked = invokedSkills(askText, skills)
   const list = skills.map((s) => `- ${s.name}: ${s.description}`).join('\n')

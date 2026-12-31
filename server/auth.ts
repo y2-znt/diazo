@@ -1,17 +1,22 @@
 import { env } from './env.ts'
 import { betterAuth } from 'better-auth'
 import { APIError } from 'better-auth/api'
+import { rustPasswords } from './rustPasswords.ts'
+import { rustPasswordReset } from './rustPasswordReset.ts'
+import { rustSessionTrial, withSessionsInRust } from './rustSession.ts'
 import { eq, inArray, or, isNull, ne, and, sql } from 'drizzle-orm'
 import { admin, mcp, genericOAuth, oneTimeToken } from 'better-auth/plugins'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { db } from './db/index.ts'
 import * as authSchema from './db/auth-schema.ts'
+import { loggable } from './db/failure.ts'
 import { store } from './store.ts'
 import * as demo from './demo.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { acceptInvites, joinDefaultWorkspace } from './workspaces.ts'
 import { getInstanceSettings } from './instanceSettings.ts'
-import { purgeUserData } from './accountDeletion.ts'
+import { forgetLatecomers, prepareUserDeletion } from './accountDeletion.ts'
+import { AccountSubscriptionCancellationError } from './billing.ts'
 import { MCP_REFRESH_TOKEN_TTL_S, mcpRefreshRotation } from './mcpTokens.ts'
 import { mcpConsentGuard, mcpSignInRedirect } from './mcpConsent.ts'
 import { createHash } from 'node:crypto'
@@ -383,7 +388,9 @@ function buildAuth() {
   /* BETTER_AUTH_SECRET and BETTER_AUTH_URL are required in production; a
      missing one fails at boot in server/env.ts */
   const prod = env.isProduction
+  const passwordBin = prod ? undefined : env.DIAZO_TEST_PASSWORD_BIN
   return betterAuth({
+    ...(passwordBin && { rateLimit: { enabled: true } }),
     // No passwordless email links. Keep both endpoints closed even if a plugin
     // registers them while we still use the 1.6 MCP provider (CVE-2026-114607).
     disabledPaths: ['/magic-link/verify', '/sign-in/magic-link'],
@@ -406,7 +413,7 @@ function buildAuth() {
           const origin = request?.headers.get('origin')
           return origin ? [origin] : []
         },
-    database: drizzleAdapter(db, { provider: 'pg', schema: authSchema }),
+    database: withSessionsInRust(drizzleAdapter(db, { provider: 'pg', schema: authSchema })),
     /* Social providers, each absent unless its <PREFIX>_* pair is set.
        Google always sends email_verified; Microsoft sends it (or
        verified_primary_email) only if the app registration's optional
@@ -458,6 +465,7 @@ function buildAuth() {
        REQUIRE_EMAIL_VERIFICATION hasn't been turned off (see above). */
     emailAndPassword: {
       enabled: true,
+      ...(passwordBin && { password: rustPasswords(passwordBin) }),
       requireEmailVerification: REQUIRE_VERIFICATION,
       sendResetPassword: async ({ user, url }) => {
         await sendMail({
@@ -477,7 +485,7 @@ function buildAuth() {
         if (mayPromote({ email: user.email, emailVerified: true })) await promote(user.id, user.email)
         /* a verified address is the moment a workspace invite may be honoured */
         await acceptInvites(user.id, user.email)
-        joinDefaultWorkspace(user.id, defaultWorkspaceId())
+        await joinDefaultWorkspace(user.id, defaultWorkspaceId())
       },
       sendVerificationEmail: async ({ user, url }) => {
         await sendMail({
@@ -494,7 +502,23 @@ function buildAuth() {
       deleteUser: {
         enabled: true,
         beforeDelete: async (user) => {
-          await purgeUserData(user.id)
+          try {
+            await prepareUserDeletion(user.id)
+          } catch (error) {
+            if (!(error instanceof AccountSubscriptionCancellationError)) throw error
+            console.error('[billing] account deletion could not cancel a subscription', loggable(error))
+            throw APIError.fromStatus('INTERNAL_SERVER_ERROR', { message: error.message })
+          }
+          /* The account and its rows are gone: stop better-auth repeating the
+             deletes, which is not its job here. The auth route sees the
+             committed deletion and answers the success it is. */
+          throw new APIError('INTERNAL_SERVER_ERROR', { message: 'account deletion committed' })
+        },
+        /* the account is gone by now: an error here must not say otherwise */
+        afterDelete: async (user) => {
+          await forgetLatecomers(user.id).catch((error: unknown) =>
+            console.error('[account] could not check what a deleted account left', loggable(error)),
+          )
         },
       },
     },
@@ -507,9 +531,11 @@ function buildAuth() {
             assertSignupDomainAllowed(user.email)
           },
           after: async (user) => {
-            const first = (user.name || 'Your').split(/\s+/)[0]
-            const canvas = store.createCanvas(`${first}'s first canvas`, user.id)
-            demo.markPending(canvas.id)
+            if (env.CANVAS_OWNER !== 'rust') {
+              const first = (user.name || 'Your').split(/\s+/)[0]
+              const canvas = store.createCanvas(`${first}'s first canvas`, user.id)
+              demo.markPending(canvas.id)
+            }
             /* the other half of the ADMIN_EMAILS reconcile: syncAdmins covers
                people who already existed at boot, this covers signups after.
                With SMTP on, a fresh signup is never verified yet, so the
@@ -525,7 +551,7 @@ function buildAuth() {
             /* the default workspace is a membership like an invite, so it
                waits for a proven address the same way; a provider sign-up
                (SSO, Google) arrives verified and joins at once */
-            if (!mailerConfigured || user.emailVerified) joinDefaultWorkspace(user.id, defaultWorkspaceId())
+            if (!mailerConfigured || user.emailVerified) await joinDefaultWorkspace(user.id, defaultWorkspaceId())
           },
         },
       },
@@ -551,6 +577,8 @@ function buildAuth() {
        so the gate's own default (matching, IdP-verified email) is what
        actually decides linking, as intended. */
     plugins: [
+      ...(passwordBin ? [rustPasswordReset()] : []),
+      ...(!prod && env.DIAZO_TEST_SESSION_WRITES ? [rustSessionTrial()] : []),
       /* ahead of mcp(): its authorize issues a code without the consent page
          unless the client asks for it (see server/mcpConsent.ts) */
       mcpConsentGuard(),

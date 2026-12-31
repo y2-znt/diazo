@@ -1,6 +1,7 @@
 import { and, eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { z } from 'zod'
+import { undoIfAccountGone } from '../accountGone.ts'
 import { db } from '../db/index.ts'
 import { integrations } from '../db/schema.ts'
 import { LinearError, linearQuery } from './client.ts'
@@ -43,6 +44,7 @@ export async function connect(userId: string, token: string) {
     .insert(integrations)
     .values({ id: nanoid(8), userId, provider: 'linear', ...values })
     .onConflictDoUpdate({ target: [integrations.userId, integrations.provider], set: values })
+  await undoIfAccountGone(userId, () => disconnect(userId))
 }
 
 export async function disconnect(userId: string) {

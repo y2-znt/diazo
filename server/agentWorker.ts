@@ -137,7 +137,7 @@ export function workerExecutor({ webUrl, timeoutMs }: WorkerOptions): RunExecuto
 
 async function loop({ job, model }: OpenedJob, client: JobClient): Promise<void> {
   /* the credentials are read here, from the database: they are no part of the job */
-  const picked = await pickModel(model.payerId, model.pick)
+  const picked = await pickModel(model.payerId, model.pick, () => client.refreshChatgpt())
   if (picked && !picked.runHarness) return runLoop(job, picked, client)
   /* the account went away between the web process's look and this one */
   const message = 'The model connection of this run is not available any more.'

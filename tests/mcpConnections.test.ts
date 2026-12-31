@@ -1,9 +1,9 @@
-import { createHash, randomBytes } from 'node:crypto'
 import path from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { MCP_REFRESH_GRACE_MS, MCP_REFRESH_TOKEN_TTL_S } from '../server/mcpTokens.ts'
 import { Client, startServer, type Server } from './harness.ts'
+import { MCP_CALLBACK, connect, mcpPing, refresh, register, type Tokens } from './rustParityMcpRig.ts'
 
 /* People could not see or sign out the MCP clients they approved over OAuth,
    and a refresh token stayed valid for its 30 days after the client had
@@ -17,85 +17,11 @@ beforeAll(async () => {
 
 afterAll(() => server?.stop())
 
-const CALLBACK = 'http://127.0.0.1:9/cb'
-
-interface Tokens {
-  access_token: string
-  refresh_token: string
-}
-
 interface Connection {
   clientId: string
   name: string
   connectedAt: number
   lastUsedAt: number
-}
-
-async function register(on: Server, name: string): Promise<string> {
-  const res = await new Client(on).post('/api/auth/mcp/register', {
-    client_name: name,
-    redirect_uris: [CALLBACK],
-    token_endpoint_auth_method: 'none',
-    grant_types: ['authorization_code', 'refresh_token'],
-    response_types: ['code'],
-  })
-  expect(res.status).toBe(201)
-  return ((await res.json()) as { client_id: string }).client_id
-}
-
-/** Runs the whole browser flow for `person`: authorize, approve, trade the code. */
-async function connect(on: Server, person: Client, clientId: string): Promise<Tokens> {
-  const verifier = randomBytes(32).toString('base64url')
-  const query = new URLSearchParams({
-    client_id: clientId,
-    response_type: 'code',
-    redirect_uri: CALLBACK,
-    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-    code_challenge_method: 'S256',
-    scope: 'openid offline_access',
-    state: 'st',
-  })
-  const authorize = await person.get(`/api/auth/mcp/authorize?${query}`)
-  let callback = new URL(authorize.headers.get('location') ?? '', on.base)
-  if (callback.pathname === '/oauth/consent') {
-    const res = await person.post(`/api/mcp-consent/${callback.searchParams.get('consent_code')}`, { accept: true })
-    callback = new URL(((await res.json()) as { redirectURI: string }).redirectURI)
-  }
-  const code = callback.searchParams.get('code')
-  expect(code).toBeTruthy()
-  const res = await tokenRequest(on, {
-    grant_type: 'authorization_code',
-    code: code!,
-    client_id: clientId,
-    redirect_uri: CALLBACK,
-    code_verifier: verifier,
-  })
-  expect(res.status).toBe(200)
-  return (await res.json()) as Tokens
-}
-
-function tokenRequest(on: Server, form: Record<string, string>) {
-  return fetch(`${on.base}/api/auth/mcp/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(form),
-  })
-}
-
-function refresh(on: Server, clientId: string, refreshToken: string) {
-  return tokenRequest(on, { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId })
-}
-
-function mcpPing(accessToken: string) {
-  return fetch(`${server.base}/mcp`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-  })
 }
 
 async function connections(person: Client): Promise<Connection[]> {
@@ -115,7 +41,7 @@ describe('connected agents', () => {
     const before = await connections(person)
     expect(before.map((c) => c.name).sort()).toEqual(['Cursor', 'Diazo for Claude Desktop'])
 
-    expect((await mcpPing(tokens.access_token)).status).toBe(200)
+    expect((await mcpPing(server, tokens.access_token)).status).toBe(200)
     await expect
       .poll(async () => (await connections(person)).find((c) => c.clientId === claude)!.lastUsedAt)
       .toBeGreaterThan(before.find((c) => c.clientId === claude)!.lastUsedAt)
@@ -131,22 +57,22 @@ describe('connected agents', () => {
     const clientId = await register(server, 'Leaky Agent')
     const tokens = await connect(server, person, clientId)
     const othersTokens = await connect(server, other, clientId)
-    expect((await mcpPing(tokens.access_token)).status).toBe(200)
+    expect((await mcpPing(server, tokens.access_token)).status).toBe(200)
 
     expect((await person.delete(`/api/mcp-connections/${encodeURIComponent(clientId)}`)).status).toBe(200)
 
-    expect((await mcpPing(tokens.access_token)).status).toBe(401)
+    expect((await mcpPing(server, tokens.access_token)).status).toBe(401)
     expect((await refresh(server, clientId, tokens.refresh_token)).status).toBe(401)
     expect(await connections(person)).toEqual([])
     /* the same client on someone else's account keeps working */
-    expect((await mcpPing(othersTokens.access_token)).status).toBe(200)
+    expect((await mcpPing(server, othersTokens.access_token)).status).toBe(200)
 
     /* a second disconnect finds nothing; reconnecting shows the consent page */
     expect((await person.delete(`/api/mcp-connections/${encodeURIComponent(clientId)}`)).status).toBe(404)
     const query = new URLSearchParams({
       client_id: clientId,
       response_type: 'code',
-      redirect_uri: CALLBACK,
+      redirect_uri: MCP_CALLBACK,
       code_challenge: 'x'.repeat(43),
       code_challenge_method: 'S256',
       scope: 'openid offline_access',
@@ -162,7 +88,7 @@ describe('connected agents', () => {
     const tokens = await connect(server, owner, clientId)
 
     expect((await intruder.delete(`/api/mcp-connections/${encodeURIComponent(clientId)}`)).status).toBe(404)
-    expect((await mcpPing(tokens.access_token)).status).toBe(200)
+    expect((await mcpPing(server, tokens.access_token)).status).toBe(200)
   })
 })
 

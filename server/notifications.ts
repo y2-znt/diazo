@@ -3,10 +3,16 @@ import { z } from 'zod'
 import { mailerConfigured } from './mailer.ts'
 import { getNotificationPrefs, saveNotificationPrefs } from './notificationPrefs.ts'
 import type { NotificationPrefs, NotificationSettings } from '../shared/notifications.ts'
+import { rustAway } from './rustOwned.ts'
 
 /** /api/notifications: the settings page's view of a user's notification switches. */
 
 export const notificationsRouter = Router()
+
+notificationsRouter.use((req, res, next) => {
+  if (rustAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+})
 
 const prefsSchema = z.object({ commentEmails: z.boolean() })
 

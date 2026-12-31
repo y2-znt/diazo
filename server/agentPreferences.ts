@@ -17,6 +17,7 @@ import {
   type RunnerProvider,
 } from '../shared/agentRunner.ts'
 import { isCustomProviderKind } from '../shared/customProvider.ts'
+import { rustAway } from './rustOwned.ts'
 import {
   favoriteKey,
   parseFavorites,
@@ -94,6 +95,11 @@ export async function modelMenu(userId: string): Promise<AgentRunners> {
 
 /** `/api/agent-preferences`: the signed-in person's own, never anyone else's. */
 export const agentPreferencesRouter = express.Router()
+
+agentPreferencesRouter.use((req, res, next) => {
+  if (rustAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+})
 
 agentPreferencesRouter.get('/', async (req, res) => {
   try {

@@ -42,6 +42,10 @@ describe('server/env.ts', () => {
     expect(() => stubEnv('BETTER_AUTH_URL', 'doop.example')).toThrow(/BETTER_AUTH_URL: Invalid URL/)
     stubEnv('BETTER_AUTH_URL', undefined)
     expect(() => stubEnv('DOOP_AGENT_PROVIDER', 'openai')).toThrow(/DOOP_AGENT_PROVIDER/)
+    stubEnv('DOOP_AGENT_PROVIDER', undefined)
+    expect(() => stubEnv('CANVAS_OWNER', 'both')).toThrow(/CANVAS_OWNER: Value "both" not in choices/)
+    stubEnv('CANVAS_OWNER', undefined)
+    expect(env.CANVAS_OWNER).toBe('node')
   })
 
   it('reports every bad variable in one error', () => {

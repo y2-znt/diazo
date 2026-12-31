@@ -4,6 +4,8 @@ import { and, eq, inArray, isNull, lt, lte, or } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { z } from 'zod'
 import { db, type Db } from '../db/index.ts'
+import { writesSealed } from '../db/writeLog.ts'
+import { beginCanvasWork } from '../canvasDrain.ts'
 import { canvases, tasks, linearInstallations, linearSessions } from '../db/schema.ts'
 import { isBanned } from '../auth.ts'
 import { store } from '../store.ts'
@@ -402,53 +404,63 @@ export async function cancelSessions(organizationId: string, reason: string, id?
 }
 
 export async function disconnectAgent(userId: string) {
+  const rows = await db.transaction((tx) => disconnectAgentIn(tx, userId))
+  stopDisconnectedAgent(rows)
+}
+
+/** The same writes inside a caller's transaction (account deletion). */
+export async function disconnectAgentIn(tx: Pick<Db, 'select' | 'update' | 'delete'>, userId: string) {
   const reason = 'The Linear agent was disconnected.'
   // Taking the same installation lock as dispatch prevents post-disconnect queueing.
-  const rows = await db.transaction(async (tx) => {
-    const [row] = await tx
-      .select()
-      .from(linearInstallations)
-      .where(eq(linearInstallations.userId, userId))
-      .for('update')
-    if (!row) return []
-    const stopped = await cancelStoredSessions(tx, row.organizationId, reason)
-    await tx.update(linearSessions).set({ reported: true }).where(eq(linearSessions.organizationId, row.organizationId))
-    await tx.delete(linearInstallations).where(eq(linearInstallations.organizationId, row.organizationId))
-    return stopped
-  })
-  stopPublishedCards(rows, reason)
+  const [row] = await tx.select().from(linearInstallations).where(eq(linearInstallations.userId, userId)).for('update')
+  if (!row) return []
+  const stopped = await cancelStoredSessions(tx, row.organizationId, reason)
+  await tx.update(linearSessions).set({ reported: true }).where(eq(linearSessions.organizationId, row.organizationId))
+  await tx.delete(linearInstallations).where(eq(linearInstallations.organizationId, row.organizationId))
+  return stopped
+}
+
+export function stopDisconnectedAgent(rows: Session[]) {
+  stopPublishedCards(rows, 'The Linear agent was disconnected.')
 }
 
 /** Durable inbox/outbox: retries notifications, never automatically re-runs a failed design. */
 export async function tickLinear() {
-  await db
-    .update(linearSessions)
-    .set({
-      status: 'failed',
-      error: 'Diazo restarted before the design was queued. Delegate again.',
-      updatedAt: Date.now(),
-    })
-    .where(and(eq(linearSessions.status, 'preparing'), lt(linearSessions.updatedAt, Date.now() - 120_000)))
-  const rows = await db
-    .select()
-    .from(linearSessions)
-    .where(
-      and(
-        lte(linearSessions.nextAttemptAt, Date.now()),
-        or(inArray(linearSessions.status, active), eq(linearSessions.reported, false)),
-      ),
-    )
-    .orderBy(linearSessions.createdAt)
-    .limit(100)
-  for (const row of rows) {
-    await processSession(row).catch(async () => {
-      // Back off on provider failures without ever replaying the design job.
-      await db
-        .update(linearSessions)
-        .set({ nextAttemptAt: Date.now() + 60_000 })
-        .where(eq(linearSessions.id, row.id))
-      console.warn('[linear] session update deferred', row.id)
-    })
+  if (writesSealed()) return
+  const release = beginCanvasWork()
+  if (!release) return
+  try {
+    await db
+      .update(linearSessions)
+      .set({
+        status: 'failed',
+        error: 'Diazo restarted before the design was queued. Delegate again.',
+        updatedAt: Date.now(),
+      })
+      .where(and(eq(linearSessions.status, 'preparing'), lt(linearSessions.updatedAt, Date.now() - 120_000)))
+    const rows = await db
+      .select()
+      .from(linearSessions)
+      .where(
+        and(
+          lte(linearSessions.nextAttemptAt, Date.now()),
+          or(inArray(linearSessions.status, active), eq(linearSessions.reported, false)),
+        ),
+      )
+      .orderBy(linearSessions.createdAt)
+      .limit(100)
+    for (const row of rows) {
+      await processSession(row).catch(async () => {
+        // Back off on provider failures without ever replaying the design job.
+        await db
+          .update(linearSessions)
+          .set({ nextAttemptAt: Date.now() + 60_000 })
+          .where(eq(linearSessions.id, row.id))
+        console.warn('[linear] session update deferred', row.id)
+      })
+    }
+  } finally {
+    release()
   }
 }
 

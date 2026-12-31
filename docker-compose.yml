@@ -20,6 +20,8 @@ services:
       SIGNUP_EMAIL_DOMAINS: ${SIGNUP_EMAIL_DOMAINS:-}
       # interface language for anyone who has not picked one: en (default) | pt-BR
       DEFAULT_LOCALE: ${DEFAULT_LOCALE:-}
+      # experimental: /usr/local/bin/diazo-server puts the Rust server in front (ADR 0017)
+      RUST_SERVER_BIN: ${RUST_SERVER_BIN:-}
       # optional — see .env.example for everything else (SMTP, ANTHROPIC_API_KEY, …)
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       CONTEXT_DEV_API_KEY: ${CONTEXT_DEV_API_KEY:-}

@@ -19,6 +19,7 @@ import {
   attrOf,
   derivePropsAndSlots,
   expandUses,
+  findAllMarked,
   findMarked,
   renderInstance,
   reconcileInstance,
@@ -30,6 +31,7 @@ import {
   usedComponentIds,
   type EngineContext,
 } from './componentEngine.ts'
+import { htmlLoaded } from './frameHtml.ts'
 import { store } from './store.ts'
 import type { Canvas } from '../shared/types.ts'
 
@@ -231,6 +233,61 @@ export interface PreparedHtml {
   changed: ComponentDef[]
   /** components whose main only moved (here, or out of this frame): the room needs the new location */
   moved: ComponentDef[]
+}
+
+/** A component record saved before its design landed (revision 0, no main frame
+ *  known) gets its design back from the frame that still carries its main. Runs
+ *  when a canvas is first loaded after a start; a blank record with no main on
+ *  the canvas is left as it is. */
+export function repairEmptyComponents(canvas: Canvas): ComponentDef[] {
+  const empty = new Map((canvas.components ?? []).filter((def) => def.rev === 0).map((def) => [def.id, def]))
+  const ctx = contextFor(canvas.id)
+  const repaired: ComponentDef[] = []
+  const repair = (def: ComponentDef) => {
+    empty.delete(def.id)
+    const marker = `${COMPONENT_ATTR}="${def.id}"`
+    for (const frame of canvas.frames) {
+      if (!htmlLoaded(frame) || !frame.html.includes(marker)) continue
+      /* a main can sit inside another component's main */
+      const found = findAllMarked(frame.html, COMPONENT_ATTR).find((item) => attrOf(item.el, COMPONENT_ATTR) === def.id)
+      if (!found) continue
+      /* the components it uses first: an instance is read against its own component's template */
+      const main = serializeOuter(found.el)
+      for (const inner of [...empty.values()])
+        if (empty.has(inner.id) && referencesComponent(main, inner.id)) attempt(inner)
+      stampParts(found.el)
+      const template = templateFromMain(found.el, ctx)
+      if (!template || wouldCycle(canvas.id, def.id, template)) continue
+      const variants = def.props.filter((prop) => prop.type === 'enum').map((prop) => `data-${prop.name}`)
+      const { css, rawCss } = extractComponentCss(frameStylesheets(frame.html), found.el, def.id, variants)
+      const { props, slots } = derivePropsAndSlots(template, def.props)
+      const saved: ComponentDef = {
+        ...def,
+        template,
+        css,
+        rawCss,
+        head: frameHeadTags(frame.html),
+        props,
+        slots,
+        rev: 1,
+        mainFrameId: frame.id,
+        updatedAt: Date.now(),
+      }
+      store.saveComponent(canvas.id, saved)
+      repaired.push(saved)
+      return
+    }
+  }
+  /* a component that cannot be read back must not keep its canvas from opening */
+  const attempt = (def: ComponentDef) => {
+    try {
+      repair(def)
+    } catch (error) {
+      console.error('[components] could not restore an empty component', canvas.id, def.id, error)
+    }
+  }
+  for (const def of [...empty.values()]) if (empty.has(def.id)) attempt(def)
+  return repaired
 }
 
 export function prepareFrameHtml(

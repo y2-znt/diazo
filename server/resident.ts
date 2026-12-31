@@ -116,7 +116,10 @@ import {
   REPO_MAX_SEARCH_MATCHES,
   type RepoRequest,
 } from '../shared/localRepo.ts'
-import { lintAndStore } from './lint.ts'
+import { lintAndStore, lintFrame } from './lint.ts'
+import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, probeOwner, readOwnerCanvas } from './canvasOwner.ts'
+import { OwnerRunCanvas } from './ownerRun.ts'
+import { rustIsInFront } from './rustFront.ts'
 import type { FrameLint } from '../shared/slopRules.ts'
 
 /**
@@ -167,6 +170,16 @@ export function onFeedback(canvasId: string) {
   } else agentRunner.request(canvasId)
 }
 
+/** Rust answers now: a hung process still counts as in front. */
+async function ownerAnswers(): Promise<boolean> {
+  try {
+    await probeOwner()
+    return true
+  } catch (error) {
+    return !ownerUnavailable(error)
+  }
+}
+
 /** Work every agent that has something waiting, one at a time. Re-checking the
  *  queue between runs is what carries a card into its next pipeline stage.
  *  The runner calls it; each card, ask or review it takes is leased there. */
@@ -181,17 +194,38 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
   /* the canvas stays loaded for every run of the sweep, however long a
      model turn takes (store.evictIdle) */
   let release = () => {}
+  const retryLater = () => {
+    if (rustIsInFront()) setTimeout(() => onFeedback(canvasId), 5_000).unref()
+  }
   try {
     closeIdleReviews(canvasId)
     /* only a canvas with work is loaded: wake() sweeps every canvas a person
        can edit, and loading them all would undo the per-canvas load */
     if (!actions.pendingWorkAgents(canvasId).length) return
-    await store.load(canvasId)
-    release = store.hold(canvasId)
+    if (canvasOwnerRust()) {
+      if (!(await ownerAnswers())) return retryLater()
+      try {
+        await holdCanvasInOwner(canvasId, true)
+      } catch (error) {
+        if (ownerUnavailable(error)) return retryLater()
+      }
+      release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
+    } else {
+      await store.load(canvasId)
+      release = store.hold(canvasId)
+    }
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
+      if (canvasOwnerRust() && !(await ownerAnswers())) {
+        retryLater()
+        break
+      }
       const next = actions.pendingWorkAgents(canvasId).find((name) => !idle.has(name))
       if (!next) break
       const outcome = await runAgent(canvasId, next, stalled, runner)
+      if (outcome === 'owner-down') {
+        retryLater()
+        break
+      }
       if (outcome === 'idle') {
         idle.add(next)
         continue
@@ -423,6 +457,8 @@ interface RunState {
   chatDone?: boolean
   /** a plan card already went out this run — a second call is refused */
   planProposed?: boolean
+  /** the Rust owner this run reads and edits through under CANVAS_OWNER=rust */
+  owner?: OwnerRunCanvas
 }
 
 /** Who a review run is for: the person behind its first comment or feedback. */
@@ -464,7 +500,9 @@ export { tokenWritesIn } from './tools/tokens.ts'
  *  first claimed comment decides for the run. */
 export function placementFor(comment: ElementComment, canvas: Canvas | undefined): FramePlacement | undefined {
   if (isCanvasComment(comment)) return { pageId: comment.pageId, near: { x: comment.x, y: comment.y } }
-  const frame = comment.frameId ? store.getFrame(comment.frameId) : undefined
+  const frame = comment.frameId
+    ? (canvas?.frames.find((item) => item.id === comment.frameId) ?? store.getFrame(comment.frameId))
+    : undefined
   return frame && canvas ? { pageId: framePageId(canvas, frame) } : undefined
 }
 
@@ -504,7 +542,16 @@ const LINT_NOTE_ISSUES = 8
  *  phrase the result as a tool-result note the model reacts to. A lint that
  *  could not run says nothing — the work stands on the edit itself. */
 async function lintNote(frameId: string, actor: Actor, runState: RunState): Promise<string> {
-  const lint = await lintAndStore(frameId, actor)
+  let lint: FrameLint | undefined
+  if (runState.owner) {
+    const frame = runState.owner.frame(frameId)
+    if (frame) {
+      lint = await lintFrame(frame)
+      await runState.owner.lintFrame(frameId, lint)
+    }
+  } else {
+    lint = await lintAndStore(frameId, actor)
+  }
   if (!lint) return ''
   ;(runState.lintResults ??= new Map()).set(frameId, lint)
   if (lint.issues.length === 0) return `\nAnti-slop lint: clean (score ${lint.score}).`
@@ -547,7 +594,7 @@ function strategyFor(text: string, frames: NonNullable<ReturnType<typeof store.g
   )
 }
 
-type RunOutcome = 'ran' | 'idle' | 'no-model'
+type RunOutcome = 'ran' | 'idle' | 'no-model' | 'owner-down'
 
 /** Where a comment is pinned, for the kickoff: the element inside its frame
  *  (with the HTML it had at comment time), or a point on the canvas with the
@@ -637,6 +684,8 @@ export interface Session extends LoopHost {
   gate(tool: string): string | undefined
   /** run one tool call, without asking `gate` */
   runTool(block: Anthropic.ToolUseBlockParam): Promise<Anthropic.ToolResultBlockParam>
+  /** whether the run lost the Rust canvas owner while it was working */
+  ownerLost(): boolean
   /** what a restarted web process needs to carry on */
   save(): SavedSession
   /** let go: the ledger row, the presence, the frame binding. Once. */
@@ -708,7 +757,7 @@ export type SavedRunState = Omit<RunState, SetField | MapField | LiveField> &
   Record<SetField, string[]> & { rewriteDrafts: [string, string][]; lintResults: [string, FrameLint][] }
 
 function freezeState(state: RunState): SavedRunState {
-  const { chatAsks: _asks, asked: _asked, askedInThreads: _told, ...rest } = state
+  const { chatAsks: _asks, asked: _asked, askedInThreads: _told, owner: _owner, ...rest } = state
   return {
     ...rest,
     ...(Object.fromEntries(SET_FIELDS.map((field) => [field, [...(state[field] ?? [])]])) as Record<
@@ -745,6 +794,11 @@ function freshState(fields: Partial<RunState> & Pick<RunState, 'vision'>): RunSt
     arrangeWrites: 0,
     ...fields,
   }
+}
+
+/** The run's canvas: from the Rust owner snapshot under owner mode, else Node's store. */
+function ownerCanvas(runState: Pick<RunState, 'owner'>, canvasId: string): Canvas | undefined {
+  return runState.owner?.canvas ?? store.getCanvas(canvasId)
 }
 
 /** What a design session and a chat session share: presence, the ledger row,
@@ -926,9 +980,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
     over: canceled,
     gate,
     runTool,
+    ownerLost: () => Boolean(runState.owner?.unavailable),
 
     async attach() {
       await bindExecution(meter.id, runIds)
+      if (canvasOwnerRust()) runState.owner = await OwnerRunCanvas.load(canvasId, actor.name, actor.runId ?? meter.id)
       if (saved) for (const id of await writtenBy(meter.id, runIds)) runState.mutatedFrames.add(id)
       steps = await SaidSteps.of(runIds)
       drawnBefore = await drawnByCutAttempts(meter.id, runIds)
@@ -952,7 +1008,8 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
             : 'Picking up a card…',
       )
 
-      const canvas = store.getCanvas(canvasId)
+      const canvas = ownerCanvas(runState, canvasId)
+      if (comments[0]) runState.placement = placementFor(comments[0], canvas)
       /* demo frames (the Doop welcome show, seeded examples) are product
        content, not user work — hidden so agents never mistake them for
        the canvas's established style */
@@ -1019,7 +1076,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         ...comments.map((comment) => comment.text),
       ].join('\n')
       const urls = referencedUrls(workText)
-      const references = store.getReferences(canvasId)
+      const references = canvas?.references ?? (runState.owner ? [] : store.getReferences(canvasId))
       const referenceList =
         references.length > 0
           ? `\n\nPinned style references — designs humans marked "more like this"; they are the ground truth for this canvas's look:\n` +
@@ -1057,7 +1114,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       /* canvas design docs ride as a second system block with their own cache
          breakpoint: the role prefix stays cacheable across canvases, and the
          (rarely-changing) docs cache across the turns of a run */
-      const guidelineDocs = store.getGuidelines(canvasId)
+      const guidelineDocs = canvas?.guidelines ?? (runState.owner ? [] : store.getGuidelines(canvasId))
       const guidelinesBlock = guidelineDocs.length
         ? [
             {
@@ -1070,7 +1127,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         : []
       /* canvas skills: the list to pick from, plus the ones the work names
          as /name already loaded; it follows the asks, so it is not cached */
-      const skillsText = actions.skillsBrief(canvasId, workText)
+      const skillsText = actions.skillsBrief(canvasId, workText, canvas)
       const skillsBlock = skillsText ? [{ text: skillsText }] : []
       /* the canvas's custom fonts: which families exist, and that naming one
          is enough (the server adds the @font-face) */
@@ -1080,11 +1137,12 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       const fontsBlock = [{ text: `# Fonts\n${fontsText}` }]
       /* the canvas's design tokens: which exist, and that var(--name) is how
          a frame uses one (the server writes the values into the frame) */
-      const tokens = store.getTokens(canvasId)
+      const tokens = canvas?.tokens ?? (runState.owner ? [] : store.getTokens(canvasId))
+      const tokenThemes = canvas?.tokenThemes ?? (runState.owner ? [] : store.getTokenThemes(canvasId))
       const established = canvas ? existingStyle(canvas) : null
       const tokensBlock = [
         {
-          text: `# Design tokens\n${tokens.length ? tokensBrief(tokens, store.getTokenThemes(canvasId)) : established ? 'None yet: see Existing style.' : NO_TOKENS_BRIEF}`,
+          text: `# Design tokens\n${tokens.length ? tokensBrief(tokens, tokenThemes) : established ? 'None yet: see Existing style.' : NO_TOKENS_BRIEF}`,
         },
       ]
       /* a canvas that already has a look: what its frames share, so the run reuses it */
@@ -1108,7 +1166,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       /* a text-only model would otherwise chase tools whose whole value is
          pixels; steer its verification to the textual surfaces instead */
       /* the same catalog get_canvas gives a connected agent, so reuse is the first thing a run sees */
-      const componentDocs = store.getComponents(canvasId)
+      const componentDocs = canvas?.components ?? (runState.owner ? [] : store.getComponents(canvasId))
       const componentsBlock =
         componentDocs.length && canvas
           ? [
@@ -1202,6 +1260,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         `[resident] tool canvas=${canvasId} name=${block.name}${typeof target === 'string' ? ` frame=${target}` : ''}`,
       )
       const result = await runTool(block)
+      if (runState.owner?.unavailable) throw new Error(runState.owner.unavailable)
       const halt = turnOver() ?? runState.blockedWebsiteAccess
       return { result, done: everythingAsked(), ...(halt ? { halt } : {}) }
     },
@@ -1399,19 +1458,21 @@ async function drawnByCutAttempts(executionId: string, runIds: readonly string[]
 }
 
 /** Work a session to its end here: the loop, or the desktop app's own. */
-async function drive(session: Session): Promise<void> {
+async function drive(session: Session): Promise<'done' | 'owner-down'> {
   try {
     const job = await prepared(session)
-    if (!job) return
+    if (job === 'owner-down') return 'owner-down'
+    if (!job) return session.ownerLost() ? 'owner-down' : 'done'
     if (session.model.runHarness) await runHarness(job, session, session.model.runHarness)
     else await runLoop(job, session.model, session)
+    return session.ownerLost() ? 'owner-down' : 'done'
   } finally {
     session.close()
   }
 }
 
 /** The session's job; when it cannot be prepared its work fails, visibly. */
-async function prepared(session: Session): Promise<LoopJob | undefined> {
+async function prepared(session: Session): Promise<LoopJob | 'owner-down' | undefined> {
   try {
     await session.attach()
     return await session.prepare()
@@ -1420,7 +1481,7 @@ async function prepared(session: Session): Promise<LoopJob | undefined> {
     console.error('[resident] run errored', err)
     const message = err instanceof Error ? err.message : String(err)
     await session.settle({ end: 'crashed', turns: 0, summary: '', error: { kind: 'other', message } })
-    return undefined
+    return canvasOwnerRust() && ownerUnavailable(err) ? 'owner-down' : undefined
   }
 }
 
@@ -1541,7 +1602,7 @@ async function runAgent(
         openReview(canvasId, role.name, comments, claimed, true))
       : undefined
   if (reviewRun) await queueRunner.adopt(canvasId, [reviewRun.id])
-  await workDesign({
+  const outcome = await workDesign({
     canvasId,
     role,
     payer,
@@ -1553,7 +1614,7 @@ async function runAgent(
     ...(drawing ? { drawing } : {}),
     ...(reviewRun ? { reviewRun } : {}),
   })
-  return 'ran'
+  return outcome === 'owner-down' ? 'owner-down' : 'ran'
 }
 
 const startReview = (queued: Run | undefined) => queued && runs.moveRun(queued.id, 'running')
@@ -1578,7 +1639,7 @@ function openReview(
 }
 
 /** Work claimed design work here, a repository import's cards first. */
-async function workDesign(claim: DesignClaim): Promise<void> {
+async function workDesign(claim: DesignClaim): Promise<'done' | 'owner-down'> {
   const { canvasId } = claim
   const repoCards = claim.cards.filter(isRepoCard)
   const session = designSession(claim)
@@ -1594,10 +1655,10 @@ async function workDesign(claim: DesignClaim): Promise<void> {
     }
     if (claim.feedback.length === 0 && claim.comments.length === 0 && session.runIds.length === 0) {
       session.close(repoCards.every((c) => c.endedAt) ? 'done' : 'failed')
-      return
+      return 'done'
     }
   }
-  await drive(session)
+  return drive(session)
 }
 
 /** Why work queued for an account nobody connected fails. */
@@ -1702,8 +1763,10 @@ export const openSession = (claim: DesignClaim | ChatClaim): Session =>
   'asks' in claim ? chatSession(claim) : designSession(claim)
 
 /** Work a claimed run here, as inline does. */
-const workHere = (claim: DesignClaim | ChatClaim): Promise<void> =>
-  'asks' in claim ? drive(chatSession(claim)) : workDesign(claim)
+const workHere = async (claim: DesignClaim | ChatClaim): Promise<void> => {
+  if ('asks' in claim) await drive(chatSession(claim))
+  else await workDesign(claim)
+}
 
 /** A run nothing can work now is looked at again after this long, or as soon
  *  as something changes on its canvas (callWorkers). */
@@ -1712,8 +1775,14 @@ export const LATER_MS = 30_000
 /** Work one run this process's runner holds: in separate mode, one that only
  *  runs here (`web-only`). */
 export async function workRun({ id, canvasId }: Pick<LeaseRow, 'id' | 'canvasId'>, runner: Runner) {
-  await store.load(canvasId)
-  const release = store.hold(canvasId)
+  let release = () => {}
+  if (canvasOwnerRust()) {
+    await holdCanvasInOwner(canvasId, true).catch(() => {})
+    release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
+  } else {
+    await store.load(canvasId)
+    release = store.hold(canvasId)
+  }
   try {
     const claimed = await claimRun(id, true)
     if (claimed.status === 'claimed') await workHere(claimed.claim)
@@ -2391,6 +2460,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
     over: canceled,
     gate,
     runTool,
+    ownerLost: () => false,
 
     attach: () => bindExecution(meter.id, askRunIds),
 
@@ -2608,8 +2678,8 @@ async function runChat(
     stalled.add(key)
     return 'no-model'
   }
-  await drive(chatSession({ canvasId, role, payer, picked, actor, asks }))
-  return 'ran'
+  const outcome = await drive(chatSession({ canvasId, role, payer, picked, actor, asks }))
+  return outcome === 'owner-down' ? 'owner-down' : 'ran'
 }
 
 export type CommentOutcome = { ok: true; summary: string } | { ok: false; reason: string }
@@ -3029,7 +3099,12 @@ async function readableFrame(
   if (target !== canvasId && (!runState.payerId || !canReadCanvas(runState.payerId, target))) {
     return `canvas ${target} is not one the requester can read`
   }
-  const canvas = target === canvasId ? store.getCanvas(canvasId) : await store.load(target)
+  const canvas =
+    target === canvasId
+      ? (runState.owner?.canvas ?? store.getCanvas(canvasId))
+      : runState.owner
+        ? await readOwnerCanvas(target).catch(() => undefined)
+        : await store.load(target)
   const frame = canvas?.frames.find((f) => f.id === frameId)
   if (!frame) {
     return target === canvasId ? 'frame not found on this canvas' : `frame ${frameId} not found on canvas ${target}`
@@ -3052,9 +3127,11 @@ function residentContext(canvasId: string, actor: Actor, runState: RunState): To
     surface: 'resident',
     userId: runState.payerId,
     actor: () => actor,
-    canvas: (id) => (id === canvasId && store.getCanvas(canvasId)) || failure('canvas not found'),
+    owner: runState.owner,
+    canvas: (id) =>
+      (id === canvasId && (runState.owner?.canvas ?? store.getCanvas(canvasId))) || failure('canvas not found'),
     frame: (id) => {
-      const frame = store.getFrame(id)
+      const frame = runState.owner ? runState.owner.frame(id) : store.getFrame(id)
       return frame && frame.canvasId === canvasId ? frame : failure('frame not found on this canvas')
     },
     noCanvas: () => failure('canvas not found'),
@@ -3117,6 +3194,8 @@ export async function execTool(
   if (!checked.ok) return fail(checked.error)
 
   try {
+    /* people keep editing while the run works: each tool starts from the owner's current canvas */
+    await runState.owner?.refresh()
     /* a tool of the shared registry: its own handler, checked against its own input */
     const tool = sharedTool(block.name)
     if (tool) {
@@ -3181,7 +3260,7 @@ export async function execTool(
         )
       }
       case 'begin_frame_rewrite': {
-        const f = store.getFrame(input.frame_id)
+        const f = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
         if (!f || f.canvasId !== canvasId) return fail('frame not found on this canvas')
         runState.rewriteDrafts.set(input.frame_id, '')
         actions.agentOnFrame(canvasId, actor, f.id)
@@ -3190,7 +3269,7 @@ export async function execTool(
         )
       }
       case 'append_frame_rewrite': {
-        const f = store.getFrame(input.frame_id)
+        const f = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
         if (!f || f.canvasId !== canvasId) return fail('frame not found on this canvas')
         if (!runState.rewriteDrafts.has(input.frame_id)) return fail('no rewrite draft; call begin_frame_rewrite first')
         const raw = block.input as { chunk?: unknown }
@@ -3206,20 +3285,21 @@ export async function execTool(
         return ok(`appended ${raw.chunk.length} characters; draft is now ${draft.length} characters`)
       }
       case 'commit_frame_rewrite': {
-        const f = store.getFrame(input.frame_id)
+        const f = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
         if (!f || f.canvasId !== canvasId) return fail('frame not found on this canvas')
         const draft = runState.rewriteDrafts.get(input.frame_id)
         if (draft === undefined) return fail('no rewrite draft; call begin_frame_rewrite first')
         const html = completeHtml(draft)
         if (!html)
           return fail('rewrite draft is not a complete HTML document ending in </html>; append the missing content')
-        actions.updateFrame(input.frame_id, { html }, actor)
+        if (runState.owner) await runState.owner.setFrameHtml(input.frame_id, html)
+        else actions.updateFrame(input.frame_id, { html }, actor)
         runState.rewriteDrafts.delete(input.frame_id)
         runState.mutatedFrames.add(input.frame_id)
         runState.verifiedFrames.delete(input.frame_id)
         const lint = await lintNote(input.frame_id, actor, runState)
-        const written = store.getFrame(input.frame_id)
-        const reuse = written ? componentWriteNotes(written, { review: true }) : []
+        const written = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
+        const reuse = written && !runState.owner ? componentWriteNotes(written, { review: true }) : []
         return ok(
           [`committed ${html.length} characters — the new design is revealing to viewers now${lint}`, ...reuse].join(
             '\n',
@@ -3243,7 +3323,9 @@ export async function execTool(
       }
       case 'post_drift_finding': {
         const raw = block.input as { frame_id?: unknown; severity?: unknown; text?: unknown; x?: unknown; y?: unknown }
-        const frame = store.getFrame(String(raw.frame_id ?? ''))
+        const frame = runState.owner
+          ? runState.owner.frame(String(raw.frame_id ?? ''))
+          : store.getFrame(String(raw.frame_id ?? ''))
         if (!frame || frame.canvasId !== canvasId) return fail('no such frame on this canvas')
         if ((runState.driftFindings ?? 0) >= MAX_DRIFT_FINDINGS)
           return fail(

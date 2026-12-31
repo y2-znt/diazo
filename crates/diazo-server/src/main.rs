@@ -1,0 +1,667 @@
+mod password;
+
+use std::{
+    env,
+    error::Error,
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::Router;
+use diazo_server::{
+    access::Access,
+    agent_default::AgentDefault,
+    agent_keys::AgentKeys,
+    canvas_access::CanvasAccess,
+    canvas_content::ContentRoutes,
+    canvas_design::DesignRoutes,
+    canvas_edits::CanvasEdits,
+    canvas_frames::FrameRoutes,
+    canvas_lifecycle::{CanvasLifecycle, Events},
+    canvas_load::CanvasLoad,
+    canvas_owner::CanvasOwner,
+    canvas_route::CanvasRoute,
+    canvases::Canvases,
+    database::Database,
+    front::Parts,
+    history::History,
+    local_agents::LocalAgents,
+    mcp_connections::McpConnections,
+    mcp_metadata::McpMetadata,
+    model_accounts::ModelAccounts,
+    node::Node,
+    notifications::Notifications,
+    preferences::Preferences,
+    rooms::Rooms,
+    serve::{HEADERS_TIMEOUT, serve},
+    session::{Sessions, Settings},
+    session_writes::SessionWrites,
+    workspaces::Workspaces,
+};
+use socket2::SockRef;
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::oneshot,
+    time::sleep,
+};
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+/// Next to the Node server (4400) and the Gemini cloud worker (4401).
+const DEFAULT_PORT: u16 = 4410;
+
+/// How long open requests may take to finish once asked to stop.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// Connections that may wait to be accepted, as for `TcpListener::bind`.
+const BACKLOG: u32 = 1024;
+
+/// Bytes of canvases to keep.
+const CANVASES: usize = 128 * 1024 * 1024;
+
+/// A canvas left unused this long leaves the owner's memory, as in Node.
+const CANVAS_IDLE_MS: u64 = 10 * 60_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasMode {
+    Node,
+    Rust,
+}
+
+fn canvas_mode() -> Result<CanvasMode, Failure> {
+    match variable("CANVAS_OWNER")?.as_deref() {
+        None | Some("node") => Ok(CanvasMode::Node),
+        Some("rust") => Ok(CanvasMode::Rust),
+        Some(other) => Err(format!("CANVAS_OWNER is not node or rust: {other}").into()),
+    }
+}
+
+fn main() -> Result<(), Failure> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--password-worker")) {
+        return password::run();
+    }
+    serve_http()
+}
+
+/// The local trial settings only work in a debug build outside production.
+fn check_trial_settings(
+    debug: bool,
+    production: bool,
+    writes: Option<&str>,
+    preview: Option<&str>,
+    load: Option<&str>,
+    edits: Option<&str>,
+    owner: Option<&str>,
+) -> Result<(), Failure> {
+    for (name, value) in [
+        ("DIAZO_TEST_SESSION_WRITES", writes),
+        ("DIAZO_TEST_SESSION_PREVIEW", preview),
+        ("DIAZO_TEST_CANVAS_LOAD", load),
+        ("DIAZO_TEST_CANVAS_EDITS", edits),
+        ("DIAZO_TEST_CANVAS_OWNER", owner),
+    ] {
+        if value == Some("1") && (!debug || production) {
+            return Err(
+                format!("{name} is only available in a debug build outside production").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn serve_http() -> Result<(), Failure> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preflight")) {
+        return preflight().await;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--migrate")) {
+        return migrate().await;
+    }
+    let production = variable("NODE_ENV")?.as_deref() == Some("production");
+    let mode = canvas_mode()?;
+    let owner_mode = matches!(mode, CanvasMode::Rust);
+    if owner_mode && variable("NODE_SERVER_URL")?.is_none() {
+        return Err(
+            "CANVAS_OWNER=rust needs NODE_SERVER_URL, a database and CANVAS_VERSIONS_FILE".into(),
+        );
+    }
+    check_trial_settings(
+        cfg!(debug_assertions),
+        production,
+        variable("DIAZO_TEST_SESSION_WRITES")?.as_deref(),
+        variable("DIAZO_TEST_SESSION_PREVIEW")?.as_deref(),
+        variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref(),
+        variable("DIAZO_TEST_CANVAS_EDITS")?.as_deref(),
+        variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref(),
+    )?;
+    let port = match env::var("PORT") {
+        Ok(value) => value
+            .parse()
+            .map_err(|_| format!("PORT is not a port number: {value}"))?,
+        Err(env::VarError::NotPresent) => DEFAULT_PORT,
+        Err(error) => return Err(error.into()),
+    };
+    // Said on the line that says it listens: Node then writes what Rust would.
+    let mut left = "";
+    let mailer_configured = variable("SMTP_HOST")?.is_some();
+    let billing_enabled =
+        variable("BILLING_ENABLED")?.is_some() || variable("STRIPE_SECRET_KEY")?.is_some();
+    // In front it takes the place of Node, which listens on every address.
+    let (listener, app) = match variable("NODE_SERVER_URL")? {
+        Some(url) => {
+            let versions = match variable("CANVAS_VERSIONS_FILE")? {
+                Some(versions) => Some(PathBuf::from(versions)),
+                None if owner_mode => {
+                    return Err("CANVAS_OWNER=rust needs CANVAS_VERSIONS_FILE".into());
+                }
+                None => None,
+            };
+            let mut parts = match versions {
+                Some(versions) => {
+                    let rooms = Rooms::new(&url, versions.clone())?;
+                    let node = Arc::new(Node::new(&url, versions.clone()));
+                    let core = match core() {
+                        Ok(core) => {
+                            let url = variable("DATABASE_URL")?.unwrap_or_default();
+                            let ssl = variable("PGSSLMODE")?;
+                            match diazo_server::migrations::apply(&url, ssl.as_deref()).await {
+                                Ok(0) => Some(core),
+                                Ok(applied) => {
+                                    eprintln!("[db] applied {applied} migration(s)");
+                                    Some(core)
+                                }
+                                Err(error) if error.unavailable() && !owner_mode => {
+                                    eprintln!("database left to node: {error}");
+                                    left = ", database left to node";
+                                    None
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("database left to node: {error}");
+                            left = ", database left to node";
+                            if owner_mode {
+                                return Err(error);
+                            }
+                            None
+                        }
+                    };
+                    let model_accounts = core
+                        .as_ref()
+                        .map(|core| {
+                            ModelAccounts::new(
+                                Arc::clone(&core.database),
+                                &variable("SECRETS_ENCRYPTION_KEYS")?.unwrap_or_default(),
+                                versions.clone(),
+                            )
+                            .map(Arc::new)
+                            .map_err(Failure::from)
+                        })
+                        .transpose()?;
+                    let session_preview = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_SESSION_PREVIEW")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| core.sessions.clone())
+                    } else {
+                        None
+                    };
+                    let session_writes = if cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_SESSION_WRITES")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| {
+                            SessionWrites::new(Arc::clone(&core.database), versions.clone())
+                        })
+                    } else {
+                        None
+                    };
+                    let owner_trial = cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_OWNER")?.as_deref() == Some("1");
+                    let canvas_routes = owner_mode || owner_trial;
+                    let canvas_access = if canvas_routes {
+                        core.as_ref().map(|core| {
+                            Arc::new(CanvasAccess::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                versions.clone(),
+                            ))
+                        })
+                    } else {
+                        None
+                    };
+                    let events = Events::new(Arc::clone(&node));
+                    let canvas_owner = if canvas_routes {
+                        let idle = Duration::from_millis(canvas_idle_ms()?);
+                        let burst_idle = Duration::from_millis(canvas_burst_idle_ms()?);
+                        let base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
+                        core.as_ref().map(|core| {
+                            Arc::new(CanvasOwner::serving(
+                                Arc::clone(&core.database),
+                                versions.clone(),
+                                idle,
+                                (!owner_mode).then(|| Arc::clone(&node)),
+                                burst_idle,
+                                base_url,
+                                (!owner_mode).then(|| Arc::clone(&events)),
+                                owner_mode,
+                            ))
+                        })
+                    } else {
+                        None
+                    };
+                    let frame_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => {
+                            Some(FrameRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
+                        _ => None,
+                    };
+                    let canvas_lifecycle = if canvas_routes {
+                        core.as_ref()
+                            .zip(canvas_owner.as_ref())
+                            .map(|(core, owner)| {
+                                Arc::new(CanvasLifecycle::new(
+                                    Arc::clone(&core.database),
+                                    Arc::clone(&node),
+                                    Arc::clone(owner),
+                                    core.sessions.clone(),
+                                    versions.clone(),
+                                    billing_enabled,
+                                    (!owner_mode).then(|| Arc::clone(&events)),
+                                ))
+                            })
+                    } else {
+                        None
+                    };
+                    let design_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => {
+                            Some(DesignRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
+                        _ => None,
+                    };
+                    let content_routes = match (&canvas_owner, &canvas_access) {
+                        (Some(owner), Some(access)) => {
+                            Some(ContentRoutes::new(Arc::clone(owner), Arc::clone(access)))
+                        }
+                        _ => None,
+                    };
+                    let load_trial = !owner_mode
+                        && cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_LOAD")?.as_deref() == Some("1");
+                    let canvas_load = if owner_mode || load_trial {
+                        core.as_ref().map(|core| {
+                            CanvasLoad::new(
+                                Arc::clone(&core.database),
+                                access(
+                                    core.sessions.clone(),
+                                    Arc::clone(&node),
+                                    canvas_access.clone(),
+                                ),
+                                versions.clone(),
+                                canvas_owner.clone(),
+                                owner_mode,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let canvas_edits = if !owner_mode
+                        && canvas_owner.is_none()
+                        && cfg!(debug_assertions)
+                        && !production
+                        && variable("DIAZO_TEST_CANVAS_EDITS")?.as_deref() == Some("1")
+                    {
+                        core.as_ref().map(|core| {
+                            CanvasEdits::new(Arc::clone(&core.database), versions.clone())
+                        })
+                    } else {
+                        None
+                    };
+                    let canvases = core
+                        .as_ref()
+                        .map(|core| canvas_route(&node, core, &canvas_access, !owner_mode));
+                    Parts {
+                        strict_canvas: owner_mode,
+                        rooms: Some(rooms),
+                        session_preview,
+                        session_writes,
+                        canvas_load,
+                        canvas_edits,
+                        canvas_lifecycle,
+                        canvas_owner: canvas_owner.clone(),
+                        frame_routes,
+                        design_routes,
+                        content_routes,
+                        canvas_access: canvas_access.clone(),
+                        canvases,
+                        preferences: core.as_ref().map(|core| {
+                            Preferences::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                versions.clone(),
+                            )
+                        }),
+                        notifications: core.as_ref().map(|core| {
+                            Notifications::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                mailer_configured,
+                            )
+                        }),
+                        local_agents: core.as_ref().map(|core| {
+                            LocalAgents::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
+                            )
+                        }),
+                        agent_default: core.as_ref().map(|core| {
+                            AgentDefault::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
+                            )
+                        }),
+                        agent_keys: core.as_ref().map(|core| {
+                            AgentKeys::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                versions.clone(),
+                            )
+                        }),
+                        model_accounts,
+                        mcp_metadata: None,
+                        mcp_connections: if cfg!(debug_assertions)
+                            && !production
+                            && variable("DIAZO_TEST_MCP_CONNECTIONS")?.as_deref() == Some("1")
+                        {
+                            core.as_ref().map(|core| {
+                                McpConnections::new(
+                                    Arc::clone(&core.database),
+                                    core.sessions.clone(),
+                                )
+                            })
+                        } else {
+                            None
+                        },
+                        workspaces: core.as_ref().map(|core| {
+                            Workspaces::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                Arc::clone(&node),
+                                versions.clone(),
+                                billing_enabled,
+                                mailer_configured,
+                                production,
+                            )
+                            .with_canvas_owner(canvas_owner)
+                        }),
+                    }
+                }
+                None => Parts::default(),
+            };
+            if cfg!(debug_assertions)
+                && !production
+                && variable("DIAZO_TEST_MCP_METADATA")?.as_deref() == Some("1")
+            {
+                parts.mcp_metadata = variable("BETTER_AUTH_URL")?
+                    .as_deref()
+                    .and_then(McpMetadata::new);
+            }
+            if let Some(workspaces) = &parts.workspaces {
+                workspaces.start();
+            }
+            if let Some(accounts) = parts.model_accounts.clone() {
+                tokio::spawn(async move {
+                    if accounts.reseal().await.is_err() {
+                        eprintln!("model accounts could not be resealed");
+                    }
+                });
+            }
+            let app = diazo_server::front::router(&url, parts)
+                .map_err(|reason| format!("NODE_SERVER_URL: {reason}"))?;
+            (bind_everywhere(port).await?, app)
+        }
+        None => (TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?, app()),
+    };
+    // Before the line below: whoever reads it may stop the server at once.
+    let shutdown = shutdown_signal()?;
+    println!("diazo-server http://{}{left}", listener.local_addr()?);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = serve(listener, app, HEADERS_TIMEOUT, async {
+        let _ = stopped.await;
+    });
+    let drained = async {
+        shutdown.await;
+        let _ = stop.send(());
+        sleep(DRAIN).await;
+    };
+    tokio::select! {
+        () = server => {},
+        () = drained => eprintln!("requests still open after {DRAIN:?}, stopping anyway"),
+    }
+    Ok(())
+}
+
+/// `diazo-server --migrate`: applies the pending Drizzle migrations and exits.
+async fn migrate() -> Result<(), Failure> {
+    let url = variable("DATABASE_URL")?.ok_or("DATABASE_URL is not set")?;
+    let ssl = variable("PGSSLMODE")?;
+    let applied = diazo_server::migrations::apply(&url, ssl.as_deref()).await?;
+    eprintln!("diazo-server: {applied} migration(s) applied");
+    Ok(())
+}
+
+/// `diazo-server --preflight`: read-only load of every canvas in Postgres.
+async fn preflight() -> Result<(), Failure> {
+    let url = variable("DATABASE_URL")?.ok_or("DATABASE_URL is not set")?;
+    let database = Arc::new(diazo_server::database::Database::new(
+        &url,
+        variable("PGSSLMODE")?.as_deref(),
+    )?);
+    let base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
+    let (total, refused) = diazo_server::canvas_owner::preflight(&database, &base_url).await?;
+    let refused: Vec<_> = refused
+        .iter()
+        .map(|(canvas, reason)| serde_json::json!({ "canvas": canvas, "reason": reason }))
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({ "ok": refused.is_empty(), "canvases": total, "refused": refused })
+    );
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} canvas(es) refused by Rust", refused.len()).into())
+    }
+}
+
+fn canvas_idle_ms() -> Result<u64, Failure> {
+    match variable("CANVAS_IDLE_MS")? {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("CANVAS_IDLE_MS is not a number of milliseconds: {value}").into()),
+        None => Ok(CANVAS_IDLE_MS),
+    }
+}
+
+/// Test-only window for open version bursts; two minutes when unset.
+fn canvas_burst_idle_ms() -> Result<u64, Failure> {
+    match variable("DIAZO_TEST_BURST_IDLE_MS")? {
+        Some(value) => value.parse().map_err(|_| {
+            format!("DIAZO_TEST_BURST_IDLE_MS is not a number of milliseconds: {value}").into()
+        }),
+        None => Ok(120_000),
+    }
+}
+
+/// An empty variable is one that is not set, as for Node.
+fn variable(name: &str) -> Result<Option<String>, Failure> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        // Its own message repeats the value, and it may be a secret.
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8").into()),
+    }
+}
+
+/// What Rust writes needs Postgres and the sessions Node signs; without them,
+/// Node keeps every route and answers them as before.
+struct Core {
+    database: Arc<Database>,
+    sessions: Sessions,
+}
+
+/// `None` when a setting is missing or wrong: the error says which.
+fn core() -> Result<Core, Failure> {
+    let needed = |name: &str| -> Result<String, Failure> {
+        Ok(variable(name)?.ok_or_else(|| format!("{name} is not set"))?)
+    };
+    let database = Arc::new(Database::new(
+        &needed("DATABASE_URL")?,
+        variable("PGSSLMODE")?.as_deref(),
+    )?);
+    let secret = needed("BETTER_AUTH_SECRET")?;
+    let origin = needed("BETTER_AUTH_URL")?;
+    let sessions = Sessions::new(
+        Arc::clone(&database),
+        &Settings {
+            secret: &secret,
+            origin: &origin,
+        },
+    );
+    Ok(Core { database, sessions })
+}
+
+fn canvas_route(
+    node: &Arc<Node>,
+    core: &Core,
+    canvas_access: &Option<Arc<CanvasAccess>>,
+    proxy: bool,
+) -> CanvasRoute {
+    CanvasRoute {
+        access: access(
+            core.sessions.clone(),
+            Arc::clone(node),
+            canvas_access.clone(),
+        ),
+        canvases: proxy.then(|| Canvases::new(Arc::clone(node), CANVASES)),
+        history: History(Arc::clone(&core.database)),
+    }
+}
+
+/// Roles from Postgres when the trial decides them, otherwise from Node.
+fn access(sessions: Sessions, node: Arc<Node>, canvas_access: Option<Arc<CanvasAccess>>) -> Access {
+    match canvas_access {
+        Some(canvas_access) => Access::deciding(sessions, node, canvas_access),
+        None => Access::new(sessions, node),
+    }
+}
+
+/// IPv6 and IPv4 at once, or IPv4 alone where there is no IPv6.
+async fn bind_everywhere(port: u16) -> io::Result<TcpListener> {
+    match bind_both(port) {
+        Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+        }
+        bound => bound,
+    }
+}
+
+/// Windows, and a Linux with `net.ipv6.bindv6only`, keep IPv4 out unless told
+/// otherwise. Node tells them too.
+fn bind_both(port: u16) -> io::Result<TcpListener> {
+    let socket = TcpSocket::new_v6()?;
+    SockRef::from(&socket).set_only_v6(false)?;
+    // As `TcpListener::bind` does. On Windows, it would let two servers share a port.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind((Ipv6Addr::UNSPECIFIED, port).into())?;
+    socket.listen(BACKLOG)
+}
+
+fn app() -> Router {
+    let app = diazo_server::app();
+    // With a bucket the images are not on this disk: only Node can answer.
+    let bucket = env::var_os("BUCKET").is_some_and(|name| !name.is_empty());
+    if bucket {
+        app
+    } else {
+        app.merge(diazo_server::backgrounds::router("data/assets"))
+    }
+}
+
+/// Listens from the moment it is called, and resolves on Ctrl+C or on the
+/// SIGTERM a container runtime sends.
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        interrupt.recv().await;
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn ipv4_and_ipv6_both_reach_it() -> io::Result<()> {
+        let listener = bind_everywhere(0).await?;
+        let port = listener.local_addr()?.port();
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        if listener.local_addr()?.is_ipv6() {
+            TcpStream::connect((Ipv6Addr::LOCALHOST, port)).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trial_settings_need_a_debug_build_outside_production() {
+        assert!(
+            check_trial_settings(
+                true,
+                false,
+                Some("1"),
+                Some("1"),
+                Some("1"),
+                Some("1"),
+                Some("1")
+            )
+            .is_ok()
+        );
+        assert!(check_trial_settings(true, false, Some(""), None, None, None, None).is_ok());
+        assert!(check_trial_settings(false, false, Some("1"), None, None, None, None).is_err());
+        assert!(check_trial_settings(true, true, Some("1"), None, None, None, None).is_err());
+        assert!(check_trial_settings(false, false, None, Some("1"), None, None, None).is_err());
+        assert!(check_trial_settings(false, false, None, None, Some("1"), None, None).is_err());
+        assert!(check_trial_settings(true, true, None, None, Some("1"), None, None).is_err());
+        assert!(check_trial_settings(true, false, None, None, None, Some("1"), None).is_ok());
+        assert!(check_trial_settings(false, false, None, None, None, Some("1"), None).is_err());
+        assert!(check_trial_settings(true, true, None, None, None, Some("1"), None).is_err());
+        assert!(check_trial_settings(true, false, None, None, None, None, Some("1")).is_ok());
+        assert!(check_trial_settings(false, false, None, None, None, None, Some("1")).is_err());
+        assert!(check_trial_settings(true, true, None, None, None, None, Some("1")).is_err());
+    }
+}

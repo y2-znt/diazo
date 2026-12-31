@@ -113,12 +113,26 @@ const nonNegativeInt = int(0)
 const schema = {
   NODE_ENV: str({ choices: ['development', 'test', 'production'], default: 'development' }),
   PORT: port({ default: 4400 }),
+  RUST_SERVER_URL: origin({ default: undefined }),
+  RUST_SERVER_BIN: str({ default: undefined }),
+  /* node (default) or rust: which server owns every canvas at boot (ADR 0019). */
+  CANVAS_OWNER: str({ choices: ['node', 'rust'], default: 'node' }),
+  CANVAS_VERSIONS_FILE: str({ default: undefined }),
   /* the interface language for anyone who has not picked one in Settings */
   DEFAULT_LOCALE: str({ choices: LOCALES, default: FALLBACK_LOCALE }),
   /* unset = embedded Postgres (PGlite) under ./data/pg */
   DATABASE_URL: str({ default: undefined }),
+  /* node-postgres reads it by itself, for an address without `sslmode` */
+  PGSSLMODE: str({ default: undefined }),
+  /* the folder with `postgres` and `initdb`: used instead of PGlite (ADR 0018) */
+  EMBEDDED_POSTGRES_BIN: str({ default: undefined }),
 
   /* ---------------------------------------------------------- auth */
+  DIAZO_TEST_PASSWORD_BIN: str({ default: undefined }),
+  DIAZO_TEST_SESSION_WRITES: bool({ default: false }),
+  DIAZO_TEST_CANVAS_LOAD: bool({ default: false }),
+  DIAZO_TEST_CANVAS_EDITS: bool({ default: false }),
+  DIAZO_TEST_CANVAS_OWNER: bool({ default: false }),
   BETTER_AUTH_SECRET: str({
     devDefault: 'doop-dev-secret-not-for-production',
     desc: 'Signs sessions and OAuth tokens; must be set in production',
@@ -418,7 +432,20 @@ function parse() {
      something other than production; doop treats an unset NODE_ENV as
      development (bun run dev, the test harness), so say so */
   source.NODE_ENV ??= 'development'
-  return cleanEnv(source, schema, { reporter })
+  const parsed = cleanEnv(source, schema, { reporter })
+  if (
+    parsed.isProduction &&
+    (parsed.DIAZO_TEST_SESSION_WRITES ||
+      parsed.DIAZO_TEST_PASSWORD_BIN ||
+      parsed.DIAZO_TEST_CANVAS_LOAD ||
+      parsed.DIAZO_TEST_CANVAS_EDITS ||
+      parsed.DIAZO_TEST_CANVAS_OWNER)
+  ) {
+    throw new Error(
+      'DIAZO_TEST_SESSION_WRITES, DIAZO_TEST_PASSWORD_BIN, DIAZO_TEST_CANVAS_LOAD, DIAZO_TEST_CANVAS_EDITS and DIAZO_TEST_CANVAS_OWNER are only available outside production',
+    )
+  }
+  return parsed
 }
 
 export type Env = ReturnType<typeof parse>

@@ -2,6 +2,8 @@ import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-o
 import { nanoid } from 'nanoid'
 import { z } from 'zod'
 import { db, type Db } from '../db/index.ts'
+import { writesSealed } from '../db/writeLog.ts'
+import { beginCanvasWork } from '../canvasDrain.ts'
 import { canvases, tasks, slackInstallations, slackSessions } from '../db/schema.ts'
 import { isBanned } from '../auth.ts'
 import { store } from '../store.ts'
@@ -459,17 +461,24 @@ function stopPublishedCards(rows: Session[], reason: string) {
 
 /** Remove the installation for a Doop user, cancelling its queued work. */
 export async function disconnectAgent(userId: string) {
+  const rows = await db.transaction((tx) => disconnectAgentIn(tx, userId))
+  stopDisconnectedAgent(rows)
+}
+
+/** The same writes inside a caller's transaction (account deletion). */
+export async function disconnectAgentIn(tx: Pick<Db, 'select' | 'update' | 'delete'>, userId: string) {
   const reason = 'The Slack agent was disconnected.'
   // Taking the same installation lock as dispatch prevents post-disconnect queueing.
-  const rows = await db.transaction(async (tx) => {
-    const [row] = await tx.select().from(slackInstallations).where(eq(slackInstallations.userId, userId)).for('update')
-    if (!row) return []
-    const stopped = await cancelStoredSessions(tx, row.teamId, reason)
-    await tx.update(slackSessions).set({ reported: true }).where(eq(slackSessions.teamId, row.teamId))
-    await tx.delete(slackInstallations).where(eq(slackInstallations.teamId, row.teamId))
-    return stopped
-  })
-  stopPublishedCards(rows, reason)
+  const [row] = await tx.select().from(slackInstallations).where(eq(slackInstallations.userId, userId)).for('update')
+  if (!row) return []
+  const stopped = await cancelStoredSessions(tx, row.teamId, reason)
+  await tx.update(slackSessions).set({ reported: true }).where(eq(slackSessions.teamId, row.teamId))
+  await tx.delete(slackInstallations).where(eq(slackInstallations.teamId, row.teamId))
+  return stopped
+}
+
+export function stopDisconnectedAgent(rows: Session[]) {
+  stopPublishedCards(rows, 'The Slack agent was disconnected.')
 }
 
 /** Slack told us the app was uninstalled or its tokens revoked. */
@@ -480,24 +489,31 @@ export async function disconnectTeam(teamId: string) {
 
 /** Durable inbox/outbox: retries notifications, never automatically re-runs a failed design. */
 export async function tickSlack() {
-  await db
-    .update(slackSessions)
-    .set({
-      status: 'failed',
-      error: 'Diazo restarted before the design was queued. Mention @Diazo again.',
-      updatedAt: Date.now(),
-    })
-    .where(and(eq(slackSessions.status, 'preparing'), lt(slackSessions.updatedAt, Date.now() - 120_000)))
-  const rows = await selectDue()
-  for (const row of rows) {
-    await processSession(row).catch(async () => {
-      // Back off on provider failures without ever replaying the design job.
-      await db
-        .update(slackSessions)
-        .set({ nextAttemptAt: Date.now() + 60_000 })
-        .where(eq(slackSessions.id, row.id))
-      console.warn('[slack] session update deferred', row.id)
-    })
+  if (writesSealed()) return
+  const release = beginCanvasWork()
+  if (!release) return
+  try {
+    await db
+      .update(slackSessions)
+      .set({
+        status: 'failed',
+        error: 'Diazo restarted before the design was queued. Mention @Diazo again.',
+        updatedAt: Date.now(),
+      })
+      .where(and(eq(slackSessions.status, 'preparing'), lt(slackSessions.updatedAt, Date.now() - 120_000)))
+    const rows = await selectDue()
+    for (const row of rows) {
+      await processSession(row).catch(async () => {
+        // Back off on provider failures without ever replaying the design job.
+        await db
+          .update(slackSessions)
+          .set({ nextAttemptAt: Date.now() + 60_000 })
+          .where(eq(slackSessions.id, row.id))
+        console.warn('[slack] session update deferred', row.id)
+      })
+    }
+  } finally {
+    release()
   }
 }
 

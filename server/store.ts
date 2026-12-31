@@ -3,14 +3,18 @@ import type { LibraryInfo } from '../shared/library.ts'
 import type { CanvasSkill } from '../shared/skills.ts'
 import { nanoid } from 'nanoid'
 import { canvasPages, copyPageName, pageFrames, samePages } from '../shared/pages.ts'
+import { canvasChanged } from './canvasVersions.ts'
+import { canvasWritesNotAllowedHere } from './canvasOwnerMode.ts'
 import * as persist from './db/persist.ts'
-import type { LinkAccess } from '../shared/canvasRole.ts'
+import { storedLinkAccess, type LinkAccess } from '../shared/canvasRole.ts'
+import { isCommunityCategory } from '../shared/types.ts'
 import { MAX_GUIDES } from '../shared/guides.ts'
 import { remapCompositionRefs, type Composition } from '../shared/motion.ts'
 import { remapFrameTargets } from '../shared/prototype.ts'
 import type { ComponentDef } from '../shared/components.ts'
 import { byStack, frontOf, stackOf } from '../shared/frameStack.ts'
 import { htmlLoaded, setHtml, setHtmlMissHandler, unloadHtml, withHtml } from './frameHtml.ts'
+import { repairEmptyComponents } from './components.ts'
 import type { DesignToken } from '../shared/designTokens.ts'
 import type {
   Canvas,
@@ -90,6 +94,12 @@ class Store {
   private loading = new Map<string, Promise<void>>()
   /** canvases an agent run or job is working on, counted */
   private holds = new Map<string, number>()
+  /** canvases whose secrets an account deletion is emptying: no one can join
+   *  or file them elsewhere meanwhile, or they would stay without their keys */
+  private closing = new Set<string>()
+  /** copies whose first write has not landed yet: not readable yet, but an
+   *  account deletion has to find them */
+  private copies = new Map<string, Canvas>()
   /** rooms, agents and streams the store cannot see (wired by index.ts) */
   private inUse: (canvasId: string) => boolean = () => false
   private canvasListeners: CanvasEventListener[] = []
@@ -115,7 +125,7 @@ class Store {
         if (!f.pageId || !c.pages.some((page) => page.id === f.pageId)) {
           f.pageId = c.pages[0]!.id
           if (htmlLoaded(f)) persist.saveFrame(f, true)
-          else persist.saveFramePage(f.id, f.pageId)
+          else persist.saveFramePage(c.id, f.id, f.pageId)
         }
         this.frameIndex.set(f.id, c.id)
       }
@@ -166,6 +176,7 @@ class Store {
       if (html === undefined) console.error('[store] frame has no stored html', frame.id)
       setHtml(frame, html ?? '')
     }
+    repairEmptyComponents(canvas)
     this.loaded.set(canvasId, Date.now())
   }
 
@@ -346,6 +357,11 @@ class Store {
     return [...this.canvases.values()]
   }
 
+  /** Copies still being written, for account deletion only. */
+  pendingCanvases(): Canvas[] {
+    return [...this.copies.values()]
+  }
+
   listAllCanvases(limit = 200) {
     const all = [...this.canvases.values()].sort((a, b) => b.updatedAt - a.updatedAt)
     return {
@@ -359,6 +375,7 @@ class Store {
   }
 
   createCanvas(name: string, ownerId?: string, workspaceId?: string): Canvas {
+    canvasWritesNotAllowedHere()
     const now = Date.now()
     const canvas: Canvas = { id: nanoid(10), name, ownerId, createdAt: now, updatedAt: now, frames: [] }
     if (workspaceId) canvas.workspaceId = workspaceId
@@ -381,6 +398,7 @@ class Store {
     by: string,
     options: { name?: string; dropDemo?: boolean; workspaceId?: string } = {},
   ): Promise<Canvas | undefined> {
+    canvasWritesNotAllowedHere()
     const source = await this.load(id)
     if (!source) return undefined
     const now = Date.now()
@@ -457,7 +475,22 @@ class Store {
           }
         : {}),
     }
-    await persist.saveCanvasCopy(canvas)
+    /* kept apart until durable: an account deletion running meanwhile finds
+       it in `pendingCanvases` and takes it, but no one can list it, rename it
+       or add a key to it before its rows exist */
+    this.copies.set(canvas.id, canvas)
+    try {
+      await persist.saveCanvasCopy(canvas)
+    } catch (error) {
+      if (this.copies.get(canvas.id) === canvas) this.copies.delete(canvas.id)
+      throw error
+    }
+    if (this.copies.get(canvas.id) !== canvas || this.closing.has(canvas.id)) {
+      this.copies.delete(canvas.id)
+      await persist.forgetCanvasCopy(canvas.id)
+      throw new Error('this account was deleted')
+    }
+    this.copies.delete(canvas.id)
     this.canvases.set(canvas.id, canvas)
     this.loaded.set(canvas.id, Date.now())
     for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
@@ -560,6 +593,7 @@ class Store {
     if (guides.length) canvas.guides = [...(canvas.guides ?? []), ...guides]
     if (composition) canvas.compositions = [...(canvas.compositions ?? []), composition]
     canvas.updatedAt = Math.max(canvas.updatedAt, now)
+    canvasChanged(canvasId)
     if (!samePages(canvas.pages, next) || copied) persist.saveCanvas(canvas)
     return { source, page, pages: canvas.pages, frames, guides, composition }
   }
@@ -733,14 +767,31 @@ class Store {
     return this.canvases.get(id)
   }
 
-  /** Remove a canvas and its frames from memory + database. */
-  deleteCanvas(id: string): Canvas | undefined {
+  /** An account deletion is emptying this canvas's secrets: once they are
+   *  gone the canvas must go too, not stay without them. */
+  beginCanvasDeletion(id: string) {
+    this.closing.add(id)
+  }
+
+  cancelCanvasDeletion(id: string) {
+    this.closing.delete(id)
+  }
+
+  /** Remove a canvas and its frames from memory, and from the database when
+   *  `write` is true (account deletion deleted the rows in its transaction). */
+  deleteCanvas(id: string, write = true): Canvas | undefined {
+    this.closing.delete(id)
+    const pending = this.copies.get(id)
+    if (pending) {
+      this.copies.delete(id)
+      return pending
+    }
     const c = this.canvases.get(id)
     if (!c) return undefined
     for (const f of c.frames) this.frameIndex.delete(f.id)
     this.canvases.delete(id)
     this.loaded.delete(id)
-    persist.deleteCanvas(id)
+    if (write) persist.deleteCanvas(id)
     this.emitCanvasEvent({ kind: 'deleted', canvasId: id })
     return c
   }
@@ -773,7 +824,7 @@ class Store {
    *  toggles this is not a design edit, so updatedAt stays put. */
   setWorkspace(id: string, workspaceId: string | undefined): Canvas | undefined {
     const c = this.canvases.get(id)
-    if (!c) return undefined
+    if (!c || this.closing.has(id)) return undefined
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
     persist.saveCanvas(c)
@@ -842,7 +893,8 @@ class Store {
   /** Invite a user to collaborate. Idempotent; the owner is never listed. */
   addMember(canvasId: string, userId: string, addedBy: string): Canvas | undefined {
     const c = this.canvases.get(canvasId)
-    if (!c || c.ownerId === userId) return c
+    if (!c || this.closing.has(canvasId)) return undefined
+    if (c.ownerId === userId) return c
     if (!(c.memberIds ??= []).includes(userId)) {
       c.memberIds.push(userId)
       persist.saveMember(canvasId, userId, addedBy, Date.now())
@@ -850,12 +902,12 @@ class Store {
     return c
   }
 
-  removeMember(canvasId: string, userId: string): boolean {
+  removeMember(canvasId: string, userId: string, write = true): boolean {
     const c = this.canvases.get(canvasId)
     const idx = c?.memberIds?.indexOf(userId) ?? -1
     if (!c || idx === -1) return false
     c.memberIds!.splice(idx, 1)
-    persist.deleteMember(canvasId, userId)
+    if (write) persist.deleteMember(canvasId, userId)
     return true
   }
 
@@ -866,6 +918,135 @@ class Store {
     c.updatedAt = Date.now()
     persist.saveCanvas(c)
     return c
+  }
+
+  /** A canvas Rust created or copied (canvas owner trial, DIA-60-7): its
+   *  answer carries the whole canvas, so memory holds it without a read.
+   *  The rows are Rust's; nothing is mirrored back. */
+  adoptCanvas(raw: Canvas): Canvas {
+    const known = this.canvases.get(raw.id)
+    for (const f of known?.frames ?? []) this.frameIndex.delete(f.id)
+    const c: Canvas = {
+      ...(known?.library ? { library: known.library } : {}),
+      ...raw,
+      frames: [...(raw.frames ?? [])].sort(byStack),
+    }
+    c.pages = canvasPages(c)
+    this.canvases.set(c.id, c)
+    for (const f of c.frames) this.frameIndex.set(f.id, c.id)
+    if (c.frames.every(htmlLoaded)) this.loaded.set(c.id, Date.now())
+    else this.loaded.delete(c.id)
+    return c
+  }
+
+  /** Fields Rust already committed (canvas owner trial): memory only, no row
+   *  write and no version bump. A missing key is left alone; null clears. */
+  applyCanvasFields(
+    id: string,
+    fields: {
+      name?: string
+      updatedAt?: number
+      ownerId?: string
+      linkAccess?: string
+      workspaceId?: string | null
+      thumbnailFrameId?: string | null
+      publishedAt?: number | null
+      description?: string | null
+      category?: string | null
+      pages?: CanvasPageInfo[]
+      guides?: CanvasGuide[]
+      tokenThemes?: string[]
+      tokens?: DesignToken[]
+    },
+  ): Canvas | undefined {
+    const c = this.canvases.get(id)
+    if (!c) return undefined
+    if (fields.name !== undefined) c.name = fields.name
+    if (fields.updatedAt !== undefined) c.updatedAt = fields.updatedAt
+    if (fields.ownerId !== undefined) c.ownerId = fields.ownerId
+    if ('linkAccess' in fields) {
+      const link = storedLinkAccess(fields.linkAccess)
+      if (link) c.linkAccess = link
+      else delete c.linkAccess
+    }
+    if ('workspaceId' in fields) {
+      if (fields.workspaceId) c.workspaceId = fields.workspaceId
+      else delete c.workspaceId
+    }
+    if ('thumbnailFrameId' in fields) {
+      if (fields.thumbnailFrameId) c.thumbnailFrameId = fields.thumbnailFrameId
+      else delete c.thumbnailFrameId
+    }
+    if ('publishedAt' in fields) {
+      if (fields.publishedAt != null) c.publishedAt = fields.publishedAt
+      else delete c.publishedAt
+    }
+    if ('description' in fields) {
+      if (fields.description) c.description = fields.description
+      else delete c.description
+    }
+    if ('category' in fields) {
+      if (isCommunityCategory(fields.category)) c.category = fields.category
+      else delete c.category
+    }
+    if (fields.pages !== undefined) c.pages = canvasPages({ id: c.id, pages: fields.pages })
+    if (fields.guides !== undefined) c.guides = fields.guides
+    if (fields.tokenThemes !== undefined) {
+      if (fields.tokenThemes.length) c.tokenThemes = fields.tokenThemes
+      else delete c.tokenThemes
+    }
+    if (fields.tokens !== undefined) {
+      if (fields.tokens.length) c.tokens = fields.tokens
+      else delete c.tokens
+    }
+    return c
+  }
+
+  applyAnnotation(frame: Frame): void {
+    const canvas = this.canvases.get(frame.canvasId)
+    if (!canvas) return
+    const current = this.getFrame(frame.id)
+    if (!current) {
+      this.frameIndex.set(frame.id, canvas.id)
+      canvas.frames.push(frame)
+      canvas.frames.sort(byStack)
+    } else if (current.canvasId === canvas.id && current.updatedAt <= frame.updatedAt) {
+      current.html = frame.html
+      current.updatedAt = frame.updatedAt
+      current.updatedBy = frame.updatedBy
+    }
+    canvas.updatedAt = Math.max(canvas.updatedAt, frame.updatedAt)
+  }
+
+  /** A guideline Rust committed (DIA-60-5): memory only, keeping Node's own
+   *  order and empty-list behavior after deleting the last doc. */
+  applyGuideline(canvasId: string, name: string, doc: GuidelineDoc | null, updatedAt?: number): boolean {
+    const c = this.canvases.get(canvasId)
+    if (!c) return false
+    const docs = (c.guidelines ??= [])
+    const at = docs.findIndex((d) => d.name === name)
+    if (doc) {
+      if (at === -1) {
+        docs.push(doc)
+        docs.sort((a, b) => a.name.localeCompare(b.name))
+      } else docs[at] = doc
+    } else if (at !== -1) {
+      docs.splice(at, 1)
+    }
+    if (updatedAt !== undefined) c.updatedAt = updatedAt
+    return true
+  }
+
+  addMemberInMemory(id: string, userId: string): void {
+    const c = this.canvases.get(id)
+    if (!c || c.ownerId === userId) return
+    if (!(c.memberIds ??= []).includes(userId)) c.memberIds.push(userId)
+  }
+
+  removeMemberInMemory(id: string, userId: string): void {
+    const c = this.canvases.get(id)
+    const idx = c?.memberIds?.indexOf(userId) ?? -1
+    if (c && idx !== -1) c.memberIds!.splice(idx, 1)
   }
 
   getComponents(canvasId: string): ComponentDef[] {
@@ -1147,7 +1328,8 @@ class Store {
     const idx = c?.references?.findIndex((r) => r.id === id) ?? -1
     if (!c || idx === -1) return undefined
     const [ref] = c.references!.splice(idx, 1)
-    persist.deleteReference(id)
+    persist.deleteReference(canvasId, id)
+    canvasChanged(canvasId)
     return ref
   }
 
@@ -1307,6 +1489,7 @@ class Store {
     if (!c) return
     if (info) c.library = info
     else delete c.library
+    canvasChanged(canvasId)
   }
 
   /** Listen for canvases copied or deleted, for what lives beside a canvas
@@ -1357,7 +1540,7 @@ class Store {
     const [frame] = c.frames.splice(idx, 1)
     c.updatedAt = Date.now()
     this.frameIndex.delete(frameId)
-    persist.deleteFrame(frameId, { keepHistory })
+    persist.deleteFrame(canvasId, frameId, { keepHistory })
     persist.saveCanvas(c)
     this.emitFrameWrite(canvasId, frameId, 'delete')
     return frame

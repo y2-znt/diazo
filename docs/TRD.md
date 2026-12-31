@@ -11,7 +11,7 @@ Intent is in [PRD.md](PRD.md), decisions in [adr/](adr/README.md), accepted beha
 - **AGPL-3.0, inherited from doop.** Every change stays AGPL; a network user can get the source. See [ADR 0003](adr/0003-keep-agpl-and-stay-non-commercial.md).
 - **No doop marks.** User-facing text and art say Diazo; internal identifiers keep `doop`. See [ADR 0002](adr/0002-rename-the-fork-to-diazo.md).
 - **Tailscale only for the owner's instance.** The k3s Service is `ClusterIP`, exposed by `tailscale serve`; no ingress, cloudflared or Funnel. See [ADR 0004](adr/0004-expose-the-instance-over-tailscale-only.md).
-- **Zero-config local run.** Without `DATABASE_URL` the server uses an embedded PGlite. See [ADR 0005](adr/0005-use-pglite-when-no-database-is-configured.md).
+- **Zero-config local run.** Without `DATABASE_URL` the server uses an embedded PGlite. See [ADR 0005](adr/0005-use-pglite-when-no-database-is-configured.md). With `EMBEDDED_POSTGRES_BIN` it starts its own Postgres 18 instead, in `data/postgres` ([ADR 0018](adr/0018-ship-postgres-when-no-database-is-configured.md)).
 - **No paid signing.** The macOS app is ad-hoc signed and installed by a curl script; updates are signed with the fork's own minisign key. See [ADR 0007](adr/0007-ship-the-desktop-app-from-our-own-releases.md).
 - **Secrets never on disk in the repo.** Instance secrets live in env files the installers generate or in the cluster's `doop-secrets`.
 

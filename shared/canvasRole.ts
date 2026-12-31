@@ -12,6 +12,10 @@ export const LINK_ACCESS_LEVELS: readonly LinkAccess[] = ['none', 'view', 'comme
 
 const RANK: Record<CanvasRole, number> = { view: 0, comment: 1, edit: 2 }
 
+export function isCanvasRole(value: unknown): value is CanvasRole {
+  return typeof value === 'string' && Object.hasOwn(RANK, value)
+}
+
 export function isLinkAccess(value: unknown): value is LinkAccess {
   return typeof value === 'string' && (LINK_ACCESS_LEVELS as readonly string[]).includes(value)
 }

@@ -1,0 +1,206 @@
+/*
+ * ADR 0019: the tables Rust owns once it stands in front of Node with
+ * Postgres. Node still answers their routes when Rust hands a request over or
+ * when Rust is off; it answers 503 while it holds the public port itself,
+ * Rust being away.
+ */
+import { APIError } from 'better-auth/api'
+import { versionsSecret } from './canvasVersions.ts'
+import { databaseUrl } from './db/index.ts'
+import { env } from './env.ts'
+import { rustIsInFront, rustLeavesDatabase } from './rustFront.ts'
+
+/** Settings Rust writes itself, in front and with Postgres: `agent_preferences`, `notification_prefs`,
+ *  `local_agent_preferences`, `acp_agent_preferences`, `agent_defaults`, `agent_keys`, `model_accounts`. Node keeps
+ *  them when Rust says it opens no database, an `sslmode` it does not know for instance. */
+export function rustOwnsSettings(): boolean {
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
+}
+
+/** Workspaces, their members and invites, written by Rust under the same rules as the settings. */
+export function rustOwnsWorkspaces(): boolean {
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
+}
+
+/** Node holds the public port while Rust owns this route: it must not answer it. */
+export function rustAway(): boolean {
+  return rustOwnsSettings() && !rustIsInFront()
+}
+
+type ModelAccountChange =
+  | { op: 'save' | 'pick' | 'createCustom' | 'editCustom'; data: Record<string, unknown> }
+  | { op: 'disconnect'; kind: string }
+  | { op: 'refresh'; data: Record<string, unknown>; previous: string }
+
+export class ModelAccountsUnavailable extends Error {
+  constructor() {
+    super('the server is not available, try again')
+  }
+}
+
+export async function writeModelAccountInRust(userId: string, change: ModelAccountChange): Promise<boolean> {
+  try {
+    const { written } = await askRustJson<{ written: boolean }>(
+      'POST',
+      `/internal/model-accounts/${encodeURIComponent(userId)}`,
+      change,
+    )
+    return written
+  } catch {
+    throw new ModelAccountsUnavailable()
+  }
+}
+
+/** Node holds the public port while Rust owns the workspace routes. */
+export function workspacesAway(): boolean {
+  return rustOwnsWorkspaces() && !rustIsInFront()
+}
+
+/** `verifyAgentKey` asks Rust to note that a key was used; throws when Rust does not answer. */
+export function noteAgentKeyUseInRust(keyId: string): Promise<void> {
+  return askRust('POST', `/internal/agent-keys/${encodeURIComponent(keyId)}/used`)
+}
+
+/** A membership removed by Node itself (account deletion); throws when Rust does not answer. */
+export async function removeWorkspaceMemberInRust(workspaceId: string, userId: string): Promise<boolean> {
+  const said = await askRustJson<{ removed: boolean }>(
+    'DELETE',
+    `/internal/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+  )
+  return said.removed
+}
+
+/** A member added by Node itself (the default workspace on signup). */
+export async function addWorkspaceMemberInRust(
+  workspaceId: string,
+  userId: string,
+  role: string,
+  addedBy: string,
+  addedAt: number,
+): Promise<boolean> {
+  const said = await askRustJson<{ inserted: boolean }>(
+    'POST',
+    `/internal/workspaces/${encodeURIComponent(workspaceId)}/members`,
+    { userId, role, addedBy, addedAt },
+  )
+  return said.inserted
+}
+
+/** An invite accepted by Node itself (signup hooks). */
+export async function acceptWorkspaceInviteInRust(
+  workspaceId: string,
+  inviteId: string,
+  userId: string,
+  role: string,
+  invitedBy: string,
+  addedAt: number,
+): Promise<boolean> {
+  const said = await askRustJson<{ inserted: boolean }>(
+    'POST',
+    `/internal/workspaces/${encodeURIComponent(workspaceId)}/invites/${encodeURIComponent(inviteId)}/accept`,
+    { userId, role, invitedBy, addedAt },
+  )
+  return said.inserted
+}
+
+/** An invite left on file after its workspace is gone. */
+export async function deleteWorkspaceInviteInRust(inviteId: string): Promise<void> {
+  await askRustJson('DELETE', `/internal/workspace-invites/${encodeURIComponent(inviteId)}`)
+}
+
+/** A workspace mutation met by Node while it renews a session. */
+export async function actWorkspaceInRust(
+  method: string,
+  path: string,
+  userId: string,
+  body: unknown,
+): Promise<{ status: number; body: string }> {
+  return askRustJson('POST', '/internal/workspaces/act', { method, path, userId, body })
+}
+
+/** The billing mirror Stripe sends, written by Rust when it owns the workspace row. */
+export async function writeWorkspaceBillingInRust(
+  workspaceId: string,
+  patch: Record<string, unknown> & { updatedAt: number },
+): Promise<void> {
+  await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/billing`, patch)
+}
+
+export async function setWorkspaceCustomerInRust(workspaceId: string, stripeCustomerId: string): Promise<void> {
+  await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/customer`, { stripeCustomerId })
+}
+
+export async function setWorkspaceSeatsInRust(workspaceId: string, seats: number): Promise<void> {
+  await askRustJson('POST', `/internal/workspaces/${encodeURIComponent(workspaceId)}/seats`, { seats })
+}
+
+export type SessionWrite =
+  | { op: 'create'; session: Record<string, string | null> }
+  | { op: 'renew'; token: string; expires_at: string | null; updated_at: string }
+  | { op: 'delete_tokens'; tokens: string[] }
+  | { op: 'delete_user'; user_id: string }
+  | { op: 'probe' }
+
+/** A write of `session` (local trial); answers 503 when Rust does not answer, and Node then writes nothing. */
+export async function writeSessionInRust<T = number>(write: SessionWrite): Promise<T> {
+  try {
+    return await askRustJson<T>('POST', '/internal/session/writes', write)
+  } catch {
+    throw new APIError('SERVICE_UNAVAILABLE', { message: 'the server is not available, try again' })
+  }
+}
+
+/** Longer than a write of Rust may take (5 s, then 10 s for its commit), to hear how it ended. */
+const ANSWER_TIMEOUT_MS = 16_000
+
+async function askRust(method: string, path: string, body?: unknown): Promise<void> {
+  await askRustResponse(method, path, body)
+}
+
+export interface RustCanvasRole {
+  exists: boolean
+  role: 'view' | 'comment' | 'edit' | null
+}
+
+/** Whether the canvas exists and the role Rust decides for this request's
+ *  session (DIA-60-5, assets upload bridge). Throws when Rust does not answer. */
+export async function canvasRoleFromRust(canvasId: string, cookie: string | undefined): Promise<RustCanvasRole> {
+  const answer = await askRustResponse(
+    'GET',
+    `/internal/canvas-owner/role/${encodeURIComponent(canvasId)}`,
+    undefined,
+    cookie ? { cookie } : {},
+  )
+  return (await answer.json()) as RustCanvasRole
+}
+
+async function askRustResponse(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders: Record<string, string> = {},
+): Promise<Response> {
+  const secret = versionsSecret()
+  if (!secret || !rustIsInFront()) throw new Error('Rust owns the settings and is not answering')
+  const headers: Record<string, string> = { 'x-diazo-secret': secret, ...extraHeaders }
+  if (body !== undefined) headers['content-type'] = 'application/json'
+  let answer: Response
+  try {
+    answer = await fetch(`http://127.0.0.1:${env.PORT}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
+    })
+  } catch (error) {
+    throw new Error(`Rust did not answer: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  }
+  if (!answer.ok) throw new Error(`Rust answered ${answer.status}`)
+  return answer
+}
+
+async function askRustJson<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const answer = await askRustResponse(method, path, body)
+  const text = await answer.text()
+  return (text ? JSON.parse(text) : undefined) as T
+}

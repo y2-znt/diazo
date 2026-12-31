@@ -11,6 +11,7 @@
 import { nanoid } from 'nanoid'
 import { createHash } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
+import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
 import { env } from './env.ts'
@@ -795,6 +796,9 @@ export async function addCustomModel(userId: string, input: CustomModelInput): P
     createdAt: now,
   }
   await saveCustomModel(model)
+  if (model.owner === userId) {
+    await undoIfAccountGone(userId, () => db.delete(t.speechCustomModels).where(eq(t.speechCustomModels.id, model.id)))
+  }
   if (model.target === 'server') await installCustomOnServer(model, userId)
   return publicCustomModel(model)
 }

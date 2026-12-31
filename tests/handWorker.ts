@@ -24,10 +24,12 @@ export interface ToolReply {
   error?: { message: string }
 }
 
+type WorkerRig = Pick<SeparateRig, 'pg' | 'web'>
+
 /** A worker of twenty lines. */
 export class HandWorker {
   private constructor(
-    private readonly rig: SeparateRig,
+    private readonly rig: WorkerRig,
     readonly run: Run,
     readonly jobId: string,
     readonly token: string,
@@ -36,7 +38,7 @@ export class HandWorker {
   static readonly owner = 'runner:by-hand'
 
   /** Lease the run, then write the hash of a token of our own beside it. */
-  static async take(rig: SeparateRig, run: Run): Promise<HandWorker> {
+  static async take(rig: WorkerRig, run: Run): Promise<HandWorker> {
     const now = Date.now()
     const taken = await until(
       () =>
