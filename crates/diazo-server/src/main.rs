@@ -369,7 +369,10 @@ async fn serve_http() -> Result<(), Failure> {
                                 core.sessions.clone(),
                                 ConnectionsConfig {
                                     secret: variable("BETTER_AUTH_SECRET")?.unwrap_or_default(),
-                                    origin: variable("BETTER_AUTH_URL")?.unwrap_or_default(),
+                                    origin: variable("BETTER_AUTH_URL")?
+                                        .unwrap_or_default()
+                                        .trim_end_matches('/')
+                                        .to_owned(),
                                     meta_app_id: variable("META_APP_ID")?,
                                     meta_app_secret: variable("META_APP_SECRET")?,
                                     linear_configured: configured(&[

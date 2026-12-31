@@ -1,8 +1,8 @@
 //! Connections with other services, read from Rust (ADR 0017):
 //! `GET /api/integrations`, `POST /api/integrations/meta/start`, the desktop
-//! OAuth relay on `GET /api/integrations/<provider>/callback`,
-//! `GET /api/github/app` and the list on `GET /api/webhooks`. Node keeps every
-//! other route and every table; a malformed body or a doubt goes back to Node.
+//! OAuth relay on `GET /api/integrations/<provider>/callback` and
+//! `GET /api/github/app`. Node keeps every other route and every table; a
+//! malformed body or a doubt goes back to Node.
 
 use std::{error::Error, sync::Arc};
 
@@ -10,13 +10,13 @@ use axum::{
     body::Body,
     http::{
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
-        header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, LOCATION, VARY},
+        header::{ACCEPT, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, LOCATION, VARY},
     },
     response::Response,
 };
 use base64::{
     Engine,
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
 use ring::hmac;
 use serde_json::{Map, Value, json};
@@ -35,24 +35,11 @@ type Failure = Box<dyn Error + Send + Sync>;
 const INTEGRATION: &str = include_str!("../queries/connection_integration_get.sql");
 const LINEAR_INSTALL: &str = include_str!("../queries/connection_linear_install.sql");
 const SLACK_INSTALL: &str = include_str!("../queries/connection_slack_install.sql");
-const WEBHOOKS: &str = include_str!("../queries/connection_webhooks_list.sql");
 
 const DESKTOP_PREFIX: &str = "desktop~";
 const DESKTOP_CONNECT_PATH: &str = "/desktop/connect";
 const META_STATE_TTL_MS: i64 = 15 * 60_000;
 const META_DIALOG: &str = "https://www.facebook.com/v21.0/dialog/oauth";
-
-/// `shared/webhooks.ts` WEBHOOK_EVENTS, as Node's `normalizeEvents` keeps them.
-const WEBHOOK_EVENTS: [&str; 8] = [
-    "comment.created",
-    "comment.replied",
-    "comment.resolved",
-    "frame.created",
-    "frame.updated",
-    "review.sent",
-    "task.completed",
-    "task.failed",
-];
 
 const OAUTH_PROVIDERS: [&str; 3] = ["meta", "linear", "slack"];
 
@@ -81,7 +68,6 @@ pub enum Asked {
     Status,
     MetaStart,
     GithubApp,
-    Webhooks,
 }
 
 /// What is asked for, when it is written as the app writes it.
@@ -106,9 +92,6 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
             if literal(api, "api") && literal(github, "github") && literal(app, "app") =>
         {
             Some(Asked::GithubApp)
-        }
-        (&Method::GET, [api, webhooks]) if literal(api, "api") && literal(webhooks, "webhooks") => {
-            Some(Asked::Webhooks)
         }
         _ => None,
     }
@@ -183,7 +166,6 @@ impl Connections {
             Asked::Status => self.status(user, headers).await,
             Asked::MetaStart => self.meta_start(user, headers, body).await,
             Asked::GithubApp => self.github_app(headers).await,
-            Asked::Webhooks => self.webhooks(user, headers).await,
         }
     }
 
@@ -306,24 +288,6 @@ impl Connections {
         let json = Json::of(&value).await.ok()?;
         Some(json.answer(headers).await)
     }
-
-    async fn webhooks(&self, user: &str, headers: &HeaderMap) -> Option<Response> {
-        let rows = self.rows(WEBHOOKS, &[user]).await?;
-        let mut items = Vec::with_capacity(rows.len());
-        let mut last_created = None;
-        for row in &rows {
-            let item = webhook_value(row).ok()?;
-            let created_at = item.get("createdAt")?.as_i64()?;
-            // Node keeps the order of its hydrated map when times are tied.
-            if last_created == Some(created_at) {
-                return None;
-            }
-            last_created = Some(created_at);
-            items.push(item);
-        }
-        let json = Json::of(&items).await.ok()?;
-        Some(json.answer(headers).await)
-    }
 }
 
 fn linear_status(
@@ -379,49 +343,6 @@ fn slack_status(configured: bool, install_row: Option<&Row>) -> Result<Value, Fa
     Ok(Value::Object(slack))
 }
 
-fn webhook_value(row: &Row) -> Result<Value, Failure> {
-    let id: String = row.try_get("id")?;
-    let url: String = row.try_get("url")?;
-    let events: String = row.try_get("events")?;
-    let enabled: bool = row.try_get("enabled")?;
-    let created_at: i64 = row.try_get("created_at")?;
-    let last_status: Option<i32> = row.try_get("last_status")?;
-    let last_at: Option<i64> = row.try_get("last_at")?;
-    let last_error: Option<String> = row.try_get("last_error")?;
-    let failures: i32 = row.try_get("failures")?;
-    let canvas_id: Option<String> = row.try_get("canvas_id")?;
-    let created_by_agent: Option<String> = row.try_get("created_by_agent")?;
-    let canvas_name: Option<String> = row.try_get("canvas_name")?;
-    let mut item = Map::new();
-    item.insert("id".into(), json!(id));
-    item.insert("url".into(), json!(url));
-    item.insert("events".into(), json!(normalize_events(&events)));
-    item.insert("enabled".into(), json!(enabled));
-    item.insert("createdAt".into(), json!(created_at));
-    item.insert("lastStatus".into(), json!(last_status));
-    item.insert("lastAt".into(), json!(last_at));
-    item.insert("lastError".into(), json!(last_error));
-    item.insert("failures".into(), json!(failures));
-    item.insert("canvasId".into(), json!(canvas_id));
-    item.insert("createdByAgent".into(), json!(created_by_agent));
-    item.insert("canvasName".into(), json!(canvas_name));
-    Ok(Value::Object(item))
-}
-
-fn normalize_events(text: &str) -> Vec<String> {
-    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    let mut events = Vec::new();
-    for item in list {
-        let Some(name) = item.as_str() else { continue };
-        if WEBHOOK_EVENTS.contains(&name) && !events.iter().any(|known| known == name) {
-            events.push(name.to_owned());
-        }
-    }
-    events
-}
-
 /// `meta.signState`: `meta-state.<user>.<expiry>.<signature>`, HMAC-SHA256
 /// base64url without padding over the first three parts.
 fn meta_state(user: &str, secret: &str, now: i64) -> String {
@@ -432,10 +353,26 @@ fn meta_state(user: &str, secret: &str, now: i64) -> String {
 }
 
 /// `req.body?.desktop === true` after `express.json()`: `None` when Node's
-/// parser would refuse the body itself, so that Node gives its own answer.
+/// parser would read or decode the body differently, so that Node gives its
+/// own answer.
 fn wants_desktop(headers: &HeaderMap, body: &[u8]) -> Option<bool> {
-    if !is_json_body(headers) || body.is_empty() {
+    if body.is_empty() {
         return Some(false);
+    }
+    let Some(content_type) = content_type(headers) else {
+        return Some(false);
+    };
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media != "application/json" {
+        return Some(false);
+    }
+    if !utf8_charset(&content_type) || !identity_encoding(headers) {
+        return None;
     }
     let first = body.iter().find(|byte| !byte.is_ascii_whitespace())?;
     if *first != b'{' && *first != b'[' {
@@ -445,20 +382,36 @@ fn wants_desktop(headers: &HeaderMap, body: &[u8]) -> Option<bool> {
     Some(value.get("desktop") == Some(&Value::Bool(true)))
 }
 
-fn is_json_body(headers: &HeaderMap) -> bool {
-    let Some(value) = headers
+fn content_type(headers: &HeaderMap) -> Option<String> {
+    headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// `body-parser` decodes `utf-*` charsets; only UTF-8 is read here, so any
+/// other one goes to Node.
+fn utf8_charset(content_type: &str) -> bool {
+    for parameter in content_type.split(';').skip(1) {
+        let Some((key, value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("charset") {
+            let value = value.trim().trim_matches('"').to_ascii_lowercase();
+            return value.is_empty() || value == "utf-8";
+        }
+    }
+    true
+}
+
+fn identity_encoding(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
     else {
-        return false;
+        return true;
     };
-    let media = value
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    media == "application/json" || (media.starts_with("application/") && media.ends_with("+json"))
+    value.trim().eq_ignore_ascii_case("identity")
 }
 
 /// `markDesktopState`: only the state parameter gains the prefix.
@@ -501,23 +454,36 @@ fn form_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String
 }
 
 /// `qs` as Express reads it, for the callback query: a repeated or nested
-/// parameter is not a string, so `callbackQuery` drops it.
+/// parameter is not a string, so `callbackQuery` drops it. A nested key
+/// sharing its name with a plain one also turns the plain value into a list.
 fn callback_query(raw: &str) -> Vec<(String, String)> {
     let mut seen: Vec<(String, Option<String>)> = Vec::new();
+    let mut nested: Vec<String> = Vec::new();
     for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = match pair.split_once('=') {
             Some((key, value)) => (form_decode(key), form_decode(value)),
             None => (form_decode(pair), String::new()),
         };
-        let nested = key.contains('[') || key.contains(']');
+        let is_nested = key.contains('[') || key.contains(']');
+        if is_nested {
+            let base = key.split('[').next().unwrap_or(&key);
+            if !base.is_empty() && !nested.iter().any(|known| known == base) {
+                nested.push(base.to_owned());
+            }
+        }
         match seen.iter_mut().find(|(known, _)| *known == key) {
             Some((_, slot)) => *slot = None,
-            None if nested => seen.push((key, None)),
+            None if is_nested => seen.push((key, None)),
             None => seen.push((key, Some(value))),
         }
     }
     seen.into_iter()
-        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .filter_map(|(key, value)| {
+            if nested.iter().any(|base| base == &key) {
+                return None;
+            }
+            value.map(|value| (key, value))
+        })
         .collect()
 }
 
@@ -590,7 +556,7 @@ fn redirect(location: &str, headers: &HeaderMap) -> Option<Response> {
 }
 
 /// `res.format({ text, html })` on a redirect: what `req.accepts(['text',
-/// 'html'])` picks from the request's `Accept` header.
+/// 'html'])` picks from the request's `Accept` header, as negotiator does.
 fn accepted(headers: &HeaderMap) -> Accepted {
     let mut raw = Vec::new();
     for value in headers.get_all(ACCEPT).iter() {
@@ -599,19 +565,70 @@ fn accepted(headers: &HeaderMap) -> Accepted {
         }
     }
     let joined = raw.join(", ");
-    if joined.trim().is_empty() {
-        return Accepted::Text;
+    let ranges = parse_accept(if joined.is_empty() { "*/*" } else { &joined });
+    let text = candidate(&ranges, "text", "plain", 0);
+    let html = candidate(&ranges, "text", "html", 1);
+    match (text.q > 0.0, html.q > 0.0) {
+        (false, false) => Accepted::None,
+        (true, false) => Accepted::Text,
+        (false, true) => Accepted::Html,
+        (true, true) => {
+            // Higher quality, then higher specificity, then the earlier range
+            // in the header, then the candidate order (text first).
+            let html_wins = html.q > text.q
+                || (html.q == text.q
+                    && (html.specificity > text.specificity
+                        || (html.specificity == text.specificity
+                            && (html.order < text.order
+                                || (html.order == text.order && html.index < text.index)))));
+            if html_wins {
+                Accepted::Html
+            } else {
+                Accepted::Text
+            }
+        }
     }
-    let ranges = parse_accept(&joined);
-    let (text_specificity, text_q) = quality_of(&ranges, "text", "plain");
-    let (html_specificity, html_q) = quality_of(&ranges, "text", "html");
-    if text_q <= 0.0 && html_q <= 0.0 {
-        Accepted::None
-    } else if html_q > text_q || (html_q == text_q && html_specificity > text_specificity) {
-        Accepted::Html
-    } else {
-        Accepted::Text
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    q: f32,
+    specificity: i32,
+    order: usize,
+    index: usize,
+}
+
+fn candidate(ranges: &[Range], kind: &str, subtype: &str, index: usize) -> Candidate {
+    let mut best = Candidate {
+        q: 0.0,
+        specificity: 0,
+        order: usize::MAX,
+        index,
+    };
+    let mut found = false;
+    for range in ranges {
+        let type_matches = range.kind == "*" || range.kind == kind;
+        let subtype_matches = range.subtype == "*" || range.subtype == subtype;
+        if !(type_matches && subtype_matches) {
+            continue;
+        }
+        let specificity = (if range.kind == kind { 4 } else { 0 })
+            | (if range.subtype == subtype { 2 } else { 0 });
+        let better = !found
+            || specificity > best.specificity
+            || (specificity == best.specificity
+                && (range.q > best.q || (range.q == best.q && range.order > best.order)));
+        if better {
+            found = true;
+            best = Candidate {
+                q: range.q,
+                specificity,
+                order: range.order,
+                index,
+            };
+        }
     }
+    best
 }
 
 struct Range {
@@ -633,53 +650,38 @@ fn parse_accept(value: &str) -> Vec<Range> {
         let Some((kind, subtype)) = media.split_once('/') else {
             continue;
         };
-        let mut q = 1.0_f32;
-        for parameter in pieces {
-            let parameter = parameter.trim().to_ascii_lowercase();
-            if let Some(raw) = parameter.strip_prefix("q=")
-                && let Ok(value) = raw.trim().parse::<f32>()
-            {
-                q = value;
-            }
-        }
-        ranges.push(Range {
-            kind: kind.trim().to_owned(),
-            subtype: subtype.trim().to_owned(),
-            q,
-            order,
-        });
-    }
-    ranges
-}
-
-/// Most specific matching range decides; none is a quality of zero.
-fn quality_of(ranges: &[Range], kind: &str, subtype: &str) -> (i32, f32) {
-    let mut best: Option<(i32, usize, f32)> = None;
-    for range in ranges {
-        let type_matches = range.kind == "*" || range.kind == kind;
-        let subtype_matches = range.subtype == "*" || range.subtype == subtype;
-        if !(type_matches && subtype_matches) {
+        let (kind, subtype) = (kind.trim(), subtype.trim());
+        if kind.is_empty() || subtype.is_empty() {
             continue;
         }
-        let specificity = match (range.kind == "*", range.subtype == "*") {
-            (true, true) => 0,
-            (false, true) => 1,
-            _ => 2,
-        };
-        let replace = match best {
-            None => true,
-            Some((known, order, _)) => {
-                specificity > known || (specificity == known && range.order < order)
+        let mut q = 1.0_f32;
+        let mut usable = true;
+        for parameter in pieces {
+            let Some((key, raw)) = parameter.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let raw = raw.trim();
+            if key == "q" {
+                q = raw.parse::<f32>().unwrap_or(f32::NAN);
+                break;
             }
-        };
-        if replace {
-            best = Some((specificity, range.order, range.q));
+            // Our candidates carry no parameters; negotiator only matches a
+            // range with parameters when each one is `*`.
+            if raw != "*" {
+                usable = false;
+            }
+        }
+        if usable {
+            ranges.push(Range {
+                kind: kind.to_owned(),
+                subtype: subtype.to_owned(),
+                q,
+                order,
+            });
         }
     }
-    match best {
-        Some((specificity, _, q)) => (specificity, q),
-        None => (-1, 0.0),
-    }
+    ranges
 }
 
 fn escape_html(text: &str) -> String {
@@ -697,16 +699,28 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// `githubApp.privateKey()`: raw or base64-encoded PEM, looked for a BEGIN line.
+/// `githubApp.privateKey()`: raw or base64-encoded PEM, looked for a BEGIN
+/// line. Node's base64 decoder accepts the URL alphabet and skips other
+/// characters, so this does too.
 pub fn private_key_present(raw: &str) -> bool {
     if raw.contains("BEGIN") {
         return true;
     }
-    let compact: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let decoded = STANDARD
-        .decode(&compact)
-        .or_else(|_| STANDARD_NO_PAD.decode(compact.trim_end_matches('=')))
-        .unwrap_or_default();
+    let normalized: String = raw
+        .chars()
+        .filter_map(|ch| match ch {
+            '+' | '-' => Some('+'),
+            '/' | '_' => Some('/'),
+            ch if ch.is_ascii_alphanumeric() => Some(ch),
+            _ => None,
+        })
+        .collect();
+    let decoded = STANDARD_NO_PAD.decode(&normalized).unwrap_or_else(|_| {
+        let cut = normalized.len() - normalized.len() % 4;
+        STANDARD_NO_PAD
+            .decode(&normalized[..cut])
+            .unwrap_or_default()
+    });
     String::from_utf8_lossy(&decoded).contains("BEGIN")
 }
 
@@ -736,15 +750,12 @@ mod tests {
             asked(&Method::GET, &uri("/api/github/app")),
             Some(Asked::GithubApp)
         );
-        assert_eq!(
-            asked(&Method::GET, &uri("/api/webhooks")),
-            Some(Asked::Webhooks)
-        );
         assert_eq!(asked(&Method::POST, &uri("/api/integrations")), None);
         assert_eq!(
             asked(&Method::GET, &uri("/api/integrations/meta/start")),
             None
         );
+        assert_eq!(asked(&Method::GET, &uri("/api/webhooks")), None);
         assert_eq!(asked(&Method::POST, &uri("/api/webhooks")), None);
         assert_eq!(
             asked(&Method::GET, &uri("/api/integrations/linear/token")),
@@ -815,6 +826,12 @@ mod tests {
                 ("empty".to_owned(), String::new()),
             ]
         );
+        assert!(callback_query("state=desktop~a&state[b]=x").is_empty());
+        assert!(callback_query("state[b]=x&state=desktop~a").is_empty());
+        assert_eq!(
+            callback_query("a=1&b=2&a[c]=3"),
+            vec![("b".to_owned(), "2".to_owned())]
+        );
         Ok(())
     }
 
@@ -837,14 +854,33 @@ mod tests {
         assert!(matches!(accepted(&headers), Accepted::Text));
         headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
         assert!(matches!(accepted(&headers), Accepted::Text));
+        headers.insert(ACCEPT, HeaderValue::from_static("text/html, text/plain"));
+        assert!(matches!(accepted(&headers), Accepted::Html));
+        headers.insert(ACCEPT, HeaderValue::from_static("text/plain, text/html"));
+        assert!(matches!(accepted(&headers), Accepted::Text));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("text/html;q=0.5, text/html;q=0.9, text/plain;q=0.8"),
+        );
+        assert!(matches!(accepted(&headers), Accepted::Html));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("text/plain;q=0.8, text/html;q=0.8"),
+        );
+        assert!(matches!(accepted(&headers), Accepted::Text));
         Ok(())
     }
 
     #[test]
     fn sees_a_github_private_key_raw_or_base64() -> Result<(), Failure> {
         assert!(private_key_present("-----BEGIN PRIVATE KEY-----\nx\n"));
-        let encoded = STANDARD.encode("-----BEGIN RSA PRIVATE KEY-----\ny\n");
-        assert!(private_key_present(&encoded));
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\ny\n";
+        assert!(private_key_present(&STANDARD_NO_PAD.encode(pem)));
+        assert!(private_key_present(&URL_SAFE_NO_PAD.encode(pem)));
+        assert!(private_key_present(&format!(
+            "{}!",
+            URL_SAFE_NO_PAD.encode(pem)
+        )));
         assert!(!private_key_present("not a key"));
         Ok(())
     }
@@ -853,17 +889,50 @@ mod tests {
     fn reads_desktop_only_from_a_json_object() -> Result<(), Failure> {
         let mut headers = HeaderMap::new();
         assert_eq!(wants_desktop(&headers, b"not json"), Some(false));
+        assert_eq!(wants_desktop(&headers, b""), Some(false));
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
         );
-        assert_eq!(wants_desktop(&headers, b""), Some(false));
         assert_eq!(wants_desktop(&headers, b"{\"desktop\":true}"), Some(true));
         assert_eq!(wants_desktop(&headers, b"{\"desktop\":false}"), Some(false));
         assert_eq!(wants_desktop(&headers, b"[1]"), Some(false));
         assert_eq!(wants_desktop(&headers, b"{bad"), None);
         assert_eq!(wants_desktop(&headers, b"null"), None);
         assert_eq!(wants_desktop(&headers, b"true"), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/merge-patch+json"),
+        );
+        assert_eq!(wants_desktop(&headers, b"{\"desktop\":true}"), Some(false));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-16"),
+        );
+        assert_eq!(
+            wants_desktop(&headers, b"{\"desktop\":true}"),
+            None,
+            "Node decodes another charset"
+        );
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=latin1"),
+        );
+        assert_eq!(wants_desktop(&headers, b"{}"), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=UTF-16"),
+        );
+        assert_eq!(
+            wants_desktop(&headers, b""),
+            Some(false),
+            "an empty body skips the parser"
+        );
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(wants_desktop(&headers, b"{\"desktop\":true}"), None);
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert_eq!(wants_desktop(&headers, b"{\"desktop\":true}"), Some(true));
         Ok(())
     }
 }

@@ -7,7 +7,9 @@
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { createHmac } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
 import { request, type OutgoingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -302,6 +304,81 @@ describe.skipIf(!binary)('Node and Rust read the same service connections', () =
     expect(signedOutNode.status).toBe(401)
   })
 
+  it('reads the body as express.json does: ignored types, charsets and encodings left to Node', async () => {
+    const post = (port: number, headers: OutgoingHttpHeaders, body?: string | Buffer) =>
+      ask(port, 'POST', '/api/integrations/meta/start', { cookie: owner.header(), ...headers }, body)
+    const ignored = await post(node.port, { 'content-type': 'application/merge-patch+json' }, '{"desktop":true}')
+    const ignoredRust = await post(rust.port, { 'content-type': 'application/merge-patch+json' }, '{"desktop":true}')
+    expect(writtenBy(ignoredRust)).toBe('rust')
+    expect(ignoredRust.status).toBe(200)
+    const ignoredUrl = bodyJson<{ url: string }>(ignoredRust).url
+    expect(signedState(ignoredUrl, ownerId).desktop).toBe(false)
+    expect(ignoredUrl.replace(/state=[^&]+/, 'state=STATE')).toBe(
+      bodyJson<{ url: string }>(ignored).url.replace(/state=[^&]+/, 'state=STATE'),
+    )
+
+    for (const [contentType, body, status] of [
+      ['application/json; charset=latin1', '{}', 415],
+      ['application/json; charset=UTF-16', '{}', 400],
+    ] as const) {
+      const byNode = await post(node.port, { 'content-type': contentType }, body)
+      const byRust = await post(rust.port, { 'content-type': contentType }, body)
+      expect(writtenBy(byRust), contentType).toBe('node')
+      expect(byRust.status, contentType).toBe(status)
+      expect(differences(byNode, byRust), contentType).toEqual([])
+    }
+
+    const utf16Node = await post(node.port, { 'content-type': 'application/json; charset=UTF-16' }, '')
+    const utf16Rust = await post(rust.port, { 'content-type': 'application/json; charset=UTF-16' }, '')
+    expect(writtenBy(utf16Rust)).toBe('rust')
+    expect(utf16Rust.status).toBe(200)
+    expect(signedState(bodyJson<{ url: string }>(utf16Rust).url, ownerId).desktop).toBe(false)
+    expect(bodyJson<{ url: string }>(utf16Rust).url.replace(/state=[^&]+/, 'state=STATE')).toBe(
+      bodyJson<{ url: string }>(utf16Node).url.replace(/state=[^&]+/, 'state=STATE'),
+    )
+
+    const zipped = gzipSync(json({ desktop: true }))
+    const gzipNode = await post(node.port, { 'content-type': 'application/json', 'content-encoding': 'gzip' }, zipped)
+    const gzipRust = await post(rust.port, { 'content-type': 'application/json', 'content-encoding': 'gzip' }, zipped)
+    expect(writtenBy(gzipRust)).toBe('node')
+    expect(gzipRust.status).toBe(200)
+    const gzipRustUrl = bodyJson<{ url: string }>(gzipRust).url
+    expect(signedState(gzipRustUrl, ownerId).desktop).toBe(true)
+    expect(gzipRustUrl.replace(/state=[^&]+/, 'state=STATE')).toBe(
+      bodyJson<{ url: string }>(gzipNode).url.replace(/state=[^&]+/, 'state=STATE'),
+    )
+  })
+
+  it('leaves an impersonated session to Node', async () => {
+    const boss = await new Client(node).signUp('boss@test.dev', 'Boss')
+    expect((await boss.post('/api/auth/admin/impersonate-user', { userId: ownerId })).status).toBe(200)
+    const nodeStatus = await ask(node.port, 'GET', '/api/integrations', { cookie: boss.header() })
+    const rustStatus = await ask(rust.port, 'GET', '/api/integrations', { cookie: boss.header() })
+    expect(writtenBy(rustStatus)).toBe('node')
+    expect(rustStatus.status).toBe(200)
+    expect(differences(nodeStatus, rustStatus)).toEqual([])
+
+    const nodeStart = await ask(
+      node.port,
+      'POST',
+      '/api/integrations/meta/start',
+      { cookie: boss.header(), 'content-type': 'application/json' },
+      '{}',
+    )
+    const rustStart = await ask(
+      rust.port,
+      'POST',
+      '/api/integrations/meta/start',
+      { cookie: boss.header(), 'content-type': 'application/json' },
+      '{}',
+    )
+    expect(writtenBy(rustStart)).toBe('node')
+    expect(rustStart.status).toBe(403)
+    expect(differences(nodeStart, rustStart)).toEqual([])
+    expect(bodyJson(rustStart)).toEqual({ error: 'viewing as another user — read only' })
+    expect((await boss.post('/api/auth/admin/stop-impersonating', {})).status).toBe(200)
+  })
+
   it('relays a desktop OAuth callback to the app, with the format Express picks', async () => {
     const cases: [string, OutgoingHttpHeaders, string][] = [
       [
@@ -315,6 +392,21 @@ describe.skipIf(!binary)('Node and Rust read the same service connections', () =
         '<p>Found. Redirecting to ',
       ],
       ['/api/integrations/linear/callback?state=desktop~l&code=x', { accept: 'application/json' }, ''],
+      [
+        '/api/integrations/meta/callback?state=desktop~a&code=x',
+        { accept: 'text/html, text/plain' },
+        '<p>Found. Redirecting to ',
+      ],
+      [
+        '/api/integrations/meta/callback?state=desktop~b&code=x',
+        { accept: 'text/plain, text/html' },
+        'Found. Redirecting to ',
+      ],
+      [
+        '/api/integrations/meta/callback?state=desktop~q&code=x',
+        { accept: 'text/html;q=0.5, text/html;q=0.9, text/plain;q=0.8' },
+        '<p>Found. Redirecting to ',
+      ],
     ]
     for (const [url, headers, prefix] of cases) {
       const byNode = await send(node.port, 'GET', url, headers)
@@ -346,6 +438,8 @@ describe.skipIf(!binary)('Node and Rust read the same service connections', () =
     for (const url of [
       '/api/integrations/slack/callback?state=plain&code=x',
       '/api/integrations/slack/callback?state=desktop~a&state=desktop~b',
+      '/api/integrations/meta/callback?state=desktop~a&state[b]=x',
+      '/api/integrations/meta/callback?state[b]=x&state=desktop~a',
       '/api/integrations/nope/callback?state=desktop~a',
     ]) {
       const byNode = await send(node.port, 'GET', url)
@@ -356,7 +450,7 @@ describe.skipIf(!binary)('Node and Rust read the same service connections', () =
     }
   })
 
-  it('reports the GitHub App settings and answers an empty webhook list', async () => {
+  it('reports the GitHub App settings and leaves the webhook list to Node', async () => {
     const app = await same('/api/github/app', owner)
     expect(writtenBy(app.byRust)).toBe('rust')
     expect(bodyJson(app.byRust)).toEqual({ enabled: true, slug: 'diazo-test-app' })
@@ -366,79 +460,40 @@ describe.skipIf(!binary)('Node and Rust read the same service connections', () =
     expect(writtenBy(signedOutRust)).toBe('node')
     expect(signedOutNode.status).toBe(401)
 
-    const hooks = await same('/api/webhooks', owner)
-    expect(writtenBy(hooks.byRust)).toBe('rust')
-    expect(hooks.byRust.body).toBe('[]')
+    const hooksNode = await ask(node.port, 'GET', '/api/webhooks', { cookie: owner.header() })
+    const hooksRust = await ask(rust.port, 'GET', '/api/webhooks', { cookie: owner.header() })
+    expect(differences(hooksNode, hooksRust)).toEqual([])
+    expect(writtenBy(hooksRust)).toBe('node')
+    expect(hooksNode.status).toBe(200)
   })
 
-  it('lists webhooks in the same order and shape, then follows Node when times tie', async () => {
-    const first = await owner.post('/api/webhooks', {
-      url: 'https://hooks.example.com/a',
-      events: ['comment.created', 'frame.updated'],
+  it('normalizes a trailing slash in the origin and reads a base64url GitHub key', async () => {
+    const pem = Buffer.concat([Buffer.from('-----BEGIN '), Buffer.from([0xfb, 0xff]), Buffer.from(' KEY-----')])
+    const key = pem.toString('base64url')
+    expect(key).toMatch(/[-_]/)
+    const extra = await startRust(binary as string, {
+      env: { ...env, BETTER_AUTH_URL: `${node.base}/`, GITHUB_APP_PRIVATE_KEY: key, NODE_SERVER_URL: middle.url },
     })
-    expect(first.status).toBe(200)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    const second = await owner.post('/api/webhooks', {
-      url: 'https://hooks.example.com/b',
-      events: ['task.completed'],
-    })
-    expect(second.status).toBe(200)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    const theirs = (await (
-      await other.post('/api/webhooks', {
-        url: 'https://hooks.example.com/other',
-        events: ['review.sent'],
-      })
-    ).json()) as { id: string }
+    try {
+      const start = await ask(
+        extra.port,
+        'POST',
+        '/api/integrations/meta/start',
+        { cookie: owner.header(), 'content-type': 'application/json' },
+        '{}',
+      )
+      expect(writtenBy(start)).toBe('rust')
+      expect(start.status).toBe(200)
+      const url = new URL(bodyJson<{ url: string }>(start).url)
+      expect(url.searchParams.get('redirect_uri')).toBe(`${node.base}/api/integrations/meta/callback`)
 
-    const ownerList = await same('/api/webhooks', owner)
-    expect(writtenBy(ownerList.byRust)).toBe('rust')
-    const listed = bodyJson<{ url: string; events: string[]; canvasName: null }[]>(ownerList.byRust)
-    expect(listed.map((hook) => hook.url)).toEqual(['https://hooks.example.com/b', 'https://hooks.example.com/a'])
-    expect(listed[1]!.events).toEqual(['comment.created', 'frame.updated'])
-    expect(listed[0]!.canvasName).toBeNull()
-
-    const otherList = await same('/api/webhooks', other)
-    expect(writtenBy(otherList.byRust)).toBe('rust')
-    expect(bodyJson<{ url: string }[]>(otherList.byRust).map((hook) => hook.url)).toEqual([
-      'https://hooks.example.com/other',
-    ])
-
-    const canvas = (await (await owner.post('/api/canvases', { name: 'Landing page' })).json()) as { id: string }
-    await database.pg.query(
-      `insert into webhooks (id, user_id, url, secret, events, enabled, created_at, failures, canvas_id, created_by_agent)
-       values ('wh-agent', $1, 'https://hooks.example.com/agent', 'plain-secret',
-               '["comment.created","nope","comment.created","frame.updated"]'::jsonb, true, 1999999999000, 0, $2, 'Claude'),
-              ('wh-tie-1', $3, 'https://hooks.example.com/tie1', 'plain-secret', '["task.failed"]'::jsonb, true, 1999999998000, 0, null, null),
-              ('wh-tie-2', $3, 'https://hooks.example.com/tie2', 'plain-secret', '["task.failed"]'::jsonb, true, 1999999998000, 0, null, null)`,
-      [ownerId, canvas.id, otherId],
-    )
-    node.stop({ keepData: true })
-    await node.stopped
-    node = await boot(env, node.dataDir, inject('templateDir'))
-
-    const seeded = await same('/api/webhooks', owner)
-    expect(writtenBy(seeded.byRust)).toBe('rust')
-    const hooks = bodyJson<Record<string, unknown>[]>(seeded.byRust)
-    expect(hooks[0]).toMatchObject({
-      id: 'wh-agent',
-      url: 'https://hooks.example.com/agent',
-      events: ['comment.created', 'frame.updated'],
-      canvasId: canvas.id,
-      canvasName: 'Landing page',
-      createdByAgent: 'Claude',
-    })
-    expect(hooks).toHaveLength(3)
-
-    const tiedNode = await ask(node.port, 'GET', '/api/webhooks', { cookie: other.header() })
-    const tiedRust = await ask(rust.port, 'GET', '/api/webhooks', { cookie: other.header() })
-    expect(differences(tiedNode, tiedRust)).toEqual([])
-    expect(writtenBy(tiedRust)).toBe('node')
-    expect(
-      bodyJson<{ id: string }[]>(tiedRust)
-        .map((hook) => hook.id)
-        .sort(),
-    ).toEqual(['wh-tie-1', 'wh-tie-2', theirs.id].sort())
+      const app = await ask(extra.port, 'GET', '/api/github/app', { cookie: owner.header() })
+      expect(writtenBy(app)).toBe('rust')
+      expect(bodyJson(app)).toEqual({ enabled: true, slug: 'diazo-test-app' })
+    } finally {
+      extra.child.kill()
+      await once(extra.child, 'exit')
+    }
   })
 })
 
