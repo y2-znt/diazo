@@ -21,7 +21,8 @@ fn dist(test: &str) -> Result<PathBuf, Box<dyn Error>> {
         "<!doctype html><title>Diazo</title>",
     )?;
     fs::write(dist.join("favicon.ico"), b"\0\0\x01\0ico")?;
-    fs::write(dist.join("healthz"), b"a file with a Node route's name")?;
+    fs::create_dir_all(dist.join("api"))?;
+    fs::write(dist.join("api/shadow.js"), b"a file under a Node route")?;
     fs::write(dist.join("private.js"), b"private")?;
     fs::write(dist.join("assets/app-Ab12.js"), ASSET)?;
     fs::write(dist.join("assets/style-Cd34.css"), BYTES)?;
@@ -387,7 +388,7 @@ async fn only_the_apps_paths_get_the_shell() -> Result<(), Box<dyn Error>> {
             .await?
             .is_none()
     );
-    let healthz_file = ask(&web, &Method::GET, "/healthz", &[]).await?;
-    assert!(healthz_file.is_none(), "a dist file must not shadow Node");
+    let shadow = ask(&web, &Method::GET, "/api/shadow.js", &[]).await?;
+    assert!(shadow.is_none(), "a dist file must not shadow Node");
     Ok(())
 }
