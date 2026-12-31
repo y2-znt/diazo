@@ -2402,14 +2402,22 @@ async function chatKickoff(asks: ChatMessage[], frameList: string, notes: readon
 /** The chat loop's side of the canvas: asks answered in their threads. */
 function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
   const { canvasId, role, payer, picked, actor, asks } = claim
-  const askRunIds = asks.map((m) => runLifecycle.chatRun(m).id)
+  const claimed = asks.map((m) => runLifecycle.chatRun(m))
+  const askRunIds = claimed.map((run) => run.id)
+  /* Rust gives the worker a copy of each ask. Stop changes the run, not
+     that copy. A retry in a batch belongs to the next attempt. */
+  const askStopped = (message: ChatMessage, index: number) => {
+    const original = claimed[index]!
+    const current = runs.getRun(original.id)
+    return Boolean(message.failedAt) || current?.state === 'stopped' || current?.attempt !== original.attempt
+  }
   /* every ask of the run was stopped (stopChatAsk): the run lets go of its
      model call and settles nothing */
   const { meter, trace, canceled, signal, stopped, save, release } = sessionBase(
     claim,
     'chat',
     askRunIds,
-    () => asks.every((m) => m.failedAt),
+    () => asks.every(askStopped),
     saved,
   )
   if (!saved) for (const id of askRunIds) runs.setRunEffort(id, picked.effort)
@@ -2624,7 +2632,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
       const closing = finished ? summary : reason
       for (const [i, m] of asks.entries()) {
         /* an ask stopped mid-run stays stopped */
-        if (m.failedAt) continue
+        if (askStopped(m, i)) continue
         /* taken on as design work, however the turn ended after it: the same run
        goes on in the design loop */
         if (m.design) {

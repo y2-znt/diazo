@@ -441,4 +441,102 @@ describe.skipIf(!available)('canvas chat under CANVAS_OWNER=rust', () => {
       await db.remove()
     }
   })
+
+  it('lets go of a stopped ask, and Retry asks the agent again', async () => {
+    const db = await freshDatabase()
+    let server: Server | undefined
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let working = 0
+    stub.says(async () => {
+      if (++working > 1) return { text: 'Second answer.' }
+      await held
+      return { text: 'Late answer.' }
+    })
+    try {
+      server = await boot(nodeEnv(db, versionsFile(), { RESIDENT_TASK_LIMIT: '2' }), undefined, inject('templateDir'))
+      const owner = await signIn(server, 'chat-stop@test.dev', 'Owner')
+      const canvas = (await (await owner.post('/api/canvases', { name: 'Chat stop' })).json()) as { id: string }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      const root = await (await owner.post(chat, { text: 'Think for a while' })).json()
+      await until(() => working === 1, 'model called')
+      expect((await owner.post(`/api/chat/${root.id}/stop`)).status).toBe(200)
+      expect((await owner.post(`/api/chat/${root.id}/retry`)).status).toBe(200)
+      expect(await (await owner.get('/api/agent-allowance')).json()).toMatchObject({ used: 2, limit: 2 })
+      await until(() => working === 2, 'agent asked again')
+      release()
+      await until(async () => {
+        const [run] = await db.pg.query<{ state: string }>('select state from runs where chat_message_id=$1', [root.id])
+        return run?.state === 'done'
+      }, 'retried run done')
+      const history = (await (await owner.get(chat)).json()) as { text: string }[]
+      expect(history.map((line) => line.text)).toEqual(['Second answer.', 'Think for a while'])
+      const denied = await owner.post(`/api/chat/${root.id}/retry`)
+      expect([denied.status, await denied.json()]).toEqual([403, { error: 'resident_limit', used: 2, limit: 2 }])
+    } finally {
+      release()
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
+
+  it('keeps a retried ask out of the previous batch', async () => {
+    const db = await freshDatabase()
+    let server: Server | undefined
+    let unblock = () => {}
+    let release = () => {}
+    const first = new Promise<void>((resolve) => (unblock = resolve))
+    const batch = new Promise<void>((resolve) => (release = resolve))
+    const calls: string[] = []
+    stub.says(async (turn) => {
+      calls.push(turn.kickoff)
+      if (calls.length === 1) {
+        await first
+        return { text: 'Ready.' }
+      }
+      if (calls.length === 2) {
+        await batch
+        return { text: 'Batch answer.' }
+      }
+      return { text: 'Retry answer.' }
+    })
+    try {
+      server = await boot(nodeEnv(db, versionsFile()), undefined, inject('templateDir'))
+      const owner = await signIn(server, 'chat-batch@test.dev', 'Owner')
+      const canvas = (await (await owner.post('/api/canvases', { name: 'Chat batch' })).json()) as { id: string }
+      const chat = `/api/canvases/${canvas.id}/chat`
+      await owner.post(chat, { text: 'Hold this turn' })
+      await until(() => calls.length === 1, 'first turn')
+      const a = await (await owner.post(chat, { text: 'Ask A' })).json()
+      const b = await (await owner.post(chat, { text: 'Ask B' })).json()
+      unblock()
+      await until(() => calls.length === 2, 'batch started')
+      expect(calls[1]).toContain(a.id)
+      expect(calls[1]).toContain(b.id)
+      expect((await owner.post(`/api/chat/${a.id}/stop`)).status).toBe(200)
+      expect((await owner.post(`/api/chat/${a.id}/retry`)).status).toBe(200)
+      release()
+      await until(async () => {
+        const [row] = await db.pg.query<{ count: number }>(
+          'select count(*) from chat_messages where canvas_id=$1 and agent=true',
+          [canvas.id],
+        )
+        return row?.count === 3
+      }, 'answers to both asks')
+      const history = (await (await owner.get(chat)).json()) as { text: string; threadId?: string }[]
+      expect(history.filter((m) => m.threadId === b.id).map((m) => m.text)).toEqual(['Batch answer.'])
+      expect(history.filter((m) => m.threadId === a.id).map((m) => m.text)).toEqual(['Retry answer.'])
+    } finally {
+      unblock()
+      release()
+      if (server) {
+        server.stop()
+        await server.stopped
+      }
+      await db.remove()
+    }
+  })
 })

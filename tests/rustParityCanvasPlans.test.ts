@@ -383,7 +383,18 @@ describe.skipIf(!available)('Rust chat plans and asks on Postgres', () => {
       plan: {
         status: 'proposed',
         summary: 'One',
-        screens: [{ name: 'Home', width: 400, height: 300, outline: 'home' }],
+        screens: [
+          {
+            name: 'Home',
+            width: 400,
+            height: 300,
+            outline: 'home',
+            references: [
+              { libraryId: 'ref-bool', canvasId: 'lib', frameId: 'a', label: 'A', why: 'layout' },
+              { libraryId: 'ref-wide', canvasId: 'lib', frameId: 'b', label: 'B', why: 'colours' },
+            ],
+          },
+        ],
       },
       at: 2001,
     })
@@ -394,8 +405,6 @@ describe.skipIf(!available)('Rust chat plans and asks on Postgres', () => {
       inject('templateDir'),
     )
     try {
-      const node = new Client(control)
-      node.cookies = owner.cookies
       const compare = async (client: Client, method: string, route: string, body?: unknown) => {
         const reference = new Client(control)
         reference.cookies = client.cookies
@@ -403,11 +412,19 @@ describe.skipIf(!available)('Rust chat plans and asks on Postgres', () => {
           const response = await c.req(route, { method, body: body === undefined ? undefined : JSON.stringify(body) })
           return [response.status, await response.text()] as const
         }
-        expect(await send(client), `${method} ${route}`).toEqual(await send(reference))
+        expect.soft(await send(client), `${method} ${route}`).toEqual(await send(reference))
       }
       await compare(owner, 'PATCH', '/api/chat/nope/plan', { plan: {} })
       await compare(owner, 'POST', '/api/chat/nope/cancel')
       await compare(owner, 'DELETE', '/api/chat/parity-plan/plan/references', { screen: 1, libraryId: 'x' })
+      await compare(owner, 'DELETE', '/api/chat/parity-plan/plan/references', {
+        screen: [false],
+        libraryId: 'ref-bool',
+      })
+      await compare(owner, 'DELETE', '/api/chat/parity-plan/plan/references', {
+        screen: '0x100000000',
+        libraryId: 'ref-wide',
+      })
       await compare(owner, 'POST', '/api/chat/parity-ask/retry')
       await compare(owner, 'POST', '/api/chat/parity-plan/stop')
       await compare(owner, 'POST', '/api/chat/nope/retry')

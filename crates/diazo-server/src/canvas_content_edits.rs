@@ -315,7 +315,7 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `Number(value)` for the metadata patch of a guideline.
+/// `Number(value)` for guideline coordinates, plan sizes and screen indices.
 pub(crate) fn js_to_number(value: Option<&Value>) -> f64 {
     match value {
         None => f64::NAN,
@@ -329,11 +329,7 @@ pub(crate) fn js_to_number(value: Option<&Value>) -> f64 {
         }
         Some(Value::Number(number)) => number.as_f64().unwrap_or(f64::NAN),
         Some(Value::String(text)) => parse_js_number(text),
-        Some(Value::Array(items)) => match items.as_slice() {
-            [] => 0.0,
-            [one] => js_to_number(Some(one)),
-            _ => f64::NAN,
-        },
+        Some(array @ Value::Array(_)) => parse_js_number(&js_string(array)),
         Some(Value::Object(_)) => f64::NAN,
     }
 }
@@ -358,10 +354,17 @@ fn parse_js_number(raw: &str) -> f64 {
         ("0B", 2),
     ] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
-            if !rest.is_empty() && rest.bytes().all(|byte| (byte as char).is_digit(radix)) {
-                return f64::from(u32::from_str_radix(rest, radix).unwrap_or(0));
+            if rest.is_empty() {
+                return f64::NAN;
             }
-            return f64::NAN;
+            let mut value = 0.0;
+            for digit in rest.chars() {
+                let Some(n) = digit.to_digit(radix) else {
+                    return f64::NAN;
+                };
+                value = value * f64::from(radix) + f64::from(n);
+            }
+            return value;
         }
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
