@@ -44,6 +44,7 @@ use diazo_server::{
     preferences::Preferences,
     rooms::Rooms,
     serve::{HEADERS_TIMEOUT, serve},
+    service_webhooks::{Config as ServiceWebhooksConfig, ServiceWebhooks},
     session::{Sessions, Settings},
     session_writes::SessionWrites,
     web::Web,
@@ -413,10 +414,23 @@ async fn serve_http() -> Result<(), Failure> {
                             ))
                         })
                         .transpose()?;
+                    let service_webhooks = if owner_mode {
+                        None
+                    } else {
+                        Some(ServiceWebhooks::new(
+                            Arc::clone(&node),
+                            ServiceWebhooksConfig {
+                                slack_signing_secret: variable("SLACK_SIGNING_SECRET")?,
+                                linear_webhook_secret: variable("LINEAR_WEBHOOK_SECRET")?,
+                                linear_client_id: variable("LINEAR_CLIENT_ID")?,
+                            },
+                        ))
+                    };
                     Parts {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
                         connections,
+                        service_webhooks,
                         session_preview,
                         session_writes,
                         web: Some(web.clone()),
