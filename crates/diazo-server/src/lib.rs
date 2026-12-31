@@ -24,6 +24,7 @@ pub mod canvas_route;
 mod canvas_state;
 pub mod canvas_tokens;
 pub mod canvases;
+pub mod connections;
 pub mod database;
 mod element_ids;
 mod express_route;

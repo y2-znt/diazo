@@ -29,6 +29,7 @@ use diazo_server::{
     canvas_reviews::ReviewRoutes,
     canvas_route::CanvasRoute,
     canvases::Canvases,
+    connections::{self, Config as ConnectionsConfig, Connections},
     database::Database,
     front::Parts,
     history::History,
@@ -360,9 +361,38 @@ async fn serve_http() -> Result<(), Failure> {
                     let canvases = core
                         .as_ref()
                         .map(|core| canvas_route(&node, core, &canvas_access, !owner_mode));
+                    let connections = core
+                        .as_ref()
+                        .map(|core| -> Result<Connections, Failure> {
+                            Ok(Connections::new(
+                                Arc::clone(&core.database),
+                                core.sessions.clone(),
+                                ConnectionsConfig {
+                                    secret: variable("BETTER_AUTH_SECRET")?.unwrap_or_default(),
+                                    origin: variable("BETTER_AUTH_URL")?.unwrap_or_default(),
+                                    meta_app_id: variable("META_APP_ID")?,
+                                    meta_app_secret: variable("META_APP_SECRET")?,
+                                    linear_configured: configured(&[
+                                        "LINEAR_CLIENT_ID",
+                                        "LINEAR_CLIENT_SECRET",
+                                        "LINEAR_WEBHOOK_SECRET",
+                                    ])?,
+                                    slack_configured: configured(&[
+                                        "SLACK_CLIENT_ID",
+                                        "SLACK_CLIENT_SECRET",
+                                        "SLACK_SIGNING_SECRET",
+                                    ])?,
+                                    github_app_enabled: github_configured()?,
+                                    github_app_slug: variable("GITHUB_APP_SLUG")?
+                                        .unwrap_or_default(),
+                                },
+                            ))
+                        })
+                        .transpose()?;
                     Parts {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
+                        connections,
                         session_preview,
                         session_writes,
                         web: Some(web.clone()),
@@ -543,6 +573,32 @@ fn canvas_burst_idle_ms() -> Result<u64, Failure> {
         }),
         None => Ok(120_000),
     }
+}
+
+/// Every variable is set and not empty, as Node's `!!(a && b)`.
+fn configured(names: &[&str]) -> Result<bool, Failure> {
+    for name in names {
+        if variable(name)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `githubApp.appEnabled()`: five settings, the private key being a PEM.
+fn github_configured() -> Result<bool, Failure> {
+    if !configured(&[
+        "GITHUB_APP_ID",
+        "GITHUB_APP_SLUG",
+        "GITHUB_APP_CLIENT_ID",
+        "GITHUB_APP_CLIENT_SECRET",
+    ])? {
+        return Ok(false);
+    }
+    let Some(key) = variable("GITHUB_APP_PRIVATE_KEY")? else {
+        return Ok(false);
+    };
+    Ok(connections::private_key_present(&key))
 }
 
 /// An empty variable is one that is not set, as for Node.

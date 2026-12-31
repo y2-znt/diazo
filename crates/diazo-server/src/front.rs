@@ -49,6 +49,7 @@ use crate::{
     canvas_owner::{CanvasOwner, OwnerCanvasRead},
     canvas_reviews::{self, ReviewRoutes},
     canvas_route::CanvasRoute,
+    connections::{self, Connections},
     local_agents::{self, LocalAgents},
     mcp_connections::McpConnections,
     mcp_metadata::McpMetadata,
@@ -118,6 +119,7 @@ pub struct Parts {
     pub review_routes: Option<ReviewRoutes>,
     pub chat_routes: Option<ChatRoutes>,
     pub rooms: Option<Arc<Rooms>>,
+    pub connections: Option<Connections>,
     pub preferences: Option<Preferences>,
     pub notifications: Option<Notifications>,
     pub automations: Option<Automations>,
@@ -140,10 +142,16 @@ enum Own<'a> {
     AgentDefault(&'a AgentDefault),
     AgentKeys(&'a AgentKeys, agent_keys::Asked),
     Workspaces(&'a Workspaces, workspaces::Asked),
+    Connections(&'a Connections, connections::Asked),
 }
 
 impl<'a> Own<'a> {
     fn of(parts: &'a Parts, method: &Method, uri: &Uri) -> Option<Self> {
+        if let Some(part) = &parts.connections
+            && let Some(asked) = connections::asked(method, uri)
+        {
+            return Some(Self::Connections(part, asked));
+        }
         if let Some(part) = &parts.preferences
             && let Some(asked) = preferences::asked(method, uri)
         {
@@ -192,18 +200,20 @@ impl<'a> Own<'a> {
             Self::AgentDefault(part) => part.writer(headers).await,
             Self::AgentKeys(part, _) => part.writer(headers).await,
             Self::Workspaces(part, _) => part.writer(headers).await,
+            Self::Connections(part, _) => part.writer(headers).await,
         }
     }
 
-    async fn answer(self, user: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+    async fn answer(self, user: &str, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
         match self {
-            Self::Preferences(part, asked) => part.answer(asked, user, headers, body).await,
-            Self::Notifications(part, asked) => part.answer(asked, user, headers, body).await,
-            Self::Automations(part, asked) => part.answer(asked, user, headers, body).await,
-            Self::LocalAgents(part, asked) => part.answer(asked, user, headers, body).await,
-            Self::AgentDefault(part) => part.save(user, headers, body).await,
-            Self::AgentKeys(part, asked) => part.answer(asked, user, headers, body).await,
-            Self::Workspaces(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::Preferences(part, asked) => Some(part.answer(asked, user, headers, body).await),
+            Self::Notifications(part, asked) => Some(part.answer(asked, user, headers, body).await),
+            Self::Automations(part, asked) => Some(part.answer(asked, user, headers, body).await),
+            Self::LocalAgents(part, asked) => Some(part.answer(asked, user, headers, body).await),
+            Self::AgentDefault(part) => Some(part.save(user, headers, body).await),
+            Self::AgentKeys(part, asked) => Some(part.answer(asked, user, headers, body).await),
+            Self::Workspaces(part, asked) => Some(part.answer(asked, user, headers, body).await),
+            Self::Connections(part, asked) => part.answer(asked, user, headers, body).await,
         }
     }
 }
@@ -933,6 +943,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
             return answer;
         }
     }
+    if protocol.is_none()
+        && let Some(connections) = &front.parts.connections
+        && let Some(answer) = connections.relay(request.method(), request.uri(), request.headers())
+    {
+        return answer;
+    }
     if front.parts.strict_canvas
         && protocol.is_none()
         && is_owned_canvas_request(request.method(), request.uri())
@@ -951,8 +967,10 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         // The session may have been closed while the body was on its way, and
         // Node reads it after. When it no longer says the same person, the
         // request goes to Node, which refuses or writes as it would alone.
-        if !body_to_come || own.writer(&parts.headers).await.as_ref() == Some(&user) {
-            return own.answer(&user, &parts.headers, &body).await;
+        if (!body_to_come || own.writer(&parts.headers).await.as_ref() == Some(&user))
+            && let Some(answer) = own.answer(&user, &parts.headers, &body).await
+        {
+            return answer;
         }
         request = Request::from_parts(parts, Body::from(body));
     }
