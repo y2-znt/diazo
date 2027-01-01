@@ -176,6 +176,7 @@ async fn serve_http() -> Result<(), Failure> {
                 variable("BETTER_AUTH_URL")?.unwrap_or_default(),
                 production,
             );
+            let mut connections_reseal: Option<Arc<Database>> = None;
             let mut parts = match versions {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
@@ -386,9 +387,12 @@ async fn serve_http() -> Result<(), Failure> {
                     let connections = core
                         .as_ref()
                         .map(|core| -> Result<Connections, Failure> {
-                            Ok(Connections::new(
+                            let secrets_config =
+                                variable("SECRETS_ENCRYPTION_KEYS")?.unwrap_or_default();
+                            let connections = Connections::new(
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
+                                Arc::clone(&node),
                                 ConnectionsConfig {
                                     secret: variable("BETTER_AUTH_SECRET")?.unwrap_or_default(),
                                     origin: variable("BETTER_AUTH_URL")?
@@ -397,6 +401,16 @@ async fn serve_http() -> Result<(), Failure> {
                                         .to_owned(),
                                     meta_app_id: variable("META_APP_ID")?,
                                     meta_app_secret: variable("META_APP_SECRET")?,
+                                    meta_api_url: variable("META_API_URL")?
+                                        .filter(|url| !url.is_empty())
+                                        .unwrap_or_else(|| {
+                                            "https://graph.facebook.com/v21.0".to_owned()
+                                        }),
+                                    linear_api_url: variable("LINEAR_API_URL")?
+                                        .filter(|url| !url.is_empty())
+                                        .unwrap_or_else(|| {
+                                            "https://api.linear.app/graphql".to_owned()
+                                        }),
                                     linear_configured: configured(&[
                                         "LINEAR_CLIENT_ID",
                                         "LINEAR_CLIENT_SECRET",
@@ -410,8 +424,12 @@ async fn serve_http() -> Result<(), Failure> {
                                     github_app_enabled: github_configured()?,
                                     github_app_slug: variable("GITHUB_APP_SLUG")?
                                         .unwrap_or_default(),
+                                    secrets_config,
                                 },
-                            ))
+                            )
+                            .map_err(Failure::from)?;
+                            connections_reseal = Some(Arc::clone(&core.database));
+                            Ok(connections)
                         })
                         .transpose()?;
                     let automations_base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
@@ -542,6 +560,12 @@ async fn serve_http() -> Result<(), Failure> {
                     if accounts.reseal().await.is_err() {
                         eprintln!("model accounts could not be resealed");
                     }
+                });
+            }
+            if let Some(database) = connections_reseal {
+                let secrets_config = variable("SECRETS_ENCRYPTION_KEYS")?.unwrap_or_default();
+                tokio::spawn(async move {
+                    connections::reseal(database, &secrets_config).await;
                 });
             }
             if !owner_mode && let Some(automations) = &parts.automations {

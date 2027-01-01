@@ -2,6 +2,7 @@ import express from 'express'
 import * as meta from './meta.ts'
 import { extensions, OAuthStartError, type OAuthCallbackQuery, type OAuthConnect } from './extensions.ts'
 import { DESKTOP_CONNECT_PATH, isDesktopState, markDesktopState, unmarkDesktopState } from '../shared/desktopConnect.ts'
+import { connectionsAway } from './rustOwned.ts'
 
 /**
  * The Integrations page's surface, mounted at /api/integrations (behind the
@@ -53,6 +54,7 @@ const metaOAuth: OAuthConnect = {
 }
 
 integrationsRouter.delete('/meta', async (req, res) => {
+  if (connectionsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
   await meta.disconnect(req.user!.id)
   res.json(await statusFor(req.user!.id))
 })
@@ -105,11 +107,15 @@ for (const [id, oauth] of oauthConnections) {
   })
 
   integrationsRouter.get(`/${id}/callback`, async (req, res) => {
+    if (id === 'meta' && connectionsAway())
+      return void res.status(503).json({ error: 'the server is not available, try again' })
     res.redirect(await finishOrExplain(id, oauth, req.user!.id, callbackQuery(req.query)))
   })
 
   /* the desktop app finishing a round trip the system browser relayed to it */
   integrationsRouter.post(`/${id}/complete`, async (req, res) => {
+    if (id === 'meta' && connectionsAway())
+      return void res.status(503).json({ error: 'the server is not available, try again' })
     const query = callbackQuery(req.body?.query)
     if (query.state) query.state = unmarkDesktopState(query.state)
     res.set('Cache-Control', 'no-store')

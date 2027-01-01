@@ -11,7 +11,7 @@ import {
   webhooks,
 } from './db/schema.ts'
 import { needsReseal, open } from './secretBox.ts'
-import { rustOwnsSettings } from './rustOwned.ts'
+import { rustOwnsConnections, rustOwnsSettings } from './rustOwned.ts'
 
 /** Every sealed column (`sealedText` in server/db/schema.ts), with its table's key. */
 const SEALED: { table: PgTable; key: AnyPgColumn; columns: AnyPgColumn[] }[] = [
@@ -52,6 +52,7 @@ export async function resealSecrets(db: Db): Promise<{ resealed: number; failed:
   let failed = 0
   for (const { table, key, columns } of SEALED) {
     if (table === modelAccounts && rustOwnsSettings()) continue
+    if (table === integrations && rustOwnsConnections()) continue
     for (const column of columns) {
       const property = propertyOf(table, column)
       const rows = await db

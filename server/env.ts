@@ -287,6 +287,7 @@ const schema = {
   /* ------------------------------------------------------ integrations */
   META_APP_ID: str({ default: undefined }),
   META_APP_SECRET: str({ default: undefined }),
+  META_API_URL: origin({ default: 'https://graph.facebook.com/v21.0' }),
   LINEAR_CLIENT_ID: str({ default: undefined }),
   LINEAR_CLIENT_SECRET: str({ default: undefined }),
   LINEAR_WEBHOOK_SECRET: str({ default: undefined }),

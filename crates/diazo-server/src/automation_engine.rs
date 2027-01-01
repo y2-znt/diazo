@@ -927,7 +927,7 @@ fn random_id() -> Result<String, crate::database::Failure> {
         .collect())
 }
 
-fn encode_uri_component(text: &str) -> String {
+pub(crate) fn encode_uri_component(text: &str) -> String {
     const KEEP: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()";
     let mut out = String::new();
     for byte in text.bytes() {

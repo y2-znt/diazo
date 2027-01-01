@@ -21,9 +21,11 @@ hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 # ICU carries; jiff-tzdb 0.1.10 carries 2026f and differs on America/Havana.
 jiff = { version = "=0.2.43", default-features = false, features = ["std", "tzdb-bundle-always"] }
 jiff-tzdb = "=0.1.9"
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
 percent-encoding = "2.3.2"
 ring = "0.17.14"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 ryu-js = "1.0.4"
 scrypt = { version = "0.11.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -43,6 +45,7 @@ sha2 = "0.11.3"
 html5ever = "0.40.1"
 http-body-util = "0.1.5"
 markup5ever_rcdom = "0.40.1"
-tower = { version = "0.5.3", features = ["util"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tower = { version = "0.5.3", features = ["util"] }

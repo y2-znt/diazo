@@ -39,6 +39,16 @@ export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
 }
 
+/** Connections, written by Rust under the same rules as the settings: `integrations`. */
+export function rustOwnsConnections(): boolean {
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
+}
+
+/** Node holds the public port while Rust owns the connection writes. */
+export function connectionsAway(): boolean {
+  return rustOwnsConnections() && !rustIsInFront()
+}
+
 type ModelAccountChange =
   | { op: 'save' | 'pick' | 'createCustom' | 'editCustom'; data: Record<string, unknown> }
   | { op: 'disconnect'; kind: string }

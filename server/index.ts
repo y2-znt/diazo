@@ -820,6 +820,16 @@ if (versionsFile) {
   app.use('/internal/comments', commentInternalRouter())
   app.use('/internal/automations', automationsInternalRouter())
   app.use('/internal/webhooks', serviceWebhooksInternalRouter())
+  app.post('/internal/users/:user/linear-agent/disconnect', async (req, res, next) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    try {
+      const { disconnectAgent } = await import('./linear/jobs.ts')
+      await disconnectAgent(req.params.user)
+      res.status(204).end()
+    } catch (error) {
+      next(error)
+    }
+  })
   if (!canvasOwnerRust) {
     app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
     app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
@@ -5786,6 +5796,8 @@ const listen = (ready: () => void) => {
     ),
     META_APP_ID: env.META_APP_ID,
     META_APP_SECRET: env.META_APP_SECRET,
+    META_API_URL: env.META_API_URL,
+    LINEAR_API_URL: env.LINEAR_API_URL,
     LINEAR_CLIENT_ID: env.LINEAR_CLIENT_ID,
     LINEAR_CLIENT_SECRET: env.LINEAR_CLIENT_SECRET,
     LINEAR_WEBHOOK_SECRET: env.LINEAR_WEBHOOK_SECRET,

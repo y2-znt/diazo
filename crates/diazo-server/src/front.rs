@@ -211,7 +211,13 @@ impl<'a> Own<'a> {
         }
     }
 
-    async fn answer(self, user: &str, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
+    async fn answer(
+        self,
+        user: &str,
+        headers: &HeaderMap,
+        uri: &Uri,
+        body: &[u8],
+    ) -> Option<Response> {
         match self {
             Self::Preferences(part, asked) => Some(part.answer(asked, user, headers, body).await),
             Self::Notifications(part, asked) => Some(part.answer(asked, user, headers, body).await),
@@ -220,7 +226,7 @@ impl<'a> Own<'a> {
             Self::AgentDefault(part) => Some(part.save(user, headers, body).await),
             Self::AgentKeys(part, asked) => Some(part.answer(asked, user, headers, body).await),
             Self::Workspaces(part, asked) => Some(part.answer(asked, user, headers, body).await),
-            Self::Connections(part, asked) => part.answer(asked, user, headers, body).await,
+            Self::Connections(part, asked) => part.answer(asked, user, headers, uri, body).await,
         }
     }
 }
@@ -1103,7 +1109,7 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         // Node reads it after. When it no longer says the same person, the
         // request goes to Node, which refuses or writes as it would alone.
         if (!body_to_come || own.writer(&parts.headers).await.as_ref() == Some(&user))
-            && let Some(answer) = own.answer(&user, &parts.headers, &body).await
+            && let Some(answer) = own.answer(&user, &parts.headers, &parts.uri, &body).await
         {
             return answer;
         }
