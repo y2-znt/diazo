@@ -21,7 +21,7 @@ import type { PullFilter } from '../shared/automations.ts'
  * pull fails with `reconnect`, which the Runs list turns into a button.
  */
 
-const GRAPH = 'https://graph.facebook.com/v21.0'
+const GRAPH = env.META_API_URL
 const DIALOG = 'https://www.facebook.com/v21.0/dialog/oauth'
 const SCOPES = 'ads_read'
 const STATE_TTL_MS = 15 * 60_000

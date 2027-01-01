@@ -1,10 +1,13 @@
-//! Connections with other services, read from Rust (ADR 0017):
+//! Connections with other services (ADR 0017, DIA-65):
 //! `GET /api/integrations`, `POST /api/integrations/meta/start`, the desktop
-//! OAuth relay on `GET /api/integrations/<provider>/callback` and
-//! `GET /api/github/app`. Node keeps every other route and every table; a
-//! malformed body or a doubt goes back to Node.
+//! OAuth relay on `GET /api/integrations/<provider>/callback`,
+//! `GET /api/github/app`, and the writes of the `integrations` table: the
+//! Meta OAuth round trip (`callback`, `complete`), Meta disconnect, the
+//! Linear personal key (`token`) and its disconnect. Outbound calls use the
+//! HTTPS client in `outbound.rs`; any doubt before a call or a write goes
+//! back to Node, never after.
 
-use std::{error::Error, sync::Arc};
+use std::{error::Error, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -23,23 +26,65 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 
 use crate::{
-    database::{Database, reasons},
+    automation_engine::encode_uri_component,
+    database::{Database, Param, Value as DbValue, reasons},
     express_route,
     json::Json,
+    node::{AWAY, Node},
+    outbound::Outbound,
     preferences::fail,
+    secret_box::SecretBox,
     session::{Sessions, now_ms},
+    workspaces::random_id,
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
 
+enum ConnectError {
+    Refused(String),
+    Gone,
+}
+
+struct Identity {
+    name: String,
+    accounts: Vec<Value>,
+}
+
+struct LinearFailure {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl LinearFailure {
+    fn new(status: u16, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            message,
+        }
+    }
+}
+
+struct Account {
+    name: String,
+}
+
 const INTEGRATION: &str = include_str!("../queries/connection_integration_get.sql");
 const LINEAR_INSTALL: &str = include_str!("../queries/connection_linear_install.sql");
 const SLACK_INSTALL: &str = include_str!("../queries/connection_slack_install.sql");
+const UPSERT_META: &str = include_str!("../queries/connection_integration_upsert_meta.sql");
+const UPSERT_LINEAR: &str = include_str!("../queries/connection_integration_upsert_linear.sql");
+const DELETE_INTEGRATION: &str = include_str!("../queries/connection_integration_delete.sql");
+const USER_EXISTS: &str = include_str!("../queries/connection_user_exists.sql");
+const RESEAL_CANDIDATES: &str =
+    include_str!("../queries/connection_integration_reseal_candidates.sql");
+const RESEAL: &str = include_str!("../queries/connection_integration_reseal.sql");
 
 const DESKTOP_PREFIX: &str = "desktop~";
 const DESKTOP_CONNECT_PATH: &str = "/desktop/connect";
 const META_STATE_TTL_MS: i64 = 15 * 60_000;
 const META_DIALOG: &str = "https://www.facebook.com/v21.0/dialog/oauth";
+const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_AD_ACCOUNT_PAGES: usize = 5;
 
 const OAUTH_PROVIDERS: [&str; 3] = ["meta", "linear", "slack"];
 
@@ -50,16 +95,22 @@ pub struct Config {
     pub origin: String,
     pub meta_app_id: Option<String>,
     pub meta_app_secret: Option<String>,
+    pub meta_api_url: String,
+    pub linear_api_url: String,
     pub linear_configured: bool,
     pub slack_configured: bool,
     pub github_app_enabled: bool,
     pub github_app_slug: String,
+    pub secrets_config: String,
 }
 
 pub struct Connections {
     database: Arc<Database>,
     sessions: Sessions,
+    node: Arc<Node>,
     config: Config,
+    secrets: SecretBox,
+    outbound: Outbound,
 }
 
 /// What is asked for, on a path this server may answer.
@@ -67,6 +118,11 @@ pub struct Connections {
 pub enum Asked {
     Status,
     MetaStart,
+    MetaCallback,
+    MetaComplete,
+    MetaDisconnect,
+    LinearToken,
+    LinearDisconnect,
     GithubApp,
 }
 
@@ -88,6 +144,44 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
         {
             Some(Asked::MetaStart)
         }
+        (&Method::GET, [api, integrations, meta, callback])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(meta, "meta")
+                && literal(callback, "callback") =>
+        {
+            Some(Asked::MetaCallback)
+        }
+        (&Method::POST, [api, integrations, meta, complete])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(meta, "meta")
+                && literal(complete, "complete") =>
+        {
+            Some(Asked::MetaComplete)
+        }
+        (&Method::DELETE, [api, integrations, meta])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(meta, "meta") =>
+        {
+            Some(Asked::MetaDisconnect)
+        }
+        (&Method::POST, [api, integrations, linear, token])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(linear, "linear")
+                && literal(token, "token") =>
+        {
+            Some(Asked::LinearToken)
+        }
+        (&Method::DELETE, [api, integrations, linear])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(linear, "linear") =>
+        {
+            Some(Asked::LinearDisconnect)
+        }
         (&Method::GET, [api, github, app])
             if literal(api, "api") && literal(github, "github") && literal(app, "app") =>
         {
@@ -98,12 +192,21 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
 }
 
 impl Connections {
-    pub fn new(database: Arc<Database>, sessions: Sessions, config: Config) -> Self {
-        Self {
+    pub fn new(
+        database: Arc<Database>,
+        sessions: Sessions,
+        node: Arc<Node>,
+        config: Config,
+    ) -> Result<Self, &'static str> {
+        let secrets = SecretBox::new(&config.secrets_config)?;
+        Ok(Self {
             database,
             sessions,
+            node,
             config,
-        }
+            secrets,
+            outbound: Outbound::new().map_err(|_| "could not build the HTTPS client")?,
+        })
     }
 
     /// The user of a request this server may answer, or `None` when the
@@ -151,7 +254,7 @@ impl Connections {
             .collect::<Vec<_>>()
             .join("&");
         let location = format!("{DESKTOP_CONNECT_PATH}?{encoded}");
-        redirect(&location, headers)
+        redirect(&location, headers, false, true)
     }
 
     /// Answers a request this server owns, or `None` to leave it to Node.
@@ -160,42 +263,453 @@ impl Connections {
         asked: Asked,
         user: &str,
         headers: &HeaderMap,
+        uri: &Uri,
         body: &[u8],
     ) -> Option<Response> {
         match asked {
             Asked::Status => self.status(user, headers).await,
             Asked::MetaStart => self.meta_start(user, headers, body).await,
+            Asked::MetaCallback => Some(self.meta_callback(user, headers, uri).await),
+            Asked::MetaComplete => self.meta_complete(user, headers, body).await,
+            Asked::MetaDisconnect => Some(self.meta_disconnect(user, headers).await),
+            Asked::LinearToken => self.linear_token(user, headers, body).await,
+            Asked::LinearDisconnect => Some(self.linear_disconnect(user, headers).await),
             Asked::GithubApp => self.github_app(headers).await,
         }
     }
 
-    async fn rows(&self, query: &str, parameters: &[&str]) -> Option<Vec<Row>> {
-        match self.database.owned_rows(query, parameters).await {
-            Ok(rows) => Some(rows),
+    async fn status(&self, user: &str, headers: &HeaderMap) -> Option<Response> {
+        let status = match self.build_status(user).await {
+            Ok(status) => status,
             Err(error) => {
                 eprintln!("connections left to node: {}", reasons(&*error));
-                None
+                return None;
             }
-        }
+        };
+        let json = Json::of(&status).await.ok()?;
+        Some(json.answer(headers).await)
     }
 
-    async fn status(&self, user: &str, headers: &HeaderMap) -> Option<Response> {
-        let meta = self.rows(INTEGRATION, &[user, "meta"]).await?;
-        let linear = self.rows(INTEGRATION, &[user, "linear"]).await?;
-        let linear_agent = self.rows(LINEAR_INSTALL, &[user]).await?;
-        let slack = self.rows(SLACK_INSTALL, &[user]).await?;
-        let status = self.status_of(
+    async fn build_status(&self, user: &str) -> Result<Value, Failure> {
+        let meta = self
+            .database
+            .owned_rows(INTEGRATION, &[user, "meta"])
+            .await?;
+        let linear = self
+            .database
+            .owned_rows(INTEGRATION, &[user, "linear"])
+            .await?;
+        let linear_agent = self.database.owned_rows(LINEAR_INSTALL, &[user]).await?;
+        let slack = self.database.owned_rows(SLACK_INSTALL, &[user]).await?;
+        self.status_of(
             meta.first(),
             linear.first(),
             linear_agent.first(),
             slack.first(),
-        );
-        let status = match status {
-            Ok(status) => status,
-            Err(_) => return None,
+        )
+    }
+
+    /// `res.json(await statusFor(user))` after a write: no 304, and a read
+    /// failure never goes back to Node once the write is committed.
+    async fn respond_status(&self, user: &str, headers: &HeaderMap) -> Response {
+        match self.build_status(user).await {
+            Ok(status) => match Json::of(&status).await {
+                Ok(json) => json.changed_status(headers, StatusCode::OK).await,
+                Err(_) => fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+            },
+            Err(_) => fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        }
+    }
+
+    async fn meta_callback(&self, user: &str, headers: &HeaderMap, uri: &Uri) -> Response {
+        let query = callback_query(uri.query().unwrap_or(""));
+        let to = self.finish_meta(user, &query).await;
+        match redirect(&to, headers, true, false) {
+            Some(response) => response,
+            None => {
+                fail(
+                    headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not redirect",
+                )
+                .await
+            }
+        }
+    }
+
+    async fn meta_complete(
+        &self,
+        user: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<Response> {
+        let parsed = json_body(headers, body)?;
+        let mut query = Vec::new();
+        if let Some(Value::Object(root)) = parsed
+            && let Some(Value::Object(inner)) = root.get("query")
+        {
+            for (key, value) in inner {
+                if let Value::String(value) = value {
+                    query.push((key.clone(), value.clone()));
+                }
+            }
+        }
+        if let Some((_, state)) = query.iter_mut().find(|(key, _)| key == "state")
+            && let Some(plain) = state.strip_prefix(DESKTOP_PREFIX)
+        {
+            *state = plain.to_owned();
+        }
+        let to = self.finish_meta(user, &query).await;
+        let json = Json::of(&json!({ "to": to })).await.ok()?;
+        let mut response = json.changed_status(headers, StatusCode::OK).await;
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Some(response)
+    }
+
+    async fn finish_meta(&self, user: &str, query: &[(String, String)]) -> String {
+        let failed =
+            |reason: &str| format!("/integrations?metaError={}", encode_uri_component(reason));
+        let state = query_value(query, "state").unwrap_or("");
+        let Some(state_user) = verify_meta_state(state, &self.config.secret, now_ms()) else {
+            return failed("the Meta handoff expired — try connecting again");
         };
-        let json = Json::of(&status).await.ok()?;
-        Some(json.answer(headers).await)
+        if state_user != user {
+            return failed("the Meta handoff expired — try connecting again");
+        }
+        let Some(code) = query_value(query, "code").filter(|code| !code.is_empty()) else {
+            let reason = query_value(query, "error_description")
+                .or_else(|| query_value(query, "error"))
+                .unwrap_or("Meta sent no code back");
+            return failed(reason);
+        };
+        match self.meta_connect(user, code).await {
+            Ok(()) => "/integrations?meta=connected".to_owned(),
+            Err(ConnectError::Refused(message)) => failed(&message),
+            Err(ConnectError::Gone) => failed("this account was deleted"),
+        }
+    }
+
+    async fn meta_connect(&self, user: &str, code: &str) -> Result<(), ConnectError> {
+        let app_id = self.config.meta_app_id.clone().unwrap_or_default();
+        let app_secret = self.config.meta_app_secret.clone().unwrap_or_default();
+        let redirect_uri = format!("{}/api/integrations/meta/callback", self.config.origin);
+        let short = self
+            .meta_graph(
+                "/oauth/access_token",
+                &[
+                    ("client_id", app_id.as_str()),
+                    ("client_secret", app_secret.as_str()),
+                    ("redirect_uri", redirect_uri.as_str()),
+                    ("code", code),
+                ],
+                None,
+            )
+            .await
+            .map_err(ConnectError::Refused)?;
+        let short_token = js_string_of(short.get("access_token"));
+        let long = self
+            .meta_graph(
+                "/oauth/access_token",
+                &[
+                    ("grant_type", "fb_exchange_token"),
+                    ("client_id", app_id.as_str()),
+                    ("client_secret", app_secret.as_str()),
+                    ("fb_exchange_token", short_token.as_str()),
+                ],
+                None,
+            )
+            .await
+            .map_err(ConnectError::Refused)?;
+        let Some(token) = long
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Err(ConnectError::Refused("Meta sent no token back".to_owned()));
+        };
+        let expires_at = match long.get("expires_in") {
+            Some(value) if js_truthy(value) => {
+                let seconds = match value {
+                    Value::Number(number) => number.as_f64().unwrap_or(f64::NAN),
+                    Value::String(text) => text.parse::<f64>().unwrap_or(f64::NAN),
+                    _ => f64::NAN,
+                };
+                let expires = now_ms() as f64 + seconds * 1000.0;
+                if expires.is_finite() {
+                    Some(expires.trunc() as i64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let identity = self
+            .meta_identity(&token)
+            .await
+            .map_err(ConnectError::Refused)?;
+        let sealed = self
+            .secrets
+            .seal(&token)
+            .map_err(|reason| ConnectError::Refused(reason.to_owned()))?;
+        let id = random_id::<8>().map_err(|error| ConnectError::Refused(error.to_string()))?;
+        let now = now_ms();
+        let accounts = Value::Array(identity.accounts).to_string();
+        let params = vec![
+            Param::Text(id),
+            Param::Text(user.to_owned()),
+            Param::Text(sealed),
+            Param::NullableBigint(expires_at),
+            Param::NullableText(Some(identity.name)),
+            Param::Text(accounts),
+            Param::Bigint(now),
+            Param::Bigint(now),
+        ];
+        self.database
+            .write_owned_steps(&[(UPSERT_META, params)])
+            .await
+            .map_err(|error| ConnectError::Refused(reasons(&*error)))?;
+        if self
+            .account_gone(user)
+            .await
+            .map_err(ConnectError::Refused)?
+        {
+            let _ = self.delete_integration(user, "meta").await;
+            return Err(ConnectError::Gone);
+        }
+        Ok(())
+    }
+
+    async fn meta_graph(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        token: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut pairs: Vec<(&str, &str)> = params.to_vec();
+        if let Some(token) = token {
+            pairs.push(("access_token", token));
+        }
+        let url = format!(
+            "{}{}?{}",
+            self.config.meta_api_url.trim_end_matches('/'),
+            path,
+            form_pairs(pairs)
+        );
+        let answer = self
+            .outbound
+            .send(Method::GET, &url, &[], None, OUTBOUND_TIMEOUT)
+            .await
+            .map_err(|_| "Meta could not be reached".to_owned())?;
+        let body: Value = serde_json::from_slice(&answer.body).unwrap_or_else(|_| json!({}));
+        let error = body.get("error");
+        if !answer.status.is_success() || error.is_some_and(js_truthy) {
+            let message = error
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Meta responded {}", answer.status.as_u16()));
+            return Err(message);
+        }
+        Ok(body)
+    }
+
+    async fn meta_identity(&self, token: &str) -> Result<Identity, String> {
+        let me = self
+            .meta_graph("/me", &[("fields", "name")], Some(token))
+            .await?;
+        let name = match me.get("name") {
+            Some(Value::String(name)) => name.clone(),
+            Some(Value::Null) | None => "Meta account".to_owned(),
+            Some(other) => js_display(other),
+        };
+        let mut accounts = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_AD_ACCOUNT_PAGES {
+            let mut params = vec![("fields", "name,account_id"), ("limit", "100")];
+            if let Some(value) = after.as_deref() {
+                params.push(("after", value));
+            }
+            let page = self
+                .meta_graph("/me/adaccounts", &params, Some(token))
+                .await?;
+            let Some(data) = page.get("data").and_then(Value::as_array) else {
+                return Err("res.data is not iterable".to_owned());
+            };
+            for account in data {
+                if account.is_null() {
+                    return Err("Cannot read properties of null (reading 'id')".to_owned());
+                }
+                let id = js_string_of(account.get("id"));
+                let account_id = account
+                    .get("account_id")
+                    .map(js_display)
+                    .unwrap_or_else(|| "undefined".to_owned());
+                let name = match account.get("name") {
+                    Some(value) if js_truthy(value) => js_display(value),
+                    _ => format!("Account {account_id}"),
+                };
+                let mut entry = Map::new();
+                entry.insert("id".to_owned(), Value::String(id));
+                entry.insert("name".to_owned(), Value::String(name));
+                accounts.push(Value::Object(entry));
+            }
+            let next = page
+                .get("paging")
+                .and_then(|paging| paging.get("next"))
+                .is_some_and(js_truthy);
+            if !next {
+                break;
+            }
+            after = page
+                .get("paging")
+                .and_then(|paging| paging.get("cursors"))
+                .and_then(|cursors| cursors.get("after"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(Identity { name, accounts })
+    }
+
+    async fn meta_disconnect(&self, user: &str, headers: &HeaderMap) -> Response {
+        match self.delete_integration(user, "meta").await {
+            Ok(()) => self.respond_status(user, headers).await,
+            Err(_) => fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await,
+        }
+    }
+
+    async fn linear_token(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
+        let parsed = json_body(headers, body)?;
+        let token = match parsed {
+            Some(Value::Object(root)) => match root.get("token") {
+                Some(Value::String(token)) => trim_js(token).to_owned(),
+                _ => {
+                    return Some(
+                        fail(
+                            headers,
+                            StatusCode::BAD_REQUEST,
+                            "Enter a Linear personal API key.",
+                        )
+                        .await,
+                    );
+                }
+            },
+            _ => {
+                return Some(
+                    fail(
+                        headers,
+                        StatusCode::BAD_REQUEST,
+                        "Enter a Linear personal API key.",
+                    )
+                    .await,
+                );
+            }
+        };
+        if !valid_linear_key(&token) {
+            return Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "Enter a valid Linear personal API key.",
+                )
+                .await,
+            );
+        }
+        match self.linear_connect(user, &token).await {
+            Ok(()) => Some(self.respond_status(user, headers).await),
+            Err(failure) => Some(fail(headers, failure.status, failure.message).await),
+        }
+    }
+
+    async fn linear_connect_identity(
+        &self,
+        token: &str,
+    ) -> Result<(Account, Account), LinearFailure> {
+        let query = "query DoopConnection { viewer { id name } organization { id name } }";
+        let payload = json!({ "query": query, "variables": {} }).to_string();
+        let answer = self
+            .outbound
+            .send(
+                Method::POST,
+                &self.config.linear_api_url,
+                &[
+                    ("authorization", token),
+                    ("content-type", "application/json"),
+                ],
+                Some(payload.as_bytes()),
+                OUTBOUND_TIMEOUT,
+            )
+            .await
+            .map_err(|_| LinearFailure::new(502, "Could not reach Linear. Try again."))?;
+        let (viewer, organization) = linear_identity(answer.status, &answer.body)?;
+        Ok((viewer, organization))
+    }
+
+    async fn linear_connect(&self, user: &str, token: &str) -> Result<(), LinearFailure> {
+        let (viewer, organization) = self.linear_connect_identity(token).await?;
+        let sealed = self.secrets.seal(token).map_err(|_| {
+            LinearFailure::new(500, "The connection could not be saved. Try again.")
+        })?;
+        let id = random_id::<8>().map_err(|_| {
+            LinearFailure::new(500, "The connection could not be saved. Try again.")
+        })?;
+        let now = now_ms();
+        let params = vec![
+            Param::Text(id),
+            Param::Text(user.to_owned()),
+            Param::Text(sealed),
+            Param::Text(format!("{} · {}", viewer.name, organization.name)),
+            Param::Bigint(now),
+        ];
+        self.database
+            .write_owned_steps(&[(UPSERT_LINEAR, params)])
+            .await
+            .map_err(|_| {
+                LinearFailure::new(500, "The connection could not be saved. Try again.")
+            })?;
+        match self.account_gone(user).await {
+            Ok(true) => {
+                let _ = self.delete_integration(user, "linear").await;
+                Err(LinearFailure::new(500, "this account was deleted"))
+            }
+            Ok(false) => Ok(()),
+            Err(_) => Err(LinearFailure::new(
+                500,
+                "The connection could not be saved. Try again.",
+            )),
+        }
+    }
+
+    async fn linear_disconnect(&self, user: &str, headers: &HeaderMap) -> Response {
+        if self.node.linear_agent_disconnect(user).await.is_err() {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
+        if self.delete_integration(user, "linear").await.is_err() {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
+        self.respond_status(user, headers).await
+    }
+
+    async fn delete_integration(&self, user: &str, provider: &str) -> Result<(), Failure> {
+        self.database
+            .write(
+                DELETE_INTEGRATION,
+                &[DbValue::Text(user), DbValue::Text(provider)],
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn account_gone(&self, user: &str) -> Result<bool, String> {
+        match self.database.owned_rows(USER_EXISTS, &[user]).await {
+            Ok(rows) => Ok(rows.is_empty()),
+            Err(error) => Err(reasons(&*error)),
+        }
     }
 
     fn status_of(
@@ -352,15 +866,16 @@ fn meta_state(user: &str, secret: &str, now: i64) -> String {
     format!("{payload}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
 }
 
-/// `req.body?.desktop === true` after `express.json()`: `None` when Node's
-/// parser would read or decode the body differently, so that Node gives its
-/// own answer.
-fn wants_desktop(headers: &HeaderMap, body: &[u8]) -> Option<bool> {
+/// `req.body` after `express.json()`: `Some(None)` when the body is empty or
+/// its content type is not JSON, `Some(Some(value))` when it parses, and
+/// `None` when Node's parser would read or decode it differently, so that
+/// Node gives its own answer.
+fn json_body(headers: &HeaderMap, body: &[u8]) -> Option<Option<Value>> {
     if body.is_empty() {
-        return Some(false);
+        return Some(None);
     }
     let Some(content_type) = content_type(headers) else {
-        return Some(false);
+        return Some(None);
     };
     let media = content_type
         .split(';')
@@ -369,7 +884,7 @@ fn wants_desktop(headers: &HeaderMap, body: &[u8]) -> Option<bool> {
         .trim()
         .to_ascii_lowercase();
     if media != "application/json" {
-        return Some(false);
+        return Some(None);
     }
     if !utf8_charset(&content_type) || !identity_encoding(headers) {
         return None;
@@ -379,7 +894,250 @@ fn wants_desktop(headers: &HeaderMap, body: &[u8]) -> Option<bool> {
         return None;
     }
     let value: Value = serde_json::from_slice(body).ok()?;
-    Some(value.get("desktop") == Some(&Value::Bool(true)))
+    Some(Some(value))
+}
+
+/// `req.body?.desktop === true` after `express.json()`.
+fn wants_desktop(headers: &HeaderMap, body: &[u8]) -> Option<bool> {
+    Some(match json_body(headers, body)? {
+        Some(value) => value.get("desktop") == Some(&Value::Bool(true)),
+        None => false,
+    })
+}
+
+/// `meta.verifyState`: the user id of a signed state that has not expired.
+fn verify_meta_state(state: &str, secret: &str, now: i64) -> Option<String> {
+    let parts: Vec<&str> = state.split('.').collect();
+    if parts.len() != 4 || parts[0] != "meta-state" {
+        return None;
+    }
+    let payload = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let expected = URL_SAFE_NO_PAD.encode(hmac::sign(&key, payload.as_bytes()).as_ref());
+    if !same_bytes(parts[3].as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let expiry = parts[2].parse::<f64>().unwrap_or(f64::NAN);
+    if expiry < now as f64 {
+        return None;
+    }
+    Some(parts[1].to_owned())
+}
+
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn query_value<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(known, _)| known == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// `String.prototype.trim`, which also trims the byte order mark.
+fn trim_js(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+}
+
+fn valid_linear_key(token: &str) -> bool {
+    (20..=400).contains(&token.len())
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// JavaScript truthiness of a JSON value.
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// `String(value)`, for the fields Meta sends as text; a missing value is
+/// JavaScript's `undefined`.
+fn js_string_of(value: Option<&Value>) -> String {
+    match value {
+        Some(value) => js_string(value),
+        None => "undefined".to_owned(),
+    }
+}
+
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => js_display(other),
+    }
+}
+
+fn js_display(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(_) | Value::Object(_) => "[object Object]".to_owned(),
+    }
+}
+
+/// `linear.client.ts` `linearQuery` on the identity query: what the personal
+/// key unlocks, or the error the route reports with its status.
+fn linear_identity(status: StatusCode, body: &[u8]) -> Result<(Account, Account), LinearFailure> {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let mut envelope_ok = false;
+    let mut codes: Vec<String> = Vec::new();
+    let mut data: Option<Value> = None;
+    if let Some(Value::Object(root)) = &parsed {
+        let mut valid = true;
+        match root.get("errors") {
+            None => {}
+            Some(Value::Array(errors)) => {
+                for error in errors {
+                    let Some(error) = error.as_object() else {
+                        valid = false;
+                        break;
+                    };
+                    if let Some(extensions) = error.get("extensions") {
+                        let Some(extensions) = extensions.as_object() else {
+                            valid = false;
+                            break;
+                        };
+                        if let Some(code) = extensions.get("code") {
+                            let Some(code) = code.as_str() else {
+                                valid = false;
+                                break;
+                            };
+                            codes.push(code.to_owned());
+                        }
+                    }
+                }
+            }
+            Some(_) => valid = false,
+        }
+        if valid {
+            envelope_ok = true;
+            data = root.get("data").cloned();
+        }
+    }
+    if !envelope_ok {
+        codes.clear();
+    }
+    let auth = status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || codes
+            .iter()
+            .any(|code| code == "AUTHENTICATION_ERROR" || code == "FORBIDDEN");
+    if auth {
+        return Err(LinearFailure::new(
+            409,
+            "Linear rejected this key. Reconnect with a valid key that has read access.",
+        ));
+    }
+    let rate =
+        status == StatusCode::TOO_MANY_REQUESTS || codes.iter().any(|code| code == "RATELIMITED");
+    if rate {
+        return Err(LinearFailure::new(
+            429,
+            "Linear rate limit reached. Try again later.",
+        ));
+    }
+    let has_errors = envelope_ok
+        && parsed
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|root| root.get("errors"))
+            .and_then(Value::as_array)
+            .is_some_and(|errors| !errors.is_empty());
+    if !status.is_success() || !envelope_ok || has_errors {
+        return Err(LinearFailure::new(
+            502,
+            "Linear could not complete this request.",
+        ));
+    }
+    let Some(root) = data.as_ref().and_then(Value::as_object) else {
+        return Err(LinearFailure::new(
+            502,
+            "Linear returned an unexpected response.",
+        ));
+    };
+    let account = |value: Option<&Value>| -> Option<Account> {
+        let object = value?.as_object()?;
+        object.get("id")?.as_str()?;
+        let name = object.get("name")?.as_str()?.to_owned();
+        Some(Account { name })
+    };
+    let Some(viewer) = account(root.get("viewer")) else {
+        return Err(LinearFailure::new(
+            502,
+            "Linear returned an unexpected response.",
+        ));
+    };
+    let Some(organization) = account(root.get("organization")) else {
+        return Err(LinearFailure::new(
+            502,
+            "Linear returned an unexpected response.",
+        ));
+    };
+    Ok((viewer, organization))
+}
+
+/// Seals integration tokens written before encryption existed, or under a
+/// key since rotated out, as Node's `resealSecrets` does.
+pub async fn reseal(database: Arc<Database>, config: &str) {
+    let Ok(secrets) = SecretBox::new(config) else {
+        return;
+    };
+    if !secrets.configured() {
+        return;
+    }
+    let rows = match database.owned_rows(RESEAL_CANDIDATES, &[]).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!(
+                "integration secrets could not be read: {}",
+                reasons(&*error)
+            );
+            return;
+        }
+    };
+    for row in rows {
+        let result: Result<(), Failure> = async {
+            let id: String = row.try_get("id")?;
+            let stored: String = row.try_get("access_token")?;
+            if !secrets.needs_reseal(&stored) {
+                return Ok(());
+            }
+            let sealed = secrets
+                .seal(&secrets.open(&stored)?)
+                .map_err(Failure::from)?;
+            database
+                .write(
+                    RESEAL,
+                    &[
+                        DbValue::Text(&id),
+                        DbValue::Text(&sealed),
+                        DbValue::Text(&stored),
+                    ],
+                )
+                .await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            eprintln!("an integration secret could not be resealed");
+        }
+    }
 }
 
 fn content_type(headers: &HeaderMap) -> Option<String> {
@@ -530,7 +1288,12 @@ enum Accepted {
     None,
 }
 
-fn redirect(location: &str, headers: &HeaderMap) -> Option<Response> {
+fn redirect(
+    location: &str,
+    headers: &HeaderMap,
+    compression: bool,
+    no_store: bool,
+) -> Option<Response> {
     let location_header = HeaderValue::from_str(location).ok()?;
     let (body, kind) = match accepted(headers) {
         Accepted::Text => (
@@ -547,8 +1310,15 @@ fn redirect(location: &str, headers: &HeaderMap) -> Option<Response> {
     *response.status_mut() = StatusCode::FOUND;
     let headers = response.headers_mut();
     headers.insert(LOCATION, location_header);
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(VARY, HeaderValue::from_static("Accept"));
+    if no_store {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    let vary = if compression && kind.is_some() {
+        "Accept, Accept-Encoding"
+    } else {
+        "Accept"
+    };
+    headers.insert(VARY, HeaderValue::from_static(vary));
     if let Some(kind) = kind {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
     }
@@ -882,6 +1652,85 @@ mod tests {
             URL_SAFE_NO_PAD.encode(pem)
         )));
         assert!(!private_key_present("not a key"));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_a_signed_state_and_its_expiry() -> Result<(), Failure> {
+        let now = 1_700_000_000_000;
+        let state = meta_state("user-1", "secret", now);
+        assert_eq!(
+            verify_meta_state(&state, "secret", now + 1),
+            Some("user-1".to_owned())
+        );
+        assert_eq!(
+            verify_meta_state(&state, "secret", now + META_STATE_TTL_MS + 1),
+            None
+        );
+        assert_eq!(verify_meta_state(&state, "other", now), None);
+        assert_eq!(
+            verify_meta_state(&state.replace("user-1", "user-2"), "secret", now),
+            None
+        );
+        assert_eq!(verify_meta_state("nope", "secret", now), None);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_linear_identity_errors_as_the_client_does() -> Result<(), Failure> {
+        let identity = json!({
+            "data": {
+                "viewer": { "id": "v", "name": "Viewer" },
+                "organization": { "id": "o", "name": "Org" }
+            }
+        });
+        let (viewer, organization) =
+            linear_identity(StatusCode::OK, identity.to_string().as_bytes())
+                .map_err(|failure| failure.message)?;
+        assert_eq!(
+            (viewer.name.as_str(), organization.name.as_str()),
+            ("Viewer", "Org")
+        );
+
+        let checks: [(StatusCode, Value, &str); 6] = [
+            (
+                StatusCode::UNAUTHORIZED,
+                json!({ "errors": [] }),
+                "Linear rejected this key. Reconnect with a valid key that has read access.",
+            ),
+            (
+                StatusCode::OK,
+                json!({ "errors": [{ "extensions": { "code": "AUTHENTICATION_ERROR" } }] }),
+                "Linear rejected this key. Reconnect with a valid key that has read access.",
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({}),
+                "Linear rate limit reached. Try again later.",
+            ),
+            (
+                StatusCode::OK,
+                json!({ "errors": [{ "extensions": { "code": "RATELIMITED" } }] }),
+                "Linear rate limit reached. Try again later.",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({}),
+                "Linear could not complete this request.",
+            ),
+            (
+                StatusCode::OK,
+                json!({ "data": { "viewer": { "id": 1, "name": "x" } } }),
+                "Linear returned an unexpected response.",
+            ),
+        ];
+        for (status, body, message) in checks {
+            let failed = match linear_identity(status, body.to_string().as_bytes()) {
+                Ok(_) => return Err(format!("expected a failure for {body}").into()),
+                Err(failure) => failure,
+            };
+            assert_eq!(failed.message, message, "{body}");
+        }
         Ok(())
     }
 

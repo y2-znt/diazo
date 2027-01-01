@@ -44,7 +44,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   image_description_prefs: 'node',
   image_prefs: 'node',
   instance_settings: 'node',
-  integrations: 'node',
+  integrations: 'rust',
   libraries: 'node',
   library_curations: 'node',
   library_item_meta: 'node',
@@ -164,6 +164,8 @@ export const RUST_TRIAL_TABLES: string[] = [
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */
 export const NODE_WITHOUT_RUST: string[] = [
+  'integrations in server/meta.ts',
+  'integrations in server/linear/connection.ts',
   'acp_agent_preferences in server/acpAgentPreferences.ts',
   'agent_defaults in server/agentDefaults.ts',
   'agent_keys in server/agentKeys.ts',
@@ -181,6 +183,7 @@ export const NODE_WITHOUT_RUST: string[] = [
 
 /** Node's account deletion changes Rust-owned settings and workspaces in the same transaction (ADR 0021). */
 export const NODE_ACCOUNT_DELETION: string[] = [
+  'integrations in server/accountDeletion.ts',
   'acp_agent_preferences in server/accountDeletion.ts',
   'agent_defaults in server/accountDeletion.ts',
   'agent_keys in server/accountDeletion.ts',

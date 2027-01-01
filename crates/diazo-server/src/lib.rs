@@ -46,6 +46,7 @@ pub mod migrations;
 pub mod model_accounts;
 pub mod node;
 pub mod notifications;
+mod outbound;
 pub mod preferences;
 pub mod rooms;
 mod secret_box;

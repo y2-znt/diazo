@@ -201,6 +201,18 @@ impl Node {
             .ok_or_else(|| "node answered without streaming".into())
     }
 
+    /// Disconnects the Linear agent installation from Node, whose worker owns
+    /// `linear_sessions` and the published cards in memory (`DELETE
+    /// /api/integrations/linear` answered by Rust).
+    pub(crate) async fn linear_agent_disconnect(&self, user: &str) -> Result<(), Failure> {
+        let path = format!("users/{}/linear-agent/disconnect", encoded(user));
+        let response = timeout(EVENT_TIMEOUT, self.send(Method::POST, &path)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
     /// Whether a request carries the shared secret of the versions file.
     pub(crate) fn permits(&self, headers: &HeaderMap) -> bool {
         secret_matches(&self.versions, headers)

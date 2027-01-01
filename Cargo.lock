@@ -305,12 +305,14 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "jiff",
  "jiff-tzdb",
  "markup5ever_rcdom",
  "percent-encoding",
  "ring",
+ "rustls",
  "ryu-js",
  "scrypt",
  "serde",
@@ -321,6 +323,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "tokio-rustls",
  "tower",
 ]
 
@@ -595,6 +598,22 @@ dependencies = [
  "smallvec",
  "tokio",
  "want",
+]
+
+[[package]]
+name = "hyper-rustls"
+version = "0.27.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
+dependencies = [
+ "http",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
