@@ -469,6 +469,7 @@ describe.skipIf(!available)('Rust run reads on Postgres', () => {
       '?thread=thread-a',
       '?kind=chat&filter=settled',
       '?limit=2',
+      '?limit=0.5',
       `?since=${T}&limit=3`,
     ]) {
       await both(`${base}/run-list${query}`, owner)

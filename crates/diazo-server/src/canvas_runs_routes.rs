@@ -415,6 +415,14 @@ fn list_limit(values: &QueryValues) -> i64 {
     clamped(number_scalar(values, "limit", 50.0), 1.0, 200.0).floor() as i64
 }
 
+/// Node floors the list page's limit before its default: 0.5 reads as 50.
+fn run_list_limit(values: &QueryValues) -> i64 {
+    match number_scalar(values, "limit", 50.0).floor() {
+        0.0 => 50,
+        limit => clamped(limit, 1.0, 200.0) as i64,
+    }
+}
+
 fn page_limit(values: &QueryValues) -> i64 {
     clamped(number_scalar(values, "limit", 500.0), 1.0, 500.0).floor() as i64
 }
@@ -490,7 +498,7 @@ fn parse_run_list_query(values: &QueryValues) -> Result<RunListQuery, &'static s
         thread,
         cursor,
         since,
-        limit: list_limit(values),
+        limit: run_list_limit(values),
     })
 }
 
@@ -533,6 +541,10 @@ mod tests {
         assert_eq!(list_limit(&values), 2);
         let query = parse_run_list_query(&values).expect("valid");
         assert_eq!(query.since, Some(0));
+        let half = parse_query(Some("limit=0.5"));
+        assert_eq!(parse_run_list_query(&half).expect("valid").limit, 50);
+        let negative = parse_query(Some("limit=-0.5"));
+        assert_eq!(parse_run_list_query(&negative).expect("valid").limit, 1);
         let duplicate = parse_query(Some("filter=working&filter=settled"));
         assert!(matches!(duplicate.scalar("filter"), Scalar::Other));
         assert!(parse_run_list_query(&duplicate).is_err());
