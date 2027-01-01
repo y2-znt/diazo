@@ -28,6 +28,7 @@ use crate::{outbound::webpki_config, preferences::secret_matches, workspaces::ra
 type Failure = Box<dyn Error + Send + Sync>;
 
 const MAIL_TIMEOUT: Duration = Duration::from_secs(60);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 const SMTP_LINE_LIMIT: usize = 4096;
 const SMTP_BUFFER_LIMIT: usize = 64 * 1024;
 
@@ -132,7 +133,7 @@ async fn send_smtp(
     ensure(
         conn.send_command(&format!("RCPT TO:<{to_address}>"))
             .await?,
-        &[250, 251],
+        &[250, 251, 252],
     )?;
     ensure(conn.send_command("DATA").await?, &[354])?;
     let stuffed = dot_stuff(message.as_bytes());
@@ -143,17 +144,18 @@ async fn send_smtp(
     conn.write_bytes(b".\r\n").await?;
     conn.flush().await?;
     ensure(conn.read_reply().await?, &[250])?;
-    let _ = conn.send_command("QUIT").await;
+    // The server has the message: nothing after this may turn it into a failure.
+    let _ = timeout(QUIT_TIMEOUT, conn.say_goodbye()).await;
     Ok(())
 }
 
 async fn ehlo(conn: &mut Connection) -> Result<Vec<String>, Failure> {
-    let reply = conn.send_command("EHLO localhost").await?;
+    let reply = conn.send_command("EHLO [127.0.0.1]").await?;
     if reply.code == 250 {
         return Ok(reply.lines);
     }
-    if matches!(reply.code, 500 | 502 | 504) {
-        let fallback = conn.send_command("HELO localhost").await?;
+    if reply.code != 421 {
+        let fallback = conn.send_command("HELO [127.0.0.1]").await?;
         ensure(fallback, &[250])?;
         return Ok(Vec::new());
     }
@@ -175,8 +177,10 @@ fn auth_mechanisms(capabilities: &[String]) -> Vec<String> {
         };
         if first.eq_ignore_ascii_case("AUTH") {
             mechanisms.extend(words.map(|word| word.to_ascii_uppercase()));
-        } else if first.len() > 5 && first[..5].eq_ignore_ascii_case("AUTH=") {
-            mechanisms.push(first[5..].to_ascii_uppercase());
+        } else if let Some((name, mechanism)) = first.split_once('=')
+            && name.eq_ignore_ascii_case("AUTH")
+        {
+            mechanisms.push(mechanism.to_ascii_uppercase());
             mechanisms.extend(words.map(|word| word.to_ascii_uppercase()));
         }
     }
@@ -190,6 +194,10 @@ async fn authenticate(
     capabilities: &[String],
 ) -> Result<(), Failure> {
     let mechanisms = auth_mechanisms(capabilities);
+    // Like nodemailer: a relay that offers no AUTH gets the mail without it.
+    if mechanisms.is_empty() {
+        return Ok(());
+    }
     if mechanisms.iter().any(|mechanism| mechanism == "PLAIN") {
         let mut payload = Vec::new();
         payload.push(0);
@@ -288,6 +296,11 @@ impl Connection {
         self.read_reply().await
     }
 
+    async fn say_goodbye(&mut self) -> Result<(), Failure> {
+        self.write_bytes(b"QUIT\r\n").await?;
+        self.flush().await
+    }
+
     async fn read_line(&mut self) -> Result<String, Failure> {
         loop {
             if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
@@ -323,7 +336,10 @@ impl Connection {
             if line.len() < 3 {
                 return Err("invalid SMTP reply".into());
             }
-            let code: u16 = line[..3].parse().map_err(|_| "invalid SMTP reply code")?;
+            let code: u16 = line
+                .get(..3)
+                .and_then(|code| code.parse().ok())
+                .ok_or("invalid SMTP reply code")?;
             let bytes = line.as_bytes();
             let more = bytes.len() > 3 && bytes[3] == b'-';
             let text = if bytes.len() > 4 {
@@ -378,11 +394,32 @@ fn parse_address(raw: &str) -> Result<(Option<String>, String), Failure> {
         let address = rest[..end].trim();
         let display = trimmed[..start].trim();
         validate_address(address)?;
-        let display = (!display.is_empty()).then(|| display.to_owned());
+        let display = unquoted(display);
+        let display = (!display.is_empty()).then_some(display);
         return Ok((display, address.to_owned()));
     }
     validate_address(trimmed)?;
     Ok((None, trimmed.to_owned()))
+}
+
+/// `"Acme, Inc."` names Acme, Inc.: the quotes are not part of the name.
+fn unquoted(display: &str) -> String {
+    let Some(inner) = display
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return display.to_owned();
+    };
+    let mut name = String::new();
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            name.extend(characters.next());
+        } else {
+            name.push(character);
+        }
+    }
+    name
 }
 
 fn validate_address(address: &str) -> Result<(), Failure> {
@@ -506,7 +543,7 @@ fn wrap_base64(encoded: &str) -> String {
 fn compose_message(from_raw: &str, to_raw: &str, options: &MailOptions) -> Result<String, Failure> {
     let from = format_address(from_raw)?;
     let to = format_address(to_raw)?;
-    let subject = encode_subject(&options.subject)?;
+    let subject = encode_subject(&options.subject.replace(['\r', '\n'], " "))?;
     let (_, from_address) = parse_address(from_raw)?;
     let domain = from_address
         .split_once('@')
@@ -686,6 +723,12 @@ mod tests {
         assert_eq!(subject, "Bonjour l’été");
         assert!(message.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"));
         assert!(message.contains("\r\nContent-Transfer-Encoding: base64\r\n"));
+        let quoted = compose_message(
+            "\"Acme, Inc.\" <no-reply@test.dev>",
+            "user@example.test",
+            &options("user@example.test", "Hello", "Hi"),
+        )?;
+        assert!(quoted.starts_with("From: \"Acme, Inc.\" <no-reply@test.dev>\r\n"));
         let encoded: String = message
             .split("\r\n\r\n")
             .nth(1)
@@ -704,14 +747,12 @@ mod tests {
 
     #[test]
     fn refuses_header_injection_and_bad_addresses() -> Result<(), Failure> {
-        assert!(
-            compose_message(
-                "Diazo <no-reply@test.dev>",
-                "user@example.test",
-                &options("user@example.test", "bad\r\nBcc: x@y.z", "x"),
-            )
-            .is_err()
-        );
+        let message = compose_message(
+            "Diazo <no-reply@test.dev>",
+            "user@example.test",
+            &options("user@example.test", "bad\r\nBcc: x@y.z", "x"),
+        )?;
+        assert!(!message.contains("\r\nBcc:"));
         assert!(
             compose_message(
                 "Diazo <no-reply@test.dev>",
@@ -769,7 +810,7 @@ mod tests {
                     captured.data = data;
                     let _ = stream.write_all(b"250 queued\r\n").await;
                 } else if upper == "QUIT" {
-                    let _ = stream.write_all(b"221 bye\r\n").await;
+                    // A server that never answers QUIT must not turn a delivered mail into a failure.
                     break;
                 }
             }
@@ -820,8 +861,10 @@ mod tests {
                     };
                     auth.push(pass);
                     let _ = stream.write_all(b"235 OK\r\n").await;
-                } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+                } else if upper.starts_with("MAIL FROM:") {
                     let _ = stream.write_all(b"250 OK\r\n").await;
+                } else if upper.starts_with("RCPT TO:") {
+                    let _ = stream.write_all(b"252 will forward\r\n").await;
                 } else if upper == "DATA" {
                     let _ = stream.write_all(b"354 next\r\n").await;
                     while let Some(body_line) = read_text_line(&mut stream, &mut buffer).await {
@@ -849,6 +892,52 @@ mod tests {
         assert_eq!(auth[0], "AUTH LOGIN");
         assert_eq!(STANDARD.decode(&auth[1])?, b"mailer");
         assert_eq!(STANDARD.decode(&auth[2])?, b"secret");
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sends_without_auth_when_the_server_offers_none() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (sender, receiver) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap_or_else(|_| unreachable!());
+            let _ = stream.write_all(b"220 test ESMTP\r\n").await;
+            let mut buffer = Vec::new();
+            let mut commands = Vec::new();
+            while let Some(line) = read_text_line(&mut stream, &mut buffer).await {
+                let upper = line.to_ascii_uppercase();
+                commands.push(upper.clone());
+                if upper.starts_with("EHLO") {
+                    let _ = stream.write_all(b"250-test\r\n250 SIZE 10485760\r\n").await;
+                } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+                    let _ = stream.write_all(b"250 OK\r\n").await;
+                } else if upper == "DATA" {
+                    let _ = stream.write_all(b"354 next\r\n").await;
+                    while let Some(body_line) = read_text_line(&mut stream, &mut buffer).await {
+                        if body_line == "." {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"250 queued\r\n").await;
+                } else if upper == "QUIT" {
+                    let _ = stream.write_all(b"221 bye\r\n").await;
+                    break;
+                }
+            }
+            let _ = sender.send(commands);
+            Ok::<(), Failure>(())
+        });
+        let tls = trusted_tls()?;
+        send_smtp(
+            &config(port, false, Some("mailer"), Some("secret")),
+            &options("user@example.test", "No auth", "Hi"),
+            &tls,
+        )
+        .await?;
+        let commands = receiver.await?;
+        assert!(!commands.iter().any(|command| command.starts_with("AUTH")));
         server.await??;
         Ok(())
     }
@@ -890,7 +979,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_over_implicit_tls_with_embedded_roots() -> Result<(), Failure> {
+    async fn sends_over_implicit_tls_with_a_trusted_ca() -> Result<(), Failure> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let acceptor = TlsAcceptor::from(server_tls()?);
@@ -1005,6 +1094,24 @@ mod tests {
         .await?;
         assert_eq!(receiver.await?, (true, true));
         server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zz_refuses_a_trusted_certificate_for_another_host() -> Result<(), Failure> {
+        let listener = TcpListener::bind("[::1]:0").await?;
+        let port = listener.local_addr()?.port();
+        let acceptor = TlsAcceptor::from(server_tls()?);
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+        let mut config = config(port, true, None, None);
+        config.host = Some("::1".to_owned());
+        let result = send_smtp(&config, &options("u@e.test", "x", "x"), &trusted_tls()?).await;
+        println!("{result:?}");
+        assert!(result.is_err_and(|error| error.to_string().contains("not valid for name")));
         Ok(())
     }
 }

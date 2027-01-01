@@ -184,7 +184,10 @@ const MAIL_TIMEOUT_MS = 65_000
 
 /** `sendMail` on Node, when Rust is in front: the SMTP connection is Rust's. */
 export async function sendMailInRust(mail: { to: string; subject: string; text: string }): Promise<void> {
-  await askRustResponse('POST', '/internal/mail', mail, {}, MAIL_TIMEOUT_MS)
+  /* a text cut in the middle of an emoji is JSON that Rust refuses */
+  const wellFormed = (value: string) => Buffer.from(value).toString()
+  const body = { to: mail.to, subject: wellFormed(mail.subject), text: wellFormed(mail.text) }
+  await askRustResponse('POST', '/internal/mail', body, {}, MAIL_TIMEOUT_MS)
 }
 
 export interface RustCanvasRole {
