@@ -424,6 +424,16 @@ async fn serve_http() -> Result<(), Failure> {
                                     github_app_enabled: github_configured()?,
                                     github_app_slug: variable("GITHUB_APP_SLUG")?
                                         .unwrap_or_default(),
+                                    github_client_id: variable("GITHUB_APP_CLIENT_ID")?,
+                                    github_client_secret: variable("GITHUB_APP_CLIENT_SECRET")?,
+                                    github_api_url: variable("GITHUB_API_URL")?
+                                        .filter(|url| !url.is_empty())
+                                        .unwrap_or_else(|| "https://api.github.com".to_owned()),
+                                    github_oauth_token_url: variable("GITHUB_OAUTH_TOKEN_URL")?
+                                        .filter(|url| !url.is_empty())
+                                        .unwrap_or_else(|| {
+                                            "https://github.com/login/oauth/access_token".to_owned()
+                                        }),
                                     secrets_config,
                                 },
                             )

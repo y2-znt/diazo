@@ -5809,6 +5809,8 @@ const listen = (ready: () => void) => {
     GITHUB_APP_CLIENT_ID: env.GITHUB_APP_CLIENT_ID,
     GITHUB_APP_CLIENT_SECRET: env.GITHUB_APP_CLIENT_SECRET,
     GITHUB_APP_PRIVATE_KEY: env.GITHUB_APP_PRIVATE_KEY,
+    GITHUB_API_URL: env.GITHUB_API_URL,
+    GITHUB_OAUTH_TOKEN_URL: env.GITHUB_OAUTH_TOKEN_URL,
   }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared, ownerMode: canvasOwnerRust }, ready)
 }

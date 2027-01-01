@@ -36,6 +36,7 @@ mod element_ids;
 mod express_route;
 pub mod fresh;
 pub mod front;
+mod github_app;
 pub mod history;
 mod jsjson;
 pub mod json;
