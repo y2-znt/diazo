@@ -72,6 +72,18 @@ describe.skipIf(!available)('Rust room activity and decisions on Postgres', () =
          ('dec_1', $1, 'Keep the hero simple', null, 'chat', null, 'Owner', null, $4, null)`,
       [canvasId, now - 15, now - 5, now - 25],
     )
+    await db.pg.query(
+      `insert into activity (id, canvas_id, actor_name, actor_kind, actor_color, message, at)
+       select 'bulk_a' || i, $1, 'B', 'user', '#1', 'm' || i, $2::bigint - i
+       from generate_series(1, 120) i`,
+      [canvasId, now - 1000],
+    )
+    await db.pg.query(
+      `insert into decisions (id, canvas_id, text, source, from_name, at)
+       select 'bulk_d' || i, $1, 't' || i, 'chat', 'B', $2::bigint - i
+       from generate_series(1, 120) i`,
+      [canvasId, now - 1000],
+    )
 
     control = await boot(nodeEnv(), control.dataDir, inject('templateDir'))
     owner = new Client(control)
@@ -115,11 +127,17 @@ describe.skipIf(!available)('Rust room activity and decisions on Postgres', () =
   it('sends the same activity and decisions arrays as Node', async () => {
     const nodeInit = await roomInit(control.port)
     const rustInit = await roomInit(rust.port)
+    const nodeActivity = nodeInit.activity as Record<string, unknown>[]
+    const nodeDecisions = nodeInit.decisions as Record<string, unknown>[]
 
     expect(rustInit.activity).toEqual(nodeInit.activity)
     expect(rustInit.decisions).toEqual(nodeInit.decisions)
+    expect(nodeActivity).toHaveLength(100)
+    expect(nodeDecisions).toHaveLength(100)
+    expect(nodeActivity[99]).toMatchObject({ id: 'bulk_a97' })
+    expect(nodeDecisions[99]).toMatchObject({ id: 'bulk_d98' })
 
-    expect(nodeInit.activity).toEqual([
+    expect(nodeActivity.slice(0, 3)).toEqual([
       {
         id: 'act_1',
         actorName: 'Owner',
@@ -148,7 +166,7 @@ describe.skipIf(!available)('Rust room activity and decisions on Postgres', () =
         runId: 'run_3',
       },
     ])
-    expect(nodeInit.decisions).toEqual([
+    expect(nodeDecisions.slice(0, 2)).toEqual([
       {
         id: 'dec_2',
         text: 'Use tighter spacing',

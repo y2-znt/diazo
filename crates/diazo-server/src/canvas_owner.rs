@@ -1696,21 +1696,26 @@ impl CanvasActor {
                             )
                             .await
                             {
-                                Ok(memory) => memory,
+                                Ok(memory) => Some(memory),
                                 Err(error) => {
                                     eprintln!(
                                         "canvas {} activity/decisions not read: {}",
                                         self.entry.canvas,
                                         crate::database::reasons(&*error)
                                     );
-                                    crate::canvas_activity::RoomMemory::empty()
+                                    None
                                 }
                             }
                         } else {
-                            crate::canvas_activity::RoomMemory::empty()
+                            Some(crate::canvas_activity::RoomMemory::empty())
                         };
-                        let state = self.state.as_ref().expect("loaded canvas");
-                        Ok(self.entry.room.act(state, *action, &room_memory).await)
+                        match room_memory {
+                            Some(room_memory) => {
+                                let state = self.state.as_ref().expect("loaded canvas");
+                                Ok(self.entry.room.act(state, *action, &room_memory).await)
+                            }
+                            None => Err(()),
+                        }
                     } else {
                         Err(())
                     };
