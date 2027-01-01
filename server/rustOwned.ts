@@ -179,6 +179,14 @@ async function askRust(method: string, path: string, body?: unknown): Promise<vo
   await askRustResponse(method, path, body)
 }
 
+/** Longer than an SMTP delivery may take (`crates/diazo-server/src/mail.rs` gives up at 60 s). */
+const MAIL_TIMEOUT_MS = 65_000
+
+/** `sendMail` on Node, when Rust is in front: the SMTP connection is Rust's. */
+export async function sendMailInRust(mail: { to: string; subject: string; text: string }): Promise<void> {
+  await askRustResponse('POST', '/internal/mail', mail, {}, MAIL_TIMEOUT_MS)
+}
+
 export interface RustCanvasRole {
   exists: boolean
   role: 'view' | 'comment' | 'edit' | null
@@ -201,6 +209,7 @@ async function askRustResponse(
   path: string,
   body?: unknown,
   extraHeaders: Record<string, string> = {},
+  timeoutMs = ANSWER_TIMEOUT_MS,
 ): Promise<Response> {
   const secret = versionsSecret()
   if (!secret || !rustIsInFront()) throw new Error('Rust owns the settings and is not answering')
@@ -212,7 +221,7 @@ async function askRustResponse(
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (error) {
     throw new Error(`Rust did not answer: ${error instanceof Error ? error.message : String(error)}`, { cause: error })

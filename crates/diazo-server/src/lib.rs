@@ -40,6 +40,7 @@ pub mod history;
 mod jsjson;
 pub mod json;
 pub mod local_agents;
+pub mod mail;
 pub mod mcp_connections;
 pub mod mcp_metadata;
 pub mod migrations;

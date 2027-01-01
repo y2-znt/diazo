@@ -1,12 +1,15 @@
 import { env } from './env.ts'
 import nodemailer from 'nodemailer'
 import type { Transporter } from 'nodemailer'
+import { rustIsInFront } from './rustFront.ts'
+import { sendMailInRust } from './rustOwned.ts'
 
 /**
  * Outbound email over SMTP (works with any provider — Resend, Postmark, SES,
  * a local relay). Entirely optional: with SMTP_HOST unset, emails are printed
  * to the server log instead, so verification and password-reset links remain
  * usable in development and small self-hosts without an email provider.
+ * When Rust is in front, the SMTP connection is Rust's (`crates/diazo-server/src/mail.rs`).
  */
 
 export const mailerConfigured = !!env.SMTP_HOST
@@ -27,6 +30,10 @@ export async function sendMail(opts: { to: string; subject: string; text: string
     console.log(
       `[mail] SMTP not configured — logging instead\n  to: ${opts.to}\n  subject: ${opts.subject}\n  ${opts.text.replace(/\n/g, '\n  ')}`,
     )
+    return
+  }
+  if (rustIsInFront()) {
+    await sendMailInRust(opts)
     return
   }
   await transport.sendMail({

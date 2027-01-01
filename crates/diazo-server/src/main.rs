@@ -36,6 +36,7 @@ use diazo_server::{
     front::Parts,
     history::History,
     local_agents::LocalAgents,
+    mail::{Config as MailConfig, Mail},
     mcp_connections::McpConnections,
     mcp_metadata::McpMetadata,
     model_accounts::ModelAccounts,
@@ -181,6 +182,23 @@ async fn serve_http() -> Result<(), Failure> {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
                     let node = Arc::new(Node::new(&url, versions.clone()));
+                    let mail = Mail::new(
+                        versions.clone(),
+                        MailConfig {
+                            host: variable("SMTP_HOST")?.filter(|host| !host.is_empty()),
+                            port: variable("SMTP_PORT")?
+                                .and_then(|port| port.parse::<u16>().ok())
+                                .unwrap_or(587),
+                            user: variable("SMTP_USER")?.filter(|user| !user.is_empty()),
+                            pass: variable("SMTP_PASS")?.filter(|pass| !pass.is_empty()),
+                            secure: variable("SMTP_SECURE")?.is_some_and(|value| {
+                                matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                            }),
+                            from: variable("EMAIL_FROM")?
+                                .filter(|from| !from.is_empty())
+                                .unwrap_or_else(|| "Diazo <no-reply@localhost>".to_owned()),
+                        },
+                    )?;
                     let core = match core() {
                         Ok(core) => {
                             let url = variable("DATABASE_URL")?.unwrap_or_default();
@@ -448,6 +466,7 @@ async fn serve_http() -> Result<(), Failure> {
                     Parts {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
+                        mail: Some(mail),
                         connections,
                         service_webhooks,
                         session_preview,
