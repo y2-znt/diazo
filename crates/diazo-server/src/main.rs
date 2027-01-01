@@ -30,6 +30,7 @@ use diazo_server::{
     canvas_owner::CanvasOwner,
     canvas_reviews::ReviewRoutes,
     canvas_route::CanvasRoute,
+    canvas_runs_routes::RunRoutes,
     canvases::Canvases,
     connections::{self, Config as ConnectionsConfig, Connections},
     database::Database,
@@ -347,6 +348,13 @@ async fn serve_http() -> Result<(), Failure> {
                         )),
                         _ => None,
                     };
+                    let run_routes = match (&core, &canvas_access) {
+                        (Some(core), Some(access)) => Some(RunRoutes::new(
+                            Arc::clone(&core.database),
+                            Arc::clone(access),
+                        )),
+                        _ => None,
+                    };
                     let load_trial = !owner_mode
                         && cfg!(debug_assertions)
                         && !production
@@ -446,6 +454,7 @@ async fn serve_http() -> Result<(), Failure> {
                         chat_routes,
                         card_routes,
                         feedback_routes,
+                        run_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {

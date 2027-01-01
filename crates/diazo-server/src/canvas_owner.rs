@@ -1689,10 +1689,34 @@ impl CanvasActor {
                             );
                             state.frame_statuses = next;
                         }
+                        let room_data = if matches!(action.as_ref(), Action::Join(..)) {
+                            match crate::canvas_runs::room_data(
+                                &self.inner.database,
+                                &self.entry.canvas,
+                            )
+                            .await
+                            {
+                                Ok(data) => data,
+                                Err(error) => {
+                                    eprintln!(
+                                        "canvas {} run lists not read: {}",
+                                        self.entry.canvas,
+                                        crate::database::reasons(&*error)
+                                    );
+                                    crate::canvas_runs::RoomData::default()
+                                }
+                            }
+                        } else {
+                            crate::canvas_runs::RoomData::default()
+                        };
                         Ok(self
                             .entry
                             .room
-                            .act(self.state.as_ref().expect("loaded canvas"), *action)
+                            .act(
+                                self.state.as_ref().expect("loaded canvas"),
+                                *action,
+                                &room_data,
+                            )
                             .await)
                     } else {
                         Err(())
