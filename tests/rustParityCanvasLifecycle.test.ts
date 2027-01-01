@@ -257,7 +257,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
         canvas: { role: 'edit' },
         comments: [],
         reviews: [],
-        pendingFrames: [],
+        pendingFrames: {},
         presences: [],
       })
       const b = connect(visitor.header(), 'plain')
