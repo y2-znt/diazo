@@ -736,19 +736,13 @@ fn frame_name_in(message: &str) -> Option<String> {
     let mut rest = message;
     while let Some(start) = rest.find('“') {
         let after = &rest[start + '“'.len_utf8()..];
-        if let Some(end) = after.find('”') {
-            if end > 0 {
-                return Some(after[..end].to_owned());
-            }
-            rest = &after[end + '”'.len_utf8()..];
-            if let Some(again) = rest.find('“') {
-                rest = &rest[again..];
-            } else {
-                return None;
-            }
-        } else {
-            return None;
+        let end = after.find('”')?;
+        if end > 0 {
+            return Some(after[..end].to_owned());
         }
+        rest = &after[end + '”'.len_utf8()..];
+        let again = rest.find('“')?;
+        rest = &rest[again..];
     }
     None
 }
@@ -1458,7 +1452,7 @@ pub(crate) async fn room_data(db: &Database, canvas: &str) -> Result<RoomData, F
         }
     }
     runs.truncate(50);
-    runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    runs.sort_by_key(|run| std::cmp::Reverse(run.created_at));
 
     let pending_rows = db.owned_rows(PENDING_FRAMES, &[canvas, &since]).await?;
     let mut pending = Vec::with_capacity(pending_rows.len());
