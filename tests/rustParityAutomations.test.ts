@@ -1,8 +1,8 @@
 /*
  * Scheduled workflows, read and written by Rust (ADR 0017, 0019): the same
  * answers and rows as Node for the list, one automation, its run history,
- * create, update, delete and the scheduled tick with its atomic claim. The
- * durable run engine stays on Node.
+ * create, update, delete, the scheduled tick with its atomic claim, and the
+ * durable run engine with approval workflows.
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */

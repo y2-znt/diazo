@@ -34,8 +34,8 @@ const RUNS_DELETE: &str = include_str!("../queries/automation_runs_delete.sql");
 const APPROVALS_DELETE: &str = include_str!("../queries/automation_approvals_delete.sql");
 const WORKFLOWS_TICK: &str = include_str!("../queries/automation_workflows_tick.sql");
 const RUNS_RUNNING: &str = include_str!("../queries/automation_runs_running.sql");
+const RUN_CORRUPT: &str = include_str!("../queries/automation_run_corrupt.sql");
 
-const WORKFLOW_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 const LEASE_MS: i64 = 300_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,6 +64,8 @@ pub(crate) struct RunState {
 struct EngineError {
     message: String,
     failure: Option<String>,
+    /// Node was away and nothing was lost: the next tick tries again.
+    retry: bool,
 }
 
 impl EngineError {
@@ -71,6 +73,7 @@ impl EngineError {
         Self {
             message: message.into(),
             failure: None,
+            retry: false,
         }
     }
 }
@@ -184,11 +187,14 @@ impl Automations {
             Ok(Err(error)) => Err(EngineError {
                 message: error.error,
                 failure: error.failure,
+                retry: false,
             }),
-            Err(error) => Err(EngineError::new(format!(
-                "Node did not answer: {}",
-                reasons(&*error)
-            ))),
+            // A pull or a message may have gone out: those are never replayed.
+            Err(error) => Err(EngineError {
+                message: format!("Node did not answer: {}", reasons(&*error)),
+                failure: None,
+                retry: !matches!(action, "pull" | "action"),
+            }),
         }
     }
 
@@ -352,7 +358,13 @@ impl Automations {
         let Some(run) = created else {
             return Ok(None);
         };
-        self.advance_run(&run.id).await?;
+        // The run exists: an error here must not give its occurrence back.
+        if let Err(error) = self.advance_run(&run.id).await {
+            eprintln!("[automations] run {} waits: {}", run.id, reasons(&*error));
+        }
+        if scheduled {
+            return Ok(None);
+        }
         let rows = self.database.owned_rows(RUN_GET, &[&run.id]).await?;
         rows.first().map(crate::automations::run_of).transpose()
     }
@@ -497,13 +509,35 @@ impl Automations {
         let Some(row) = claimed.first().and_then(|rows| rows.first()) else {
             return Ok(());
         };
-        let mut run = run_row_of(row)?;
+        let mut run = match run_row_of(row) {
+            Ok(run) => run,
+            Err(error) => {
+                let message = format!("The workflow state could not be read: {}", reasons(&*error));
+                let _ = self
+                    .database
+                    .write_owned_steps(&[(
+                        RUN_CORRUPT,
+                        vec![
+                            Param::Text(id.to_owned()),
+                            Param::Bigint(now_ms()),
+                            Param::Text(message),
+                        ],
+                    )])
+                    .await;
+                return Ok(());
+            }
+        };
         let lease = run.lease_until;
         if run.state.is_none() {
             self.release_run(id, lease).await?;
             return Ok(());
         }
         if let Err(error) = self.advance_claimed(&mut run, lease).await {
+            if error.retry {
+                eprintln!("[automations] run {id} waits: {}", error.message);
+                self.release_run(id, lease).await?;
+                return Ok(());
+            }
             if let Some(state) = &run.state
                 && let Some(task_id) = &state.task_id
                 && let Some(step) = state.steps.get(state.step_index)
@@ -599,6 +633,7 @@ impl Automations {
                 self.bridge("agent-task", &payload).await?;
                 state.task_id = Some(task_id);
                 state.dispatching = Some(false);
+                run.summary = Some(format!("Working on {}", agent_label(&step)));
                 if !self.save_with(run, &state, lease).await? {
                     return Err(EngineError::new(
                         "The automation was stopped before dispatch",
@@ -687,6 +722,7 @@ impl Automations {
                     self.bridge("agent-task", &payload).await?;
                     state.task_id = Some(task_id);
                     state.dispatching = Some(false);
+                    run.summary = Some(format!("Working on {}", agent_label(&step)));
                     if !self.save_with(run, &state, lease).await? {
                         return Err(EngineError::new("The automation was stopped"));
                     }
@@ -756,7 +792,6 @@ impl Automations {
         if done {
             let _ = self.prune_runs(&run.automation_id).await;
         }
-        let _ = WORKFLOW_TICK;
         Ok(())
     }
 
@@ -808,6 +843,13 @@ fn automation_of_run(row: &Row) -> Result<AutomationForRun, EngineError> {
         name: row.try_get("name")?,
         enabled: row.try_get("enabled")?,
     })
+}
+
+fn agent_label(step: &Step) -> &str {
+    match step {
+        Step::Agent { title, .. } if !title.is_empty() => title,
+        _ => "agent task",
+    }
 }
 
 fn task_id_for(run: &RunRow, state: &RunState) -> String {

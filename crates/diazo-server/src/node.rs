@@ -58,6 +58,8 @@ const LARGEST_ANSWER: usize = 4 * 1024 * 1024;
 
 /// Node updates its workspace memory and open rooms; a stuck one must not hold the write.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A pull or a message may take minutes; shorter than the run's lease.
+const EFFECT_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Slack and Linear give a webhook about three seconds before retrying, so the
 /// hand-back to Node must leave room for Node's own route to answer.
@@ -208,8 +210,9 @@ impl Node {
         &self,
         path: &str,
         body: &Value,
+        limit: Duration,
     ) -> Result<Result<Value, BridgeError>, Failure> {
-        let response = timeout(EVENT_TIMEOUT, self.send_json(Method::POST, path, body)).await??;
+        let response = timeout(limit, self.send_json(Method::POST, path, body)).await??;
         let status = response.status();
         let bytes = to_bytes(Body::new(response.into_body()), LARGEST_ANSWER).await?;
         if status.is_success() {
@@ -229,6 +232,10 @@ impl Node {
             }
             return Ok(Ok(value));
         }
+        // Node is draining and did nothing: not an answer about the step.
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            return Err(format!("node answered {status}").into());
+        }
         if let Ok(failed) = serde_json::from_slice::<BridgeError>(&bytes) {
             return Ok(Err(failed));
         }
@@ -242,7 +249,11 @@ impl Node {
         action: &str,
         body: &Value,
     ) -> Result<Result<Value, BridgeError>, Failure> {
-        self.automation_post(&format!("automations/{action}"), body)
+        let limit = match action {
+            "agent-task" | "pull" | "action" => EFFECT_TIMEOUT,
+            _ => EVENT_TIMEOUT,
+        };
+        self.automation_post(&format!("automations/{action}"), body, limit)
             .await
     }
 
