@@ -4,7 +4,7 @@ One architecture decision for Diazo. Read by anyone, human or agent, about to ch
 
 ## Status
 
-Accepted on 2026-12-25 by Yoni, on this fork, before the week of the real instance was over. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. The figures read so far are under Results of the real instance; the final numbers of the week (DIA-48, ending 2026-12-31) are added there on 2026-12-31, and the stop clause below applies to them.
+Accepted on 2026-12-25 by Yoni, on this fork, before the week of the real instance was over. Amends [0017](0017-try-rust-for-the-backend-one-route-at-a-time.md) on what Rust writes, who owns an open canvas, and what Node answers when Rust is down. The figures read so far, then the final numbers of the week (DIA-48, ending 2026-12-31), are under Results of the real instance. Amended on 2027-01-01 by Yoni after the week: no hard stop and no default switch; Rust stays in trial on the instance and a short re-measure on the current build decides, as below.
 
 ## Context
 
@@ -61,7 +61,7 @@ Rust already reads Postgres (sessions, frame versions, design-doc history, canva
 - Each moved write route has a comparison test that sends the same request to both servers on the same Postgres: equal status, headers and body, and equal rows in every table it writes. A refused or broken request writes no row. Node reads rows Rust wrote, and the other way round.
 - One ownership list in the repository (`server/db/tableOwners.ts`) names, for each table, the server that writes it. A CI check (`tests/tableOwners.test.ts`) derives the tables each server writes from its code (Rust's SQL, Node's insert, update and delete calls) and fails on a table not listed for that server. Canvas tables stay with Node until DIA-59.
 - Before the canvas flip (DIA-59), on a copy of real data: Node owns the copy, the setting flips to Rust, several people edit, save and comment, then it flips back to Node and they edit again. Every row and every API answer is compared with the expected state; one differing or lost row stops the flip. The trial also kills Rust with SIGKILL in the middle of a burst of edits and starts Node as the owner: every edit that received a success answer is in Postgres and served by Node.
-- The real-instance week is read against its thresholds: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, p95 `edit` at most 5 ms above the Node-only twin. The figures read so far are below; the final numbers are added on 2026-12-31.
+- The real-instance week and the short re-measure on the current build are read against the same thresholds: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, p95 `edit` at most 5 ms above the Node-only twin. The figures of the week are below.
 
 ## Results of the real instance
 
@@ -75,24 +75,37 @@ Read so far, on 2026-12-25 evening (20 h since the start, 13.8 h measured; measu
 - p95 `edit` of Rust against the Node-only twin: +68.4 ms over the whole period so far, and +73.9 ms on the comparable periods so far (outside the heavy test load and the Mac crash). The threshold of +5 ms is missed on both readings today; the final figures are added on 2026-12-31, and Yoni accepted the decision while the week continues;
 - periods of heavy test load and the Mac crash of the week: to detail on 2026-12-31, with the numbers with and without them. They were not fixed as exclusions before the week.
 
-The final numbers are added here on 2026-12-31.
+### Final read, 2026-12-31
+
+From 2026-12-24 21:41 to 2026-12-31 21:35 UTC (168 h; measures in the DIA-48 folder, `week-diazo.jsonl` and `week-twin.jsonl`, thresholds in `SEUILS.md`):
+
+- coverage: 17,244 readings recorded, including 9 failed probe starts, so 17,235 measurements for 20,148 expected (85.5 %, about 144 h); 19 wake-ups from sleep (18 on the twin);
+- 0 lost edits: held, on both sides; 0 dropped connections and 0 edits not received live;
+- 0 unexpected stops of Rust: held; Rust was absent from no measure. Three Mac restarts stopped both instances with their databases and are set aside, as their cause is outside Diazo: the panic of 2026-12-25 around 00:25, a restart on 2026-12-25 at 10:27 and an abrupt one on 2026-12-30 at 17:59, not explained further (Paris time). They account for the 9 failed probe starts (5, 1 and 3). The planned SIGKILL of 2026-12-24 21:28 UTC came before the week;
+- 0 unexplained errors: held, on this reading: timeouts and connection errors hit both sides on the morning of 2026-12-25 (Paris time), in two groups. From 03:26 to 03:43 the Mac was awake, but its disk was very slow: both separate Postgres servers took about 33 s to sync a checkpoint around 03:28. What slowed the disk is not known. From 04:02 to 10:26 the errors surround the Mac's sleep and wake-up (one socket error on Rust, one name lookup failure on Node). Rust's log counts 9 sessions left to Node because the database did not answer; none lost an edit;
+- p95 `edit` at most 5 ms above the Node-only twin: missed. 18.8 ms against 9.6 ms over the whole week (+9.2 ms), and 18.4 ms against 9.4 ms on the comparable periods (+9.0 ms, outside the heavy test load of DIA-54 and the Mac panic). The threshold is missed with and without those periods.
+
+Other readings: p95 `open` 8.9 ms Rust against 15.3 ms Node (Rust faster), `openAfterEdit` 8.3 against 8.6, `live` 16.4 against 10.1, `home` 7.4 against 5.2; medians `open` 4.2 against 8.6, `edit` 10.3 against 5.0, `live` 8.8 against 5.3, `home` 3.6 against 2.1. Rust adds a median 10 MB (p95 11) to Node's 180 MB (p95 182); the Node-only twin uses 177 MB. Memory is not one of the thresholds.
+
+Limits: the probe was the only load, once every 30 s; the application logs are almost empty, so the week shows no real use outside the probe. The week before was not measured: the Node-only twin is the reference. The heavy test load of DIA-54 (2026-12-24 22:50 to 2026-12-25 01:00, Paris time) and the Mac panic (2026-12-25 around 00:25) were not fixed as exclusions before the week; both readings are above. Coverage depends on the time the Mac was awake. The week only tests Rust in front for reads and rooms while Node writes everything: it does not test Rust writing nor a handover of ownership. The measured image is `b2b75c62` from 2026-12-24, which predates the `CANVAS_OWNER` setting. PR #105 (merged 2026-12-31) speeds up edits only when Rust owns the canvas, so it does not explain this miss. With Rust as owner, under the room-50 load, DIA-200 gives p95 `edit` 5.08 ms for Rust against 6.43 ms for Node on host Postgres 18, but about 6 to 10 ms above Node on Docker Postgres on macOS. Neither figure compares with this week. The figures above stay what the old build measured.
+
+Read against the thresholds, three hold and the p95 `edit` threshold is missed on the comparable periods too. On 2027-01-01 Yoni decided not to apply a hard stop there and not to switch Rust on by default: see What would make us change our mind.
 
 ## What would make us change our mind
 
-Any one of these results of the real instance, or the same seen on a real user before DIA-59, stops the migration there: Node stays the server, the Rust routes are turned off, and no further ticket starts, and work on DIA-55 stops where the stop finds it.
+Yoni decided on 2027-01-01, after the DIA-48 week: no hard stop, and no switch to Rust by default.
 
-- any lost edit;
-- any unexpected stop of Rust;
-- any unexplained error;
-- a p95 `edit` more than 5 ms above the Node-only twin over the same period.
-
-The p95 `edit` threshold is read on the comparable periods only: both instances measured, outside the heavy test load and the Mac crash. The other three count over the whole week, whatever the load; only a failure whose cause is established outside Diazo (like the Mac crash) is set aside, with its reason. Heavy test load and the Mac crash happened during the week and were not decided as exclusions beforehand, so the results also give the numbers with those periods included. A p95 missed only with them included is left to Yoni's judgment; any lost edit, unexpected stop of Rust or unexplained error stops the migration without judgment.
+- Rust stays in trial in front of Node on the DIA-48 instance, the Rust code stays in place, and `CANVAS_OWNER` stays `node` by default.
+- The re-measure starts on 2027-01-02, for 3 to 4 days, on the current build: `chore/rust-backend` at `365350d4` (2026-12-31), which already includes PR #105 (`51ff4f86`). It runs on the DIA-48 instance and its Node-only twin, with some real use if possible.
+- The montage is the DIA-48 one: Node writes and owns every canvas; Rust sits in front for reads and rooms. PR #105 speeds up edits only when Rust owns the canvas, so it does not change this montage; the re-measure tests the current build of Rust in front of Node.
+- The thresholds stay the same: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, and p95 `edit` at most 5 ms above the Node-only twin. The p95 is read on the comparable periods (both instances measured, outside heavy test load and Mac restarts); the other three count over the whole period, and a failure whose cause is established outside Diazo is set aside with its reason. The same failures seen on a real user before DIA-59 also stop the migration.
+- The tickets keep going during the re-measure. If it misses a threshold again, the migration stops there: Node stays the server, the Rust routes are turned off, and no further ticket starts.
 
 A failed round-trip trial on a copy (Confirmation, DIA-59), a write that cannot be confirmed landed, or a handover that does not complete, stops the flip and leaves the canvas owner as it was.
 
 ## Confidence
 
-Medium. Revisit if the real instance misses a threshold, or if the canvas flip at DIA-59 needs a handover without a restart.
+Medium. The DIA-48 week missed the p95 `edit` threshold on the old build; the short re-measure on the current build decides whether the migration continues. Revisit if the canvas flip at DIA-59 needs a handover without a restart.
 
 ## Links
 
