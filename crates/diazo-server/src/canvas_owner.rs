@@ -1689,11 +1689,28 @@ impl CanvasActor {
                             );
                             state.frame_statuses = next;
                         }
-                        Ok(self
-                            .entry
-                            .room
-                            .act(self.state.as_ref().expect("loaded canvas"), *action)
-                            .await)
+                        let room_memory = if matches!(action.as_ref(), Action::Join(..)) {
+                            match crate::canvas_activity::RoomMemory::load(
+                                &self.inner.database,
+                                &self.entry.canvas,
+                            )
+                            .await
+                            {
+                                Ok(memory) => memory,
+                                Err(error) => {
+                                    eprintln!(
+                                        "canvas {} activity/decisions not read: {}",
+                                        self.entry.canvas,
+                                        crate::database::reasons(&*error)
+                                    );
+                                    crate::canvas_activity::RoomMemory::empty()
+                                }
+                            }
+                        } else {
+                            crate::canvas_activity::RoomMemory::empty()
+                        };
+                        let state = self.state.as_ref().expect("loaded canvas");
+                        Ok(self.entry.room.act(state, *action, &room_memory).await)
                     } else {
                         Err(())
                     };

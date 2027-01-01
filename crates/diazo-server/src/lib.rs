@@ -8,6 +8,7 @@ pub mod automation_rules;
 pub mod automations;
 pub mod backgrounds;
 pub mod canvas_access;
+pub mod canvas_activity;
 pub mod canvas_cards;
 pub mod canvas_chat;
 pub mod canvas_components;

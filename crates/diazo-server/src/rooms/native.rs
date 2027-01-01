@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     canvas_access::{CanvasAccess, Change, Join, Role, Who, room_message_needs},
+    canvas_activity::RoomMemory,
     canvas_edits::color_for,
     canvas_lifecycle::avatar_url,
     canvas_owner::CanvasOwner,
@@ -315,6 +316,7 @@ impl Room {
         self: &Arc<Self>,
         state: &CanvasState,
         action: Action,
+        memory: &RoomMemory,
     ) -> Option<Subscription> {
         match action {
             Action::Join(peer, msg, pin) => {
@@ -350,7 +352,7 @@ impl Room {
                             return None;
                         }
                     };
-                let Some(mut init) = initial(state, &msg, role, guest) else {
+                let Some(mut init) = initial(state, &msg, role, guest, memory) else {
                     peer.close(1011);
                     return None;
                 };
@@ -618,7 +620,13 @@ fn viewport(v: &Value) -> bool {
             .iter()
             .all(|k| v[*k].as_f64().is_some_and(|n| n > 0.0))
 }
-fn initial(state: &CanvasState, msg: &Value, role: Role, guest: bool) -> Option<Value> {
+fn initial(
+    state: &CanvasState,
+    msg: &Value,
+    role: Role,
+    guest: bool,
+    memory: &RoomMemory,
+) -> Option<Value> {
     let first = state.pages.ids.first()?;
     let page = (!guest && msg["deferHtml"] == true).then(|| {
         state
@@ -666,6 +674,8 @@ fn initial(state: &CanvasState, msg: &Value, role: Role, guest: bool) -> Option<
                 })
                 .collect(),
         );
+        init["activity"] = serde_json::from_str(&memory.activity).ok()?;
+        init["decisions"] = serde_json::from_str(&memory.decisions).ok()?;
         init["runs"] = json!([]);
         init["pendingFrames"] = json!([]);
     }
