@@ -15,6 +15,7 @@ import {
   NODE_ACCOUNT_DELETION,
   NODE_CANVAS_WRITERS,
   NODE_WITHOUT_RUST,
+  NODE_WORKER_ROWS,
   RUST_TRIAL_TABLES,
   TABLE_OWNERS,
   tableOwner,
@@ -149,7 +150,7 @@ describe('each table has one server that writes it', () => {
     const { writes, unnamed } = nodeWrites()
     expect([...new Set(unnamed)]).toEqual(ANY_TABLE)
     expect(listed(writes.filter(({ table }) => TABLE_OWNERS[table] !== 'node'))).toEqual(
-      [...NODE_WITHOUT_RUST, ...NODE_ACCOUNT_DELETION].sort(),
+      [...NODE_WITHOUT_RUST, ...NODE_ACCOUNT_DELETION, ...NODE_WORKER_ROWS].sort(),
     )
     const canvasWrites = writes.filter(({ table }) => CANVAS_OWNER_TABLES.includes(table))
     expect([...new Set(canvasWrites.map(({ file }) => file))].sort()).toEqual([...NODE_CANVAS_WRITERS].sort())

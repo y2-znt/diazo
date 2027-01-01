@@ -39,6 +39,7 @@ mod express_route;
 pub mod fresh;
 pub mod front;
 pub mod history;
+pub mod job_host;
 mod jsjson;
 pub mod json;
 pub mod local_agents;

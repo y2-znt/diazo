@@ -49,6 +49,61 @@ export function connectionsAway(): boolean {
   return rustOwnsConnections() && !rustIsInFront()
 }
 
+/** The worker accesses (`agent_jobs`, `/agent-jobs`), owned by Rust under the same rules. */
+export function rustOwnsJobs(): boolean {
+  return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
+}
+
+/** Node holds the public port while Rust owns the worker job routes. */
+export function jobsAway(): boolean {
+  return rustOwnsJobs() && !rustIsInFront()
+}
+
+export interface AgentJobFields {
+  state?: unknown
+  lastCall?: unknown
+  progress?: number
+}
+
+/** The writes of `agent_jobs` and the worker notifications go through Rust
+ *  when it owns the job host. */
+export async function writeAgentJobInRust(id: string, fields: AgentJobFields): Promise<void> {
+  await askRustJson<void>('POST', `/internal/agent-jobs/${encodeURIComponent(id)}/write`, fields)
+}
+
+export async function closeAgentJobInRust(id: string, now: number): Promise<void> {
+  await askRustJson<void>('POST', `/internal/agent-jobs/${encodeURIComponent(id)}/close`, { now })
+}
+
+export async function closeAgentRunJobsInRust(runId: string, exceptId: string | undefined, now: number): Promise<void> {
+  await askRustJson<void>('POST', `/internal/agent-jobs/run/${encodeURIComponent(runId)}/close`, {
+    now,
+    ...(exceptId ? { except: exceptId } : {}),
+  })
+}
+
+export async function closeEndedAgentJobsInRust(now: number): Promise<void> {
+  await askRustJson<void>('POST', '/internal/agent-jobs/close-ended', { now })
+}
+
+export async function deleteAgentJobInRust(id: string): Promise<void> {
+  await askRustJson<void>('POST', `/internal/agent-jobs/${encodeURIComponent(id)}/delete`)
+}
+
+export async function clearAgentJobsInRust(): Promise<void> {
+  await askRustJson<void>('POST', '/internal/agent-jobs/clear')
+}
+
+export async function purgeAgentJobsInRust(before: number, createdBefore: number): Promise<void> {
+  await askRustJson<void>('POST', '/internal/agent-jobs/purge', { before, createdBefore })
+}
+
+export async function controlWorkersInRust(
+  message: { type: 'wake' } | { type: 'stop'; runId: string; by: string },
+): Promise<void> {
+  await askRustJson<void>('POST', '/internal/agent-jobs/control', message)
+}
+
 type ModelAccountChange =
   | { op: 'save' | 'pick' | 'createCustom' | 'editCustom'; data: Record<string, unknown> }
   | { op: 'disconnect'; kind: string }

@@ -80,6 +80,9 @@ whole answer once at the end of the turn.
   `server/jobHost.ts` serves a session over HTTP and `server/runMcp.ts` its tools over MCP;
   `server/jobClient.ts` and `server/agentWorker.ts` are the worker's side, `server/jobContract.ts`
   what they say to each other. Migration `0091_agent_jobs` adds the `agent_jobs` table.
+  With Rust in front, `crates/diazo-server/src/job_host.rs` answers `/agent-jobs` and owns the
+  `agent_jobs` writes, calling Node's internal job host for the session and its tools until
+  DIA-213.
 - `server/runLifecycle.ts` maps the existing card and chat changes in `server/actions.ts` onto
   run states (queued, claimed, handed off, done, failed, stopped, retried, answered).
 - `server/runTrace.ts` follows one resident execution in `server/resident.ts`: streamed text,
@@ -538,10 +541,15 @@ There is one loop (`server/agentLoop.ts`) and one interface behind it (`LoopHost
 directly, a worker over HTTP. A deploy of the web process no longer cuts the work in progress, and
 long work does not share a process with the people on the canvas.
 
-| Process | Owns                                                                                          | Writes in the database                         |
-| ------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Web     | The canvas, cards, chat, comments; the tools; the prompt; how a run settles; its state events | Everything it wrote before; `agent_jobs.state` |
-| Worker  | The model loop: the turns, the retries of a model call, the order of the tool calls           | Leases (`runs.lease_*`); its `agent_jobs` rows |
+| Process | Owns                                                                                          | Writes in the database                                                              |
+| ------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Web     | The canvas, cards, chat, comments; the tools; the prompt; how a run settles; its state events | Everything it wrote before; `agent_jobs.state` (through Rust when Rust is in front) |
+| Worker  | The model loop: the turns, the retries of a model call, the order of the tool calls           | Leases (`runs.lease_*`); its `agent_jobs` rows                                      |
+
+With Rust in front (`RUST_SERVER_BIN` and a database), Rust answers `/agent-jobs/<id>/<verb>`: it
+checks the token and lease, owns the `agent_jobs` writes and sends the `doop_run_control` wake and
+stop notifications. Node's internal job host still builds the job, runs its tools and writes the
+run's state, events and outcomes until DIA-213; the worker and its contract do not change.
 
 ### Run a worker
 

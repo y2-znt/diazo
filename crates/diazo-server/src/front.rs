@@ -23,7 +23,7 @@ use axum::{
         uri::Scheme,
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
 };
 use hyper::upgrade::{self, OnUpgrade};
 use hyper_util::{
@@ -53,6 +53,7 @@ use crate::{
     canvas_route::CanvasRoute,
     canvas_runs_routes::{self, RunRoutes},
     connections::{self, Connections},
+    job_host::{self, JobHost},
     local_agents::{self, LocalAgents},
     mail::Mail,
     mcp_connections::McpConnections,
@@ -126,6 +127,7 @@ pub struct Parts {
     pub card_routes: Option<CardRoutes>,
     pub feedback_routes: Option<FeedbackRoutes>,
     pub run_routes: Option<RunRoutes>,
+    pub job_host: Option<Arc<JobHost>>,
     pub rooms: Option<Arc<Rooms>>,
     pub mail: Option<Mail>,
     pub connections: Option<Connections>,
@@ -333,6 +335,20 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
                 "/internal/test/automations/workflows",
                 post(automations_workflows),
             );
+    }
+    if let Some(jobs) = front.parts.job_host.as_ref() {
+        if jobs.serves_public() {
+            router = router.route("/agent-jobs/{id}/{verb}", any(job_public));
+        }
+        router = router
+            .route("/internal/agent-jobs/control", post(job_control))
+            .route("/internal/agent-jobs/clear", post(job_clear))
+            .route("/internal/agent-jobs/purge", post(job_purge))
+            .route("/internal/agent-jobs/close-ended", post(job_close_ended))
+            .route("/internal/agent-jobs/run/{run}/close", post(job_close_run))
+            .route("/internal/agent-jobs/{id}/write", post(job_write))
+            .route("/internal/agent-jobs/{id}/close", post(job_close))
+            .route("/internal/agent-jobs/{id}/delete", post(job_delete));
     }
     if front.parts.workspaces.is_some() {
         router = router
@@ -965,6 +981,165 @@ async fn used(State(front): State<Front>, Path(id): Path<String>, headers: Heade
         return StatusCode::NOT_FOUND.into_response();
     };
     agent_keys.used(&headers, &id).await
+}
+
+async fn job_public(
+    State(front): State<Front>,
+    Path((id, verb)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let Some(jobs) = front.parts.job_host.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    jobs.answer(id, verb, request).await
+}
+
+fn job_permits(front: &Front, peer: SocketAddr, headers: &HeaderMap) -> Option<Arc<JobHost>> {
+    let jobs = front.parts.job_host.as_ref()?;
+    if !peer.ip().to_canonical().is_loopback() || !jobs.permits(headers) {
+        return None;
+    }
+    Some(Arc::clone(jobs))
+}
+
+fn clock_field(body: &Bytes, key: &str) -> Result<i64, Response> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())
+}
+
+async fn job_control(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let value = match job_host::callback_body(&body) {
+        Ok(value) => value,
+        Err(refused) => return refused,
+    };
+    job_host::callback_result(jobs.control(&value).await)
+}
+
+async fn job_clear(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    job_host::callback_result(jobs.clear().await)
+}
+
+async fn job_purge(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let before = match clock_field(&body, "before") {
+        Ok(value) => value,
+        Err(refused) => return refused,
+    };
+    let created_before = match clock_field(&body, "createdBefore") {
+        Ok(value) => value,
+        Err(refused) => return refused,
+    };
+    job_host::callback_result(jobs.purge(before, created_before).await)
+}
+
+async fn job_close_ended(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let now = match clock_field(&body, "now") {
+        Ok(value) => value,
+        Err(refused) => return refused,
+    };
+    job_host::callback_result(jobs.close_ended(now).await)
+}
+
+async fn job_close_run(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(run): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let now = match value.get("now").and_then(serde_json::Value::as_i64) {
+        Some(now) => now,
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let except = value.get("except").and_then(serde_json::Value::as_str);
+    job_host::callback_result(jobs.close_run(&run, except, now).await)
+}
+
+async fn job_write(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let value = match job_host::callback_body(&body) {
+        Ok(value) => value,
+        Err(refused) => return refused,
+    };
+    job_host::callback_result(jobs.write(&id, &value).await)
+}
+
+async fn job_close(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let now = match clock_field(&body, "now") {
+        Ok(value) => value,
+        Err(refused) => return refused,
+    };
+    job_host::callback_result(jobs.close(&id, now).await)
+}
+
+async fn job_delete(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(jobs) = job_permits(&front, peer, &headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    job_host::callback_result(jobs.delete(&id).await)
 }
 
 async fn pass(

@@ -89,11 +89,11 @@ import type { AskContext } from '../shared/askContext.ts'
 import { isReviewDecision, type Run, type RunFrames } from '../shared/runs.ts'
 import { queueDeps } from './runQueue.ts'
 import { agentRunner, runnerMode } from './residentRunner.ts'
-import { openChannel, requestWake } from './runBridge.ts'
+import { openChannel } from './runBridge.ts'
 import { JOBS_PATH } from './jobContract.ts'
 import { HTTP_CLOSE_MS, httpCloser } from './closeHttp.ts'
 import { agentJobsRouter, drainJobs, followJobs, forgetJobs, liveJobs } from './jobHost.ts'
-import { linkWorkers } from './workerLink.ts'
+import { linkWorkers, wakeWorkers } from './workerLink.ts'
 import { runTimeline } from './runReplay.ts'
 import { DuelInputError, listDuels, pickDuel, startDuel, startMotionDuel } from './duels.ts'
 import { handleGeminiCloudMcp } from './geminiCloudMcp.ts'
@@ -214,7 +214,9 @@ import {
   ModelAccountsUnavailable,
   automationsAway,
   canvasRoleFromRust,
+  jobsAway,
   rustAway,
+  rustOwnsJobs,
   type RustCanvasRole,
 } from './rustOwned.ts'
 import { CANVAS_NOT_AVAILABLE, RUST_CANVAS_OFF, RustCanvasUnavailable, canvasGate } from './canvasOwnerMode.ts'
@@ -387,6 +389,24 @@ const pickUpQueuedWork = () => {
 }
 if (!canvasOwnerRust) pickUpQueuedWork()
 
+let workerLinkStarted = false
+/** Link the web process to its workers, or to Rust when Rust owns the job
+ *  host. Runs once, once Rust answers when it owns the routes. */
+async function startWorkerLink(): Promise<void> {
+  if (workerLinkStarted) return
+  workerLinkStarted = true
+  if (rustOwnsJobs()) {
+    linkWorkers(undefined)
+    followJobs()
+    await wakeWorkers()
+    return
+  }
+  const channel = await openChannel()
+  linkWorkers(channel)
+  followJobs()
+  await wakeWorkers()
+}
+
 /* The run queue (docs/runs.md): this process's runner resumes the runs whose
    lease ran out (a restart cut them off) and, inline, executes the agent's
    work. Separate, workers execute it and call this process for the canvas
@@ -399,11 +419,8 @@ if (!canvasOwnerRust) {
       )
       process.exit(1)
     }
-    const channel = await openChannel()
-    linkWorkers(channel)
-    followJobs()
-    await requestWake(channel)
-  } else {
+    if (!rustOwnsJobs()) await startWorkerLink()
+  } else if (!rustOwnsJobs()) {
     forgetJobs().catch((err: unknown) => console.error('[jobs] could not close the accesses of workers', loggable(err)))
   }
   agentRunner.start()
@@ -1391,8 +1408,26 @@ app.post('/api/canvases/:id/built', express.raw({ type: () => true, limit: BUILT
 app.use(express.json({ limit: '10mb' }))
 
 /* the runs workers execute (docs/runs.md, Modes); no session here, each
-   request carries the access of one run. Inline, there is none */
-if (runnerMode === 'separate') app.use(JOBS_PATH, agentJobsRouter())
+   request carries the access of one run. Inline, there is none. With Rust in
+   front, Rust answers `/agent-jobs` and calls this host on the internal path. */
+if (runnerMode === 'separate') {
+  if (rustOwnsJobs()) {
+    app.use(JOBS_PATH, (_req, res, next) => {
+      if (jobsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+      next()
+    })
+    app.use(
+      '/internal/agent-jobs',
+      (req, res, next) => {
+        if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+        next()
+      },
+      agentJobsRouter(),
+    )
+  } else {
+    app.use(JOBS_PATH, agentJobsRouter())
+  }
+}
 app.all('/gemini-cloud/mcp/:id', (req, res, next) => {
   handleGeminiCloudMcp(req, res).catch(next)
 })
@@ -5791,6 +5826,7 @@ const listen = (ready: () => void) => {
     BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
     CANVAS_VERSIONS_FILE: versionsFile,
     CANVAS_OWNER: env.CANVAS_OWNER,
+    DOOP_AGENT_RUNNER: env.DOOP_AGENT_RUNNER,
     DIAZO_TEST_SESSION_WRITES: env.DIAZO_TEST_SESSION_WRITES ? '1' : '',
     DIAZO_TEST_CANVAS_LOAD: env.DIAZO_TEST_CANVAS_LOAD ? '1' : '',
     DIAZO_TEST_CANVAS_EDITS: env.DIAZO_TEST_CANVAS_EDITS ? '1' : '',
@@ -5820,9 +5856,25 @@ const listen = (ready: () => void) => {
 
 listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
+  if (rustOwnsJobs() && !canvasOwnerRust) {
+    if (runnerMode === 'separate') {
+      startWorkerLink().catch((err: unknown) => console.error('[worker-link] could not start', loggable(err)))
+    } else {
+      forgetJobs().catch((err: unknown) =>
+        console.error('[jobs] could not close the accesses of workers', loggable(err)),
+      )
+    }
+  }
   /* a run reads its canvas from Rust: started any earlier, or without it, a queued run fails at once */
   if (canvasOwnerRust && rustIsInFront()) {
     void (async () => {
+      if (runnerMode === 'separate') {
+        await startWorkerLink().catch((err: unknown) => console.error('[worker-link] could not start', loggable(err)))
+      } else {
+        await forgetJobs().catch((err: unknown) =>
+          console.error('[jobs] could not close the accesses of workers', loggable(err)),
+        )
+      }
       try {
         await taskOwner.reconcileInterruptedTasks()
       } catch (err) {
@@ -5835,7 +5887,7 @@ listen(() => {
       }
       pickUpQueuedWork()
       agentRunner.start()
-      console.log(`⟡ agent runner      inline, ${agentRunner.cap} at once (canvas owner: rust)`)
+      console.log(`⟡ agent runner      ${runnerMode}, ${agentRunner.cap} at once (canvas owner: rust)`)
     })()
   }
   /* frame HTML is loaded per canvas; a canvas nobody has used for
