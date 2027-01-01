@@ -96,9 +96,10 @@ Read against the thresholds, three hold and the p95 `edit` threshold is missed o
 Yoni decided on 2027-01-01, after the DIA-48 week: no hard stop, and no switch to Rust by default.
 
 - Rust stays in trial in front of Node on the DIA-48 instance, the Rust code stays in place, and `CANVAS_OWNER` stays `node` by default.
-- A short re-measure of 3 to 4 days runs on the current build, which includes PR #105 and the fixes after it, against the Node-only twin, with some real use if possible.
-- The thresholds stay the same: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, and p95 `edit` at most 5 ms above the Node-only twin. The p95 is read on the comparable periods (both instances measured, outside heavy test load and Mac restarts); the other three count over the whole period, and a failure whose cause is established outside Diazo is set aside with its reason.
-- If the re-measure misses a threshold again, the migration stops there: Node stays the server, the Rust routes are turned off, and no further ticket starts.
+- The re-measure starts on 2027-01-02, for 3 to 4 days, on the current build: `chore/rust-backend` at `365350d4` (2026-12-31), which already includes PR #105 (`51ff4f86`). It runs on the DIA-48 instance and its Node-only twin, with some real use if possible.
+- The montage is the DIA-48 one: Node writes and owns every canvas; Rust sits in front for reads and rooms. PR #105 speeds up edits only when Rust owns the canvas, so it does not change this montage; the re-measure tests the current build of Rust in front of Node.
+- The thresholds stay the same: 0 lost edits, 0 unexpected Rust stops, 0 unexplained errors, and p95 `edit` at most 5 ms above the Node-only twin. The p95 is read on the comparable periods (both instances measured, outside heavy test load and Mac restarts); the other three count over the whole period, and a failure whose cause is established outside Diazo is set aside with its reason. The same failures seen on a real user before DIA-59 also stop the migration.
+- The tickets keep going during the re-measure. If it misses a threshold again, the migration stops there: Node stays the server, the Rust routes are turned off, and no further ticket starts.
 
 A failed round-trip trial on a copy (Confirmation, DIA-59), a write that cannot be confirmed landed, or a handover that does not complete, stops the flip and leaves the canvas owner as it was.
 
