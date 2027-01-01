@@ -1189,19 +1189,18 @@ fn github_body(headers: &HeaderMap, body: &[u8]) -> Option<Value> {
         .ok()
 }
 
+/// `None` past the size Express allows once inflated, so Node answers its 413.
 fn inflate(body: &[u8], gzip: bool) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut out = Vec::new();
-    if gzip {
-        flate2::read::GzDecoder::new(body)
-            .read_to_end(&mut out)
-            .ok()?;
+    let limit = crate::preferences::BODY_LIMIT;
+    let reader: Box<dyn Read + '_> = if gzip {
+        Box::new(flate2::read::MultiGzDecoder::new(body))
     } else {
-        flate2::read::ZlibDecoder::new(body)
-            .read_to_end(&mut out)
-            .ok()?;
-    }
-    Some(out)
+        Box::new(flate2::read::ZlibDecoder::new(body))
+    };
+    let mut out = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() <= limit).then_some(out)
 }
 
 /// JSON escaped strings with an unpaired UTF-16 surrogate are valid for

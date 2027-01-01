@@ -840,6 +840,26 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       via: 'app',
       installationId: '555',
     })
+
+    const tooBig = (pass: string) =>
+      gzipSync(Buffer.from(JSON.stringify({ repo: 'me/site', pass, pad: 'a'.repeat(10 * 1024 * 1024 + 1024) })))
+    const tooBigNode = await ask(
+      node.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      tooBig(nodePass),
+    )
+    const tooBigRust = await ask(
+      rust.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      tooBig(rustPass),
+    )
+    expect(tooBigNode.status).toBe(413)
+    expect(tooBigRust.status).toBe(413)
+    expect(differences(tooBigNode, tooBigRust)).toEqual([])
   })
 })
 
