@@ -54,6 +54,7 @@ use crate::{
     canvas_runs_routes::{self, RunRoutes},
     connections::{self, Connections},
     local_agents::{self, LocalAgents},
+    mail::Mail,
     mcp_connections::McpConnections,
     mcp_metadata::McpMetadata,
     model_accounts::ModelAccounts,
@@ -126,6 +127,7 @@ pub struct Parts {
     pub feedback_routes: Option<FeedbackRoutes>,
     pub run_routes: Option<RunRoutes>,
     pub rooms: Option<Arc<Rooms>>,
+    pub mail: Option<Mail>,
     pub connections: Option<Connections>,
     pub service_webhooks: Option<ServiceWebhooks>,
     pub preferences: Option<Preferences>,
@@ -265,6 +267,9 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.agent_keys.is_some() {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
+    }
+    if front.parts.mail.is_some() {
+        router = router.route("/internal/mail", post(mail_send));
     }
     if front.parts.session_writes.is_some() {
         router = router.route("/internal/session/writes", post(session_write));
@@ -944,6 +949,14 @@ async fn forget(
         return StatusCode::NOT_FOUND.into_response();
     };
     preferences.forget(&headers, &user).await
+}
+
+/// `sendMail` on Node, when Rust is in front: the SMTP connection is Rust's.
+async fn mail_send(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(mail) = &front.parts.mail else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    mail.send(&headers, &body).await
 }
 
 /// `verifyAgentKey` on Node, when an agent comes with this key.

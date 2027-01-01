@@ -3,7 +3,7 @@
 //! is kept up to a limit. The roots are Mozilla's, embedded in webpki-roots,
 //! like the Postgres connection's.
 
-use std::{error::Error, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 
 use axum::body::Body;
 use hyper::{
@@ -20,7 +20,7 @@ use tokio::time::timeout;
 type Failure = Box<dyn Error + Send + Sync>;
 
 #[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
@@ -38,6 +38,23 @@ pub(crate) struct Answer {
     pub(crate) body: Vec<u8>,
 }
 
+/// The Mozilla roots, embedded in webpki-roots, with ring for TLS.
+pub(crate) fn webpki_config() -> Result<Arc<rustls::ClientConfig>, Failure> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    client_config(roots)
+}
+
+pub(crate) fn client_config(
+    roots: rustls::RootCertStore,
+) -> Result<Arc<rustls::ClientConfig>, Failure> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 impl Outbound {
     pub(crate) fn new() -> Result<Self, Failure> {
         let mut connector = HttpConnector::new();
@@ -45,7 +62,7 @@ impl Outbound {
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let https = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(ring_provider())?
+            .with_tls_config((*webpki_config()?).clone())
             .https_or_http()
             .enable_http1()
             .wrap_connector(connector);
@@ -59,11 +76,7 @@ impl Outbound {
 
     #[cfg(test)]
     fn with_roots(roots: rustls::RootCertStore) -> Result<Self, Failure> {
-        let config =
-            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let config = (*client_config(roots)?).clone();
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
