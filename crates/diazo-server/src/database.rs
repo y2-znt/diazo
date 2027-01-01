@@ -20,7 +20,7 @@ use tokio_postgres::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-type Failure = Box<dyn Error + Send + Sync>;
+pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 
 /// `COMMIT` was sent and its answer never came: the write may or may not be in Postgres.
 #[derive(Debug)]
@@ -271,6 +271,39 @@ impl Database {
         self.write_typed_steps(locks, &typed, None).await
     }
 
+    /// A read-then-write transaction for Rust-owned rows, with values decided
+    /// by the caller from rows read under its locks.
+    pub(crate) async fn owned_transaction<T, F>(&self, decide: F) -> Result<T, Failure>
+    where
+        F: for<'a> FnOnce(
+            &'a OwnedTx<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<T, Failure>> + Send + 'a>>,
+    {
+        let deadline = Instant::now() + OWNED_TIMEOUT;
+        let mut open = Open(Some(self.connection(deadline).await?));
+        let client = open.0.as_ref().ok_or("no connection")?;
+        let ran = timeout_at(deadline, async {
+            client.batch_execute(BEGIN).await?;
+            let tx = OwnedTx { client };
+            decide(&tx).await
+        })
+        .await;
+        let value = match ran {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err("no answer in time".into()),
+        };
+        match timeout(COMMIT_TIMEOUT, client.batch_execute("commit")).await {
+            Ok(Ok(())) => {
+                drop(open.0.take());
+                Ok(value)
+            }
+            Ok(Err(error)) if error.as_db_error().is_some() => Err(error.into()),
+            Ok(Err(_)) => Err(CommitUncertain.into()),
+            Err(_) => Err(CommitUncertain.into()),
+        }
+    }
+
     /// The canvas owner's write: the same transaction, with a budget counted
     /// from `asked_at`, when the operation entered the canvas queue. A pool
     /// wait ends with `PoolWait`, and the caller keeps its memory since nothing
@@ -418,6 +451,27 @@ impl Database {
             Err(_) => "no answer in time".into(),
         };
         Err(failure)
+    }
+}
+
+/// One connection inside an owned transaction.
+pub(crate) struct OwnedTx<'a> {
+    client: &'a tokio_postgres::Client,
+}
+
+impl OwnedTx<'_> {
+    pub(crate) async fn query(
+        &self,
+        query: &str,
+        parameters: &[Param],
+    ) -> Result<Vec<Row>, Failure> {
+        let typed = owned_typed(parameters);
+        Ok(self.client.query_typed(query, &typed).await?)
+    }
+
+    pub(crate) async fn execute(&self, query: &str, parameters: &[Param]) -> Result<u64, Failure> {
+        let typed = owned_typed(parameters);
+        Ok(self.client.execute_typed(query, &typed).await?)
     }
 }
 

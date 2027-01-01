@@ -198,7 +198,7 @@ impl Step {
         }
     }
 
-    fn from_value(value: &Value) -> Option<Self> {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let text = |key: &str| -> String {
             object
@@ -247,6 +247,31 @@ impl Step {
             }),
             _ => None,
         }
+    }
+}
+
+impl Serialize for Step {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Step {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_value(&value).ok_or_else(|| serde::de::Error::custom("unknown step"))
+    }
+}
+
+/// `roleName` of `shared/agents.ts`: the first role's display name.
+pub fn role_name(id: Option<&str>) -> &'static str {
+    match id.unwrap_or("doop") {
+        "ux" => "UX Lead",
+        "copy" => "Copywriter",
+        "brand" => "Brand Compliance",
+        "a11y" => "Accessibility",
+        "polish" => "Visual Polish",
+        _ => "Diazo",
     }
 }
 

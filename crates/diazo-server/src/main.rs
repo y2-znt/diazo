@@ -414,6 +414,7 @@ async fn serve_http() -> Result<(), Failure> {
                             ))
                         })
                         .transpose()?;
+                    let automations_base_url = variable("BETTER_AUTH_URL")?.unwrap_or_default();
                     let service_webhooks = if owner_mode {
                         None
                     } else {
@@ -467,6 +468,7 @@ async fn serve_http() -> Result<(), Failure> {
                                 Arc::clone(&core.database),
                                 core.sessions.clone(),
                                 Arc::clone(&node),
+                                automations_base_url.clone(),
                             )
                         }),
                         local_agents: core.as_ref().map(|core| {

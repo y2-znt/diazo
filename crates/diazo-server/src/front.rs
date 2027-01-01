@@ -314,7 +314,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
         );
     }
     if cfg!(debug_assertions) && !front.parts.strict_canvas && front.parts.automations.is_some() {
-        router = router.route("/internal/test/automations/tick", post(automations_tick));
+        router = router
+            .route("/internal/test/automations/tick", post(automations_tick))
+            .route(
+                "/internal/test/automations/workflows",
+                post(automations_workflows),
+            );
     }
     if front.parts.workspaces.is_some() {
         router = router
@@ -651,6 +656,23 @@ async fn automations_tick(
             );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
+    }
+}
+
+async fn automations_workflows(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(automations) = front.parts.automations.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !peer.ip().to_canonical().is_loopback() || !automations.permits(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match automations.tick_workflows().await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 

@@ -1,8 +1,8 @@
 /*
  * Scheduled workflows, read and written by Rust (ADR 0017, 0019): the same
  * answers and rows as Node for the list, one automation, its run history,
- * create, update, delete and the scheduled tick with its atomic claim. The
- * durable run engine stays on Node.
+ * create, update, delete, the scheduled tick with its atomic claim, and the
+ * durable run engine with approval workflows.
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
@@ -457,67 +457,106 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
     expect(differences(goneNode, goneRust)).toEqual(['header:x-powered-by'])
   })
 
-  it('returns the due time when Node refuses a claimed run with 409 or 503', async () => {
+  it('runs manual and approval workflows with the same durable engine', async () => {
     const secret = readFileSync(path.join(dir, 'versions')).subarray(8, 72).toString()
-    const created = await write(rust.port, 'POST', '/api/automations', {
-      name: 'Refused tick',
-      schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
-      steps: [{ type: 'agent', title: 'Run', prompt: 'Do it.', roles: ['doop'], canvasId }],
+    const make = async (name: string) =>
+      (
+        (await (
+          await owner.post('/api/automations', {
+            name,
+            schedule: { kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' },
+            steps: [{ type: 'agent', title: 'Run', prompt: 'Do it.', roles: ['doop'], canvasId }],
+          })
+        ).json()) as { id: string }
+      ).id
+    const nodeId = await make('Run node')
+    const rustId = await make('Run rust')
+    const byNode = await write(node.port, 'POST', `/api/automations/${nodeId}/run`, undefined)
+    const byRust = await write(rust.port, 'POST', `/api/automations/${rustId}/run`, undefined)
+    expect(byRust.status).toBe(200)
+    expect(writtenBy(byRust)).toBe('rust')
+    const norm = (answer: Answer, automationId: string) =>
+      answer.body
+        .replaceAll(automationId, '<automation>')
+        .replace(/"id":"[^"]+"/, '"id":"<run>"')
+        .replace(/"(startedAt|endedAt)":\d+/g, '"$1":0')
+    expect(norm(byRust, rustId)).toBe(norm(byNode, nodeId))
+    expect(JSON.parse(byRust.body)).toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/no model account/),
     })
-    const { id } = JSON.parse(created.body) as { id: string }
-    const now = Date.UTC(2027, 0, 15, 12, 0, 0)
-    const tick = () =>
-      ask(
-        rust.port,
-        'POST',
-        '/internal/test/automations/tick',
-        { 'x-diazo-secret': secret, 'content-type': 'application/json' },
-        JSON.stringify({ now }),
+    const nodeRun = await database.pg.query<Record<string, unknown>>(
+      'select status, error, failure, canvas_id, state::text as state from automation_runs where automation_id = $1',
+      [nodeId],
+    )
+    const rustRun = await database.pg.query<Record<string, unknown>>(
+      'select status, error, failure, canvas_id, state::text as state from automation_runs where automation_id = $1',
+      [rustId],
+    )
+    expect({ ...rustRun[0], state: JSON.parse(String(rustRun[0]?.state)) }).toEqual({
+      ...nodeRun[0],
+      state: JSON.parse(String(nodeRun[0]?.state)),
+    })
+
+    await write(node.port, 'PATCH', `/api/automations/${nodeId}`, { enabled: false })
+    await write(rust.port, 'PATCH', `/api/automations/${rustId}`, { enabled: false })
+    const offNode = await write(node.port, 'POST', `/api/automations/${nodeId}/run`, undefined)
+    const offRust = await write(rust.port, 'POST', `/api/automations/${rustId}/run`, undefined)
+    expect(offNode.status).toBe(400)
+    expect(offRust.status).toBe(400)
+    expect(JSON.parse(offRust.body)).toEqual({ error: 'Turn the automation on before running it' })
+
+    // Approval workflow: the approved frame runs once, then its receipt holds.
+    const canvas = (await (await owner.post('/api/canvases', { name: 'Approval flow' })).json()) as { id: string }
+    const frame = (await (
+      await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Hero', html: '<h1>Hi</h1>' })
+    ).json()) as { id: string; updatedAt: number }
+    const created = await write(rust.port, 'POST', '/api/automations', {
+      name: 'On approval',
+      trigger: { type: 'approval', canvasId: canvas.id },
+      steps: [{ type: 'slack', canvasId: canvas.id, channelId: 'C123', message: 'Approved' }],
+    })
+    expect(created.status).toBe(200)
+    const { id: approvalId } = JSON.parse(created.body) as { id: string }
+    expect(JSON.parse(created.body)).toMatchObject({ nextRunAt: null })
+    // An approval workflow created after a sign-off skips that older approval.
+    const approved = await owner.put(`/api/frames/${frame.id}/approval`, {
+      statusId: 'approved',
+      expectedUpdatedAt: frame.updatedAt,
+    })
+    expect(approved.status).toBe(200)
+    const approvalReceipt = await database.pg.query('select 1 from automation_approvals where automation_id = $1', [
+      approvalId,
+    ])
+    expect(approvalReceipt).toHaveLength(0)
+    const workflows = () => ask(rust.port, 'POST', '/internal/test/automations/workflows', { 'x-diazo-secret': secret })
+    const firstTick = await workflows()
+    expect(firstTick.status).toBe(200)
+    const run = await until(async () => {
+      const rows = await database.pg.query<{ status: string; error: string | null; failure: string | null }>(
+        'select status, error, failure from automation_runs where automation_id = $1',
+        [approvalId],
       )
-    const askedRuns = () =>
-      middle.asked.filter((url) => {
-        try {
-          return decodeURIComponent(url) === `/internal/automations/${id}/run`
-        } catch {
-          return false
-        }
-      })
-    try {
-      for (const status of [503, 409]) {
-        await database.pg.query('update automations set next_run_at = null')
-        await database.pg.query('delete from automation_runs where automation_id = $1', [id])
-        await database.pg.query('update automations set next_run_at = 1000 where id = $1', [id])
-        middle.asked.length = 0
-        middle.failsWith = status
-        const answer = await tick()
-        expect(answer.status).toBe(200)
-        expect((JSON.parse(answer.body) as { fired: number }).fired).toBe(1)
-        await until(async () => askedRuns().length === 1 || undefined, `Node asked for the run (${status})`)
-        await until(async () => {
-          const row = await automationRow(id)
-          return Number(row.next_run_at) === 1000 || undefined
-        }, `the claim released after ${status}`)
-        const runs = await database.pg.query('select id from automation_runs where automation_id = $1', [id])
-        expect(runs, `no run after ${status}`).toHaveLength(0)
-      }
-      middle.failsWith = undefined
-      await database.pg.query('delete from automation_runs where automation_id = $1', [id])
-      const answer = await tick()
-      expect((JSON.parse(answer.body) as { fired: number }).fired).toBe(1)
-      await until(async () => {
-        const rows = await database.pg.query<{ status: string }>(
-          'select status from automation_runs where automation_id = $1',
-          [id],
-        )
-        return rows[0] && rows[0].status !== 'running' ? rows : undefined
-      }, 'the retried run to finish')
-      const row = await automationRow(id)
-      expect(Number(row.next_run_at)).toBe(nextRunAt({ kind: 'daily', weekday: 0, hour: 9, minute: 0, tz: 'UTC' }, now))
-    } finally {
-      middle.failsWith = undefined
-      await database.pg.query('update automations set next_run_at = null where id = $1', [id])
-      await database.pg.query('delete from automation_runs where automation_id = $1', [id])
-    }
+      return rows[0] && rows[0].status !== 'running' ? rows[0] : undefined
+    }, 'the approval run to finish')
+    expect(run).toMatchObject({ status: 'failed', failure: 'reconnect' })
+    expect(run.error).toMatch(/Connect Slack in Integrations first/)
+    const receipts = await database.pg.query('select frame_id from automation_approvals where automation_id = $1', [
+      approvalId,
+    ])
+    expect(receipts).toEqual([{ frame_id: frame.id }])
+    expect((await workflows()).status).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(
+      (await database.pg.query('select id from automation_runs where automation_id = $1', [approvalId])).length,
+    ).toBe(1)
+    expect((await write(rust.port, 'DELETE', `/api/automations/${approvalId}`, undefined)).status).toBe(200)
+    expect(
+      (await database.pg.query('select 1 from automation_approvals where automation_id = $1', [approvalId])).length,
+    ).toBe(0)
+    expect(
+      (await database.pg.query('select 1 from automation_runs where automation_id = $1', [approvalId])).length,
+    ).toBe(0)
   })
 
   it('fires a due workflow once under concurrent ticks and moves its next run', async () => {
@@ -557,14 +596,6 @@ describe.skipIf(!binary)('Node and Rust read the same scheduled workflows', () =
     }, 'the scheduled run to finish')
     expect(run.status).toBe('failed')
     expect(run.error).toMatch(/no model account/)
-    const internalRuns = middle.asked.filter((url) => {
-      try {
-        return decodeURIComponent(url) === `/internal/automations/${id}/run`
-      } catch {
-        return false
-      }
-    })
-    expect(internalRuns, JSON.stringify(middle.asked)).toHaveLength(1)
     const row = await automationRow(id)
     expect(Number(row.next_run_at)).toBe(nextRunAt(schedule, now))
 
