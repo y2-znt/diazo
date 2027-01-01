@@ -213,6 +213,25 @@ impl Node {
         Ok(())
     }
 
+    /// Creates the `github_connections` row behind a pass Rust redeemed:
+    /// Node owns the table and probes GitHub with the installation token.
+    pub(crate) async fn github_connect(
+        &self,
+        body: &Value,
+    ) -> Result<(StatusCode, Value), Failure> {
+        let response = timeout(
+            EFFECT_TIMEOUT,
+            self.send_json(Method::POST, "github/connections", body),
+        )
+        .await??;
+        let status = response.status();
+        let bytes = to_bytes(Body::new(response.into_body()), LARGEST_ANSWER).await?;
+        if status != StatusCode::OK && status != StatusCode::BAD_REQUEST {
+            return Err(format!("node answered {status}").into());
+        }
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
     /// Whether a request carries the shared secret of the versions file.
     pub(crate) fn permits(&self, headers: &HeaderMap) -> bool {
         secret_matches(&self.versions, headers)

@@ -8,7 +8,7 @@ use std::{error::Error, time::Duration};
 use axum::body::Body;
 use hyper::{
     Method, Request, StatusCode,
-    header::{HeaderName, HeaderValue},
+    header::{HeaderName, HeaderValue, LOCATION},
 };
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -36,6 +36,8 @@ pub(crate) struct Outbound {
 pub(crate) struct Answer {
     pub(crate) status: StatusCode,
     pub(crate) body: Vec<u8>,
+    /// The `Location` header, when the service asks to go elsewhere.
+    pub(crate) location: Option<String>,
 }
 
 impl Outbound {
@@ -103,11 +105,17 @@ impl Outbound {
             };
             let response = self.client.request(builder.body(payload)?).await?;
             let status = response.status();
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let bytes =
                 axum::body::to_bytes(Body::new(response.into_body()), LARGEST_ANSWER).await?;
             Ok::<_, Failure>(Answer {
                 status,
                 body: bytes.to_vec(),
+                location,
             })
         };
         match timeout(limit, run).await {

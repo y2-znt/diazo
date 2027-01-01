@@ -134,6 +134,7 @@ pub enum Asked {
     GithubInstall(String),
     GithubSetup,
     GithubRepos(String),
+    GithubConnect(String),
 }
 
 /// What is asked for, when it is written as the app writes it.
@@ -231,6 +232,13 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
                 && literal(repos, "repos") =>
         {
             Some(Asked::GithubRepos(express_route::param(canvas)?))
+        }
+        (&Method::POST, [api, canvases, canvas, github])
+            if literal(api, "api")
+                && literal(canvases, "canvases")
+                && literal(github, "github") =>
+        {
+            Some(Asked::GithubConnect(express_route::param(canvas)?))
         }
         _ => None,
     }
@@ -340,6 +348,7 @@ impl Connections {
             Asked::GithubInstall(canvas) => self.github_install(user, &canvas, headers).await,
             Asked::GithubSetup => Some(self.github_setup(headers, uri).await),
             Asked::GithubRepos(canvas) => self.github_repos(user, &canvas, headers, uri).await,
+            Asked::GithubConnect(canvas) => self.github_connect(user, &canvas, headers, body).await,
         }
     }
 
@@ -949,11 +958,11 @@ impl Connections {
     }
 
     async fn github_setup(&self, headers: &HeaderMap, uri: &Uri) -> Response {
-        let query = callback_query(uri.query().unwrap_or(""));
-        let state = query_value(&query, "state").unwrap_or("");
-        let code = query_value(&query, "code").unwrap_or("");
-        let installation = query_value(&query, "installation_id").unwrap_or("");
-        let location = self.github.setup(state, code, installation).await;
+        let raw = uri.query().unwrap_or("");
+        let state = query_js_string(raw, "state");
+        let code = query_js_string(raw, "code");
+        let installation = query_js_string(raw, "installation_id");
+        let location = self.github.setup(&state, &code, &installation).await;
         match redirect(&location, headers, true, false) {
             Some(response) => response,
             None => {
@@ -978,9 +987,8 @@ impl Connections {
             Ok(()) => {}
             Err(response) => return Some(response),
         }
-        let query = callback_query(uri.query().unwrap_or(""));
-        let pass = query_value(&query, "pass").unwrap_or("");
-        match self.github.redeem_and_list(pass, canvas) {
+        let pass = query_js_string(uri.query().unwrap_or(""), "pass");
+        match self.github.redeem_and_list(&pass, canvas) {
             Some(repos) => {
                 let json = Json::of(&repos).await.ok()?;
                 Some(json.answer(headers).await)
@@ -993,6 +1001,61 @@ impl Connections {
                 )
                 .await,
             ),
+        }
+    }
+
+    /// `POST /api/canvases/:id/github` with a pass: the pass and the grants
+    /// live in this process, and the row still belongs to Node. Anything else
+    /// (a PAT, malformed JSON) stays Node's own route.
+    async fn github_connect(
+        &self,
+        user: &str,
+        canvas: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<Response> {
+        match self.github_canvas(user, canvas, headers).await? {
+            Ok(()) => {}
+            Err(response) => return Some(response),
+        }
+        let parsed = match crate::preferences::parsed_body(headers, body) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let Value::Object(root) = parsed else {
+            return None;
+        };
+        let Some(Value::String(pass)) = root.get("pass") else {
+            return None;
+        };
+        let Some(grants) = self.github.redeem_install_pass(pass, canvas) else {
+            return Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "the GitHub install handoff expired — connect again",
+                )
+                .await,
+            );
+        };
+        let mut payload = Map::new();
+        payload.insert("canvasId".into(), json!(canvas));
+        payload.insert("createdBy".into(), json!(user));
+        payload.insert("grants".into(), serde_json::to_value(&grants).ok()?);
+        for key in ["repo", "token", "branch"] {
+            if let Some(value) = root.get(key) {
+                payload.insert(key.to_owned(), value.clone());
+            }
+        }
+        match self.node.github_connect(&Value::Object(payload)).await {
+            Ok((status, value)) => {
+                let json = Json::of(&value).await.ok()?;
+                Some(json.changed_status(headers, status).await)
+            }
+            Err(error) => {
+                eprintln!("github connect left to node: {error}");
+                Some(fail(headers, StatusCode::SERVICE_UNAVAILABLE, crate::node::AWAY).await)
+            }
         }
     }
 }
@@ -1436,6 +1499,36 @@ fn callback_query(raw: &str) -> Vec<(String, String)> {
             value.map(|value| (key, value))
         })
         .collect()
+}
+
+/// `String(req.query[key] ?? '')` as Express (qs) gives it: repeated keys
+/// become an array joined by commas, a nested object is "[object Object]".
+fn query_js_string(raw: &str, key: &str) -> String {
+    let mut values: Vec<String> = Vec::new();
+    let mut nested = 0_usize;
+    let base = format!("{key}[");
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = match pair.split_once('=') {
+            Some((name, value)) => (form_decode(name), form_decode(value)),
+            None => (form_decode(pair), String::new()),
+        };
+        if name == key || name == format!("{key}[]") {
+            values.push(value);
+        } else if name.starts_with(&base) {
+            nested += 1;
+        }
+    }
+    if nested > 0 {
+        if values.is_empty() {
+            return "[object Object]".to_owned();
+        }
+        if nested == 1 {
+            values.push("[object Object]".to_owned());
+        } else {
+            values.extend((0..nested).map(|_| "[object Object]".to_owned()));
+        }
+    }
+    values.join(",")
 }
 
 fn form_decode(input: &str) -> String {

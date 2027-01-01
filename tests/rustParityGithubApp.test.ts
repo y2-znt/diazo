@@ -1,13 +1,14 @@
 /*
  * GitHub App install flow in Rust (DIA-65): signed start/install/oauth
  * states, the setup callback that proves which installations the GitHub
- * user may reach, the in-memory install pass and the repo picker. Node and
- * Rust share one Postgres and a local GitHub stub; responses, redirects and
- * the grants they hand out must match.
+ * user may reach, the in-memory install pass, the repo picker and the
+ * connect step that redeems the pass. Node and Rust share one Postgres and
+ * local GitHub stubs; responses, redirects and the connections they make
+ * must match.
  *
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
-import { createHmac } from 'node:crypto'
+import { createHmac, generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, request, type OutgoingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -31,11 +32,18 @@ const binary = rustBinary()
 const SECRET = 'parity-secret-parity-secret-parity'
 const CLIENT_ID = 'Iv1.test'
 const CLIENT_SECRET = 'github-secret'
-const PRIVATE_KEY = '-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----'
+const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const PRIVATE_KEY = Buffer.from(privateKey.export({ type: 'pkcs8', format: 'pem' }) as string).toString('base64')
 
 vi.setConfig({ testTimeout: 120_000 })
 
-function ask(port: number, method: string, url: string, headers: OutgoingHttpHeaders = {}): Promise<Answer> {
+function ask(
+  port: number,
+  method: string,
+  url: string,
+  headers: OutgoingHttpHeaders = {},
+  body?: string,
+): Promise<Answer> {
   return new Promise((resolve, reject) => {
     const outgoing = request({ host: '127.0.0.1', port, method, path: url, headers }, (res) => {
       let text = ''
@@ -45,20 +53,23 @@ function ask(port: number, method: string, url: string, headers: OutgoingHttpHea
       res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }))
     })
     outgoing.on('error', reject)
+    if (body !== undefined) outgoing.write(body)
     outgoing.end()
   })
 }
 
+const replyJson = (res: import('node:http').ServerResponse, status: number, body: unknown) => {
+  res.writeHead(status, { 'content-type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+
+const postJson = (port: number, url: string, cookie: string, body: unknown) =>
+  ask(port, 'POST', url, { cookie, 'content-type': 'application/json' }, JSON.stringify(body))
+
 const bodyJson = <T = unknown>(answer: Answer): T =>
   JSON.parse(Buffer.from(answer.body, 'latin1').toString('utf8')) as T
 
-interface Unpacked {
-  kind: string
-  fields: string[]
-  expiry: number
-}
-
-function unpack(value: string, kind: string): Unpacked | null {
+function unpack(value: string, kind: string): { kind: string; fields: string[]; expiry: number } | null {
   const parts = value.split('.')
   if (parts.length !== 5 || parts[0] !== kind) return null
   const mac = parts.pop()!
@@ -72,8 +83,7 @@ function unpack(value: string, kind: string): Unpacked | null {
 
 function normalizedLocation(location: string, kinds: string[]) {
   const url = new URL(location, 'http://placeholder')
-  const entries = [...url.searchParams.entries()]
-  for (const [key, value] of entries) {
+  for (const [key, value] of [...url.searchParams.entries()]) {
     if (key === 'state' || key === 'ghInstall') {
       const kind = key === 'state' ? kinds[0] : 'gh-pass'
       expect(unpack(value, kind!), `${key} must be a signed ${kind}`).not.toBeNull()
@@ -87,6 +97,8 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
   let dir: string
   let database: Awaited<ReturnType<typeof startDatabase>>
   let github: ReturnType<typeof createServer>
+  let github2: ReturnType<typeof createServer>
+  const crossOriginAuth: (string | undefined)[] = []
   let node: Server
   let rust: RustServer
   let middle: Middle
@@ -123,14 +135,37 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
     return ask(port, 'GET', `/api/github/app/setup?${params}`, client ? { cookie: client.header() } : {})
   }
 
+  const setupRaw = (port: number, client: Client | undefined, rawQuery: string) =>
+    ask(port, 'GET', `/api/github/app/setup?${rawQuery}`, client ? { cookie: client.header() } : {})
+
   const repos = (port: number, client: Client, canvasId: string, pass: string) =>
     ask(port, 'GET', `/api/canvases/${canvasId}/github/app/repos?pass=${encodeURIComponent(pass)}`, {
       cookie: client.header(),
     })
 
+  const passFor = async (port: number, client: Client, canvasId: string, code: string) => {
+    const { url } = await startState(port, client, canvasId)
+    const state = new URL(url).searchParams.get('state') ?? ''
+    const answer = await setup(port, client, { state, code })
+    expect(answer.status).toBe(302)
+    const location = new URL(answer.headers.location as string, 'http://placeholder')
+    const pass = location.searchParams.get('ghInstall')
+    expect(pass, `setup(${code}) should issue a pass`).toBeTruthy()
+    return pass!
+  }
+
   beforeAll(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'doop-test-github-app-'))
     database = await startDatabase()
+    let waiting: { id: string; res: import('node:http').ServerResponse }[] = []
+    let barrierTimer: NodeJS.Timeout | undefined
+    github2 = createServer((req, res) => {
+      crossOriginAuth.push(req.headers.authorization)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ repositories: [{ full_name: 'me/redirected', private: true }] }))
+    })
+    await new Promise<void>((resolve) => github2.listen(0, '127.0.0.1', resolve))
+    const second = `http://127.0.0.1:${(github2.address() as AddressInfo).port}`
     github = createServer((req, res) => {
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
@@ -146,10 +181,13 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
           const tokens: Record<string, string> = {
             has: 'ghu_has',
             multi: 'ghu_multi',
+            'multi,multi': 'ghu_multi',
             none: 'ghu_none',
             partial: 'ghu_partial',
             'all-fail': 'ghu_allfail',
             paged: 'ghu_paged',
+            redirect: 'ghu_redirect',
+            parallel: 'ghu_parallel',
           }
           if (code === 'fail-auth') return reply(401, { error: 'bad_code' })
           if (code === 'no-token') return reply(200, {})
@@ -160,12 +198,20 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
           const token = tokens[code]
           return reply(200, token ? { access_token: token } : { error: 'bad_code' })
         }
+        if (url.pathname === '/user/installations' && auth === 'Bearer ghu_redirect') {
+          res.writeHead(301, { location: '/v2/installations' })
+          return res.end()
+        }
+        if (url.pathname === '/v2/installations' && auth === 'Bearer ghu_redirect') {
+          return reply(200, { installations: [{ id: 555 }] })
+        }
         const installations: Record<string, number[]> = {
           'Bearer ghu_has': [555],
           'Bearer ghu_multi': [555, 777],
           'Bearer ghu_none': [],
           'Bearer ghu_partial': [555, 888],
           'Bearer ghu_allfail': [888],
+          'Bearer ghu_parallel': [601, 602, 603, 604],
         }
         if (url.pathname === '/user/installations') {
           const ids = installations[auth]
@@ -174,12 +220,39 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
         }
         const repoMatch = /^\/user\/installations\/(\d+)\/repositories$/.exec(url.pathname)
         if (repoMatch) {
-          const id = repoMatch[1]
+          const id = repoMatch[1]!
+          if (auth === 'Bearer ghu_parallel') {
+            waiting.push({ id, res })
+            if (waiting.length === 4) {
+              const batch = waiting
+              waiting = []
+              if (barrierTimer) clearTimeout(barrierTimer)
+              barrierTimer = undefined
+              for (const entry of batch) {
+                replyJson(entry.res, 200, {
+                  repositories: [{ full_name: `me/par-${entry.id}`, private: true }],
+                })
+              }
+            } else if (!barrierTimer) {
+              barrierTimer = setTimeout(() => {
+                const batch = waiting
+                waiting = []
+                barrierTimer = undefined
+                for (const entry of batch) replyJson(entry.res, 504, { error: 'slow' })
+              }, 4000)
+            }
+            return
+          }
+          if (id === '555' && auth === 'Bearer ghu_redirect') {
+            res.writeHead(302, { location: `${second}/repositories` })
+            return res.end()
+          }
           if (id === '555' && ['Bearer ghu_has', 'Bearer ghu_multi', 'Bearer ghu_partial'].includes(auth)) {
             return reply(200, {
               repositories: [
                 { full_name: 'me/site', private: true },
                 { full_name: 'org/app', private: true },
+                { full_name: 'me/nopriv' },
               ],
             })
           }
@@ -193,6 +266,16 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
           }
           return reply(404, { error: 'not found' })
         }
+        const tokenMatch = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(url.pathname)
+        if (tokenMatch && req.method === 'POST') {
+          const token = `ghs_${tokenMatch[1]}`
+          return reply(200, {
+            token,
+            expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+          })
+        }
+        const repoMeta = /^\/repos\/([\w.-]+\/[\w.-]+)$/.exec(url.pathname)
+        if (repoMeta) return reply(200, { default_branch: 'main' })
         reply(404, { error: 'not found' })
       })
     })
@@ -225,6 +308,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
     await node?.stopped
     await database?.remove()
     github?.close()
+    github2?.close()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -272,9 +356,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       const byRust = await ask(rust.port, method, route, { cookie: stranger.client.header() })
       expect(differences(byNode, byRust), route).toEqual(['header:x-powered-by'])
       expect(byRust.status).toBe(403)
-      expect(bodyJson(byRust)).toEqual({
-        error: 'this canvas is private — ask the owner for access',
-      })
+      expect(bodyJson(byRust)).toEqual({ error: 'this canvas is private — ask the owner for access' })
       expect(writtenBy(byRust)).toBe('rust')
     }
 
@@ -302,6 +384,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       expect(byRust.status).toBe(401)
       expect(writtenBy(byRust)).toBe('node')
     }
+
     const shared = await owner.client.patch(`/api/canvases/${canvasId}`, { linkAccess: 'view' })
     expect(shared.status).toBe(200)
     await until(async () => {
@@ -319,9 +402,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       const byRust = await ask(rust.port, method, route, { cookie: stranger.client.header() })
       expect(differences(byNode, byRust), route).toEqual(['header:x-powered-by'])
       expect(byRust.status).toBe(403)
-      expect(bodyJson(byRust)).toEqual({
-        error: 'sync keys are managed by the owner and invited members',
-      })
+      expect(bodyJson(byRust)).toEqual({ error: 'sync keys are managed by the owner and invited members' })
       expect(writtenBy(byRust)).toBe('rust')
     }
   })
@@ -355,6 +436,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
     expect(bodyJson(byRust.listed)).toEqual([
       { fullName: 'me/site', private: true },
       { fullName: 'org/app', private: true },
+      { fullName: 'me/nopriv' },
       { fullName: 'org/other', private: true },
     ])
     expect(bodyJson(byRust.listed)).toEqual(bodyJson(byNode.listed))
@@ -375,9 +457,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       ] as const) {
         const answer = await repos(port, owner.client, canvas, urlPass)
         expect(answer.status).toBe(400)
-        expect(bodyJson(answer)).toEqual({
-          error: 'the GitHub install handoff expired — connect again',
-        })
+        expect(bodyJson(answer)).toEqual({ error: 'the GitHub install handoff expired — connect again' })
         expect(writtenBy(answer)).toBe(port === rust.port ? 'rust' : 'node')
       }
     }
@@ -423,6 +503,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       expect(bodyJson(listed)).toEqual([
         { fullName: 'me/site', private: true },
         { fullName: 'org/app', private: true },
+        { fullName: 'me/nopriv' },
       ])
     }
   })
@@ -457,6 +538,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       expect(bodyJson(listed)).toEqual([
         { fullName: 'me/site', private: true },
         { fullName: 'org/app', private: true },
+        { fullName: 'me/nopriv' },
       ])
       return { bounce: answer, done }
     }
@@ -517,6 +599,201 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
       expect(differences(byNode, byRust), code).toEqual(['header:x-powered-by'])
       expect(byRust.headers.location, code).toBe(failOwn)
     }
+  })
+
+  it('handles duplicate query fields and follows GitHub redirects without leaking the token', async () => {
+    const owner = await person('gh-query@test.dev')
+    const canvasId = await createCanvas(owner.client)
+    const state = new URL((await startState(node.port, owner.client, canvasId)).url).searchParams.get('state') ?? ''
+
+    for (const port of [node.port, rust.port]) {
+      const encoded = encodeURIComponent(state)
+      const duplicate = await setupRaw(port, owner.client, `state=${encoded}&code=multi&code=multi`)
+      expect(duplicate.status).toBe(302)
+      const location = new URL(duplicate.headers.location as string, 'http://placeholder')
+      expect(location.pathname).toBe(`/c/${canvasId}`)
+      const pass = location.searchParams.get('ghInstall') ?? ''
+      const listed = await repos(port, owner.client, canvasId, pass)
+      expect(bodyJson(listed)).toEqual([
+        { fullName: 'me/site', private: true },
+        { fullName: 'org/app', private: true },
+        { fullName: 'me/nopriv' },
+        { fullName: 'org/other', private: true },
+      ])
+      if (port === rust.port) expect(writtenBy(duplicate)).toBe('rust')
+    }
+
+    const byNode = await setup(node.port, owner.client, { state, code: 'redirect' })
+    const byRust = await setup(rust.port, owner.client, { state, code: 'redirect' })
+    expect(byRust.status).toBe(byNode.status)
+    expect(byRust.headers['content-type']).toBe(byNode.headers['content-type'])
+    expect(writtenBy(byRust)).toBe('rust')
+    expect(normalizedLocation(byRust.headers.location as string, ['gh-pass'])).toBe(
+      normalizedLocation(byNode.headers.location as string, ['gh-pass']),
+    )
+    for (const [port, answer] of [
+      [node.port, byNode],
+      [rust.port, byRust],
+    ] as const) {
+      const pass = new URL(answer.headers.location as string, 'http://placeholder').searchParams.get('ghInstall') ?? ''
+      const listed = await repos(port, owner.client, canvasId, pass)
+      expect(bodyJson(listed)).toEqual([{ fullName: 'me/redirected', private: true }])
+    }
+    expect(crossOriginAuth.length).toBeGreaterThanOrEqual(2)
+    expect(crossOriginAuth.every((value) => value === undefined)).toBe(true)
+  })
+
+  it('lists installations concurrently instead of one after the other', async () => {
+    const owner = await person('gh-parallel@test.dev')
+    const canvasId = await createCanvas(owner.client)
+    const run = async (port: number) => {
+      const pass = await passFor(port, owner.client, canvasId, 'parallel')
+      const listed = await repos(port, owner.client, canvasId, pass)
+      expect(listed.status).toBe(200)
+      return bodyJson(listed)
+    }
+    const byNode = await run(node.port)
+    const byRust = await run(rust.port)
+    expect(byNode).toEqual([
+      { fullName: 'me/par-601', private: true },
+      { fullName: 'me/par-602', private: true },
+      { fullName: 'me/par-603', private: true },
+      { fullName: 'me/par-604', private: true },
+    ])
+    expect(byRust).toEqual(byNode)
+  })
+
+  it('redeems the pass when connecting a repository and refuses the same bad ones', async () => {
+    const owner = await person('gh-connect@test.dev')
+    const canvasId = await createCanvas(owner.client)
+    const otherCanvas = await createCanvas(owner.client)
+    const stranger = await person('gh-connect-stranger@test.dev')
+
+    const connect = async (port: number, pass: string, repo = 'me/site', extra: Record<string, unknown> = {}) => {
+      return postJson(port, `/api/canvases/${canvasId}/github`, owner.client.header(), {
+        repo,
+        pass,
+        ...extra,
+      })
+    }
+
+    const nodePass = await passFor(node.port, owner.client, canvasId, 'multi')
+    const rustPass = await passFor(rust.port, owner.client, canvasId, 'multi')
+
+    const byNode = await connect(node.port, nodePass)
+    const byRust = await connect(rust.port, rustPass)
+    expect(byRust.status).toBe(200)
+    expect(writtenBy(byNode)).toBe('node')
+    expect(writtenBy(byRust)).toBe('rust')
+    expect(byRust.headers['content-type']).toBe(byNode.headers['content-type'])
+    const created = bodyJson<Record<string, unknown>>(byRust)
+    const direct = bodyJson<Record<string, unknown>>(byNode)
+    expect(created).toMatchObject({
+      canvasId,
+      repo: 'me/site',
+      branch: 'main',
+      installationId: '555',
+      deployUrl: null,
+      createdBy: owner.id,
+      lastSyncedAt: null,
+      via: 'app',
+      frames: 0,
+    })
+    const { id: _nodeId, createdAt: _nodeAt, ...nodeRest } = direct
+    const { id: _rustId, createdAt: _rustAt, ...rustRest } = created
+    expect(rustRest).toEqual(nodeRest)
+    expect(typeof created.id).toBe('string')
+    expect((created.id as string).length).toBe(8)
+    const rows = await database.pg.query<{ installation_id: string; token: string | null; branch: string }>(
+      'select installation_id, token, branch from github_connections where id = $1',
+      [created.id],
+    )
+    expect(rows[0]).toEqual({ installation_id: '555', token: null, branch: 'main' })
+
+    const dev = await connect(rust.port, rustPass, 'me/site', { branch: 'dev' })
+    expect(dev.status).toBe(200)
+    expect(bodyJson(dev)).toMatchObject({ repo: 'me/site', branch: 'dev', via: 'app' })
+
+    for (const [label, body] of [
+      ['not granted', { repo: 'org/secret' }],
+      ['bad name', { repo: 'bad name' }],
+    ] as const) {
+      const nodeAnswer = await connect(node.port, nodePass, body.repo)
+      const rustAnswer = await connect(rust.port, rustPass, body.repo)
+      expect(differences(nodeAnswer, rustAnswer), label).toEqual(['header:x-powered-by'])
+      expect(rustAnswer.status, label).toBe(400)
+      expect(writtenBy(rustAnswer)).toBe('rust')
+    }
+    expect(bodyJson(await connect(rust.port, rustPass, 'org/secret'))).toEqual({
+      error: 'that repository is not part of the GitHub App installation',
+    })
+    expect(bodyJson(await connect(rust.port, rustPass, 'bad name'))).toEqual({
+      error: 'repository must be "owner/name"',
+    })
+
+    const tampered = `${rustPass.slice(0, -2)}xx`
+    for (const [label, pass, port] of [
+      ['tampered', tampered, rust.port],
+      ['other canvas', rustPass, rust.port],
+      ['forged', 'forged', rust.port],
+    ] as const) {
+      const route =
+        label === 'other canvas' ? `/api/canvases/${otherCanvas}/github` : `/api/canvases/${canvasId}/github`
+      const nodeAnswer = await postJson(node.port, route, owner.client.header(), { repo: 'me/site', pass })
+      const rustAnswer = await postJson(port, route, owner.client.header(), { repo: 'me/site', pass })
+      expect(differences(nodeAnswer, rustAnswer), label).toEqual(['header:x-powered-by'])
+      expect(rustAnswer.status, label).toBe(400)
+      expect(bodyJson(rustAnswer), label).toEqual({ error: 'the GitHub install handoff expired — connect again' })
+      expect(writtenBy(rustAnswer), label).toBe('rust')
+    }
+
+    for (const route of [`/api/canvases/${canvasId}/github`, '/api/canvases/missing-canvas/github']) {
+      const nodeAnswer = await postJson(node.port, route, stranger.client.header(), { repo: 'me/site', pass: nodePass })
+      const rustAnswer = await postJson(rust.port, route, stranger.client.header(), { repo: 'me/site', pass: rustPass })
+      expect(differences(nodeAnswer, rustAnswer), route).toEqual(['header:x-powered-by'])
+      expect(rustAnswer.status, route).toBe(route.includes('missing') ? 404 : 403)
+      expect(writtenBy(rustAnswer), route).toBe('rust')
+    }
+
+    const signedOutNode = await ask(
+      node.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      {
+        'content-type': 'application/json',
+      },
+      JSON.stringify({ repo: 'me/site', pass: nodePass }),
+    )
+    const signedOutRust = await ask(
+      rust.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      {
+        'content-type': 'application/json',
+      },
+      JSON.stringify({ repo: 'me/site', pass: rustPass }),
+    )
+    expect(differences(signedOutNode, signedOutRust)).toEqual([])
+    expect(signedOutRust.status).toBe(401)
+    expect(writtenBy(signedOutRust)).toBe('node')
+
+    const pat = await postJson(rust.port, `/api/canvases/${canvasId}/github`, owner.client.header(), {
+      repo: 'me/site',
+      token: 'ghp_test',
+    })
+    expect(pat.status).toBe(200)
+    expect(writtenBy(pat)).toBe('node')
+    expect(bodyJson(pat)).toMatchObject({ repo: 'me/site', branch: 'main', via: 'token', installationId: null })
+
+    const malformed = await ask(
+      rust.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json' },
+      '{"repo":',
+    )
+    expect(malformed.status).toBe(400)
+    expect(writtenBy(malformed)).toBe('node')
   })
 })
 
@@ -585,6 +862,19 @@ describe.skipIf(!binary)('without GitHub App settings, Node and Rust refuse the 
       expect(bodyJson(byRust)).toEqual(expected)
       expect(writtenBy(byRust)).toBe('rust')
     }
+
+    const byNode = await postJson(node.port, `/api/canvases/${canvasId}/github`, owner.header(), {
+      repo: 'me/site',
+      pass: 'forged',
+    })
+    const byRust = await postJson(rust.port, `/api/canvases/${canvasId}/github`, owner.header(), {
+      repo: 'me/site',
+      pass: 'forged',
+    })
+    expect(differences(byNode, byRust)).toEqual(['header:x-powered-by'])
+    expect(byRust.status).toBe(400)
+    expect(bodyJson(byRust)).toEqual({ error: 'the GitHub install handoff expired — connect again' })
+    expect(writtenBy(byRust)).toBe('rust')
 
     const setup = await ask(rust.port, 'GET', '/api/github/app/setup?installation_id=1&state=junk', {
       cookie: owner.header(),
