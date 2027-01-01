@@ -530,23 +530,25 @@ fn strip_fragment(value: &str) -> &str {
 /// A location header against the URL that answered, as a browser resolves it.
 fn resolve_url(base: &str, location: &str) -> Option<String> {
     let location = location.trim();
-    if location.is_empty() || location.bytes().any(|byte| byte <= b' ' || byte == b'\x7f') {
+    if location.is_empty() || location.bytes().any(|byte| byte < b' ' || byte == b'\x7f') {
         return None;
     }
-    if let Some((prefix, _)) = location.split_once(':') {
+    let location = location.replace(' ', "%20");
+    let lower = location.to_ascii_lowercase();
+    let absolute = lower.starts_with("http://") || lower.starts_with("https://");
+    if !absolute && let Some((prefix, _)) = location.split_once(':') {
         let scheme = !prefix.is_empty()
             && prefix.as_bytes()[0].is_ascii_alphabetic()
             && prefix
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
-        if scheme && !(prefix.eq_ignore_ascii_case("http") || prefix.eq_ignore_ascii_case("https"))
-        {
+        if scheme {
             return None;
         }
     }
     let (base_scheme, base_authority, base_tail) = split_url(base)?;
-    let (scheme, authority, path) = if location.contains("://") {
-        let (scheme, authority, tail) = split_url(location)?;
+    let (scheme, authority, path) = if absolute {
+        let (scheme, authority, tail) = split_url(&location)?;
         if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
             return None;
         }
@@ -595,7 +597,7 @@ fn resolve_url(base: &str, location: &str) -> Option<String> {
             strip_fragment(base_tail).to_owned(),
         )
     } else {
-        let target = strip_fragment(location);
+        let target = strip_fragment(&location);
         let (relative, query) = match target.split_once('?') {
             Some((path, query)) => (path, Some(query)),
             None => (target, None),
@@ -887,5 +889,17 @@ mod tests {
         );
         assert!(resolve_url(base, "javascript:alert(1)").is_none());
         assert!(resolve_url(base, "ftp://other.test/x").is_none());
+        assert_eq!(
+            resolve_url(base, "/chemin?back=https://other.test/x").as_deref(),
+            Some("https://api.github.test/chemin?back=https://other.test/x")
+        );
+        assert_eq!(
+            resolve_url(base, "/a b?q=c d").as_deref(),
+            Some("https://api.github.test/a%20b?q=c%20d")
+        );
+        assert_eq!(
+            resolve_url(base, "https://other.test/a b").as_deref(),
+            Some("https://other.test/a%20b")
+        );
     }
 }

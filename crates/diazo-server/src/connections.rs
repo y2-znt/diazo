@@ -1018,10 +1018,7 @@ impl Connections {
             Ok(()) => {}
             Err(response) => return Some(response),
         }
-        let parsed = match crate::preferences::parsed_body(headers, body) {
-            Ok(value) => value,
-            Err(_) => return None,
-        };
+        let parsed = github_body(headers, body)?;
         let Value::Object(root) = parsed else {
             return None;
         };
@@ -1151,6 +1148,112 @@ fn json_body(headers: &HeaderMap, body: &[u8]) -> Option<Option<Value>> {
     }
     let value: Value = serde_json::from_slice(body).ok()?;
     Some(Some(value))
+}
+
+/// A JSON body as `express.json()` reads it for the connect route: gzip and
+/// deflate inflated, and JSON strings Node accepts kept (an unpaired
+/// `\uD800` escape becomes U+FFFD). `None` when the body is not JSON or
+/// cannot be read the same way, so Node answers it itself.
+fn github_body(headers: &HeaderMap, body: &[u8]) -> Option<Value> {
+    let content_type = content_type(headers)?;
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media != "application/json" || !utf8_charset(&content_type) {
+        return None;
+    }
+    let decoded = match headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+    {
+        None => body.to_vec(),
+        Some(value) if value.trim().eq_ignore_ascii_case("identity") => body.to_vec(),
+        Some(value) if value.trim().eq_ignore_ascii_case("gzip") => inflate(body, true)?,
+        Some(value) if value.trim().eq_ignore_ascii_case("deflate") => inflate(body, false)?,
+        Some(_) => return None,
+    };
+    let text = String::from_utf8_lossy(&decoded);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if text.trim().is_empty() {
+        return Some(json!({}));
+    }
+    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    serde_json::from_str(trimmed)
+        .or_else(|_| serde_json::from_str(&repair_lone_surrogates(trimmed)))
+        .ok()
+}
+
+fn inflate(body: &[u8], gzip: bool) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    if gzip {
+        flate2::read::GzDecoder::new(body)
+            .read_to_end(&mut out)
+            .ok()?;
+    } else {
+        flate2::read::ZlibDecoder::new(body)
+            .read_to_end(&mut out)
+            .ok()?;
+    }
+    Some(out)
+}
+
+/// JSON escaped strings with an unpaired UTF-16 surrogate are valid for
+/// `JSON.parse` but not for serde_json: turn those escapes into U+FFFD.
+fn repair_lone_surrogates(text: &str) -> String {
+    fn hex4(bytes: &[u8]) -> Option<u16> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        u16::from_str_radix(text, 16).ok()
+    }
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' && at + 1 < bytes.len() {
+            if bytes[at + 1] == b'\\' {
+                out.extend_from_slice(&bytes[at..at + 2]);
+                at += 2;
+                continue;
+            }
+            if bytes[at + 1] == b'u'
+                && at + 6 <= bytes.len()
+                && let Some(code) = hex4(&bytes[at + 2..at + 6])
+            {
+                if (0xd800..=0xdbff).contains(&code) {
+                    let paired = at + 12 <= bytes.len()
+                        && bytes[at + 6] == b'\\'
+                        && bytes[at + 7] == b'u'
+                        && hex4(&bytes[at + 8..at + 12])
+                            .is_some_and(|low| (0xdc00..=0xdfff).contains(&low));
+                    if paired {
+                        out.extend_from_slice(&bytes[at..at + 12]);
+                        at += 12;
+                        continue;
+                    }
+                    out.extend_from_slice(b"\\ufffd");
+                    at += 6;
+                    continue;
+                }
+                if (0xdc00..=0xdfff).contains(&code) {
+                    out.extend_from_slice(b"\\ufffd");
+                    at += 6;
+                    continue;
+                }
+                out.extend_from_slice(&bytes[at..at + 6]);
+                at += 6;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 /// `req.body?.desktop === true` after `express.json()`.

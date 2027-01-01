@@ -9,6 +9,7 @@
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { createHmac, generateKeyPairSync } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, request, type OutgoingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -42,7 +43,7 @@ function ask(
   method: string,
   url: string,
   headers: OutgoingHttpHeaders = {},
-  body?: string,
+  body?: string | Buffer,
 ): Promise<Answer> {
   return new Promise((resolve, reject) => {
     const outgoing = request({ host: '127.0.0.1', port, method, path: url, headers }, (res) => {
@@ -199,7 +200,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
           return reply(200, token ? { access_token: token } : { error: 'bad_code' })
         }
         if (url.pathname === '/user/installations' && auth === 'Bearer ghu_redirect') {
-          res.writeHead(301, { location: '/v2/installations' })
+          res.writeHead(301, { location: '/v2/installations?back=https://example.test/x' })
           return res.end()
         }
         if (url.pathname === '/v2/installations' && auth === 'Bearer ghu_redirect') {
@@ -244,7 +245,7 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
             return
           }
           if (id === '555' && auth === 'Bearer ghu_redirect') {
-            res.writeHead(302, { location: `${second}/repositories` })
+            res.writeHead(302, { location: `${second}/repositories?label=a b` })
             return res.end()
           }
           if (id === '555' && ['Bearer ghu_has', 'Bearer ghu_multi', 'Bearer ghu_partial'].includes(auth)) {
@@ -794,6 +795,51 @@ describe.skipIf(!binary)('Node and Rust run the same GitHub App install flow', (
     )
     expect(malformed.status).toBe(400)
     expect(writtenBy(malformed)).toBe('node')
+
+    const gzipBody = gzipSync(Buffer.from(JSON.stringify({ repo: 'me/site', pass: rustPass })))
+    const gzipNode = await ask(
+      node.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      gzipSync(Buffer.from(JSON.stringify({ repo: 'me/site', pass: nodePass }))),
+    )
+    const gzipRust = await ask(
+      rust.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      gzipBody,
+    )
+    expect(gzipRust.status).toBe(200)
+    expect(gzipNode.status).toBe(200)
+    expect(writtenBy(gzipRust)).toBe('rust')
+    expect(bodyJson(gzipRust)).toMatchObject({ repo: 'me/site', branch: 'main', via: 'app', installationId: '555' })
+
+    const surrogate = (pass: string) => `{"repo":"me/site","pass":"${pass}","note":"\\ud800"}`
+    const surrogateNode = await ask(
+      node.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json' },
+      surrogate(nodePass),
+    )
+    const surrogateRust = await ask(
+      rust.port,
+      'POST',
+      `/api/canvases/${canvasId}/github`,
+      { cookie: owner.client.header(), 'content-type': 'application/json' },
+      surrogate(rustPass),
+    )
+    expect(surrogateRust.status).toBe(200)
+    expect(surrogateNode.status).toBe(200)
+    expect(writtenBy(surrogateRust)).toBe('rust')
+    expect(bodyJson(surrogateRust)).toMatchObject({
+      repo: 'me/site',
+      branch: 'main',
+      via: 'app',
+      installationId: '555',
+    })
   })
 })
 
