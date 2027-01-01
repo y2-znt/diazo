@@ -346,7 +346,10 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             .route("/internal/agent-jobs/purge", post(job_purge))
             .route("/internal/agent-jobs/close-ended", post(job_close_ended))
             .route("/internal/agent-jobs/run/{run}/close", post(job_close_run))
-            .route("/internal/agent-jobs/{id}/write", post(job_write))
+            .route(
+                "/internal/agent-jobs/{id}/write",
+                post(job_write).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+            )
             .route("/internal/agent-jobs/{id}/close", post(job_close))
             .route("/internal/agent-jobs/{id}/delete", post(job_delete));
     }

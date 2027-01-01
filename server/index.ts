@@ -292,6 +292,12 @@ if (canvasOwnerRust && (!env.RUST_SERVER_BIN || !env.DATABASE_URL)) {
   console.error('[canvas-owner] CANVAS_OWNER=rust needs RUST_SERVER_BIN and DATABASE_URL')
   process.exit(1)
 }
+if (canvasOwnerRust && runnerMode === 'separate') {
+  console.error(
+    '[runner] DOOP_AGENT_RUNNER=separate is not supported with CANVAS_OWNER=rust yet: keep DOOP_AGENT_RUNNER=inline.',
+  )
+  process.exit(1)
+}
 await initDb()
 await backgrounds.initBackgrounds()
 initAuth()

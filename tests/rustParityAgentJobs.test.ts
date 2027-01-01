@@ -4,6 +4,8 @@
  * tools; Rust owns `agent_jobs`, the token check, idempotence and the wake and
  * stop notifications.
  */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -29,14 +31,20 @@ describe.skipIf(!available)('the worker contract answered by Rust', () => {
   let ann: Client
   let board: RunBoard
   let worker: Worker | undefined
+  let versionsDir: string
+  let versionsFile: string
 
   beforeAll(async () => {
     if (!realUrl) local = await startLocalPostgres()
     previousUrl = process.env.REVIEW_PG_URL
     process.env.REVIEW_PG_URL = realUrl ?? local!.url
+    versionsDir = mkdtempSync(path.join(tmpdir(), 'diazo-agent-jobs-'))
+    versionsFile = path.join(versionsDir, 'versions')
+    writeFileSync(versionsFile, '')
     ;[rig, stub] = await Promise.all([
       SeparateRig.start({
         RUST_SERVER_BIN: BIN,
+        CANVAS_VERSIONS_FILE: versionsFile,
         DOOP_RUNNER_CONCURRENCY: '1',
         DOOP_RUNNER_LEASE_MS: '60000',
       }),
@@ -71,6 +79,7 @@ describe.skipIf(!available)('the worker contract answered by Rust', () => {
     }
     await stub?.stop()
     await local?.stop()
+    if (versionsDir) rmSync(versionsDir, { recursive: true, force: true })
     if (previousUrl === undefined) delete process.env.REVIEW_PG_URL
     else process.env.REVIEW_PG_URL = previousUrl
   })
@@ -187,6 +196,18 @@ describe.skipIf(!available)('the worker contract answered by Rust', () => {
     } finally {
       await listener.end()
     }
+  })
+
+  it('accepts a job state write callback larger than the 2 MB default body limit', async () => {
+    const secret = readFileSync(versionsFile).subarray(8, 72).toString('latin1')
+    const send = (size: number, key?: string) =>
+      fetch(`${rig.web.base}/internal/agent-jobs/missing/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(key ? { 'x-diazo-secret': key } : {}) },
+        body: JSON.stringify({ state: 'a'.repeat(size) }),
+      })
+    expect((await send(2_500_000, secret)).status).toBe(204)
+    expect((await send(10)).status).toBe(404)
   })
 
   it('keeps a tool call done once across a web restart', async () => {

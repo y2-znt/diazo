@@ -550,6 +550,8 @@ With Rust in front (`RUST_SERVER_BIN` and a database), Rust answers `/agent-jobs
 checks the token and lease, owns the `agent_jobs` writes and sends the `doop_run_control` wake and
 stop notifications. Node's internal job host still builds the job, runs its tools and writes the
 run's state, events and outcomes until DIA-213; the worker and its contract do not change.
+Separate mode is not supported under `CANVAS_OWNER=rust` yet: keep `DOOP_AGENT_RUNNER=inline`;
+Node and the worker refuse to start with that combination.
 
 ### Run a worker
 
