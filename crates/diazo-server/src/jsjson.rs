@@ -228,7 +228,7 @@ fn array_index(key: &str) -> Option<u32> {
 
 /// Object keys in the order `Object.keys` gives them: integer indices
 /// ascending, then every other key in the order it came.
-fn js_key_order(fields: Vec<(String, JsValue)>) -> Vec<(String, JsValue)> {
+pub(crate) fn js_key_order(fields: Vec<(String, JsValue)>) -> Vec<(String, JsValue)> {
     let mut indices = Vec::new();
     let mut others = Vec::new();
     for field in fields {

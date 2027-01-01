@@ -51,8 +51,10 @@ use crate::{
     canvas_owner::{CanvasOwner, OwnerCanvasRead},
     canvas_reviews::{self, ReviewRoutes},
     canvas_route::CanvasRoute,
+    canvas_runs_routes::{self, RunRoutes},
     connections::{self, Connections},
     local_agents::{self, LocalAgents},
+    mail::Mail,
     mcp_connections::McpConnections,
     mcp_metadata::McpMetadata,
     model_accounts::ModelAccounts,
@@ -123,7 +125,9 @@ pub struct Parts {
     pub chat_routes: Option<ChatRoutes>,
     pub card_routes: Option<CardRoutes>,
     pub feedback_routes: Option<FeedbackRoutes>,
+    pub run_routes: Option<RunRoutes>,
     pub rooms: Option<Arc<Rooms>>,
+    pub mail: Option<Mail>,
     pub connections: Option<Connections>,
     pub service_webhooks: Option<ServiceWebhooks>,
     pub preferences: Option<Preferences>,
@@ -263,6 +267,9 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.agent_keys.is_some() {
         router = router.route("/internal/agent-keys/{id}/used", post(used));
+    }
+    if front.parts.mail.is_some() {
+        router = router.route("/internal/mail", post(mail_send));
     }
     if front.parts.session_writes.is_some() {
         router = router.route("/internal/session/writes", post(session_write));
@@ -944,6 +951,14 @@ async fn forget(
     preferences.forget(&headers, &user).await
 }
 
+/// `sendMail` on Node, when Rust is in front: the SMTP connection is Rust's.
+async fn mail_send(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(mail) = &front.parts.mail else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    mail.send(&headers, &body).await
+}
+
 /// `verifyAgentKey` on Node, when an agent comes with this key.
 async fn used(State(front): State<Front>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let Some(agent_keys) = &front.parts.agent_keys else {
@@ -1028,6 +1043,12 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
         && let Some(asked) = canvas_chat::asked(request.method(), request.uri())
     {
         return chat.answer(asked, request).await;
+    }
+    if protocol.is_none()
+        && let Some(runs) = &front.parts.run_routes
+        && let Some(asked) = canvas_runs_routes::asked(request.method(), request.uri())
+    {
+        return runs.answer(asked, request).await;
     }
     if protocol.is_none()
         && let Some(content) = &front.parts.content_routes

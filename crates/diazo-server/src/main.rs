@@ -30,12 +30,14 @@ use diazo_server::{
     canvas_owner::CanvasOwner,
     canvas_reviews::ReviewRoutes,
     canvas_route::CanvasRoute,
+    canvas_runs_routes::RunRoutes,
     canvases::Canvases,
     connections::{self, Config as ConnectionsConfig, Connections},
     database::Database,
     front::Parts,
     history::History,
     local_agents::LocalAgents,
+    mail::{Config as MailConfig, Mail},
     mcp_connections::McpConnections,
     mcp_metadata::McpMetadata,
     model_accounts::ModelAccounts,
@@ -181,6 +183,23 @@ async fn serve_http() -> Result<(), Failure> {
                 Some(versions) => {
                     let rooms = Rooms::new(&url, versions.clone())?;
                     let node = Arc::new(Node::new(&url, versions.clone()));
+                    let mail = Mail::new(
+                        versions.clone(),
+                        MailConfig {
+                            host: variable("SMTP_HOST")?.filter(|host| !host.is_empty()),
+                            port: variable("SMTP_PORT")?
+                                .and_then(|port| port.parse::<u16>().ok())
+                                .unwrap_or(587),
+                            user: variable("SMTP_USER")?.filter(|user| !user.is_empty()),
+                            pass: variable("SMTP_PASS")?.filter(|pass| !pass.is_empty()),
+                            secure: variable("SMTP_SECURE")?.is_some_and(|value| {
+                                matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                            }),
+                            from: variable("EMAIL_FROM")?
+                                .filter(|from| !from.is_empty())
+                                .unwrap_or_else(|| "Diazo <no-reply@localhost>".to_owned()),
+                        },
+                    )?;
                     let core = match core() {
                         Ok(core) => {
                             let url = variable("DATABASE_URL")?.unwrap_or_default();
@@ -348,6 +367,13 @@ async fn serve_http() -> Result<(), Failure> {
                         )),
                         _ => None,
                     };
+                    let run_routes = match (&core, &canvas_access) {
+                        (Some(core), Some(access)) => Some(RunRoutes::new(
+                            Arc::clone(&core.database),
+                            Arc::clone(access),
+                        )),
+                        _ => None,
+                    };
                     let load_trial = !owner_mode
                         && cfg!(debug_assertions)
                         && !production
@@ -448,6 +474,7 @@ async fn serve_http() -> Result<(), Failure> {
                     Parts {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
+                        mail: Some(mail),
                         connections,
                         service_webhooks,
                         session_preview,
@@ -465,6 +492,7 @@ async fn serve_http() -> Result<(), Failure> {
                         chat_routes,
                         card_routes,
                         feedback_routes,
+                        run_routes,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {

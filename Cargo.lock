@@ -325,6 +325,7 @@ dependencies = [
  "tokio-postgres-rustls",
  "tokio-rustls",
  "tower",
+ "webpki-roots",
 ]
 
 [[package]]

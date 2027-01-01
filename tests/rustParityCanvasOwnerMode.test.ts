@@ -509,7 +509,10 @@ describe.skipIf(!available)('CANVAS_OWNER modes and handover', () => {
         body: Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'),
       })
       expect(upload.status, await upload.clone().text()).toBe(200)
-      const offWhileAlive = await owner.get('/api/runs/whatever')
+      const readWhileAlive = await owner.get('/api/runs/whatever')
+      expect(readWhileAlive.status).toBe(404)
+      expect(await readWhileAlive.json()).toEqual({ error: 'run not found' })
+      const offWhileAlive = await owner.post('/api/runs/whatever/stop')
       expect(offWhileAlive.status).toBe(503)
       expect(await offWhileAlive.json()).toEqual({ error: 'not available while Rust owns the canvases' })
       const authors = await db.pg.query<{ writer: string }>('select distinct writer from writer_audit')

@@ -7,6 +7,7 @@ use crate::{
     canvas_edits::color_for,
     canvas_lifecycle::avatar_url,
     canvas_owner::CanvasOwner,
+    canvas_runs::RoomData,
     canvas_state::{CanvasAnswer, CanvasState},
 };
 use serde_json::{Value, json};
@@ -317,6 +318,7 @@ impl Room {
         state: &CanvasState,
         action: Action,
         memory: &RoomMemory,
+        room_data: &RoomData,
     ) -> Option<Subscription> {
         match action {
             Action::Join(peer, msg, pin) => {
@@ -352,7 +354,7 @@ impl Room {
                             return None;
                         }
                     };
-                let Some(mut init) = initial(state, &msg, role, guest, memory) else {
+                let Some(mut init) = initial(state, &msg, role, guest, memory, room_data) else {
                     peer.close(1011);
                     return None;
                 };
@@ -626,6 +628,7 @@ fn initial(
     role: Role,
     guest: bool,
     memory: &RoomMemory,
+    room_data: &RoomData,
 ) -> Option<Value> {
     let first = state.pages.ids.first()?;
     let page = (!guest && msg["deferHtml"] == true).then(|| {
@@ -676,8 +679,8 @@ fn initial(
         );
         init["activity"] = serde_json::from_str(&memory.activity).ok()?;
         init["decisions"] = serde_json::from_str(&memory.decisions).ok()?;
-        init["runs"] = json!([]);
-        init["pendingFrames"] = json!([]);
+        init["runs"] = serde_json::from_str(&room_data.runs_json(role.allows(Role::Edit))).ok()?;
+        init["pendingFrames"] = serde_json::from_str(&room_data.pending_json()).ok()?;
     }
     Some(init)
 }

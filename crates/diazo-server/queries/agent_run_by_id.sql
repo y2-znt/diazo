@@ -1,0 +1,6 @@
+select id, canvas_id, kind, agent, label, provider, models::text as models,
+       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+       cost_usd, cost_estimated, outcome, started_at, ended_at
+from agent_runs
+where id = $1
+limit 1
