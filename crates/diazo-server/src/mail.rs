@@ -810,7 +810,7 @@ mod tests {
                     captured.data = data;
                     let _ = stream.write_all(b"250 queued\r\n").await;
                 } else if upper == "QUIT" {
-                    // A server that never answers QUIT must not turn a delivered mail into a failure.
+                    let _ = stream.write_all(b"221 bye\r\n").await;
                     break;
                 }
             }
@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zz_refuses_a_trusted_certificate_for_another_host() -> Result<(), Failure> {
+    async fn refuses_a_trusted_certificate_for_another_host() -> Result<(), Failure> {
         let listener = TcpListener::bind("[::1]:0").await?;
         let port = listener.local_addr()?.port();
         let acceptor = TlsAcceptor::from(server_tls()?);
@@ -1110,8 +1110,53 @@ mod tests {
         let mut config = config(port, true, None, None);
         config.host = Some("::1".to_owned());
         let result = send_smtp(&config, &options("u@e.test", "x", "x"), &trusted_tls()?).await;
-        println!("{result:?}");
         assert!(result.is_err_and(|error| error.to_string().contains("not valid for name")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_for_a_silent_quit() -> Result<(), Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = stream.write_all(b"220 test ESMTP\r\n").await;
+            let mut buffer = Vec::new();
+            while let Some(line) = read_text_line(&mut stream, &mut buffer).await {
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    let _ = stream.write_all(b"250-test\r\n250 SIZE 10485760\r\n").await;
+                } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+                    let _ = stream.write_all(b"250 OK\r\n").await;
+                } else if upper == "DATA" {
+                    let _ = stream.write_all(b"354 next\r\n").await;
+                    while let Some(body_line) = read_text_line(&mut stream, &mut buffer).await {
+                        if body_line == "." {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"250 queued\r\n").await;
+                } else if upper == "QUIT" {
+                    // Keep the socket open and never answer QUIT: the send is already delivered.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    break;
+                }
+            }
+        });
+        let tls = trusted_tls()?;
+        let sent = timeout(
+            Duration::from_secs(2),
+            send_smtp(
+                &config(port, false, None, None),
+                &options("user@example.test", "Silent QUIT", "Hi"),
+                &tls,
+            ),
+        )
+        .await;
+        server.abort();
+        sent.map_err(|_| "send_smtp waited for QUIT")??;
         Ok(())
     }
 }
