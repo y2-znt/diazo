@@ -193,7 +193,7 @@ describe.skipIf(!binary)('Node and Rust write the same service connections', () 
           const grant = url.searchParams.get('grant_type')
           if (!grant) {
             const code = url.searchParams.get('code') ?? ''
-            if (['good-code', 'unnamed-code', 'pages-code'].includes(code)) {
+            if (['good-code', 'unnamed-code', 'pages-code', 'no-token-code', 'null-account-code'].includes(code)) {
               return send(200, { access_token: `short:${code}` })
             }
             if (code === 'oauth-error') {
@@ -211,6 +211,9 @@ describe.skipIf(!binary)('Node and Rust write the same service connections', () 
             })
           }
           const short = url.searchParams.get('fb_exchange_token') ?? ''
+          if (grant === 'fb_exchange_token' && short === 'short:no-token-code') {
+            return send(200, {})
+          }
           if (grant === 'fb_exchange_token' && short.startsWith('short:')) {
             return send(200, { access_token: `long:${short.slice('short:'.length)}`, expires_in: 3600 })
           }
@@ -226,6 +229,7 @@ describe.skipIf(!binary)('Node and Rust write the same service connections', () 
           metaCalls.push(url.pathname)
           const token = url.searchParams.get('access_token') ?? ''
           if (token === 'long:unnamed-code') return send(200, { data: [], paging: {} })
+          if (token === 'long:null-account-code') return send(200, { data: [null], paging: {} })
           if (url.searchParams.get('after') === 'page-2') {
             return send(200, {
               data: [{ id: 'act_3', name: 'Third', account_id: '3' }],
@@ -420,6 +424,31 @@ describe.skipIf(!binary)('Node and Rust write the same service connections', () 
     expect(after!.id).toBe(row!.id)
     expect(Number(after!.connected_at)).toBe(connectedAt)
     expect(Number(after!.updated_at)).toBeGreaterThanOrEqual(Number(row!.updated_at))
+  })
+
+  it('fails safely when Meta sends no long token or a null ad account, keeping the working row', async () => {
+    const owner = people.owner!
+    const before = await integrationRow(owner.id, 'meta')
+    for (const [code, sameMessage] of [
+      ['no-token-code', false],
+      ['null-account-code', true],
+    ] as const) {
+      const state = await metaStartState(owner.client)
+      const byNode = await ask(node.port, 'GET', metaCallback(state, { code }), {
+        cookie: owner.client.header(),
+      })
+      const byRust = await ask(rust.port, 'GET', metaCallback(state, { code }), {
+        cookie: owner.client.header(),
+      })
+      expect(byNode.status, code).toBe(302)
+      expect(byRust.status, code).toBe(302)
+      expect(byNode.headers.location, code).toMatch(/^\/integrations\?metaError=/)
+      expect(byRust.headers.location, code).toMatch(/^\/integrations\?metaError=/)
+      if (sameMessage) expect(byRust.headers.location, code).toBe(byNode.headers.location)
+      const after = await integrationRow(owner.id, 'meta')
+      expect(after?.id, code).toBe(before?.id)
+      expect(openSealed(after!.access_token), code).toBe(openSealed(before!.access_token))
+    }
   })
 
   it('reports the same Meta OAuth errors and accepts only a valid signed state', async () => {
@@ -714,6 +743,30 @@ describe.skipIf(!binary)('Node and Rust write the same service connections', () 
     const again = await rustOnly('DELETE', '/api/integrations/linear', rustSide.client)
     expect(again.status).toBe(200)
     expect(bodyJson<{ linear: Record<string, unknown> }>(again).linear.connected).toBe(false)
+  })
+
+  it('keeps the Linear connection when Node cannot disconnect the agent', async () => {
+    const who = people.linearRust!
+    await database.pg.query(
+      `insert into linear_installations (organization_id, user_id, app_user_id, name, access_token, refresh_token, expires_at, connected_at)
+       values ($1, $2, 'bot-user', 'Linear workspace', 'lin-token', 'lin-refresh', 4102444800000, 1767000000000)`,
+      [`org-fail-${who.id}`, who.id],
+    )
+    try {
+      middle.failsWith = 500
+      const answer = await rustOnly('DELETE', '/api/integrations/linear', who.client)
+      expect(answer.status).toBe(503)
+      expect(bodyJson(answer)).toEqual({ error: 'the server is not available, try again' })
+      expect(await integrationRow(who.id, 'linear')).toBeDefined()
+      const rows = await database.pg.query<{ user_id: string }>(
+        'select user_id from linear_installations where user_id = $1',
+        [who.id],
+      )
+      expect(rows).toHaveLength(1)
+    } finally {
+      middle.failsWith = undefined
+      await database.pg.query('delete from linear_installations where user_id = $1', [who.id])
+    }
   })
 
   it('answers 503 on the connection writes while Rust is configured but away', async () => {

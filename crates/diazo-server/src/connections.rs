@@ -422,7 +422,13 @@ impl Connections {
             )
             .await
             .map_err(ConnectError::Refused)?;
-        let token = js_string_of(long.get("access_token"));
+        let Some(token) = long
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Err(ConnectError::Refused("Meta sent no token back".to_owned()));
+        };
         let expires_at = match long.get("expires_in") {
             Some(value) if js_truthy(value) => {
                 let seconds = match value {
@@ -532,6 +538,9 @@ impl Connections {
                 return Err("res.data is not iterable".to_owned());
             };
             for account in data {
+                if account.is_null() {
+                    return Err("Cannot read properties of null (reading 'id')".to_owned());
+                }
                 let id = js_string_of(account.get("id"));
                 let account_id = account
                     .get("account_id")
@@ -643,12 +652,12 @@ impl Connections {
 
     async fn linear_connect(&self, user: &str, token: &str) -> Result<(), LinearFailure> {
         let (viewer, organization) = self.linear_connect_identity(token).await?;
-        let sealed = self
-            .secrets
-            .seal(token)
-            .map_err(|_| LinearFailure::new(502, "Linear could not complete this request."))?;
-        let id = random_id::<8>()
-            .map_err(|_| LinearFailure::new(502, "Linear could not complete this request."))?;
+        let sealed = self.secrets.seal(token).map_err(|_| {
+            LinearFailure::new(500, "The connection could not be saved. Try again.")
+        })?;
+        let id = random_id::<8>().map_err(|_| {
+            LinearFailure::new(500, "The connection could not be saved. Try again.")
+        })?;
         let now = now_ms();
         let params = vec![
             Param::Text(id),
@@ -660,7 +669,9 @@ impl Connections {
         self.database
             .write_owned_steps(&[(UPSERT_LINEAR, params)])
             .await
-            .map_err(|_| LinearFailure::new(502, "Linear could not complete this request."))?;
+            .map_err(|_| {
+                LinearFailure::new(500, "The connection could not be saved. Try again.")
+            })?;
         match self.account_gone(user).await {
             Ok(true) => {
                 let _ = self.delete_integration(user, "linear").await;
@@ -668,8 +679,8 @@ impl Connections {
             }
             Ok(false) => Ok(()),
             Err(_) => Err(LinearFailure::new(
-                502,
-                "Linear could not complete this request.",
+                500,
+                "The connection could not be saved. Try again.",
             )),
         }
     }
