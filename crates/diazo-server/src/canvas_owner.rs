@@ -1689,35 +1689,57 @@ impl CanvasActor {
                             );
                             state.frame_statuses = next;
                         }
-                        let room_data = if matches!(action.as_ref(), Action::Join(..)) {
-                            match crate::canvas_runs::room_data(
+                        let room_memory = if matches!(action.as_ref(), Action::Join(..)) {
+                            match crate::canvas_activity::RoomMemory::load(
                                 &self.inner.database,
                                 &self.entry.canvas,
                             )
                             .await
                             {
-                                Ok(data) => data,
+                                Ok(memory) => Some(memory),
                                 Err(error) => {
                                     eprintln!(
-                                        "canvas {} run lists not read: {}",
+                                        "canvas {} activity/decisions not read: {}",
                                         self.entry.canvas,
                                         crate::database::reasons(&*error)
                                     );
-                                    crate::canvas_runs::RoomData::default()
+                                    None
                                 }
                             }
                         } else {
-                            crate::canvas_runs::RoomData::default()
+                            Some(crate::canvas_activity::RoomMemory::empty())
                         };
-                        Ok(self
-                            .entry
-                            .room
-                            .act(
-                                self.state.as_ref().expect("loaded canvas"),
-                                *action,
-                                &room_data,
-                            )
-                            .await)
+                        match room_memory {
+                            Some(room_memory) => {
+                                let room_data = if matches!(action.as_ref(), Action::Join(..)) {
+                                    match crate::canvas_runs::room_data(
+                                        &self.inner.database,
+                                        &self.entry.canvas,
+                                    )
+                                    .await
+                                    {
+                                        Ok(data) => data,
+                                        Err(error) => {
+                                            eprintln!(
+                                                "canvas {} run lists not read: {}",
+                                                self.entry.canvas,
+                                                crate::database::reasons(&*error)
+                                            );
+                                            crate::canvas_runs::RoomData::default()
+                                        }
+                                    }
+                                } else {
+                                    crate::canvas_runs::RoomData::default()
+                                };
+                                let state = self.state.as_ref().expect("loaded canvas");
+                                Ok(self
+                                    .entry
+                                    .room
+                                    .act(state, *action, &room_memory, &room_data)
+                                    .await)
+                            }
+                            None => Err(()),
+                        }
                     } else {
                         Err(())
                     };

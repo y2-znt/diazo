@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     canvas_access::{CanvasAccess, Change, Join, Role, Who, room_message_needs},
+    canvas_activity::RoomMemory,
     canvas_edits::color_for,
     canvas_lifecycle::avatar_url,
     canvas_owner::CanvasOwner,
@@ -316,6 +317,7 @@ impl Room {
         self: &Arc<Self>,
         state: &CanvasState,
         action: Action,
+        memory: &RoomMemory,
         room_data: &RoomData,
     ) -> Option<Subscription> {
         match action {
@@ -352,7 +354,7 @@ impl Room {
                             return None;
                         }
                     };
-                let Some(mut init) = initial(state, &msg, role, guest, room_data) else {
+                let Some(mut init) = initial(state, &msg, role, guest, memory, room_data) else {
                     peer.close(1011);
                     return None;
                 };
@@ -625,6 +627,7 @@ fn initial(
     msg: &Value,
     role: Role,
     guest: bool,
+    memory: &RoomMemory,
     room_data: &RoomData,
 ) -> Option<Value> {
     let first = state.pages.ids.first()?;
@@ -674,6 +677,8 @@ fn initial(
                 })
                 .collect(),
         );
+        init["activity"] = serde_json::from_str(&memory.activity).ok()?;
+        init["decisions"] = serde_json::from_str(&memory.decisions).ok()?;
         init["runs"] = serde_json::from_str(&room_data.runs_json(role.allows(Role::Edit))).ok()?;
         init["pendingFrames"] = serde_json::from_str(&room_data.pending_json()).ok()?;
     }
