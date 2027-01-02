@@ -96,6 +96,37 @@ impl Outbound {
         })
     }
 
+    /// The response status without reading its body, for a caller that
+    /// cancels it like `fetch` does with a manual redirect.
+    pub(crate) async fn status(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<StatusCode, Failure> {
+        let run = async {
+            let mut builder = Request::builder().method(method).uri(url);
+            for (name, value) in headers {
+                builder = builder.header(
+                    HeaderName::from_bytes(name.as_bytes())?,
+                    HeaderValue::from_str(value)?,
+                );
+            }
+            let payload = match body {
+                Some(bytes) => Body::from(bytes.to_vec()),
+                None => Body::empty(),
+            };
+            let response = self.client.request(builder.body(payload)?).await?;
+            Ok::<_, Failure>(response.status())
+        };
+        match timeout(limit, run).await {
+            Ok(result) => result,
+            Err(_) => Err("no answer in time".into()),
+        }
+    }
+
     pub(crate) async fn send(
         &self,
         method: Method,

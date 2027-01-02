@@ -1,4 +1,5 @@
 import { env } from './env.ts'
+import { postWebhookInRust, screenWebhookUrlInRust, webhooksInRust } from './rustWebhooks.ts'
 import { createHmac } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
@@ -157,7 +158,7 @@ export function urlProblem(raw: string): string | null {
   return null
 }
 
-export async function targetProblem(raw: string): Promise<string | null> {
+async function localTargetProblem(raw: string): Promise<string | null> {
   const syntax = urlProblem(raw)
   if (syntax || allowPrivate()) return syntax
   const host = hostOf(new URL(raw))
@@ -170,6 +171,17 @@ export async function targetProblem(raw: string): Promise<string | null> {
   }
   if (!addresses.length) return 'that host name does not resolve'
   return addresses.some((a) => isPrivateAddress(a.address)) ? PRIVATE_MSG : null
+}
+
+export async function targetProblem(raw: string): Promise<string | null> {
+  if (webhooksInRust()) {
+    try {
+      return await screenWebhookUrlInRust(raw)
+    } catch (err) {
+      console.error('[webhooks] Rust URL screen failed, using the local check', err)
+    }
+  }
+  return localTargetProblem(raw)
 }
 
 /* ------------------------------------------------------------------ */
@@ -469,17 +481,26 @@ async function post(
   if (!stillWanted()) return null
   const body = JSON.stringify(payload)
   const timestamp = Date.now()
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'user-agent': USER_AGENT,
+    'x-doop-event': String(payload.type),
+    'x-doop-delivery': String(payload.id),
+    'x-doop-timestamp': String(timestamp),
+    'x-doop-signature': sign(hook.secret, timestamp, body),
+  }
+  if (webhooksInRust()) {
+    try {
+      return await postWebhookInRust(hook.url, headers, body)
+    } catch (err) {
+      console.error('[webhooks] Rust delivery failed', err)
+      return { ok: false, status: null, error: 'the server is not available, try again' }
+    }
+  }
   try {
     const res = await fetch(hook.url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'user-agent': USER_AGENT,
-        'x-doop-event': String(payload.type),
-        'x-doop-delivery': String(payload.id),
-        'x-doop-timestamp': String(timestamp),
-        'x-doop-signature': sign(hook.secret, timestamp, body),
-      },
+      headers,
       body,
       redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS),
