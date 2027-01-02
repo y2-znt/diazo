@@ -35,7 +35,7 @@ function run(
   })
 }
 
-describe('CANVAS_OWNER mode', () => {
+describe('CANVAS_OWNER mode', { timeout: 30_000 }, () => {
   it('maps Node canvas routes and disabled features', () => {
     expect(canvasGate('GET', '/api/canvases')).toBe('owned')
     expect(canvasGate('POST', '/api/canvases/c1/duplicate')).toBe('owned')
@@ -142,7 +142,7 @@ describe('CANVAS_OWNER mode', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
-  }, 30_000)
+  })
 
   it.skipIf(!rustBinary())('refuses an invalid CANVAS_OWNER or missing pieces when Rust starts', async () => {
     const binary = path.resolve(rustBinary()!)
