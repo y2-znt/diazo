@@ -37,6 +37,7 @@ use crate::{
         edit_creates_frame, edit_target, frame_id_taken, parse_edit,
     },
     canvas_lifecycle::Events,
+    canvas_run_frames::{RunFrameWrite, RunFramesRemove},
     canvas_state::{
         self, CANVAS, CHAT, COMMENTS, COMPONENTS, COMPOSITIONS, CanvasState, FEEDBACK, FONTS,
         FRAME_HTML, FRAMES, GUIDELINES, LIBRARY, LIBRARY_COUNTS, LoadedCanvas, MEMBERS, REFERENCES,
@@ -916,6 +917,24 @@ impl CanvasOwner {
         .await
         .map_err(|_| ())?
     }
+
+    /// Store one `run_frames` record Node's run registry keeps in memory.
+    pub(crate) async fn save_run_frame(&self, write: RunFrameWrite) -> Result<(), Failure> {
+        self.inner
+            .database
+            .write_owned_steps(&[write.step()?])
+            .await?;
+        Ok(())
+    }
+
+    /// Remove the records of these frames of a run.
+    pub(crate) async fn remove_run_frames(&self, remove: RunFramesRemove) -> Result<(), Failure> {
+        if let Some(step) = remove.step() {
+            self.inner.database.write_owned_steps(&[step]).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn refresh_rooms(&self) {
         let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
             .values()

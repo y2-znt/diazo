@@ -89,6 +89,21 @@ describe.skipIf(!available)('live run messages in the Rust native room', () => {
     versions = path.join(dir, 'versions')
     writeFileSync(versions, Buffer.concat([Buffer.from('DIAZOCV1'), SECRET, Buffer.alloc(8 * 65_536)]))
     db = await startPostgresDatabase(url || local!.url)
+    await db.pg.query('create table writer_audit (tbl text, op text, writer text)')
+    await db.pg.query(
+      `create function record_writer() returns trigger language plpgsql as $$
+       begin
+         insert into writer_audit values (
+           tg_table_name,
+           tg_op,
+           case current_setting('statement_timeout') when '4s' then 'rust' else 'node' end);
+         return coalesce(new, old);
+       end $$`,
+    )
+    await db.pg.query(
+      `create trigger writer_audit_run_frames after insert or update or delete on run_frames
+       for each row execute function record_writer()`,
+    )
     server = await boot(
       {
         DATABASE_URL: db.pg.url,
@@ -164,6 +179,27 @@ describe.skipIf(!available)('live run messages in the Rust native room', () => {
       expect(liveFrame(room, run.id)).toBe(true)
     }
     expect(guest.messages.filter(isLive)).toEqual([])
+    const frames = await until(async () => {
+      const rows = await db.pg.query<{
+        run_id: string
+        canvas_id: string
+        name: string
+        created: boolean
+        decision: string
+      }>('select run_id, canvas_id, name, created, decision from run_frames where run_id=$1', [run.id])
+      return rows.length > 0 ? rows : undefined
+    }, 'the run frame record')
+    expect(frames).toContainEqual({
+      run_id: run.id,
+      canvas_id: canvas,
+      name: 'Pricing',
+      created: true,
+      decision: 'pending',
+    })
+    const writers = await db.pg.query<{ writer: string }>(
+      "select distinct writer from writer_audit where tbl = 'run_frames'",
+    )
+    expect(writers.map((row) => row.writer)).toEqual(['rust'])
   })
 
   it('strips costs from live run messages for non-editors and guests', async () => {

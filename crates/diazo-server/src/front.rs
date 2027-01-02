@@ -53,6 +53,7 @@ use crate::{
     canvas_owner::{CanvasOwner, OwnerCanvasRead},
     canvas_reviews::{self, ReviewRoutes},
     canvas_route::CanvasRoute,
+    canvas_run_frames::{RunFrameWrite, RunFramesRemove},
     canvas_runs_routes::{self, RunRoutes},
     connections::{self, Connections},
     job_host::{self, JobHost},
@@ -323,6 +324,8 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             .route("/internal/canvas-drain", post(canvas_drain))
             .route("/internal/rooms/{canvas}/emit", post(owner_emit))
             .route("/internal/canvas-owner/health", get(owner_health))
+            .route("/internal/run-frames/save", post(run_frame_save))
+            .route("/internal/run-frames/remove", post(run_frame_remove))
             .route(
                 "/internal/canvas-agent/read/{canvas}",
                 get(owner_agent_read),
@@ -471,6 +474,57 @@ async fn owner_emit(
         Err(()) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+async fn run_frame_save(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND;
+    }
+    let Ok(write) = serde_json::from_slice::<RunFrameWrite>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match owner.save_run_frame(write).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!("run frame not saved: {}", crate::database::reasons(&*error));
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+async fn run_frame_remove(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND;
+    }
+    let Ok(remove) = serde_json::from_slice::<RunFramesRemove>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match owner.remove_run_frames(remove).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!(
+                "run frame not removed: {}",
+                crate::database::reasons(&*error)
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
 async fn owner_chat(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,

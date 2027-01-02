@@ -69,7 +69,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   resident_usage: 'node',
   reviews: 'node',
   run_events: 'node',
-  run_frames: 'node',
+  run_frames: 'rust',
   runs: 'node',
   scene_media: 'node',
   session: 'node',
@@ -113,6 +113,7 @@ export const CANVAS_OWNER_TABLES: readonly string[] = [
   'memory_references',
   'render_jobs',
   'reviews',
+  'run_frames',
   'scene_media',
   'tasks',
 ]
@@ -125,6 +126,7 @@ export const NODE_CANVAS_WRITERS: readonly string[] = [
   'server/canvasOwner.ts',
   'server/db/persist.ts',
   'server/linear/jobs.ts',
+  'server/runFrames.ts',
   'server/slack/jobs.ts',
   'server/speechJobs.ts',
 ]
@@ -157,6 +159,7 @@ export const RUST_TRIAL_TABLES: string[] = [
   'memory_references',
   'render_jobs',
   'reviews',
+  'run_frames',
   'scene_media',
   'session',
   'tasks',
@@ -164,6 +167,8 @@ export const RUST_TRIAL_TABLES: string[] = [
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */
 export const NODE_WITHOUT_RUST: string[] = [
+  'run_frames in server/runFrames.ts',
+  'run_frames in server/db/persist.ts',
   'integrations in server/meta.ts',
   'integrations in server/linear/connection.ts',
   'linear_oauth_states in server/linear/oauth.ts',
