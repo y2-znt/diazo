@@ -262,6 +262,39 @@ impl Node {
         }
         Err(format!("node answered {status}").into())
     }
+    /// Disconnects the Slack agent installation from Node, which owns
+    /// `slack_installations` and the sessions its worker reads.
+    pub(crate) async fn slack_agent_disconnect(&self, user: &str) -> Result<(), Failure> {
+        let path = format!("users/{}/slack-agent/disconnect", encoded(user));
+        let response = timeout(EVENT_TIMEOUT, self.send(Method::POST, &path)).await??;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(format!("node answered {}", response.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Saves the Slack installation after Rust exchanged the OAuth code:
+    /// Node owns the row, seals its token and undoes it if the account vanished.
+    pub(crate) async fn slack_install(&self, body: &Value) -> Result<Result<(), String>, Failure> {
+        let response = timeout(
+            EFFECT_TIMEOUT,
+            self.send_json(Method::POST, "integrations/slack/install", body),
+        )
+        .await??;
+        let status = response.status();
+        let bytes = to_bytes(Body::new(response.into_body()), SHORT_ANSWER).await?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if status.is_success() {
+            if value.get("ok") == Some(&Value::Bool(true)) {
+                return Ok(Ok(()));
+            }
+            return Err("node answered without ok".into());
+        }
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Ok(Err(error.to_owned()));
+        }
+        Err(format!("node answered {status}").into())
+    }
 
     /// Disconnects the Linear agent installation from Node, whose worker owns
     /// `linear_sessions` and the published cards in memory (`DELETE

@@ -61,6 +61,7 @@ pub mod serve;
 pub mod service_webhooks;
 pub mod session;
 pub mod session_writes;
+mod slack_oauth;
 pub mod web;
 mod websocket;
 pub mod workspaces;

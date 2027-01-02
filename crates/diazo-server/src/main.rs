@@ -455,6 +455,11 @@ async fn serve_http() -> Result<(), Failure> {
                                         "SLACK_CLIENT_SECRET",
                                         "SLACK_SIGNING_SECRET",
                                     ])?,
+                                    slack_client_id: variable("SLACK_CLIENT_ID")?,
+                                    slack_client_secret: variable("SLACK_CLIENT_SECRET")?,
+                                    slack_api_url: variable("SLACK_API_URL")?
+                                        .filter(|url| !url.is_empty())
+                                        .unwrap_or_else(|| "https://slack.com/api".to_owned()),
                                     github_app_enabled: github_configured()?,
                                     github_app_slug: variable("GITHUB_APP_SLUG")?
                                         .unwrap_or_default(),
