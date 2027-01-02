@@ -60,6 +60,8 @@ describe.skipIf(!binary)('Node and Rust send the same Slack Web API requests', (
   let frontServer: ReturnType<typeof createServer>
   let frontPort = 0
   const captured: Captured[] = []
+  /** Node's `fetch` names itself; Rust's client sends no user agent. */
+  const agents: (string | undefined)[] = []
   const both: Record<'node' | 'rust', Observation | undefined> = {
     node: undefined,
     rust: undefined,
@@ -126,6 +128,7 @@ describe.skipIf(!binary)('Node and Rust send the same Slack Web API requests', (
       req.on('data', (chunk) => (body += chunk))
       req.on('end', () => {
         const pathname = req.url ?? '/'
+        agents.push(req.headers['user-agent'])
         captured.push({
           path: pathname,
           method: req.method ?? '',
@@ -216,6 +219,9 @@ describe.skipIf(!binary)('Node and Rust send the same Slack Web API requests', (
       ['POST', '/respond-fail'],
       ['POST', '/respond-boom'],
     ])
+    const sentByNode = both.node!.requests.length
+    expect(agents.slice(0, sentByNode)).toEqual(Array(sentByNode).fill('node'))
+    expect(agents.slice(sentByNode)).toEqual(Array(sentByNode).fill(undefined))
     const posted = both.node!.requests[0]!
     expect(posted.authorization).toBe('Bearer xoxb-secret')
     expect(posted.contentType).toBe('application/json; charset=utf-8')
