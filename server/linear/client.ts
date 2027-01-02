@@ -1,5 +1,6 @@
 import { env } from '../env.ts'
 import { z } from 'zod'
+import { linearInRust, linearQueryInRust } from '../rustLinear.ts'
 
 export class LinearError extends Error {
   constructor(
@@ -10,6 +11,14 @@ export class LinearError extends Error {
   }
 }
 
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
 /** Never forward upstream error text: it can contain request or credential details. */
 export async function linearQuery<T>(
   token: string,
@@ -17,18 +26,27 @@ export async function linearQuery<T>(
   variables: Record<string, unknown>,
   schema: z.ZodType<T>,
 ): Promise<T> {
-  let response: Response
+  let status: number
+  let body: unknown
   try {
-    response = await fetch(env.LINEAR_API_URL, {
-      method: 'POST',
-      headers: { Authorization: token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(20_000),
-    })
+    const payload = JSON.stringify({ query, variables })
+    if (linearInRust()) {
+      const answer = await linearQueryInRust(token, payload)
+      status = answer.status
+      body = parseJson(answer.body)
+    } else {
+      const response = await fetch(env.LINEAR_API_URL, {
+        method: 'POST',
+        headers: { Authorization: token, 'Content-Type': 'application/json' },
+        body: payload,
+        signal: AbortSignal.timeout(20_000),
+      })
+      status = response.status
+      body = await response.json().catch(() => null)
+    }
   } catch {
     throw new LinearError('Could not reach Linear. Try again.')
   }
-  const body = await response.json().catch(() => null)
   const envelope = z
     .object({
       data: z.unknown().optional(),
@@ -40,18 +58,13 @@ export async function linearQuery<T>(
     })
     .safeParse(body)
   const codes = envelope.success ? envelope.data.errors?.map((error) => error.extensions?.code) : []
-  if (
-    response.status === 401 ||
-    response.status === 403 ||
-    codes?.includes('AUTHENTICATION_ERROR') ||
-    codes?.includes('FORBIDDEN')
-  ) {
+  if (status === 401 || status === 403 || codes?.includes('AUTHENTICATION_ERROR') || codes?.includes('FORBIDDEN')) {
     throw new LinearError('Linear rejected this key. Reconnect with a valid key that has read access.', 409)
   }
-  if (response.status === 429 || codes?.includes('RATELIMITED')) {
+  if (status === 429 || codes?.includes('RATELIMITED')) {
     throw new LinearError('Linear rate limit reached. Try again later.', 429)
   }
-  if (!response.ok || !envelope.success || envelope.data.errors?.length) {
+  if (status < 200 || status >= 300 || !envelope.success || envelope.data.errors?.length) {
     throw new LinearError('Linear could not complete this request.')
   }
   const parsed = schema.safeParse(envelope.data.data)

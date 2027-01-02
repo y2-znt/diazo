@@ -37,6 +37,7 @@ use diazo_server::{
     front::Parts,
     history::History,
     job_host::JobHost,
+    linear_api::{Config as LinearApiConfig, LinearApi},
     local_agents::LocalAgents,
     mail::{Config as MailConfig, Mail},
     mcp_connections::McpConnections,
@@ -411,6 +412,14 @@ async fn serve_http() -> Result<(), Failure> {
                     let canvases = core
                         .as_ref()
                         .map(|core| canvas_route(&node, core, &canvas_access, !owner_mode));
+                    let linear_api = Some(LinearApi::new(
+                        versions.clone(),
+                        LinearApiConfig {
+                            api_url: variable("LINEAR_API_URL")?
+                                .filter(|url| !url.is_empty())
+                                .unwrap_or_else(|| "https://api.linear.app/graphql".to_owned()),
+                        },
+                    )?);
                     let connections = core
                         .as_ref()
                         .map(|core| -> Result<Connections, Failure> {
@@ -506,6 +515,7 @@ async fn serve_http() -> Result<(), Failure> {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
                         mail: Some(mail),
+                        linear_api,
                         connections,
                         service_webhooks,
                         session_preview,
