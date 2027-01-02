@@ -1,9 +1,9 @@
 //! Outgoing webhook network calls (DIA-65): URL screening against private
 //! addresses and the signed-body POST itself, called by Node through
 //! `/internal/webhooks/screen` and `/internal/webhooks/post`. Node keeps the
-//! registry, deliveries, retries and health; these two calls never follow a
-//! redirect and treat private targets as refused unless the operator allows
-//! them.
+//! registry, deliveries, retries and health; `/screen` refuses private targets
+//! unless the operator allows them, and Node screens each URL before asking
+//! `/post` to send it. Neither call follows a redirect.
 
 use std::{
     error::Error,
