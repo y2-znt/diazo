@@ -226,6 +226,7 @@ import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
 import * as github from './github.ts'
 import * as githubApp from './githubApp.ts'
+import { SlackError } from './slack/client.ts'
 import { seed } from './seed.ts'
 import * as allowance from './allowance.ts'
 import * as modelAccounts from './modelAccounts.ts'
@@ -877,6 +878,40 @@ if (versionsFile) {
       res.status(204).end()
     } catch (error) {
       next(error)
+    }
+  })
+  app.post('/internal/users/:user/slack-agent/disconnect', async (req, res, next) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    try {
+      const { disconnectAgent } = await import('./slack/jobs.ts')
+      await disconnectAgent(req.params.user)
+      res.status(204).end()
+    } catch (error) {
+      next(error)
+    }
+  })
+  /* DIA-65: Rust exchanged the Slack OAuth code; Node owns `slack_installations`,
+     seals the bot token and undoes the row if the account vanished. */
+  app.post('/internal/integrations/slack/install', express.json({ limit: '1mb' }), async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    const body = (req.body ?? {}) as {
+      userId?: unknown
+      teamId?: unknown
+      teamName?: unknown
+      botUserId?: unknown
+      botToken?: unknown
+    }
+    try {
+      const { saveInstallation } = await import('./slack/oauth.ts')
+      await saveInstallation(String(body.userId ?? ''), {
+        access_token: String(body.botToken ?? ''),
+        bot_user_id: String(body.botUserId ?? ''),
+        team: { id: String(body.teamId ?? ''), name: String(body.teamName ?? '') },
+      })
+      res.json({ ok: true })
+    } catch (error) {
+      if (error instanceof SlackError) return void res.status(error.status).json({ error: error.message })
+      res.status(500).json({ error: 'Could not install Diazo in Slack.' })
     }
   })
   if (!canvasOwnerRust) {
@@ -5877,6 +5912,7 @@ const listen = (ready: () => void) => {
     SLACK_CLIENT_ID: env.SLACK_CLIENT_ID,
     SLACK_CLIENT_SECRET: env.SLACK_CLIENT_SECRET,
     SLACK_SIGNING_SECRET: env.SLACK_SIGNING_SECRET,
+    SLACK_API_URL: env.SLACK_API_URL,
     GITHUB_APP_ID: env.GITHUB_APP_ID,
     GITHUB_APP_SLUG: env.GITHUB_APP_SLUG,
     GITHUB_APP_CLIENT_ID: env.GITHUB_APP_CLIENT_ID,

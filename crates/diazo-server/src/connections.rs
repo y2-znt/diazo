@@ -36,6 +36,7 @@ use crate::{
     preferences::fail,
     secret_box::SecretBox,
     session::{Sessions, now_ms},
+    slack_oauth::{self, FinishOutcome, SlackOAuth, StartError},
     workspaces::random_id,
 };
 
@@ -100,6 +101,9 @@ pub struct Config {
     pub linear_api_url: String,
     pub linear_configured: bool,
     pub slack_configured: bool,
+    pub slack_client_id: Option<String>,
+    pub slack_client_secret: Option<String>,
+    pub slack_api_url: String,
     pub github_app_enabled: bool,
     pub github_app_slug: String,
     pub github_client_id: Option<String>,
@@ -117,6 +121,7 @@ pub struct Connections {
     secrets: SecretBox,
     outbound: Outbound,
     github: GithubApp,
+    slack: SlackOAuth,
 }
 
 /// What is asked for, on a path this server may answer.
@@ -129,6 +134,10 @@ pub enum Asked {
     MetaDisconnect,
     LinearToken,
     LinearDisconnect,
+    SlackStart,
+    SlackCallback,
+    SlackComplete,
+    SlackDisconnect,
     GithubApp,
     GithubStart(String),
     GithubInstall(String),
@@ -192,6 +201,37 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
                 && literal(linear, "linear") =>
         {
             Some(Asked::LinearDisconnect)
+        }
+        (&Method::POST, [api, integrations, slack, start])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(slack, "slack")
+                && literal(start, "start") =>
+        {
+            Some(Asked::SlackStart)
+        }
+        (&Method::GET, [api, integrations, slack, callback])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(slack, "slack")
+                && literal(callback, "callback") =>
+        {
+            Some(Asked::SlackCallback)
+        }
+        (&Method::POST, [api, integrations, slack, complete])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(slack, "slack")
+                && literal(complete, "complete") =>
+        {
+            Some(Asked::SlackComplete)
+        }
+        (&Method::DELETE, [api, integrations, slack])
+            if literal(api, "api")
+                && literal(integrations, "integrations")
+                && literal(slack, "slack") =>
+        {
+            Some(Asked::SlackDisconnect)
         }
         (&Method::GET, [api, github, app])
             if literal(api, "api") && literal(github, "github") && literal(app, "app") =>
@@ -267,6 +307,18 @@ impl Connections {
                 oauth_token_url: config.github_oauth_token_url.clone(),
             },
         );
+        let slack = SlackOAuth::new(
+            Arc::clone(&database),
+            outbound.clone(),
+            Arc::clone(&node),
+            slack_oauth::Config {
+                enabled: config.slack_configured,
+                client_id: config.slack_client_id.clone(),
+                client_secret: config.slack_client_secret.clone(),
+                origin: config.origin.clone(),
+                api_url: config.slack_api_url.clone(),
+            },
+        );
         Ok(Self {
             database,
             sessions,
@@ -275,6 +327,7 @@ impl Connections {
             secrets,
             outbound,
             github,
+            slack,
         })
     }
 
@@ -343,6 +396,10 @@ impl Connections {
             Asked::MetaDisconnect => Some(self.meta_disconnect(user, headers).await),
             Asked::LinearToken => self.linear_token(user, headers, body).await,
             Asked::LinearDisconnect => Some(self.linear_disconnect(user, headers).await),
+            Asked::SlackStart => self.slack_start(user, headers, body).await,
+            Asked::SlackCallback => self.slack_callback(user, headers, uri).await,
+            Asked::SlackComplete => self.slack_complete(user, headers, body).await,
+            Asked::SlackDisconnect => Some(self.slack_disconnect(user, headers).await),
             Asked::GithubApp => self.github_app(headers).await,
             Asked::GithubStart(canvas) => self.github_start(user, &canvas, headers).await,
             Asked::GithubInstall(canvas) => self.github_install(user, &canvas, headers).await,
@@ -868,6 +925,93 @@ impl Connections {
         Some(json.changed_status(headers, StatusCode::OK).await)
     }
 
+    async fn slack_start(&self, user: &str, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
+        let desktop = wants_desktop(headers, body)?;
+        match self.slack.start(user).await {
+            Ok(url) => {
+                let url = if desktop { mark_desktop(&url)? } else { url };
+                let json = Json::of(&json!({ "url": url })).await.ok()?;
+                Some(json.changed_status(headers, StatusCode::OK).await)
+            }
+            Err(StartError::NotConfigured) => Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "The Slack agent is not configured on this server.",
+                )
+                .await,
+            ),
+            Err(StartError::Unavailable) => None,
+        }
+    }
+
+    async fn slack_callback(&self, user: &str, headers: &HeaderMap, uri: &Uri) -> Option<Response> {
+        let query = callback_query(uri.query().unwrap_or(""));
+        let to = self.finish_slack(user, &query).await?;
+        match redirect(&to, headers, true, false) {
+            Some(response) => Some(response),
+            None => Some(
+                fail(
+                    headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not redirect",
+                )
+                .await,
+            ),
+        }
+    }
+
+    async fn slack_complete(
+        &self,
+        user: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<Response> {
+        let parsed = json_body(headers, body)?;
+        let mut query = Vec::new();
+        if let Some(Value::Object(root)) = parsed
+            && let Some(Value::Object(inner)) = root.get("query")
+        {
+            for (key, value) in inner {
+                if let Value::String(value) = value {
+                    query.push((key.clone(), value.clone()));
+                }
+            }
+        }
+        if let Some((_, state)) = query.iter_mut().find(|(key, _)| key == "state")
+            && let Some(plain) = state.strip_prefix(DESKTOP_PREFIX)
+        {
+            *state = plain.to_owned();
+        }
+        let to = self.finish_slack(user, &query).await?;
+        let json = Json::of(&json!({ "to": to })).await.ok()?;
+        let mut response = json.changed_status(headers, StatusCode::OK).await;
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Some(response)
+    }
+
+    async fn finish_slack(&self, user: &str, query: &[(String, String)]) -> Option<String> {
+        let state = query_value(query, "state").unwrap_or("");
+        let code = query_value(query, "code").unwrap_or("");
+        match self.slack.finish(user, state, code).await {
+            FinishOutcome::Done => Some("/integrations?slack=connected".to_owned()),
+            FinishOutcome::Refused(message) => Some(format!(
+                "/integrations?slackError={}",
+                encode_uri_component(&message)
+            )),
+            FinishOutcome::Unavailable => None,
+        }
+    }
+
+    async fn slack_disconnect(&self, user: &str, headers: &HeaderMap) -> Response {
+        if self.node.slack_agent_disconnect(user).await.is_err() {
+            return fail(headers, StatusCode::SERVICE_UNAVAILABLE, AWAY).await;
+        }
+        self.respond_status(user, headers).await
+    }
+
     async fn github_app(&self, headers: &HeaderMap) -> Option<Response> {
         let value = json!({
             "enabled": self.config.github_app_enabled,
@@ -1205,7 +1349,7 @@ fn inflate(body: &[u8], gzip: bool) -> Option<Vec<u8>> {
 
 /// JSON escaped strings with an unpaired UTF-16 surrogate are valid for
 /// `JSON.parse` but not for serde_json: turn those escapes into U+FFFD.
-fn repair_lone_surrogates(text: &str) -> String {
+pub(crate) fn repair_lone_surrogates(text: &str) -> String {
     fn hex4(bytes: &[u8]) -> Option<u16> {
         let text = std::str::from_utf8(bytes).ok()?;
         u16::from_str_radix(text, 16).ok()
