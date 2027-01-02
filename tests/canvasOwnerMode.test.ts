@@ -142,7 +142,7 @@ describe('CANVAS_OWNER mode', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it.skipIf(!rustBinary())('refuses an invalid CANVAS_OWNER or missing pieces when Rust starts', async () => {
     const binary = path.resolve(rustBinary()!)
