@@ -15,6 +15,7 @@ on:
       - 'tests/harness.ts'
       - 'tests/rustParity*.ts'
       - 'tests/rustMigrations.test.ts'
+      - 'tests/githubApp.test.ts'
       - 'package.json'
       - 'bun.lock'
   pull_request:
@@ -49,6 +50,7 @@ jobs:
       - run: bunx vitest run tests/rustParity
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server
+      - run: DIAZO_FRONT_BIN=$PWD/target/debug/diazo-server DOOP_TEST_RUNNER=separate bunx vitest run tests/githubApp.test.ts
       - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustMigrations.test.ts
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server

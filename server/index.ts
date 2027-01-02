@@ -820,6 +820,32 @@ if (versionsFile) {
   app.use('/internal/comments', commentInternalRouter())
   app.use('/internal/automations', automationsInternalRouter())
   app.use('/internal/webhooks', serviceWebhooksInternalRouter())
+  /* DIA-65: a pass was redeemed by Rust; Node owns `github_connections` and
+     probes GitHub with the installation token, as its own route does. */
+  app.post('/internal/github/connections', express.json({ limit: '10mb' }), async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    const body = (req.body ?? {}) as {
+      canvasId?: unknown
+      repo?: unknown
+      token?: unknown
+      grants?: unknown
+      branch?: unknown
+      createdBy?: unknown
+    }
+    try {
+      const conn = await github.createConnection({
+        canvasId: String(body.canvasId ?? ''),
+        repo: String(body.repo ?? ''),
+        token: typeof body.token === 'string' ? body.token : undefined,
+        grants: Array.isArray(body.grants) ? (body.grants as githubApp.InstallationGrant[]) : undefined,
+        branch: typeof body.branch === 'string' ? body.branch : undefined,
+        createdBy: String(body.createdBy ?? ''),
+      })
+      res.json({ ...github.connectionInfo(conn), frames: 0 })
+    } catch (e) {
+      res.status(400).json({ error: e instanceof Error ? e.message : 'could not connect the repository' })
+    }
+  })
   app.post('/internal/users/:user/linear-agent/disconnect', async (req, res, next) => {
     if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
     try {
@@ -5814,6 +5840,8 @@ const listen = (ready: () => void) => {
     GITHUB_APP_CLIENT_ID: env.GITHUB_APP_CLIENT_ID,
     GITHUB_APP_CLIENT_SECRET: env.GITHUB_APP_CLIENT_SECRET,
     GITHUB_APP_PRIVATE_KEY: env.GITHUB_APP_PRIVATE_KEY,
+    GITHUB_API_URL: env.GITHUB_API_URL,
+    GITHUB_OAUTH_TOKEN_URL: env.GITHUB_OAUTH_TOKEN_URL,
   }
   listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared, ownerMode: canvasOwnerRust }, ready)
 }

@@ -1205,6 +1205,11 @@ async fn route(front: Front, peer: SocketAddr, mut request: Request) -> Response
 }
 
 fn is_owned_canvas_request(method: &Method, uri: &Uri) -> bool {
+    /* GitHub App links and connections are answered by `connections` in
+    Rust, writes included (their row stays Node's through an internal call). */
+    if crate::connections::asked(method, uri).is_some() {
+        return false;
+    }
     if crate::canvas_frames::asked(method, uri).is_some()
         || crate::canvas_design::asked(method, uri).is_some()
         || crate::canvas_content::asked(method, uri).is_some()

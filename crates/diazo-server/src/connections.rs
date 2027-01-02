@@ -29,6 +29,7 @@ use crate::{
     automation_engine::encode_uri_component,
     database::{Database, Param, Value as DbValue, reasons},
     express_route,
+    github_app::{self, CanvasAccess, GithubApp},
     json::Json,
     node::{AWAY, Node},
     outbound::Outbound,
@@ -101,6 +102,10 @@ pub struct Config {
     pub slack_configured: bool,
     pub github_app_enabled: bool,
     pub github_app_slug: String,
+    pub github_client_id: Option<String>,
+    pub github_client_secret: Option<String>,
+    pub github_api_url: String,
+    pub github_oauth_token_url: String,
     pub secrets_config: String,
 }
 
@@ -111,6 +116,7 @@ pub struct Connections {
     config: Config,
     secrets: SecretBox,
     outbound: Outbound,
+    github: GithubApp,
 }
 
 /// What is asked for, on a path this server may answer.
@@ -124,6 +130,11 @@ pub enum Asked {
     LinearToken,
     LinearDisconnect,
     GithubApp,
+    GithubStart(String),
+    GithubInstall(String),
+    GithubSetup,
+    GithubRepos(String),
+    GithubConnect(String),
 }
 
 /// What is asked for, when it is written as the app writes it.
@@ -187,6 +198,48 @@ pub fn asked(method: &Method, uri: &Uri) -> Option<Asked> {
         {
             Some(Asked::GithubApp)
         }
+        (&Method::POST, [api, canvases, canvas, github, app, start])
+            if literal(api, "api")
+                && literal(canvases, "canvases")
+                && literal(github, "github")
+                && literal(app, "app")
+                && literal(start, "start") =>
+        {
+            Some(Asked::GithubStart(express_route::param(canvas)?))
+        }
+        (&Method::GET, [api, canvases, canvas, github, app, install])
+            if literal(api, "api")
+                && literal(canvases, "canvases")
+                && literal(github, "github")
+                && literal(app, "app")
+                && literal(install, "install") =>
+        {
+            Some(Asked::GithubInstall(express_route::param(canvas)?))
+        }
+        (&Method::GET, [api, github, app, setup])
+            if literal(api, "api")
+                && literal(github, "github")
+                && literal(app, "app")
+                && literal(setup, "setup") =>
+        {
+            Some(Asked::GithubSetup)
+        }
+        (&Method::GET, [api, canvases, canvas, github, app, repos])
+            if literal(api, "api")
+                && literal(canvases, "canvases")
+                && literal(github, "github")
+                && literal(app, "app")
+                && literal(repos, "repos") =>
+        {
+            Some(Asked::GithubRepos(express_route::param(canvas)?))
+        }
+        (&Method::POST, [api, canvases, canvas, github])
+            if literal(api, "api")
+                && literal(canvases, "canvases")
+                && literal(github, "github") =>
+        {
+            Some(Asked::GithubConnect(express_route::param(canvas)?))
+        }
         _ => None,
     }
 }
@@ -199,13 +252,29 @@ impl Connections {
         config: Config,
     ) -> Result<Self, &'static str> {
         let secrets = SecretBox::new(&config.secrets_config)?;
+        let outbound = Outbound::new().map_err(|_| "could not build the HTTPS client")?;
+        let github = GithubApp::new(
+            Arc::clone(&database),
+            outbound.clone(),
+            github_app::Config {
+                enabled: config.github_app_enabled,
+                slug: config.github_app_slug.clone(),
+                client_id: config.github_client_id.clone(),
+                client_secret: config.github_client_secret.clone(),
+                secret: config.secret.clone(),
+                origin: config.origin.clone(),
+                api_url: config.github_api_url.clone(),
+                oauth_token_url: config.github_oauth_token_url.clone(),
+            },
+        );
         Ok(Self {
             database,
             sessions,
             node,
             config,
             secrets,
-            outbound: Outbound::new().map_err(|_| "could not build the HTTPS client")?,
+            outbound,
+            github,
         })
     }
 
@@ -275,6 +344,11 @@ impl Connections {
             Asked::LinearToken => self.linear_token(user, headers, body).await,
             Asked::LinearDisconnect => Some(self.linear_disconnect(user, headers).await),
             Asked::GithubApp => self.github_app(headers).await,
+            Asked::GithubStart(canvas) => self.github_start(user, &canvas, headers).await,
+            Asked::GithubInstall(canvas) => self.github_install(user, &canvas, headers).await,
+            Asked::GithubSetup => Some(self.github_setup(headers, uri).await),
+            Asked::GithubRepos(canvas) => self.github_repos(user, &canvas, headers, uri).await,
+            Asked::GithubConnect(canvas) => self.github_connect(user, &canvas, headers, body).await,
         }
     }
 
@@ -802,6 +876,185 @@ impl Connections {
         let json = Json::of(&value).await.ok()?;
         Some(json.answer(headers).await)
     }
+
+    /// `requireDurableCanvas` on Node: `None` leaves the request to Node,
+    /// `Some(Err)` is the refusal Node would send, `Some(Ok)` lets it through.
+    async fn github_canvas(
+        &self,
+        user: &str,
+        canvas: &str,
+        headers: &HeaderMap,
+    ) -> Option<Result<(), Response>> {
+        match self.github.durable_canvas(user, canvas).await {
+            CanvasAccess::Unavailable => None,
+            CanvasAccess::Allowed => Some(Ok(())),
+            CanvasAccess::NotFound => {
+                Some(Err(fail(headers, StatusCode::NOT_FOUND, "not found").await))
+            }
+            CanvasAccess::NoAccess => Some(Err(fail(
+                headers,
+                StatusCode::FORBIDDEN,
+                "this canvas is private — ask the owner for access",
+            )
+            .await)),
+            CanvasAccess::LinkOnly => Some(Err(fail(
+                headers,
+                StatusCode::FORBIDDEN,
+                "sync keys are managed by the owner and invited members",
+            )
+            .await)),
+        }
+    }
+
+    async fn github_start(
+        &self,
+        user: &str,
+        canvas: &str,
+        headers: &HeaderMap,
+    ) -> Option<Response> {
+        match self.github_canvas(user, canvas, headers).await? {
+            Ok(()) => {}
+            Err(response) => return Some(response),
+        }
+        if !self.github.enabled() {
+            return Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "the GitHub App is not configured",
+                )
+                .await,
+            );
+        }
+        let state = self.github.sign_find_state(canvas, user)?;
+        let url = self.github.oauth_bounce_url(&state);
+        let json = Json::of(&json!({ "url": url })).await.ok()?;
+        Some(json.changed_status(headers, StatusCode::OK).await)
+    }
+
+    async fn github_install(
+        &self,
+        user: &str,
+        canvas: &str,
+        headers: &HeaderMap,
+    ) -> Option<Response> {
+        match self.github_canvas(user, canvas, headers).await? {
+            Ok(()) => {}
+            Err(response) => return Some(response),
+        }
+        if !self.github.enabled() {
+            return Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "the GitHub App is not configured",
+                )
+                .await,
+            );
+        }
+        let state = self.github.sign_install_state(canvas, user)?;
+        let location = self.github.install_url(&state);
+        redirect(&location, headers, true, false)
+    }
+
+    async fn github_setup(&self, headers: &HeaderMap, uri: &Uri) -> Response {
+        let raw = uri.query().unwrap_or("");
+        let state = query_js_string(raw, "state");
+        let code = query_js_string(raw, "code");
+        let installation = query_js_string(raw, "installation_id");
+        let location = self.github.setup(&state, &code, &installation).await;
+        match redirect(&location, headers, true, false) {
+            Some(response) => response,
+            None => {
+                fail(
+                    headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not redirect",
+                )
+                .await
+            }
+        }
+    }
+
+    async fn github_repos(
+        &self,
+        user: &str,
+        canvas: &str,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Option<Response> {
+        match self.github_canvas(user, canvas, headers).await? {
+            Ok(()) => {}
+            Err(response) => return Some(response),
+        }
+        let pass = query_js_string(uri.query().unwrap_or(""), "pass");
+        match self.github.redeem_and_list(&pass, canvas) {
+            Some(repos) => {
+                let json = Json::of(&repos).await.ok()?;
+                Some(json.answer(headers).await)
+            }
+            None => Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "the GitHub install handoff expired — connect again",
+                )
+                .await,
+            ),
+        }
+    }
+
+    /// `POST /api/canvases/:id/github` with a pass: the pass and the grants
+    /// live in this process, and the row still belongs to Node. Anything else
+    /// (a PAT, malformed JSON) stays Node's own route.
+    async fn github_connect(
+        &self,
+        user: &str,
+        canvas: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<Response> {
+        match self.github_canvas(user, canvas, headers).await? {
+            Ok(()) => {}
+            Err(response) => return Some(response),
+        }
+        let parsed = github_body(headers, body)?;
+        let Value::Object(root) = parsed else {
+            return None;
+        };
+        let Some(Value::String(pass)) = root.get("pass") else {
+            return None;
+        };
+        let Some(grants) = self.github.redeem_install_pass(pass, canvas) else {
+            return Some(
+                fail(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    "the GitHub install handoff expired — connect again",
+                )
+                .await,
+            );
+        };
+        let mut payload = Map::new();
+        payload.insert("canvasId".into(), json!(canvas));
+        payload.insert("createdBy".into(), json!(user));
+        payload.insert("grants".into(), serde_json::to_value(&grants).ok()?);
+        for key in ["repo", "token", "branch"] {
+            if let Some(value) = root.get(key) {
+                payload.insert(key.to_owned(), value.clone());
+            }
+        }
+        match self.node.github_connect(&Value::Object(payload)).await {
+            Ok((status, value)) => {
+                let json = Json::of(&value).await.ok()?;
+                Some(json.changed_status(headers, status).await)
+            }
+            Err(error) => {
+                eprintln!("github connect left to node: {error}");
+                Some(fail(headers, StatusCode::SERVICE_UNAVAILABLE, crate::node::AWAY).await)
+            }
+        }
+    }
 }
 
 fn linear_status(
@@ -895,6 +1148,111 @@ fn json_body(headers: &HeaderMap, body: &[u8]) -> Option<Option<Value>> {
     }
     let value: Value = serde_json::from_slice(body).ok()?;
     Some(Some(value))
+}
+
+/// A JSON body as `express.json()` reads it for the connect route: gzip and
+/// deflate inflated, and JSON strings Node accepts kept (an unpaired
+/// `\uD800` escape becomes U+FFFD). `None` when the body is not JSON or
+/// cannot be read the same way, so Node answers it itself.
+fn github_body(headers: &HeaderMap, body: &[u8]) -> Option<Value> {
+    let content_type = content_type(headers)?;
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media != "application/json" || !utf8_charset(&content_type) {
+        return None;
+    }
+    let decoded = match headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+    {
+        None => body.to_vec(),
+        Some(value) if value.trim().eq_ignore_ascii_case("identity") => body.to_vec(),
+        Some(value) if value.trim().eq_ignore_ascii_case("gzip") => inflate(body, true)?,
+        Some(value) if value.trim().eq_ignore_ascii_case("deflate") => inflate(body, false)?,
+        Some(_) => return None,
+    };
+    let text = String::from_utf8_lossy(&decoded);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if text.trim().is_empty() {
+        return Some(json!({}));
+    }
+    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    serde_json::from_str(trimmed)
+        .or_else(|_| serde_json::from_str(&repair_lone_surrogates(trimmed)))
+        .ok()
+}
+
+/// `None` past the size Express allows once inflated, so Node answers its 413.
+fn inflate(body: &[u8], gzip: bool) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let limit = crate::preferences::BODY_LIMIT;
+    let reader: Box<dyn Read + '_> = if gzip {
+        Box::new(flate2::read::MultiGzDecoder::new(body))
+    } else {
+        Box::new(flate2::read::ZlibDecoder::new(body))
+    };
+    let mut out = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() <= limit).then_some(out)
+}
+
+/// JSON escaped strings with an unpaired UTF-16 surrogate are valid for
+/// `JSON.parse` but not for serde_json: turn those escapes into U+FFFD.
+fn repair_lone_surrogates(text: &str) -> String {
+    fn hex4(bytes: &[u8]) -> Option<u16> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        u16::from_str_radix(text, 16).ok()
+    }
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' && at + 1 < bytes.len() {
+            if bytes[at + 1] == b'\\' {
+                out.extend_from_slice(&bytes[at..at + 2]);
+                at += 2;
+                continue;
+            }
+            if bytes[at + 1] == b'u'
+                && at + 6 <= bytes.len()
+                && let Some(code) = hex4(&bytes[at + 2..at + 6])
+            {
+                if (0xd800..=0xdbff).contains(&code) {
+                    let paired = at + 12 <= bytes.len()
+                        && bytes[at + 6] == b'\\'
+                        && bytes[at + 7] == b'u'
+                        && hex4(&bytes[at + 8..at + 12])
+                            .is_some_and(|low| (0xdc00..=0xdfff).contains(&low));
+                    if paired {
+                        out.extend_from_slice(&bytes[at..at + 12]);
+                        at += 12;
+                        continue;
+                    }
+                    out.extend_from_slice(b"\\ufffd");
+                    at += 6;
+                    continue;
+                }
+                if (0xdc00..=0xdfff).contains(&code) {
+                    out.extend_from_slice(b"\\ufffd");
+                    at += 6;
+                    continue;
+                }
+                out.extend_from_slice(&bytes[at..at + 6]);
+                at += 6;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 /// `req.body?.desktop === true` after `express.json()`.
@@ -1203,7 +1561,7 @@ fn form_encode(input: &str) -> String {
     out
 }
 
-fn form_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+pub(crate) fn form_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     pairs
         .into_iter()
         .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
@@ -1243,6 +1601,36 @@ fn callback_query(raw: &str) -> Vec<(String, String)> {
             value.map(|value| (key, value))
         })
         .collect()
+}
+
+/// `String(req.query[key] ?? '')` as Express (qs) gives it: repeated keys
+/// become an array joined by commas, a nested object is "[object Object]".
+fn query_js_string(raw: &str, key: &str) -> String {
+    let mut values: Vec<String> = Vec::new();
+    let mut nested = 0_usize;
+    let base = format!("{key}[");
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = match pair.split_once('=') {
+            Some((name, value)) => (form_decode(name), form_decode(value)),
+            None => (form_decode(pair), String::new()),
+        };
+        if name == key || name == format!("{key}[]") {
+            values.push(value);
+        } else if name.starts_with(&base) {
+            nested += 1;
+        }
+    }
+    if nested > 0 {
+        if values.is_empty() {
+            return "[object Object]".to_owned();
+        }
+        if nested == 1 {
+            values.push("[object Object]".to_owned());
+        } else {
+            values.extend((0..nested).map(|_| "[object Object]".to_owned()));
+        }
+    }
+    values.join(",")
 }
 
 fn form_decode(input: &str) -> String {
@@ -1288,7 +1676,7 @@ enum Accepted {
     None,
 }
 
-fn redirect(
+pub(crate) fn redirect(
     location: &str,
     headers: &HeaderMap,
     compression: bool,
