@@ -463,7 +463,6 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
     const runs = tx.select({ id: t.runs.id }).from(t.runs).where(eq(t.runs.canvasId, canvasId))
     await tx.delete(t.runEvents).where(inArray(t.runEvents.runId, runs))
     await tx.delete(t.runs).where(eq(t.runs.canvasId, canvasId))
-    await tx.delete(t.runFrames).where(eq(t.runFrames.canvasId, canvasId))
     await tx.delete(t.modelDuels).where(eq(t.modelDuels.canvasId, canvasId))
     await tx.delete(t.frameDevTasks).where(eq(t.frameDevTasks.canvasId, canvasId))
     await tx.delete(t.githubConnections).where(eq(t.githubConnections.canvasId, canvasId))

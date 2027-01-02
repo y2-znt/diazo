@@ -27,6 +27,7 @@ pub mod canvas_owner;
 mod canvas_review_edits;
 pub mod canvas_reviews;
 pub mod canvas_route;
+pub mod canvas_run_frames;
 pub mod canvas_runs;
 pub mod canvas_runs_routes;
 mod canvas_state;

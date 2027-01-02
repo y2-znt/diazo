@@ -5,6 +5,7 @@ import { blockWrite, writeSlot, writesSealed } from './db/writeLog.ts'
 import { runFrames as table } from './db/schema.ts'
 import { store } from './store.ts'
 import { env } from './env.ts'
+import { removeRunFramesInRust, saveRunFrameInRust } from './rustOwned.ts'
 import * as runs from './runs.ts'
 import type { Frame, ServerMessage } from '../shared/types.ts'
 import { FRAME_REVIEWS, isWorkOver, type FrameReview, type PendingFrames, type RunFrame } from '../shared/runs.ts'
@@ -102,6 +103,7 @@ export const runFrameDeps = {
   now: () => Date.now(),
   save: async (record: RunFrameRecord) => {
     if (!hasDb()) return
+    if (env.CANVAS_OWNER === 'rust') return saveRunFrameInRust(record)
     const row = toRow(record)
     await db
       .insert(table)
@@ -110,6 +112,7 @@ export const runFrameDeps = {
   },
   remove: async (runId: string, frameIds: readonly string[]) => {
     if (!hasDb()) return
+    if (env.CANVAS_OWNER === 'rust') return removeRunFramesInRust(runId, frameIds)
     await db.delete(table).where(and(eq(table.runId, runId), inArray(table.frameId, [...frameIds])))
   },
   load: async (runIds: readonly string[]): Promise<RunFrameRecord[]> => {

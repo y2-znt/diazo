@@ -104,6 +104,16 @@ export async function controlWorkersInRust(
   await askRustJson<void>('POST', '/internal/agent-jobs/control', message)
 }
 
+/** A `run_frames` record Node's registry holds, written by Rust in owner mode. */
+export function saveRunFrameInRust(record: unknown): Promise<void> {
+  return askRustJson<void>('POST', '/internal/run-frames/save', record)
+}
+
+/** Frames whose `run_frames` records Node dropped, removed by Rust in owner mode. */
+export function removeRunFramesInRust(runId: string, frameIds: readonly string[]): Promise<void> {
+  return askRustJson<void>('POST', '/internal/run-frames/remove', { runId, frameIds })
+}
+
 type ModelAccountChange =
   | { op: 'save' | 'pick' | 'createCustom' | 'editCustom'; data: Record<string, unknown> }
   | { op: 'disconnect'; kind: string }
