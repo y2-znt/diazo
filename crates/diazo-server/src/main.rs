@@ -444,6 +444,13 @@ async fn serve_http() -> Result<(), Failure> {
                                         .unwrap_or_else(|| {
                                             "https://api.linear.app/graphql".to_owned()
                                         }),
+                                    linear_token_url: variable("LINEAR_TOKEN_URL")?
+                                        .filter(|url| !url.is_empty())
+                                        .unwrap_or_else(|| {
+                                            "https://api.linear.app/oauth/token".to_owned()
+                                        }),
+                                    linear_client_id: variable("LINEAR_CLIENT_ID")?,
+                                    linear_client_secret: variable("LINEAR_CLIENT_SECRET")?,
                                     linear_configured: configured(&[
                                         "LINEAR_CLIENT_ID",
                                         "LINEAR_CLIENT_SECRET",
