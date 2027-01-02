@@ -194,7 +194,20 @@ describe.skipIf(!binary)('Node and Rust run the same Linear agent OAuth', () => 
           if (kind === 'string-expiry') {
             return reply(200, { access_token: 'a', refresh_token: 'r', expires_in: '3600' })
           }
+          if (kind === 'huge-expiry') {
+            return reply(200, {
+              access_token: `access:${kind}:${orgId}`,
+              refresh_token: 'refresh',
+              expires_in: 1e300,
+            })
+          }
           orgNames.set(orgId, orgName)
+          if (kind === 'gone') {
+            void database.pg
+              .query('delete from "user" where email = $1', [orgName])
+              .then(() => reply(200, { access_token: `access:ok:${orgId}`, refresh_token: 'r', expires_in: 60 }))
+            return
+          }
           return reply(200, {
             access_token: `access:${kind}:${orgId}`,
             refresh_token: `refresh:${kind}:${orgId}`,
@@ -516,6 +529,7 @@ describe.skipIf(!binary)('Node and Rust run the same Linear agent OAuth', () => 
       ['zero-expiry:org-err:Err', 'Linear authorization expired or was rejected. Reinstall the agent.'],
       ['string-expiry:org-err:Err', 'Linear authorization expired or was rejected. Reinstall the agent.'],
       ['drop:org-err:Err', 'Could not reach Linear. Try connecting again.'],
+      ['huge-expiry:org-err:Err', 'Could not install the Linear agent.'],
       ['g401:org-err:Err', 'Linear rejected this key. Reconnect with a valid key that has read access.'],
       ['g403:org-err:Err', 'Linear rejected this key. Reconnect with a valid key that has read access.'],
       ['gauth:org-err:Err', 'Linear rejected this key. Reconnect with a valid key that has read access.'],
@@ -538,6 +552,26 @@ describe.skipIf(!binary)('Node and Rust run the same Linear agent OAuth', () => 
       expect(writtenBy(rustAnswer), code).toBe('rust')
     }
     expect(await installation(owner.id)).toBeUndefined()
+  })
+
+  it('refuses an expired state and keeps nothing for an account deleted meanwhile', async () => {
+    for (const [port, side] of [
+      [node.port, 'node'],
+      [rust.port, 'rust'],
+    ] as const) {
+      const late = await person(`linear-late-${side}@test.dev`)
+      const { state } = await start(port, late.client)
+      await database.pg.query('update linear_oauth_states set expires_at = 1 where hash = $1', [hash(state)])
+      const expired = await callback(port, late.client, state, `ok:org-late-${side}:Late`)
+      expect(expired.headers.location).toBe(errorLocation('The Linear handoff expired. Start the installation again.'))
+      expect(await installation(late.id)).toBeUndefined()
+
+      const email = `linear-gone-${side}@test.dev`
+      const gone = await person(email)
+      const answer = await install(port, gone.client, `gone:org-gone-${side}:${email}`)
+      expect(answer.headers.location).toBe(errorLocation('Could not install the Linear agent.'))
+      expect(await installation(gone.id)).toBeUndefined()
+    }
   })
 
   it('completes a desktop round trip under its own session and refuses another account', async () => {

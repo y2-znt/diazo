@@ -221,7 +221,7 @@ impl LinearOAuth {
         Ok(Tokens {
             access_token: access_token.unwrap_or_default().to_owned(),
             refresh_token: refresh_token.unwrap_or_default().to_owned(),
-            expires_at: now_ms() + (expires_in.unwrap_or_default() * 1000.0) as i64,
+            expires_at: now_ms().saturating_add((expires_in.unwrap_or_default() * 1000.0) as i64),
         })
     }
 
@@ -304,58 +304,8 @@ fn parse_body(bytes: &[u8]) -> Value {
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&repair_surrogates(text)))
+        .or_else(|_| serde_json::from_str(&crate::connections::repair_lone_surrogates(text)))
         .unwrap_or(Value::Null)
-}
-
-fn repair_surrogates(text: &str) -> String {
-    fn hex4(bytes: &[u8]) -> Option<u16> {
-        let text = std::str::from_utf8(bytes).ok()?;
-        u16::from_str_radix(text, 16).ok()
-    }
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'\\' && at + 1 < bytes.len() {
-            if bytes[at + 1] == b'\\' {
-                out.extend_from_slice(&bytes[at..at + 2]);
-                at += 2;
-                continue;
-            }
-            if bytes[at + 1] == b'u'
-                && at + 6 <= bytes.len()
-                && let Some(code) = hex4(&bytes[at + 2..at + 6])
-            {
-                if (0xd800..=0xdbff).contains(&code) {
-                    let paired = at + 12 <= bytes.len()
-                        && bytes[at + 6] == b'\\'
-                        && bytes[at + 7] == b'u'
-                        && hex4(&bytes[at + 8..at + 12])
-                            .is_some_and(|low| (0xdc00..=0xdfff).contains(&low));
-                    if paired {
-                        out.extend_from_slice(&bytes[at..at + 12]);
-                        at += 12;
-                        continue;
-                    }
-                    out.extend_from_slice(b"\\ufffd");
-                    at += 6;
-                    continue;
-                }
-                if (0xdc00..=0xdfff).contains(&code) {
-                    out.extend_from_slice(b"\\ufffd");
-                    at += 6;
-                    continue;
-                }
-                out.extend_from_slice(&bytes[at..at + 6]);
-                at += 6;
-                continue;
-            }
-        }
-        out.push(bytes[at]);
-        at += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 fn valid_code_list(value: &Value) -> bool {
