@@ -93,13 +93,13 @@ async function finishOrExplain(id: string, oauth: OAuthConnect, userId: string, 
 }
 
 /** The round trips whose state or row Rust writes: Node leaves them alone while Rust is away. */
-const RUST_ROUND_TRIPS = new Set(['meta', 'slack'])
+const RUST_ROUND_TRIPS = new Set(['meta', 'linear', 'slack'])
 
 for (const [id, oauth] of oauthConnections) {
   /* `desktop: true` marks the state so the provider's redirect is relayed
      back to the app instead of finishing in the browser */
   integrationsRouter.post(`/${id}/start`, async (req, res, next) => {
-    if (id === 'slack' && connectionsAway())
+    if ((id === 'linear' || id === 'slack') && connectionsAway())
       return void res.status(503).json({ error: 'the server is not available, try again' })
     try {
       const url = await oauth.start(req.user!.id)

@@ -226,6 +226,7 @@ import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
 import * as github from './github.ts'
 import * as githubApp from './githubApp.ts'
+import { LinearError } from './linear/client.ts'
 import { SlackError } from './slack/client.ts'
 import { seed } from './seed.ts'
 import * as allowance from './allowance.ts'
@@ -878,6 +879,35 @@ if (versionsFile) {
       res.status(204).end()
     } catch (error) {
       next(error)
+    }
+  })
+  /* DIA-65: Rust exchanged the Linear OAuth code and read the identity; Node
+     owns `linear_installations`, seals its tokens and undoes a vanished account. */
+  app.post('/internal/integrations/linear/install', express.json({ limit: '1mb' }), async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    const body = (req.body ?? {}) as {
+      userId?: unknown
+      organizationId?: unknown
+      appUserId?: unknown
+      name?: unknown
+      accessToken?: unknown
+      refreshToken?: unknown
+      expiresAt?: unknown
+    }
+    try {
+      const { saveInstallation } = await import('./linear/oauth.ts')
+      await saveInstallation(String(body.userId ?? ''), {
+        organizationId: String(body.organizationId ?? ''),
+        appUserId: String(body.appUserId ?? ''),
+        name: String(body.name ?? ''),
+        accessToken: String(body.accessToken ?? ''),
+        refreshToken: String(body.refreshToken ?? ''),
+        expiresAt: Number(body.expiresAt ?? 0),
+      })
+      res.json({ ok: true })
+    } catch (error) {
+      if (error instanceof LinearError) return void res.status(error.status).json({ error: error.message })
+      res.status(500).json({ error: 'Could not install the Linear agent.' })
     }
   })
   app.post('/internal/users/:user/slack-agent/disconnect', async (req, res, next) => {
@@ -5906,6 +5936,7 @@ const listen = (ready: () => void) => {
     META_APP_SECRET: env.META_APP_SECRET,
     META_API_URL: env.META_API_URL,
     LINEAR_API_URL: env.LINEAR_API_URL,
+    LINEAR_TOKEN_URL: env.LINEAR_TOKEN_URL,
     LINEAR_CLIENT_ID: env.LINEAR_CLIENT_ID,
     LINEAR_CLIENT_SECRET: env.LINEAR_CLIENT_SECRET,
     LINEAR_WEBHOOK_SECRET: env.LINEAR_WEBHOOK_SECRET,
