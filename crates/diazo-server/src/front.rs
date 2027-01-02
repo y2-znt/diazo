@@ -33,6 +33,8 @@ use hyper_util::{
 use serde::Serialize;
 use tokio::io::copy_bidirectional;
 
+use crate::webhook_outbound::WebhookOutbound;
+
 use crate::{
     agent_default::{self, AgentDefault},
     agent_keys::{self, AgentKeys},
@@ -131,6 +133,7 @@ pub struct Parts {
     pub job_host: Option<Arc<JobHost>>,
     pub rooms: Option<Arc<Rooms>>,
     pub mail: Option<Mail>,
+    pub webhooks: Option<WebhookOutbound>,
     pub connections: Option<Connections>,
     pub service_webhooks: Option<ServiceWebhooks>,
     pub preferences: Option<Preferences>,
@@ -273,6 +276,17 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.mail.is_some() {
         router = router.route("/internal/mail", post(mail_send));
+    }
+    if front.parts.webhooks.is_some() {
+        router = router
+            .route(
+                "/internal/webhooks/screen",
+                post(webhook_screen).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+            )
+            .route(
+                "/internal/webhooks/post",
+                post(webhook_post).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+            );
     }
     if front.parts.session_writes.is_some() {
         router = router.route("/internal/session/writes", post(session_write));
@@ -449,7 +463,10 @@ async fn owner_emit(
     let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    if !matches!(msg["type"].as_str(), Some("status" | "frame:streaming")) {
+    if !matches!(
+        msg["type"].as_str(),
+        Some("status" | "frame:streaming" | "run" | "run:event" | "run:frame")
+    ) {
         return StatusCode::BAD_REQUEST;
     }
     match owner
@@ -1036,6 +1053,20 @@ async fn mail_send(State(front): State<Front>, headers: HeaderMap, body: Bytes) 
         return StatusCode::NOT_FOUND.into_response();
     };
     mail.send(&headers, &body).await
+}
+
+async fn webhook_screen(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(webhooks) = &front.parts.webhooks else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    webhooks.screen(&headers, &body).await
+}
+
+async fn webhook_post(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(webhooks) = &front.parts.webhooks else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    webhooks.post(&headers, &body).await
 }
 
 /// `verifyAgentKey` on Node, when an agent comes with this key.
