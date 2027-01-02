@@ -50,6 +50,7 @@ use diazo_server::{
     service_webhooks::{Config as ServiceWebhooksConfig, ServiceWebhooks},
     session::{Sessions, Settings},
     session_writes::SessionWrites,
+    slack_api::{Config as SlackApiConfig, SlackApi},
     web::Web,
     webhook_outbound::WebhookOutbound,
     workspaces::Workspaces,
@@ -417,6 +418,14 @@ async fn serve_http() -> Result<(), Failure> {
                         versions.clone(),
                         allow_private_webhooks,
                     )?);
+                    let slack_api = Some(SlackApi::new(
+                        versions.clone(),
+                        SlackApiConfig {
+                            api_url: variable("SLACK_API_URL")?
+                                .filter(|url| !url.is_empty())
+                                .unwrap_or_else(|| "https://slack.com/api".to_owned()),
+                        },
+                    )?);
                     let connections = core
                         .as_ref()
                         .map(|core| -> Result<Connections, Failure> {
@@ -512,6 +521,7 @@ async fn serve_http() -> Result<(), Failure> {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
                         mail: Some(mail),
+                        slack_api,
                         webhooks,
                         connections,
                         service_webhooks,

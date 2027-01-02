@@ -67,6 +67,7 @@ use crate::{
     service_webhooks::{self, ServiceWebhooks},
     session::Sessions,
     session_writes::SessionWrites,
+    slack_api::SlackApi,
     web::Web,
     workspaces::{self, Workspaces},
 };
@@ -132,6 +133,7 @@ pub struct Parts {
     pub job_host: Option<Arc<JobHost>>,
     pub rooms: Option<Arc<Rooms>>,
     pub mail: Option<Mail>,
+    pub slack_api: Option<SlackApi>,
     pub webhooks: Option<WebhookOutbound>,
     pub connections: Option<Connections>,
     pub service_webhooks: Option<ServiceWebhooks>,
@@ -275,6 +277,17 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.mail.is_some() {
         router = router.route("/internal/mail", post(mail_send));
+    }
+    if front.parts.slack_api.is_some() {
+        router = router
+            .route(
+                "/internal/slack/api",
+                post(slack_api_call).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+            )
+            .route(
+                "/internal/slack/response",
+                post(slack_api_response).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+            );
     }
     if front.parts.webhooks.is_some() {
         router = router
@@ -993,6 +1006,26 @@ async fn mail_send(State(front): State<Front>, headers: HeaderMap, body: Bytes) 
         return StatusCode::NOT_FOUND.into_response();
     };
     mail.send(&headers, &body).await
+}
+
+/// `slackApi` and `postToResponseUrl` on Node, when Rust is in front: the
+/// Slack HTTP request is Rust's.
+async fn slack_api_call(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(slack) = &front.parts.slack_api else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    slack.api(&headers, &body).await
+}
+
+async fn slack_api_response(
+    State(front): State<Front>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(slack) = &front.parts.slack_api else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    slack.response(&headers, &body).await
 }
 
 async fn webhook_screen(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {
