@@ -64,6 +64,7 @@ pub mod session_writes;
 pub mod slack_api;
 mod slack_oauth;
 pub mod web;
+pub mod webhook_outbound;
 mod websocket;
 pub mod workspaces;
 

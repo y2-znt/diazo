@@ -297,6 +297,49 @@ fn broadcast(people: &[Member], msg: &Value, exclude: Option<&Value>) {
         p.peer.post(Mail::Message(message.clone()));
     }
 }
+
+/// The same message without the cost a run spent, as Node's runCost.ts does:
+/// the top-level `costUsd` of a run, and the `costUsd` of a usage event.
+fn without_cost(msg: &Value) -> Option<Value> {
+    let mut out = msg.clone();
+    match msg["type"].as_str()? {
+        "run" => {
+            let run = out.get_mut("run")?.as_object_mut()?;
+            run.remove("costUsd")?;
+            Some(out)
+        }
+        "run:event" => {
+            if msg["event"]["type"].as_str() != Some("usage") {
+                return None;
+            }
+            let event = out.get_mut("event")?;
+            let payload = event.get_mut("payload")?.as_object_mut()?;
+            payload.remove("costUsd")?;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn broadcast_run(people: &[Member], msg: &Value) {
+    let Some(priceless) = without_cost(msg) else {
+        broadcast(people, msg, None);
+        return;
+    };
+    let full = Arc::new(wire(msg));
+    let lean = Arc::new(wire(&priceless));
+    for p in people {
+        if p.guest {
+            continue;
+        }
+        let message = if p.role.allows(Role::Edit) {
+            Arc::clone(&full)
+        } else {
+            Arc::clone(&lean)
+        };
+        p.peer.post(Mail::Message(message));
+    }
+}
 fn build() -> &'static str {
     use sha1::{Digest, Sha1};
     static BUILD: OnceLock<String> = OnceLock::new();
@@ -403,7 +446,12 @@ impl Room {
                 None
             }
             Action::Emit(msg) => {
-                broadcast(&lock(&self.people), &msg, None);
+                let people = lock(&self.people);
+                if matches!(msg["type"].as_str(), Some("run" | "run:event")) {
+                    broadcast_run(&people, &msg);
+                } else {
+                    broadcast(&people, &msg, None);
+                }
                 None
             }
             Action::FrameStatuses {
