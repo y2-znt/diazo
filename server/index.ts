@@ -5923,6 +5923,7 @@ const listen = (ready: () => void) => {
     SMTP_PASS: env.SMTP_PASS,
     SMTP_SECURE: env.SMTP_SECURE ? '1' : '',
     EMAIL_FROM: env.EMAIL_FROM,
+    WEBHOOK_ALLOW_PRIVATE_URLS: env.WEBHOOK_ALLOW_PRIVATE_URLS ? 'true' : '',
     NODE_ENV,
     BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
     CANVAS_VERSIONS_FILE: versionsFile,
