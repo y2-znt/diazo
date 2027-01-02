@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import express, { type Request, type Response, type Router } from 'express'
 import type Anthropic from '@anthropic-ai/sdk'
 import { CallToolRequestSchema, isJSONRPCRequest } from '@modelcontextprotocol/sdk/types.js'
-import { and, eq, inArray, isNull, lt, ne, notInArray, or, type SQL } from 'drizzle-orm'
+import { and, eq, inArray, isNull, lt, ne, notInArray, or } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import type { AgentRunOutcome } from '../shared/agentRuns.ts'
 import { roleAllows } from '../shared/canvasRole.ts'
@@ -45,7 +45,18 @@ import {
 } from './resident.ts'
 import { agentRunner } from './residentRunner.ts'
 import { getAccount, withFreshToken } from './modelAccounts.ts'
-import { ModelAccountsUnavailable } from './rustOwned.ts'
+import {
+  ModelAccountsUnavailable,
+  clearAgentJobsInRust,
+  closeAgentJobInRust,
+  closeAgentRunJobsInRust,
+  closeEndedAgentJobsInRust,
+  deleteAgentJobInRust,
+  purgeAgentJobsInRust,
+  rustOwnsJobs,
+  writeAgentJobInRust,
+  type AgentJobFields,
+} from './rustOwned.ts'
 import * as runFrames from './runFrames.ts'
 import { serveRunTools, type RunToolAnswer, type RunToolCall } from './runMcp.ts'
 import { LEASE_MS, timeoutReason } from './runner.ts'
@@ -149,6 +160,51 @@ const opening = new Map<string, Promise<OpenAnswer>>()
 const openingCanvas = new Set<string>()
 let draining = false
 
+/* ---- the access rows: Rust writes them when it owns the job host ---- */
+
+async function closeJob(id: string, now = Date.now()): Promise<void> {
+  if (rustOwnsJobs()) return closeAgentJobInRust(id, now)
+  await db
+    .update(agentJobs)
+    .set({ endedAt: now, state: null, lastCall: null })
+    .where(and(eq(agentJobs.id, id), isNull(agentJobs.endedAt)))
+}
+
+async function closeRunJobs(runId: string, exceptId?: string, now = Date.now()): Promise<void> {
+  if (rustOwnsJobs()) return closeAgentRunJobsInRust(runId, exceptId, now)
+  await db
+    .update(agentJobs)
+    .set({ endedAt: now, state: null, lastCall: null })
+    .where(
+      and(
+        exceptId ? and(eq(agentJobs.runId, runId), ne(agentJobs.id, exceptId)) : eq(agentJobs.runId, runId),
+        isNull(agentJobs.endedAt),
+      ),
+    )
+}
+
+async function closeEndedRunJobs(now = Date.now()): Promise<void> {
+  if (rustOwnsJobs()) return closeEndedAgentJobsInRust(now)
+  const over = db
+    .select({ id: runsTable.id })
+    .from(runsTable)
+    .where(notInArray(runsTable.state, ['queued', 'running']))
+  await db
+    .update(agentJobs)
+    .set({ endedAt: now, state: null, lastCall: null })
+    .where(and(inArray(agentJobs.runId, over), isNull(agentJobs.endedAt)))
+}
+
+async function deleteJob(id: string): Promise<void> {
+  if (rustOwnsJobs()) return deleteAgentJobInRust(id)
+  await db.delete(agentJobs).where(eq(agentJobs.id, id))
+}
+
+async function purgeJobs(before: number, createdBefore: number): Promise<void> {
+  if (rustOwnsJobs()) return purgeAgentJobsInRust(before, createdBefore)
+  await db.delete(agentJobs).where(or(lt(agentJobs.endedAt, before), lt(agentJobs.createdAt, createdBefore)))
+}
+
 /* ---- access ---- */
 
 function sameToken(token: string, hash: string): boolean {
@@ -192,7 +248,7 @@ async function jobFor(row: JobRow): Promise<Live> {
     if (await askerMay(job)) return job
     await refuseAsker(job)
   } else if (job) leave(job)
-  else await closeAccess(eq(agentJobs.id, row.id))
+  else await closeJob(row.id)
   throw new Refused(410)
 }
 
@@ -205,7 +261,7 @@ function open(row: JobRow): Promise<OpenAnswer> {
   const answer = (async () => {
     const opened = await openOnce(row)
     /* nothing to work: the access is of no use, and the next try has its own */
-    if (opened.status !== 'job' && !live.has(row.id)) await db.delete(agentJobs).where(eq(agentJobs.id, row.id))
+    if (opened.status !== 'job' && !live.has(row.id)) await deleteJob(row.id)
     return opened
   })().finally(() => {
     opening.delete(row.id)
@@ -238,7 +294,7 @@ async function openOnce(row: JobRow): Promise<OpenAnswer> {
       const session = openSession(claimed.claim)
       const job = track({ row, session, model: claimed.model, tools: [], release })
       release = () => {}
-      await closeAccess(and(eq(agentJobs.runId, run.id), ne(agentJobs.id, row.id)))
+      await closeRunJobs(run.id, row.id)
       return await jobAnswer(job)
     }
     if (claimed.status === 'web-only') {
@@ -397,7 +453,7 @@ async function finish(job: Live): Promise<void> {
       if (!(err instanceof WriteLost)) throw err
       console.error(`[jobs] a part of run ${job.runId} is lost:`, loggable(err))
     })
-    await closeAccess(eq(agentJobs.id, job.id))
+    await closeJob(job.id)
   } catch (err) {
     job.finishing ??= setTimeout(() => {
       delete job.finishing
@@ -410,14 +466,6 @@ async function finish(job: Live): Promise<void> {
   unfollow(job.id)
 }
 
-/** Close these accesses: what they kept of the run goes at once. */
-async function closeAccess(which: SQL | undefined): Promise<void> {
-  await db
-    .update(agentJobs)
-    .set({ endedAt: Date.now(), state: null, lastCall: null })
-    .where(and(which, isNull(agentJobs.endedAt)))
-}
-
 /** Close what nobody closed: the run ended while this process was down or
  *  starting, and its worker is gone too. Then delete the rows nobody can use:
  *  closed for a day, or given longer ago than that and any run may take (its
@@ -425,18 +473,21 @@ async function closeAccess(which: SQL | undefined): Promise<void> {
 async function purge(): Promise<void> {
   /* the runs this start ended are in the database first */
   await runs.flushRuns()
-  const over = db
-    .select({ id: runsTable.id })
-    .from(runsTable)
-    .where(notInArray(runsTable.state, ['queued', 'running']))
-  await closeAccess(inArray(agentJobs.runId, over))
-  const before = Date.now() - KEEP_CLOSED_MS
-  await db
-    .delete(agentJobs)
-    .where(or(lt(agentJobs.endedAt, before), lt(agentJobs.createdAt, before - env.DOOP_RUN_TIMEOUT_MS)))
+  const now = Date.now()
+  await closeEndedRunJobs(now)
+  const before = now - KEEP_CLOSED_MS
+  await purgeJobs(before, before - env.DOOP_RUN_TIMEOUT_MS)
 }
 
 async function write(job: Live, fields: Partial<typeof agentJobs.$inferInsert>): Promise<void> {
+  if (rustOwnsJobs()) {
+    const patch: AgentJobFields = {}
+    if ('state' in fields) patch.state = fields.state
+    if ('lastCall' in fields) patch.lastCall = fields.lastCall
+    if (typeof fields.progress === 'number') patch.progress = fields.progress
+    await writeAgentJobInRust(job.id, patch)
+    return
+  }
   await db
     .update(agentJobs)
     .set(fields)
@@ -738,7 +789,7 @@ export function followJobs(): () => void {
     if (job?.settled) return
     if (job) leave(job)
     dismissWorker(run.id)
-    closeAccess(eq(agentJobs.runId, run.id)).catch(report)
+    closeRunJobs(run.id).catch(report)
   })
   return () => {
     clearInterval(purging)
@@ -748,6 +799,7 @@ export function followJobs(): () => void {
 
 /** Inline, no worker has access to anything: whatever separate mode left goes. */
 export async function forgetJobs(): Promise<void> {
+  if (rustOwnsJobs()) return clearAgentJobsInRust()
   await db.delete(agentJobs)
 }
 

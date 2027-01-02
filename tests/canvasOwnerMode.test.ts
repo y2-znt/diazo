@@ -118,6 +118,32 @@ describe('CANVAS_OWNER mode', () => {
     }
   })
 
+  it('refuses separate workers with CANVAS_OWNER=rust on Node and in the worker', async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), 'diazo-owner-worker-'))
+    try {
+      const env = {
+        PATH: process.env.PATH ?? '',
+        HOME: process.env.HOME ?? '',
+        NODE_ENV: 'development',
+        CANVAS_OWNER: 'rust',
+        DOOP_AGENT_RUNNER: 'separate',
+        RUST_SERVER_BIN: '/bin/true',
+        DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x',
+        BETTER_AUTH_SECRET: 'x',
+        BETTER_AUTH_URL: 'http://localhost:4400',
+        POSTHOG_KEY: '',
+      }
+      const node = await run(process.execPath, ['--import', TSX, path.resolve('server/index.ts')], env, cwd)
+      expect(node.code).not.toBe(0)
+      expect(node.output).toContain('DOOP_AGENT_RUNNER=separate is not supported with CANVAS_OWNER=rust yet')
+      const worker = await run(process.execPath, ['--import', TSX, path.resolve('server/worker.ts')], env, cwd)
+      expect(worker.code).not.toBe(0)
+      expect(worker.output).toContain('DOOP_AGENT_RUNNER=separate is not supported with CANVAS_OWNER=rust yet')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(!rustBinary())('refuses an invalid CANVAS_OWNER or missing pieces when Rust starts', async () => {
     const binary = path.resolve(rustBinary()!)
     const cwd = mkdtempSync(path.join(tmpdir(), 'diazo-owner-rust-'))

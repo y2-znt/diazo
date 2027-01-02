@@ -9,7 +9,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   activity: 'node',
   agent_defaults: 'rust',
   agent_feedback: 'node',
-  agent_jobs: 'node',
+  agent_jobs: 'rust',
   agent_keys: 'rust',
   agent_preferences: 'rust',
   agent_runs: 'node',
@@ -168,6 +168,7 @@ export const NODE_WITHOUT_RUST: string[] = [
   'integrations in server/linear/connection.ts',
   'acp_agent_preferences in server/acpAgentPreferences.ts',
   'agent_defaults in server/agentDefaults.ts',
+  'agent_jobs in server/jobHost.ts',
   'agent_keys in server/agentKeys.ts',
   'agent_preferences in server/agentPreferences.ts',
   'automation_approvals in server/automations.ts',
@@ -180,6 +181,9 @@ export const NODE_WITHOUT_RUST: string[] = [
   'workspace_members in server/workspaces.ts',
   'workspaces in server/workspaces.ts',
 ]
+
+/** The worker claims its own access row directly by contract (docs/runs.md, Modes); the web host asks Rust. */
+export const NODE_WORKER_ROWS: string[] = ['agent_jobs in server/jobClient.ts']
 
 /** Node's account deletion changes Rust-owned settings and workspaces in the same transaction (ADR 0021). */
 export const NODE_ACCOUNT_DELETION: string[] = [

@@ -135,6 +135,44 @@ impl Node {
         Ok(self.client.request(request).await?)
     }
 
+    /// Forward a request to an internal Node route, with the headers a worker
+    /// sent along (`/internal/...`, ADR 0017). Used by the job host until the
+    /// session lives in Rust (DIA-212).
+    pub(crate) async fn forward_internal(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> Result<Response<Incoming>, Failure> {
+        let mut builder = Request::builder().method(method.clone()).uri(format!(
+            "{}/{}",
+            self.origin,
+            path.trim_start_matches('/')
+        ));
+        for (name, value) in headers.iter() {
+            let lower = name.as_str();
+            let skipped = lower.eq_ignore_ascii_case("host")
+                || lower.eq_ignore_ascii_case("connection")
+                || lower.eq_ignore_ascii_case("content-length")
+                || lower.eq_ignore_ascii_case("transfer-encoding")
+                || lower.eq_ignore_ascii_case("accept-encoding")
+                || lower.eq_ignore_ascii_case("upgrade")
+                || lower.eq_ignore_ascii_case("te")
+                || lower.eq_ignore_ascii_case("trailer")
+                || lower.eq_ignore_ascii_case("proxy-authorization")
+                || lower.eq_ignore_ascii_case("proxy-authenticate")
+                || lower.eq_ignore_ascii_case("x-diazo-secret");
+            if skipped {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
+        builder = builder.header(SECRET, secret_in(&self.versions)?);
+        let request = builder.body(Body::from(body))?;
+        Ok(self.client.request(request).await?)
+    }
+
     /// Node's room for a canvas hears the messages Rust committed, in order,
     /// while the room still lives on Node (DIA-60-3). A stack's frames travel
     /// together in one request.

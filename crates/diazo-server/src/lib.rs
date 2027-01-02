@@ -41,6 +41,7 @@ pub mod fresh;
 pub mod front;
 mod github_app;
 pub mod history;
+pub mod job_host;
 mod jsjson;
 pub mod json;
 pub mod local_agents;

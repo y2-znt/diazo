@@ -36,6 +36,7 @@ use diazo_server::{
     database::Database,
     front::Parts,
     history::History,
+    job_host::JobHost,
     local_agents::LocalAgents,
     mail::{Config as MailConfig, Mail},
     mcp_connections::McpConnections,
@@ -481,6 +482,14 @@ async fn serve_http() -> Result<(), Failure> {
                             },
                         ))
                     };
+                    let job_host = match &core {
+                        Some(core) => Some(Arc::new(JobHost::new(
+                            Arc::clone(&core.database),
+                            Arc::clone(&node),
+                            variable("DOOP_AGENT_RUNNER")?.as_deref() == Some("separate"),
+                        ))),
+                        None => None,
+                    };
                     Parts {
                         strict_canvas: owner_mode,
                         rooms: Some(rooms),
@@ -503,6 +512,7 @@ async fn serve_http() -> Result<(), Failure> {
                         card_routes,
                         feedback_routes,
                         run_routes,
+                        job_host,
                         canvas_access: canvas_access.clone(),
                         canvases,
                         preferences: core.as_ref().map(|core| {

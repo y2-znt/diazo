@@ -20,6 +20,12 @@ if (env.DOOP_AGENT_RUNNER !== 'separate') {
   console.error('[worker] DOOP_AGENT_RUNNER is not `separate`: the web process runs the agent itself.')
   process.exit(1)
 }
+if (env.CANVAS_OWNER === 'rust') {
+  console.error(
+    '[worker] DOOP_AGENT_RUNNER=separate is not supported with CANVAS_OWNER=rust yet: keep DOOP_AGENT_RUNNER=inline.',
+  )
+  process.exit(1)
+}
 
 const webUrl = env.DOOP_WEB_URL ?? `http://127.0.0.1:${env.PORT}`
 await initDb({ migrate: false })
