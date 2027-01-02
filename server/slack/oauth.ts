@@ -70,20 +70,16 @@ async function exchange(code: string) {
   return result.data
 }
 
-export async function finishInstall(userId: string, state: string, code: string) {
-  if (!agentEnabled()) throw new SlackError('The Slack agent is not configured.', 400)
-  const [roundTrip] = await db
-    .delete(slackOAuthStates)
-    .where(
-      and(
-        eq(slackOAuthStates.hash, hash(state)),
-        eq(slackOAuthStates.userId, userId),
-        gt(slackOAuthStates.expiresAt, Date.now()),
-      ),
-    )
-    .returning()
-  if (!roundTrip || !code) throw new SlackError('The Slack handoff expired. Start the installation again.', 400)
-  const grant = await exchange(code)
+export interface SlackGrant {
+  access_token: string
+  bot_user_id: string
+  team: { id: string; name: string }
+}
+
+/** Saves the installation a successful exchange granted. Node keeps the row
+ *  (worker, sealing, account-gone undo); Rust calls this through its internal
+ *  route after exchanging the code. */
+export async function saveInstallation(userId: string, grant: SlackGrant) {
   // Never let a second installer silently take over another person's model billing.
   const [existing] = await db.select().from(slackInstallations).where(eq(slackInstallations.userId, userId))
   if (existing && existing.teamId !== grant.team.id) {
@@ -108,6 +104,23 @@ export async function finishInstall(userId: string, state: string, code: string)
   if (!rows.length)
     throw new SlackError('This Slack workspace already has a Diazo installer. Ask them to disconnect it first.', 409)
   await undoIfAccountGone(userId, () => db.delete(slackInstallations).where(eq(slackInstallations.userId, userId)))
+}
+
+export async function finishInstall(userId: string, state: string, code: string) {
+  if (!agentEnabled()) throw new SlackError('The Slack agent is not configured.', 400)
+  const [roundTrip] = await db
+    .delete(slackOAuthStates)
+    .where(
+      and(
+        eq(slackOAuthStates.hash, hash(state)),
+        eq(slackOAuthStates.userId, userId),
+        gt(slackOAuthStates.expiresAt, Date.now()),
+      ),
+    )
+    .returning()
+  if (!roundTrip || !code) throw new SlackError('The Slack handoff expired. Start the installation again.', 400)
+  const grant = await exchange(code)
+  await saveInstallation(userId, grant)
 }
 
 export async function getInstallation(userId: string) {
