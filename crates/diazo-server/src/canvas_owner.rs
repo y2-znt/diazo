@@ -25,6 +25,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    canvas_activity::{ActivityWrite, DecisionWrite},
     canvas_content_edits::{
         ContentApplied, ContentFailure, ContentKind, ContentOp, apply_content_route,
         media_delete_step, media_list_sql, media_row_json, media_save_step, parse_media_body,
@@ -916,6 +917,47 @@ impl CanvasOwner {
         .await
         .map_err(|_| ())?
     }
+
+    /// Record an activity line in Postgres, then tell the native room.
+    pub(crate) async fn log_activity(&self, write: ActivityWrite) -> Result<(), Failure> {
+        let canvas = write.canvas_id.clone();
+        let message = write.message();
+        self.inner
+            .database
+            .write_owned_steps(&[write.step()])
+            .await?;
+        let value: serde_json::Value = serde_json::from_str(&message)?;
+        if self
+            .room_action(&canvas, Action::Emit(value))
+            .await
+            .is_err()
+        {
+            eprintln!("canvas {canvas} activity saved but the room did not hear it");
+        }
+        Ok(())
+    }
+
+    /// Store a design decision in Postgres, and tell the native room when asked.
+    pub(crate) async fn write_decision(&self, write: DecisionWrite) -> Result<(), Failure> {
+        let canvas = write.canvas_id.clone();
+        let message = write.broadcast.then(|| write.message());
+        self.inner
+            .database
+            .write_owned_steps(&[write.step()])
+            .await?;
+        if let Some(message) = message {
+            let value: serde_json::Value = serde_json::from_str(&message)?;
+            if self
+                .room_action(&canvas, Action::Emit(value))
+                .await
+                .is_err()
+            {
+                eprintln!("canvas {canvas} decision saved but the room did not hear it");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn refresh_rooms(&self) {
         let entries: Vec<_> = crate::canvases::lock(&self.inner.canvases)
             .values()

@@ -104,6 +104,30 @@ export async function controlWorkersInRust(
   await askRustJson<void>('POST', '/internal/agent-jobs/control', message)
 }
 
+const canvasWriteTails = new Map<string, Promise<void>>()
+
+function inCanvasOrder(canvasId: string, work: () => Promise<void>): Promise<void> {
+  const previous = canvasWriteTails.get(canvasId) ?? Promise.resolve()
+  const next = previous.then(work, work)
+  canvasWriteTails.set(canvasId, next)
+  void next.finally(() => {
+    if (canvasWriteTails.get(canvasId) === next) canvasWriteTails.delete(canvasId)
+  })
+  return next
+}
+
+/** An activity line Node's own memory produced, written and broadcast by Rust. */
+export function logCanvasActivityInRust(canvasId: string, item: unknown): Promise<void> {
+  return inCanvasOrder(canvasId, () => askRustJson<void>('POST', '/internal/canvas-activity/log', { canvasId, item }))
+}
+
+/** A design decision Node's own memory produced, written by Rust; broadcast to the room when asked. */
+export function writeCanvasDecisionInRust(canvasId: string, decision: unknown, broadcast: boolean): Promise<void> {
+  return inCanvasOrder(canvasId, () =>
+    askRustJson<void>('POST', '/internal/canvas-decisions/write', { canvasId, decision, broadcast }),
+  )
+}
+
 type ModelAccountChange =
   | { op: 'save' | 'pick' | 'createCustom' | 'editCustom'; data: Record<string, unknown> }
   | { op: 'disconnect'; kind: string }

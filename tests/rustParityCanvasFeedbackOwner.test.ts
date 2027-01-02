@@ -79,6 +79,12 @@ describe.skipIf(!available)('task feedback through Rust and the Node worker', ()
       `create trigger writer_audit_feedback after insert or update or delete on feedback
        for each row execute function record_writer()`,
     )
+    for (const table of ['activity', 'decisions']) {
+      await db.pg.query(
+        `create trigger writer_audit_${table} after insert or update or delete on ${table}
+         for each row execute function record_writer()`,
+      )
+    }
   }
 
   async function seedTask(db: TestDatabase, canvasId: string) {
@@ -156,6 +162,27 @@ describe.skipIf(!available)('task feedback through Rust and the Node worker', ()
         "select distinct writer from writer_audit where tbl = 'feedback'",
       )
       expect(writers.map((row) => row.writer)).toEqual(['rust'])
+      const canvasWriters = await db.pg.query<{ tbl: string; writer: string }>(
+        "select distinct tbl, writer from writer_audit where tbl in ('activity', 'decisions') order by tbl, writer",
+      )
+      expect(canvasWriters).toEqual([
+        { tbl: 'activity', writer: 'rust' },
+        { tbl: 'decisions', writer: 'rust' },
+      ])
+      const activity = await until(async () => {
+        const rows = await db.pg.query<{ message: string }>(
+          'select message from activity where canvas_id=$1 order by at',
+          [canvas.id],
+        )
+        const messages = rows.map((row) => row.message)
+        return messages.includes('retried agent feedback') &&
+          messages.includes('left feedback on Diazo’s task: “Make it blue”')
+          ? messages
+          : undefined
+      }, 'feedback activity written by Rust')
+      expect(activity).toEqual(
+        expect.arrayContaining(['left feedback on Diazo’s task: “Make it blue”', 'retried agent feedback']),
+      )
     } finally {
       if (server) {
         server.stop()

@@ -6,7 +6,7 @@
 export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   account: 'node',
   acp_agent_preferences: 'rust',
-  activity: 'node',
+  activity: 'rust',
   agent_defaults: 'rust',
   agent_feedback: 'node',
   agent_jobs: 'rust',
@@ -30,7 +30,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   components: 'node',
   composition_versions: 'node',
   compositions: 'node',
-  decisions: 'node',
+  decisions: 'rust',
   design_tokens: 'node',
   drift_comparisons: 'node',
   feedback: 'node',
@@ -95,6 +95,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
 
 /** Tables Rust owns once CANVAS_OWNER=rust. Node writes them only in node mode. */
 export const CANVAS_OWNER_TABLES: readonly string[] = [
+  'activity',
   'asset_refs',
   'canvas_members',
   'canvas_skills',
@@ -104,6 +105,7 @@ export const CANVAS_OWNER_TABLES: readonly string[] = [
   'components',
   'composition_versions',
   'compositions',
+  'decisions',
   'design_tokens',
   'feedback',
   'frame_versions',
@@ -139,6 +141,7 @@ export function tableOwner(table: string, mode: CanvasOwnerMode = 'node'): 'node
 
 /** Tables Rust writes only under a local trial setting, off by default. Node owns them otherwise. */
 export const RUST_TRIAL_TABLES: string[] = [
+  'activity',
   'asset_refs',
   'canvas_members',
   'canvas_skills',
@@ -148,6 +151,7 @@ export const RUST_TRIAL_TABLES: string[] = [
   'components',
   'composition_versions',
   'compositions',
+  'decisions',
   'design_tokens',
   'feedback',
   'frame_versions',
@@ -164,6 +168,8 @@ export const RUST_TRIAL_TABLES: string[] = [
 
 /** Where Node still writes a table of Rust: when it runs without Rust, or when Rust hands it the request. */
 export const NODE_WITHOUT_RUST: string[] = [
+  'activity in server/db/persist.ts',
+  'decisions in server/db/persist.ts',
   'integrations in server/meta.ts',
   'integrations in server/linear/connection.ts',
   'linear_oauth_states in server/linear/oauth.ts',

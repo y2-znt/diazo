@@ -448,7 +448,6 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
     if (env.CANVAS_OWNER !== 'rust' && !env.DIAZO_TEST_CANVAS_OWNER) {
       await tx.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId))
     }
-    await tx.delete(t.activity).where(eq(t.activity.canvasId, canvasId))
     if (env.CANVAS_OWNER !== 'rust') {
       await tx.delete(t.canvasSkills).where(eq(t.canvasSkills.canvasId, canvasId))
       await tx.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId))
@@ -456,7 +455,6 @@ export async function purgeCanvasNodeRows(canvasId: string): Promise<void> {
       await tx.delete(t.compositionVersions).where(eq(t.compositionVersions.canvasId, canvasId))
       await tx.delete(t.renderJobs).where(eq(t.renderJobs.canvasId, canvasId))
     }
-    await tx.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId))
     await tx.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId))
     await tx.delete(t.agentRuns).where(eq(t.agentRuns.canvasId, canvasId))
     const runs = tx.select({ id: t.runs.id }).from(t.runs).where(eq(t.runs.canvasId, canvasId))

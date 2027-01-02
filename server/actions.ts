@@ -6,6 +6,7 @@ import { prepareChunk, prepareFrameHtml, referencesComponent } from './component
 import { COMPONENT_ATTR, type ComponentDef, type ComponentIssue } from '../shared/components.ts'
 import { maxPages, PageLimitError, store } from './store.ts'
 import { env } from './env.ts'
+import { logCanvasActivityInRust, writeCanvasDecisionInRust } from './rustOwned.ts'
 import * as persist from './db/persist.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as externalRuns from './externalRuns.ts'
@@ -339,6 +340,12 @@ function logActivity(canvasId: string, actor: Actor, message: string, frameId?: 
   list.unshift(item)
   if (list.length > 100) list.length = 100
   activityLog.set(canvasId, list)
+  if (env.CANVAS_OWNER === 'rust') {
+    void logCanvasActivityInRust(canvasId, item).catch((error: unknown) => {
+      console.error('[canvas] activity not saved in Rust:', error instanceof Error ? error.message : error)
+    })
+    return
+  }
   persist.saveActivity(canvasId, item)
   broadcast(canvasId, { type: 'activity', item })
 }
@@ -5017,13 +5024,23 @@ function captureDecision(
   list.unshift(decision)
   if (list.length > 100) list.length = 100
   decisionLog.set(canvasId, list)
-  persist.saveDecision(canvasId, decision)
-  broadcast(canvasId, { type: 'decision', decision })
+  saveDecision(canvasId, decision, true)
   /* generalize the raw words into a preference, then maybe propose a rule
      (both no-ops without an API key). Dynamic import: distill depends on
      this module. */
   import('./distill.ts').then((d) => d.onDecision(canvasId, decision.id)).catch(() => {})
   return decision
+}
+
+function saveDecision(canvasId: string, decision: DesignDecision, announce: boolean): void {
+  if (env.CANVAS_OWNER === 'rust') {
+    void writeCanvasDecisionInRust(canvasId, decision, announce).catch((error: unknown) => {
+      console.error('[canvas] decision not saved in Rust:', error instanceof Error ? error.message : error)
+    })
+    return
+  }
+  persist.saveDecision(canvasId, decision)
+  if (announce) broadcast(canvasId, { type: 'decision', decision })
 }
 
 /** The summarizer generalized a decision — attach it and re-broadcast
@@ -5032,8 +5049,7 @@ export function setDecisionSummary(canvasId: string, id: string, summary: string
   const decision = getDecisions(canvasId).find((d) => d.id === id)
   if (!decision) return
   decision.summary = summary
-  persist.saveDecision(canvasId, decision)
-  broadcast(canvasId, { type: 'decision', decision })
+  saveDecision(canvasId, decision, true)
 }
 
 /** A connected agent reports a design decision its human made in conversation
@@ -5107,7 +5123,7 @@ export function markDecisionsDistilled(canvasId: string, ids: string[]) {
   for (const d of getDecisions(canvasId)) {
     if (ids.includes(d.id)) {
       d.distilledAt = now
-      persist.saveDecision(canvasId, d)
+      saveDecision(canvasId, d, false)
     }
   }
 }
