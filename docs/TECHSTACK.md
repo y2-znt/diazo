@@ -1,6 +1,6 @@
 # TECHSTACK - Diazo
 
-Status: current, updated 2026-12-22
+Status: current, updated 2026-12-30
 
 ## 1. Language and Runtime
 
@@ -8,7 +8,9 @@ Status: current, updated 2026-12-22
   `bun run typecheck` uses `tsgo` (`@typescript/native-preview`, the TypeScript 7 Go compiler) for
   speed; the JS `typescript` package serves editors and the ESLint parser.
 - Node.js - runtime; `tsx` 4.23.9 runs server TypeScript directly with no build step, both in dev
-  (`tsx watch`) and prod (`NODE_ENV=production tsx server/index.ts`).
+  (`tsx watch`) and prod (`NODE_ENV=production node --import tsx server/index.ts`).
+  Production loads `tsx` inside Node so the server receives stop signals directly and can flush
+  pending edits even when its event loop is briefly busy.
 - Bun 1.3.10 - pinned via `packageManager` in `package.json`; used as the package manager and
   script runner, not as the server runtime.
 - Rust (stable) - `desktop/src-tauri`, the Tauri desktop shell.
@@ -304,7 +306,34 @@ Status: current, updated 2026-12-22
   run whose only work was arranging counts as delivered (`arrangeWrites`). Tests: the page cases
   in `mcp-tools.test.ts`, `residentPageTools.test.ts`.
 - `ws` 8.18.0 - WebSocket server for realtime multiplayer (cursors, presence, frame edits,
-  activity feed) over one room per canvas.
+  activity feed) over one room per canvas. A broadcast is written once per variant (a member, a
+  member who may not see costs, a guest), not once per person. The Rust server in front can hold the
+  connections instead (ADR 0017, off by default): `server/roomLink.ts` gives the room a
+  `RoomSocket` for each, `crates/diazo-server/src/rooms.rs` is the other end. Tests:
+  `rustParityRooms.test.ts`.
+- The Rust server's SQL lives in `crates/diazo-server/queries/`, one file per query:
+  `rustParityQueries.test.ts` runs each on the migrated schema, so a column renamed or removed on
+  the Node side fails there, with the name of the file.
+- A GET route of the Rust server checks who asks with one line, `access.role(headers, On::Canvas(id)).await?`
+  or `On::Frame(id)` (`crates/diazo-server/src/access.rs`): the session from Postgres, the role from
+  Node, kept until the canvas changes. A refusal or a failure is `None`, and Node answers, so its status and words are
+  the only ones. It does not see "view as", which may not write. Under the local trial
+  `DIAZO_TEST_CANVAS_OWNER=1` the role comes from Postgres instead, fresh on every check, with
+  the rules of `shared/canvasRole.ts` and `server/access.ts` (`canvas_access.rs`: reads, writes,
+  durable access, room join, room messages and role changes). A view-as session only views, cannot
+  manage the canvas, and may read sync keys but not write them; Node's room still announces the
+  viewed person's role to it, while Rust decides `view`. A database that does not answer is
+  `Unavailable` for rooms (not a refusal), and a session Node would only extend counts as valid
+  without being extended: its renewal belongs to the native room and session work in 60-6. Node
+  still writes link, member and workspace changes, so an access removed in Node stays open until
+  its write lands, tens to hundreds of ms after Node's answer: do not run this mode alone yet. Each
+  room message, cursor included, reads the session and the facts again (two queries on the shared
+  pool of 5 connections), to decide before the native room (60-6). Tests:
+  `rustParityAccess.test.ts`, `rustParityCanvasAccess.test.ts`.
+- Canvas ownership is one deployment setting, `CANVAS_OWNER` (`node` default, `rust`), read at startup and applying to all canvases (ADR 0019, DIA-60-8). `CANVAS_OWNER=rust` requires `RUST_SERVER_BIN` and `DATABASE_URL` in Node; Node hydrates no canvas, refuses writes to canvas tables through its runtime write audit and answers 503 on every Rust-owned route even when Rust is down and Node holds the public port. Rust mounts the canvas routes and native room in release, verifies `POST /internal/canvas-drain` (mutations 503, queues empty, no uncertain canvas) and offers `diazo-server --preflight`. Flip and return: [docs/runbooks/canvas-owner.md](runbooks/canvas-owner.md). Under the same owner mode, a resident run refreshes its canvas snapshot from the owner before each tool (`GET /internal/canvas-agent/read/:canvas`) and applies its frame, page, token, comment and lint edits through the owner's per-canvas queue (`POST /internal/canvas-agent/edit`, agent actor and `runId`), so versions from before the run are filed by Rust while the run rows and `run_frames` stay on Node (`server/canvasOwner.ts`, `server/ownerRun.ts`, DIA-60-9). Rust serves the run read routes, replay, review frames, usage and room run arrays from Postgres; Node keeps writing them until run lifecycle moves over (DIA-210). A targeted HTML edit resolves its find/replace against the latest owner state; a full rewrite can still replace a change made between its read and write, as in Node. The runner starts only after Rust answers on the public port; if Rust disappears mid-run, the active run fails and queued runs stay queued until the server starts again with Rust back. If Rust freezes without exiting, the sweep checks that the owner answers on a read-only health route before taking work and retries every 5 s, so queued runs wait through the freeze and finish once Rust resumes. Component propagation and repair are not bridged yet; they stay DIA-62, and the empty-component repair of DIA-75 does not run in owner mode.
+- The Rust server reads a version of a frame and the past of a design doc in Postgres itself
+  (`crates/diazo-server/src/history.rs`). The list of a frame's versions stays on Node, which waits
+  for the ones it has yet to write. Tests: `rustParityHistory.test.ts`.
 - Big canvases (`shared/frameHtml.ts`, `server/index.ts`, `src/lib/ws.ts`): a canvas opens on one
   page. The web client's `join` carries `deferHtml: true` plus the page it is on (a reconnect) or
   the `?page=` / `?frame=` its link names, and `init` answers with `pageId` and the HTML of that
@@ -494,6 +523,14 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
 - drizzle-orm 0.45.2 + drizzle-kit - schema in `server/db/schema.ts` and
   `server/db/auth-schema.ts`; migrations generated via `npx drizzle-kit generate` into
   `server/db/migrations`, applied at boot by `server/db/index.ts` (never by drizzle-kit itself).
+- The Rust server embeds the same journal and SQL files (`crates/diazo-server/build.rs`) and applies
+  the pending migrations on Postgres when `DATABASE_URL` is set, or explicitly with
+  `diazo-server --migrate`. It writes the same `drizzle.__drizzle_migrations` rows (SHA-256 hash and
+  `when` time), in one transaction, under the advisory lock `hashtext('diazo:migrations')` shared
+  with Node's Postgres migrator. PGlite (`data/pg`) has no `DATABASE_URL` and stays migrated by
+  Node only; every Postgres reached through `DATABASE_URL`, including the embedded Postgres 18
+  when Node gives its address to Rust, is covered by the Rust migrator. Tests:
+  `rustMigrations.test.ts`.
 - `@electric-sql/pglite` 0.5.4 - embedded Postgres so `bun run dev` works with zero external
   services.
 - `pg` 8.22.0 - Postgres driver for the real-database path.
@@ -1320,9 +1357,16 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   call sites see plaintext. Keys come from `SECRETS_ENCRYPTION_KEYS` (`id:base64`, first one
   active; dev and tests use a built-in key, unset in production stores plaintext and warns). After
   boot `resealSecrets` (`server/secretBackfill.ts`) seals legacy plaintext and re-seals rows under
-  a rotated-out key. Never filter on a sealed column; each write uses a fresh IV. better-auth seals
+  a rotated-out key. Each write uses a fresh IV. better-auth seals
   social sign-in tokens itself (`account.encryptOAuthTokens`). Sync-key secrets, APNs tokens and
   MCP OAuth tokens stay plaintext (looked up by value). Tests: `secretBox.test.ts`.
+
+- With Rust in front and Postgres available, Rust writes and reseals `model_accounts`.
+  Express still handles provider validation and network calls. It hands validated changes to
+  Rust over an authenticated loopback route. Workers renew ChatGPT access through their job lease.
+  Both servers use the same stored secret format and keys. To return to Node, restart without
+  `RUST_SERVER_BIN`; the same Postgres rows work as-is. Account deletion still clears the rows
+  in its own transaction. Tests: `rustParityModelAccounts.test.ts`.
 
 - Reading a failed auth call (`src/lib/authError.ts`): only our own API sends a string
   `error.code`, so `authErrorCode` is what `AuthPage.tsx` matches on and `authErrorMessage`
@@ -1339,7 +1383,29 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   `POST /api/auth/delete-user`, with the password when the account has one (`list-accounts` shows a
   `credential` provider), else on a fresh session. The `beforeDelete` hook
   (`server/accountDeletion.ts`) deletes canvases only that user could reach and leaves the rest.
-  Tests: `accountDeletion.test.ts`, `deleteAccount.test.tsx`.
+  The secrets of the person go too: webhooks, integrations, GitHub connections, MCP tokens and
+  consents, custom speech models. A shared canvas that stays keeps its deploy hook and its sync
+  keys, which its members can revoke. Deleting a canvas deletes its GitHub connections, deploy hook
+  and sync keys. Before changing anything, a dry run in a rolled-back transaction runs every delete
+  the deletion will make (the person's Slack and Linear installations, secrets, canvases and
+  settings, workspace and canvas memberships, and better-auth's user, session and account rows).
+  The private canvases are read again and closed inside the real transaction, after the workspace
+  rows are locked. A share or workspace move accepted during the dry run is taken into account.
+  That transaction transfers workspaces with a successor and removes workspaces without one,
+  keeping their shared canvases. Stripe must accept cancellation for the workspaces being removed
+  before the transaction commits. A refusal rolls back the database changes and answers 500.
+  Stripe cancellations already accepted are external to that rollback. Once it commits, the
+  canvases leave memory, the workspaces lose
+  the member and the auth route answers 200 even though better-auth no longer deletes the auth rows
+  itself, clearing the session cookies. A canvas whose secrets are being deleted cannot be joined
+  or moved into a workspace meanwhile: it would stay without its keys. A request that was still
+  running may write a secret or a copy of a canvas late:
+  `afterDelete` cleans once more, new canvases included, a copy stays out of the lists until its
+  write lands and is removed if it lands after the deletion (`forgetCanvasCopy`), and
+  `undoIfAccountGone` (`server/accountGone.ts`) undoes what comes after that. A new place that
+  stores a secret for a person calls it.
+  Tests: `accountDeletion.test.ts`, `accountDeletionCopy.test.ts`, `rustParityAccountDeletion.test.ts`,
+  `customProviderAccountGone.test.ts`, `deleteAccount.test.tsx`.
 
 - Sign-in policy (`shared/instanceSettings.ts`, `server/instanceSettings.ts`): instance admins set,
   in Admin → Sign-in, whether visitors may sign up with email and password (off hides the form and
@@ -1402,7 +1468,9 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   In production the server serves `dist/assets` (only Vite writes there, every file named after
   its content hash) with `Cache-Control: public, max-age=31536000, immutable`; the rest of `dist`
   (`index.html`, favicons, `public/` files) keeps `express.static`'s revalidated default, and a
-  missing asset is a 404, not the app shell. Tests: `builtAssetsCache.test.ts`.
+  missing asset is a 404, not the app shell. The Rust server in front answers the same files,
+  shell, `/robots.txt` and `/sitemap.xml` with the same cache, range and conditional headers.
+  Tests: `builtAssetsCache.test.ts`, `rustParityWeb.test.ts`.
 
 ## 7. Testing Stack
 

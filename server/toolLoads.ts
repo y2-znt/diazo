@@ -32,13 +32,20 @@ export async function withArgsCanvases<T>(args: unknown, run: () => T | Promise<
 /** Every tool registered on `server` from here on loads and holds its
  *  canvases. A tool with an input schema is called with (args, extra), one
  *  without with (extra) alone. */
-export function loadToolTargets(server: McpServer): void {
+/** `hold`, when given, counts a tool call as request work from its start
+ *  until its handler settles, even if the client already cut the response. */
+export function loadToolTargets(server: McpServer, hold?: () => () => void): void {
   type Register = typeof server.registerTool
   type Callback = Parameters<Register>[2]
   const register: Register = server.registerTool.bind(server)
   server.registerTool = ((name: string, config: Parameters<Register>[1], callback: Callback) =>
     register(name, config, (async (...params: unknown[]) => {
-      const forward = () => (callback as (...forwarded: unknown[]) => unknown)(...params)
-      return params.length > 1 ? withArgsCanvases(params[0], forward) : forward()
+      const release = hold?.()
+      try {
+        const forward = () => (callback as (...forwarded: unknown[]) => unknown)(...params)
+        return params.length > 1 ? await withArgsCanvases(params[0], forward) : await forward()
+      } finally {
+        release?.()
+      }
     }) as unknown as Callback)) as Register
 }

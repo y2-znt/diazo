@@ -3,6 +3,7 @@ import { ModelAuthError, ModelUnavailableError, type AgentModel } from './agentM
 import type { TurnBlock } from './openaiAgent.ts'
 import { createAsset } from './assets.ts'
 import * as actions from './actions.ts'
+import * as task from './taskOwner.ts'
 import * as runs from './runs.ts'
 import * as runFrames from './runFrames.ts'
 import { store } from './store.ts'
@@ -468,7 +469,8 @@ export async function runRepoCards(
     byConnection.set(card.payload.connectionId, list)
   }
   for (const card of cards) {
-    if (!isRepoCard(card)) actions.failCard(canvasId, card.id, 'This card lost its repository details. Import again.')
+    if (!isRepoCard(card))
+      await task.failCard(canvasId, card.id, 'This card lost its repository details. Import again.')
   }
 
   for (const [connectionId, group] of byConnection) {
@@ -476,14 +478,14 @@ export async function runRepoCards(
     const conn = await getConnection(canvasId, connectionId)
     if (!conn) {
       const reason = `The connection to ${repo} was removed. Reconnect the repository and import again.`
-      for (const card of group) actions.failCard(canvasId, card.id, reason)
+      for (const card of group) await task.failCard(canvasId, card.id, reason)
       continue
     }
     let paths: string[]
     try {
       paths = await fetchTreePaths(conn)
     } catch (err) {
-      for (const card of group) actions.failCard(canvasId, card.id, failureReason(err))
+      for (const card of group) await task.failCard(canvasId, card.id, failureReason(err))
       continue
     }
 
@@ -496,19 +498,19 @@ export async function runRepoCards(
        agent follows, and it grounds the sketches below */
     for (const card of group.filter((c) => c.kind === 'design-system')) {
       if (accountDead) {
-        actions.failCard(canvasId, card.id, accountDead)
+        await task.failCard(canvasId, card.id, accountDead)
         continue
       }
       try {
-        actions.setAgentStatus(canvasId, actor, `Reading ${repo}’s design system — theme, tokens, type`)
+        task.setAgentStatus(canvasId, actor, `Reading ${repo}’s design system — theme, tokens, type`)
         const md = await extractDesignSystem(conn, paths, model)
         actions.setGuideline(canvasId, designSystemSlug(repo), md, actor, undefined, `${repo} design system`)
-        actions.advanceCard(canvasId, card.id, actor)
+        await task.advanceCard(canvasId, card.id, actor)
       } catch (err) {
         console.error(`[github-recon] design system extraction for ${repo} failed`, err)
         const reason = failureReason(err)
         if (isAccountError(err)) accountDead = reason
-        actions.failCard(canvasId, card.id, reason)
+        await task.failCard(canvasId, card.id, reason)
       }
     }
 
@@ -518,12 +520,12 @@ export async function runRepoCards(
     const worker = async () => {
       for (let card = queue.shift(); card; card = queue.shift()) {
         if (accountDead) {
-          actions.failCard(canvasId, card.id, accountDead)
+          await task.failCard(canvasId, card.id, accountDead)
           continue
         }
         const screen = card.payload.screen!
         try {
-          actions.setAgentStatus(
+          task.setAgentStatus(
             canvasId,
             actor,
             screen.source === 'static'
@@ -534,12 +536,12 @@ export async function runRepoCards(
             noteCardFrame(card.id, actor, frame),
           )
           markSynced(conn.id)
-          actions.advanceCard(canvasId, card.id, actor)
+          await task.advanceCard(canvasId, card.id, actor)
         } catch (err) {
           console.error(`[github-recon] ${screen.route} failed`, err)
           const reason = failureReason(err)
           if (isAccountError(err)) accountDead = reason
-          actions.failCard(canvasId, card.id, reason)
+          await task.failCard(canvasId, card.id, reason)
         }
       }
     }

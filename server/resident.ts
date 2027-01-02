@@ -88,6 +88,9 @@ import { RunTrace, toolCall } from './runTrace.ts'
 import { answerContexts, answersNote } from './runAnswers.ts'
 import { SaidSteps, STEP_TOOLS } from './runSteps.ts'
 import { askLine, postAgentChat, postLastLine, threadSections } from './agentChat.ts'
+import * as chat from './chatOwner.ts'
+import * as task from './taskOwner.ts'
+import * as feedbackOwner from './feedbackOwner.ts'
 import { describeTarget } from './askContext.ts'
 import { contextImages } from './askImages.ts'
 import {
@@ -116,7 +119,10 @@ import {
   REPO_MAX_SEARCH_MATCHES,
   type RepoRequest,
 } from '../shared/localRepo.ts'
-import { lintAndStore } from './lint.ts'
+import { lintAndStore, lintFrame } from './lint.ts'
+import { canvasOwnerRust, holdCanvasInOwner, ownerUnavailable, probeOwner, readOwnerCanvas } from './canvasOwner.ts'
+import { OwnerRunCanvas } from './ownerRun.ts'
+import { rustIsInFront } from './rustFront.ts'
 import type { FrameLint } from '../shared/slopRules.ts'
 
 /**
@@ -167,6 +173,16 @@ export function onFeedback(canvasId: string) {
   } else agentRunner.request(canvasId)
 }
 
+/** Rust answers now: a hung process still counts as in front. */
+async function ownerAnswers(): Promise<boolean> {
+  try {
+    await probeOwner()
+    return true
+  } catch (error) {
+    return !ownerUnavailable(error)
+  }
+}
+
 /** Work every agent that has something waiting, one at a time. Re-checking the
  *  queue between runs is what carries a card into its next pipeline stage.
  *  The runner calls it; each card, ask or review it takes is leased there. */
@@ -181,17 +197,38 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
   /* the canvas stays loaded for every run of the sweep, however long a
      model turn takes (store.evictIdle) */
   let release = () => {}
+  const retryLater = () => {
+    if (rustIsInFront()) setTimeout(() => onFeedback(canvasId), 5_000).unref()
+  }
   try {
-    closeIdleReviews(canvasId)
+    await closeIdleReviews(canvasId)
     /* only a canvas with work is loaded: wake() sweeps every canvas a person
        can edit, and loading them all would undo the per-canvas load */
     if (!actions.pendingWorkAgents(canvasId).length) return
-    await store.load(canvasId)
-    release = store.hold(canvasId)
+    if (canvasOwnerRust()) {
+      if (!(await ownerAnswers())) return retryLater()
+      try {
+        await holdCanvasInOwner(canvasId, true)
+      } catch (error) {
+        if (ownerUnavailable(error)) return retryLater()
+      }
+      release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
+    } else {
+      await store.load(canvasId)
+      release = store.hold(canvasId)
+    }
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
+      if (canvasOwnerRust() && !(await ownerAnswers())) {
+        retryLater()
+        break
+      }
       const next = actions.pendingWorkAgents(canvasId).find((name) => !idle.has(name))
       if (!next) break
       const outcome = await runAgent(canvasId, next, stalled, runner)
+      if (outcome === 'owner-down') {
+        retryLater()
+        break
+      }
       if (outcome === 'idle') {
         idle.add(next)
         continue
@@ -200,7 +237,7 @@ export async function sweepCanvas(canvasId: string, runner: Runner) {
          payable work in front of an agent that had nothing a moment ago */
       idle.clear()
     }
-    closeIdleReviews(canvasId)
+    await closeIdleReviews(canvasId)
   } finally {
     release()
   }
@@ -218,12 +255,12 @@ async function takeLeasedCards(
   runnerFilter: string,
   runner: Runner,
 ): Promise<AgentTask[]> {
-  const waiting = actions.waitingCardsFor(canvasId, agentName, payer, runnerFilter)
+  const waiting = await task.waitingCardsFor(canvasId, agentName, payer, runnerFilter)
   if (waiting.length === 0) return []
   const runIds = new Map(waiting.map((card) => [card.id, runLifecycle.cardRun(canvasId, card).id]))
   const leased = new Set(await runner.adopt(canvasId, [...runIds.values()]))
   const only = new Set(waiting.filter((card) => leased.has(runIds.get(card.id)!)).map((card) => card.id))
-  const taken = actions.takeQueuedCardsFor(canvasId, agentName, payer, runnerFilter, only)
+  const taken = await task.takeQueuedCardsFor(canvasId, agentName, payer, runnerFilter, only)
   const takenRuns = new Set(taken.map((card) => runIds.get(card.id)))
   for (const id of leased) if (!takenRuns.has(id)) runner.letGo(id)
   return taken
@@ -237,12 +274,12 @@ async function takeLeasedAsks(
   runnerFilter: string,
   runner: Runner,
 ): Promise<ChatMessage[]> {
-  const waiting = actions.waitingAsksFor(canvasId, agentName, payer, runnerFilter)
+  const waiting = await chat.waitingAsksFor(canvasId, agentName, payer, runnerFilter)
   if (waiting.length === 0) return []
   const runIds = new Map(waiting.map((ask) => [ask.id, runLifecycle.chatRun(ask).id]))
   const leased = new Set(await runner.adopt(canvasId, [...runIds.values()]))
   const only = new Set(waiting.filter((ask) => leased.has(runIds.get(ask.id)!)).map((ask) => ask.id))
-  const taken = actions.takeChatAsksFor(canvasId, agentName, payer, runnerFilter, only)
+  const taken = await chat.takeChatAsksFor(canvasId, agentName, payer, runnerFilter, only)
   const takenRuns = new Set(taken.map((ask) => runIds.get(ask.id)))
   for (const id of leased) if (!takenRuns.has(id)) runner.letGo(id)
   return taken
@@ -251,11 +288,11 @@ async function takeLeasedAsks(
 /** The ask that draws, leased then claimed (takeLeasedCards). Undefined when
  *  another process holds it, or somebody stopped it meanwhile. */
 async function takeLeasedDesignAsk(id: string, agentName: string, runner: Runner): Promise<ChatMessage | undefined> {
-  const waiting = actions.waitingDesignAsk(id)
+  const waiting = await chat.waitingDesignAsk(id)
   if (!waiting) return undefined
   const runId = runLifecycle.chatRun(waiting).id
   const leased = (await runner.adopt(waiting.canvasId, [runId])).includes(runId)
-  const taken = leased ? actions.takeDesignAsk(id, agentName) : undefined
+  const taken = leased ? await chat.takeDesignAsk(id, agentName) : undefined
   if (leased && !taken) runner.letGo(runId)
   return taken
 }
@@ -423,6 +460,8 @@ interface RunState {
   chatDone?: boolean
   /** a plan card already went out this run — a second call is refused */
   planProposed?: boolean
+  /** the Rust owner this run reads and edits through under CANVAS_OWNER=rust */
+  owner?: OwnerRunCanvas
 }
 
 /** Who a review run is for: the person behind its first comment or feedback. */
@@ -464,7 +503,9 @@ export { tokenWritesIn } from './tools/tokens.ts'
  *  first claimed comment decides for the run. */
 export function placementFor(comment: ElementComment, canvas: Canvas | undefined): FramePlacement | undefined {
   if (isCanvasComment(comment)) return { pageId: comment.pageId, near: { x: comment.x, y: comment.y } }
-  const frame = comment.frameId ? store.getFrame(comment.frameId) : undefined
+  const frame = comment.frameId
+    ? (canvas?.frames.find((item) => item.id === comment.frameId) ?? store.getFrame(comment.frameId))
+    : undefined
   return frame && canvas ? { pageId: framePageId(canvas, frame) } : undefined
 }
 
@@ -504,7 +545,16 @@ const LINT_NOTE_ISSUES = 8
  *  phrase the result as a tool-result note the model reacts to. A lint that
  *  could not run says nothing — the work stands on the edit itself. */
 async function lintNote(frameId: string, actor: Actor, runState: RunState): Promise<string> {
-  const lint = await lintAndStore(frameId, actor)
+  let lint: FrameLint | undefined
+  if (runState.owner) {
+    const frame = runState.owner.frame(frameId)
+    if (frame) {
+      lint = await lintFrame(frame)
+      await runState.owner.lintFrame(frameId, lint)
+    }
+  } else {
+    lint = await lintAndStore(frameId, actor)
+  }
   if (!lint) return ''
   ;(runState.lintResults ??= new Map()).set(frameId, lint)
   if (lint.issues.length === 0) return `\nAnti-slop lint: clean (score ${lint.score}).`
@@ -547,7 +597,7 @@ function strategyFor(text: string, frames: NonNullable<ReturnType<typeof store.g
   )
 }
 
-type RunOutcome = 'ran' | 'idle' | 'no-model'
+type RunOutcome = 'ran' | 'idle' | 'no-model' | 'owner-down'
 
 /** Where a comment is pinned, for the kickoff: the element inside its frame
  *  (with the HTML it had at comment time), or a point on the canvas with the
@@ -637,6 +687,8 @@ export interface Session extends LoopHost {
   gate(tool: string): string | undefined
   /** run one tool call, without asking `gate` */
   runTool(block: Anthropic.ToolUseBlockParam): Promise<Anthropic.ToolResultBlockParam>
+  /** whether the run lost the Rust canvas owner while it was working */
+  ownerLost(): boolean
   /** what a restarted web process needs to carry on */
   save(): SavedSession
   /** let go: the ledger row, the presence, the frame binding. Once. */
@@ -708,7 +760,7 @@ export type SavedRunState = Omit<RunState, SetField | MapField | LiveField> &
   Record<SetField, string[]> & { rewriteDrafts: [string, string][]; lintResults: [string, FrameLint][] }
 
 function freezeState(state: RunState): SavedRunState {
-  const { chatAsks: _asks, asked: _asked, askedInThreads: _told, ...rest } = state
+  const { chatAsks: _asks, asked: _asked, askedInThreads: _told, owner: _owner, ...rest } = state
   return {
     ...rest,
     ...(Object.fromEntries(SET_FIELDS.map((field) => [field, [...(state[field] ?? [])]])) as Record<
@@ -747,6 +799,11 @@ function freshState(fields: Partial<RunState> & Pick<RunState, 'vision'>): RunSt
   }
 }
 
+/** The run's canvas: from the Rust owner snapshot under owner mode, else Node's store. */
+function ownerCanvas(runState: Pick<RunState, 'owner'>, canvasId: string): Canvas | undefined {
+  return runState.owner?.canvas ?? store.getCanvas(canvasId)
+}
+
 /** What a design session and a chat session share: presence, the ledger row,
  *  the stop check, the trace. */
 function sessionBase(
@@ -765,7 +822,7 @@ function sessionBase(
   if (!saved) {
     trace.attach(picked, meter.id)
     actions.agentOnFrame(canvasId, actor, null)
-  } else if (saved.status) actions.setAgentStatus(canvasId, actor, saved.status)
+  } else if (saved.status) task.setAgentStatus(canvasId, actor, saved.status)
   /* latched: Retry clears a stopped card's or ask's failure on this same
      object, and the old run, still letting go, must not take the retried one
      for its own */
@@ -807,7 +864,7 @@ function sessionBase(
       if (checks.size === 0) stopChecks.delete(canvasId)
       clearInterval(heartbeat)
       /* clear the status — this completes the agent's task in the panel */
-      actions.setAgentStatus(canvasId, actor, '')
+      task.setAgentStatus(canvasId, actor, '')
     },
   }
 }
@@ -887,7 +944,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
     if (run.id !== reviewRun?.id || run.state !== 'failed') return
     const reason = run.error ?? 'The run did not finish.'
     for (const c of comments) if (c.claimedBy && !c.failedAt) actions.failComment(c.id, reason)
-    for (const f of claimed) if (!f.completedAt && !f.failedAt) actions.failTaskFeedback(f.id, reason)
+    for (const { id } of claimed) {
+      /* under CANVAS_OWNER=rust `claimed` is a copy: the memory says what already ended */
+      const f = actions.findFeedback(id)
+      if (f && !f.completedAt && !f.failedAt) void feedbackOwner.failTaskFeedback(id, reason).catch(() => {})
+    }
   })
   /** the status showing when the connection dropped, so a recovered run picks
    *  its narration back up instead of staying "reconnecting" */
@@ -910,7 +971,10 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       () => runState.mutatedFrames,
       () => execTool(block, canvasId, actor, runState),
     )
-    for (const { about, ask } of runState.asked?.splice(0) ?? []) jobs.find((job) => job.id === about)?.ask(ask)
+    for (const { about, ask } of runState.asked?.splice(0) ?? []) {
+      const job = jobs.find((job) => job.id === about)
+      if (job) await job.ask(ask)
+    }
     return result
   }
 
@@ -926,9 +990,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
     over: canceled,
     gate,
     runTool,
+    ownerLost: () => Boolean(runState.owner?.unavailable),
 
     async attach() {
       await bindExecution(meter.id, runIds)
+      if (canvasOwnerRust()) runState.owner = await OwnerRunCanvas.load(canvasId, actor.name, actor.runId ?? meter.id)
       if (saved) for (const id of await writtenBy(meter.id, runIds)) runState.mutatedFrames.add(id)
       steps = await SaidSteps.of(runIds)
       drawnBefore = await drawnByCutAttempts(meter.id, runIds)
@@ -942,7 +1008,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         about: tasks.find((t) => t.id === f.taskId)?.status ?? 'a task on this canvas',
       }))
 
-      actions.setAgentStatus(
+      task.setAgentStatus(
         canvasId,
         actor,
         drawing
@@ -952,7 +1018,8 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
             : 'Picking up a card…',
       )
 
-      const canvas = store.getCanvas(canvasId)
+      const canvas = ownerCanvas(runState, canvasId)
+      if (comments[0]) runState.placement = placementFor(comments[0], canvas)
       /* demo frames (the Doop welcome show, seeded examples) are product
        content, not user work — hidden so agents never mistake them for
        the canvas's established style */
@@ -1019,7 +1086,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         ...comments.map((comment) => comment.text),
       ].join('\n')
       const urls = referencedUrls(workText)
-      const references = store.getReferences(canvasId)
+      const references = canvas?.references ?? (runState.owner ? [] : store.getReferences(canvasId))
       const referenceList =
         references.length > 0
           ? `\n\nPinned style references — designs humans marked "more like this"; they are the ground truth for this canvas's look:\n` +
@@ -1057,7 +1124,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       /* canvas design docs ride as a second system block with their own cache
          breakpoint: the role prefix stays cacheable across canvases, and the
          (rarely-changing) docs cache across the turns of a run */
-      const guidelineDocs = store.getGuidelines(canvasId)
+      const guidelineDocs = canvas?.guidelines ?? (runState.owner ? [] : store.getGuidelines(canvasId))
       const guidelinesBlock = guidelineDocs.length
         ? [
             {
@@ -1070,7 +1137,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         : []
       /* canvas skills: the list to pick from, plus the ones the work names
          as /name already loaded; it follows the asks, so it is not cached */
-      const skillsText = actions.skillsBrief(canvasId, workText)
+      const skillsText = actions.skillsBrief(canvasId, workText, canvas)
       const skillsBlock = skillsText ? [{ text: skillsText }] : []
       /* the canvas's custom fonts: which families exist, and that naming one
          is enough (the server adds the @font-face) */
@@ -1080,11 +1147,12 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       const fontsBlock = [{ text: `# Fonts\n${fontsText}` }]
       /* the canvas's design tokens: which exist, and that var(--name) is how
          a frame uses one (the server writes the values into the frame) */
-      const tokens = store.getTokens(canvasId)
+      const tokens = canvas?.tokens ?? (runState.owner ? [] : store.getTokens(canvasId))
+      const tokenThemes = canvas?.tokenThemes ?? (runState.owner ? [] : store.getTokenThemes(canvasId))
       const established = canvas ? existingStyle(canvas) : null
       const tokensBlock = [
         {
-          text: `# Design tokens\n${tokens.length ? tokensBrief(tokens, store.getTokenThemes(canvasId)) : established ? 'None yet: see Existing style.' : NO_TOKENS_BRIEF}`,
+          text: `# Design tokens\n${tokens.length ? tokensBrief(tokens, tokenThemes) : established ? 'None yet: see Existing style.' : NO_TOKENS_BRIEF}`,
         },
       ]
       /* a canvas that already has a look: what its frames share, so the run reuses it */
@@ -1108,7 +1176,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       /* a text-only model would otherwise chase tools whose whole value is
          pixels; steer its verification to the textual surfaces instead */
       /* the same catalog get_canvas gives a connected agent, so reuse is the first thing a run sees */
-      const componentDocs = store.getComponents(canvasId)
+      const componentDocs = canvas?.components ?? (runState.owner ? [] : store.getComponents(canvasId))
       const componentsBlock =
         componentDocs.length && canvas
           ? [
@@ -1183,11 +1251,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
 
     interrupted(attempt) {
       interruptedStatus ??= currentStatus(canvasId, actor)
-      actions.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
+      task.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
     },
 
     turn({ content, usage }) {
-      if (interruptedStatus !== undefined) actions.setAgentStatus(canvasId, actor, interruptedStatus)
+      if (interruptedStatus !== undefined) task.setAgentStatus(canvasId, actor, interruptedStatus)
       interruptedStatus = undefined
       trace.turnEnded(content)
       trace.usage(usage)
@@ -1202,6 +1270,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
         `[resident] tool canvas=${canvasId} name=${block.name}${typeof target === 'string' ? ` frame=${target}` : ''}`,
       )
       const result = await runTool(block)
+      if (runState.owner?.unavailable) throw new Error(runState.owner.unavailable)
       const halt = turnOver() ?? runState.blockedWebsiteAccess
       return { result, done: everythingAsked(), ...(halt ? { halt } : {}) }
     },
@@ -1252,9 +1321,9 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
          fix is a different tier in Settings, and a retry on the same one
          would only fail the same way */
       const unavailableModel = error?.kind === 'unavailable' && !!picked.userId
-      if (refused) actions.setAgentStatus(canvasId, actor, "Couldn't address that feedback")
+      if (refused) task.setAgentStatus(canvasId, actor, "Couldn't address that feedback")
       if (error) {
-        actions.setAgentStatus(
+        task.setAgentStatus(
           canvasId,
           actor,
           accountError ??
@@ -1277,7 +1346,7 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       const said = summary || (reminded.saidBefore ?? '')
       if (nothingChanged.length > 0 && said && !canceled()) {
         const question = questionAsk(said.slice(0, MAX_CHAT_TEXT_CHARS))
-        for (const job of nothingChanged) if (askable.includes(job) && !waits(job)) job.ask(question)
+        for (const job of nothingChanged) if (askable.includes(job) && !waits(job)) await job.ask(question)
       }
       const waiting = jobs.filter(waits)
       /* what is settled below: the work that did not end on a question */
@@ -1285,11 +1354,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       const undone = nothingChanged.filter((job) => !waits(job))
       const noMutation = undone.length > 0
       const exhausted = !finished && !refused && !crashed
-      if (exhausted) actions.setAgentStatus(canvasId, actor, 'Ran out of turns — waiting for a retry')
+      if (exhausted) task.setAgentStatus(canvasId, actor, 'Ran out of turns — waiting for a retry')
       if (blockedWebsiteAccess && !staleAccount) {
-        actions.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots')
+        task.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots')
       }
-      if (noMutation) actions.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry')
+      if (noMutation) task.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry')
       console.log(
         `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} verified=${runState.verifiedFrames.size} lintBlocked=${lintBlockedFrameIds(runState).length}`,
       )
@@ -1302,16 +1371,16 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
       if (canceled()) return
       settled = true
       /* however the run ended after it, its question is asked */
-      for (const job of waiting) job.wait()
+      for (const job of waiting) await job.wait()
       /* work that was drawn is for a person to judge. What a check still says
          about it, or that nobody looked at one of its frames, was put to the
          agent once (next): refusing the whole run for it would leave a good
          page that can only be reverted */
       if (finished && !blockedWebsiteAccess && !noMutation) {
         delivered = true
-        for (const f of claimed) actions.completeTaskFeedback(f.id)
+        for (const f of claimed) await feedbackOwner.completeTaskFeedback(f.id)
         settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
-        for (const job of settling) job.done(summary)
+        for (const job of settling) await job.done(summary)
         if (reviewRun) runs.moveRun(reviewRun.id, 'done')
       } else if (settling.length || claimed.length || comments.length) {
         let reason: string
@@ -1341,11 +1410,11 @@ function designSession(claim: DesignClaim, saved?: SavedSession): Session {
           !staleAccount && !unavailableModel && !blockedWebsiteAccess,
           reviewRun ? [reviewRun.id] : failing.map((job) => job.runId),
         )
-        for (const f of claimed) actions.failTaskFeedback(f.id, reason)
+        for (const f of claimed) await feedbackOwner.failTaskFeedback(f.id, reason)
         settleComments(canvasId, comments, actor, { ok: false, reason }, runState)
         for (const job of settling) {
-          if (failing.includes(job)) job.fail(reason)
-          else job.done(summary)
+          if (failing.includes(job)) await job.fail(reason)
+          else await job.done(summary)
         }
         if (reviewRun) runs.moveRun(reviewRun.id, 'failed', { error: reason })
       }
@@ -1399,19 +1468,21 @@ async function drawnByCutAttempts(executionId: string, runIds: readonly string[]
 }
 
 /** Work a session to its end here: the loop, or the desktop app's own. */
-async function drive(session: Session): Promise<void> {
+async function drive(session: Session): Promise<'done' | 'owner-down'> {
   try {
     const job = await prepared(session)
-    if (!job) return
+    if (job === 'owner-down') return 'owner-down'
+    if (!job) return session.ownerLost() ? 'owner-down' : 'done'
     if (session.model.runHarness) await runHarness(job, session, session.model.runHarness)
     else await runLoop(job, session.model, session)
+    return session.ownerLost() ? 'owner-down' : 'done'
   } finally {
     session.close()
   }
 }
 
 /** The session's job; when it cannot be prepared its work fails, visibly. */
-async function prepared(session: Session): Promise<LoopJob | undefined> {
+async function prepared(session: Session): Promise<LoopJob | 'owner-down' | undefined> {
   try {
     await session.attach()
     return await session.prepare()
@@ -1420,7 +1491,7 @@ async function prepared(session: Session): Promise<LoopJob | undefined> {
     console.error('[resident] run errored', err)
     const message = err instanceof Error ? err.message : String(err)
     await session.settle({ end: 'crashed', turns: 0, summary: '', error: { kind: 'other', message } })
-    return undefined
+    return canvasOwnerRust() && ownerUnavailable(err) ? 'owner-down' : undefined
   }
 }
 
@@ -1502,13 +1573,14 @@ async function runAgent(
      plan, or start_design, which brings the ask back here to be drawn */
   if (work.chat) return runChat(canvasId, role, payer, picked, actor, stalled, key, runnerFilter, queueRunner)
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
-    const waitingAsk = work.design ? actions.waitingDesignAsk(work.design) : undefined
-    if (waitingAsk) refuseAsk(waitingAsk, actor, NO_ACCOUNT)
-    for (const f of actions.takeFeedbackFor(canvasId, role.name, payer, runnerFilter))
-      actions.failTaskFeedback(f.id, NO_ACCOUNT)
+    const waitingAsk = work.design ? await chat.waitingDesignAsk(work.design) : undefined
+    if (waitingAsk) await refuseAsk(waitingAsk, actor, NO_ACCOUNT)
+    for (const f of await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, runnerFilter))
+      await feedbackOwner.failTaskFeedback(f.id, NO_ACCOUNT)
     for (const c of actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter))
       actions.failComment(c.id, NO_ACCOUNT)
-    for (const c of actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter)) failUnpaidCard(canvasId, c)
+    for (const c of await task.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter))
+      await failUnpaidCard(canvasId, c)
     stalled.add(key)
     return 'no-model'
   }
@@ -1520,7 +1592,14 @@ async function runAgent(
   const drawing = work.design ? await takeLeasedDesignAsk(work.design, role.name, queueRunner) : undefined
   const alone = work.design !== undefined
   const allCards = alone ? [] : await takeLeasedCards(canvasId, role.name, payer, runnerFilter, queueRunner)
-  const claimed = alone ? [] : actions.takeFeedbackFor(canvasId, role.name, payer, runnerFilter)
+  const claimed = alone
+    ? []
+    : await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, runnerFilter).catch((err: unknown) => {
+        /* the cards are already claimed: work them, the feedback stays open for the next sweep */
+        if (allCards.length === 0) throw err
+        console.error('[resident] feedback not claimed', err)
+        return []
+      })
   const comments = alone ? [] : actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter)
   if (claimed.length === 0 && comments.length === 0 && allCards.length === 0 && !drawing) {
     /* nothing actually claimable for this payer — do not re-pick them */
@@ -1530,7 +1609,7 @@ async function runAgent(
   /* whoever asked may have lost the right to edit since the chat turn */
   const refusal = drawing && drawRefusal(drawing)
   if (refusal) {
-    refuseAsk(drawing, actor, refusal)
+    await refuseAsk(drawing, actor, refusal)
     return 'ran'
   }
   /* comments and feedback alone report to a review run, opened as they are
@@ -1541,7 +1620,7 @@ async function runAgent(
         openReview(canvasId, role.name, comments, claimed, true))
       : undefined
   if (reviewRun) await queueRunner.adopt(canvasId, [reviewRun.id])
-  await workDesign({
+  const outcome = await workDesign({
     canvasId,
     role,
     payer,
@@ -1553,7 +1632,7 @@ async function runAgent(
     ...(drawing ? { drawing } : {}),
     ...(reviewRun ? { reviewRun } : {}),
   })
-  return 'ran'
+  return outcome === 'owner-down' ? 'owner-down' : 'ran'
 }
 
 const startReview = (queued: Run | undefined) => queued && runs.moveRun(queued.id, 'running')
@@ -1578,7 +1657,7 @@ function openReview(
 }
 
 /** Work claimed design work here, a repository import's cards first. */
-async function workDesign(claim: DesignClaim): Promise<void> {
+async function workDesign(claim: DesignClaim): Promise<'done' | 'owner-down'> {
   const { canvasId } = claim
   const repoCards = claim.cards.filter(isRepoCard)
   const session = designSession(claim)
@@ -1590,14 +1669,15 @@ async function workDesign(claim: DesignClaim): Promise<void> {
          failure outside any card, so none stays claimed forever */
       console.error('[resident] repo cards errored', err)
       for (const c of repoCards)
-        actions.failCard(canvasId, c.id, 'Diazo hit a snag before finishing. Retry when you are ready.')
+        await task.failCard(canvasId, c.id, 'Diazo hit a snag before finishing. Retry when you are ready.')
     }
     if (claim.feedback.length === 0 && claim.comments.length === 0 && session.runIds.length === 0) {
-      session.close(repoCards.every((c) => c.endedAt) ? 'done' : 'failed')
-      return
+      const current = actions.getTasks(canvasId)
+      session.close(repoCards.every((c) => current.some((t) => t.id === c.id && t.endedAt)) ? 'done' : 'failed')
+      return 'done'
     }
   }
-  await drive(session)
+  return drive(session)
 }
 
 /** Why work queued for an account nobody connected fails. */
@@ -1618,17 +1698,17 @@ interface WaitingWork {
   ask?: ChatMessage
 }
 
-function waitingWork(run: Run): WaitingWork | undefined {
+async function waitingWork(run: Run): Promise<WaitingWork | undefined> {
   const { canvasId } = run
   const role = roleByAgentName(run.agent) ?? roleById(DEFAULT_ROLE_ID)!
   if (run.taskId) {
-    const card = actions.waitingCardsFor(canvasId, role.name).find((c) => c.id === run.taskId)
+    const card = (await task.waitingCardsFor(canvasId, role.name)).find((c) => c.id === run.taskId)
     return card && { role, payer: card.queuedByUserId ?? '', pick: card.runner, card }
   }
   if (run.chatMessageId) {
     const ask =
-      actions.waitingDesignAsk(run.chatMessageId) ??
-      actions.waitingAsksFor(canvasId, role.name).find((m) => m.id === run.chatMessageId)
+      (await chat.waitingDesignAsk(run.chatMessageId)) ??
+      (await chat.waitingAsksFor(canvasId, role.name)).find((m) => m.id === run.chatMessageId)
     return ask && { role, payer: ask.fromUserId ?? '', pick: ask.runner, ask }
   }
   /* the comments of its own person only: it runs with their rights */
@@ -1648,11 +1728,11 @@ export type ClaimedRun =
  *  canvas is loaded. `here`: this process works it, whatever it runs on. */
 export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun> {
   const run = runs.getRun(runId)
-  const nothing = (): ClaimedRun => {
-    closeIfIdle(runId)
+  const nothing = async (): Promise<ClaimedRun> => {
+    await closeIfIdle(runId)
     return { status: 'nothing' }
   }
-  const work = run?.state === 'queued' ? waitingWork(run) : undefined
+  const work = run?.state === 'queued' ? await waitingWork(run) : undefined
   if (!run || !work) return nothing()
   const { role, payer, pick, card, ask } = work
   const { canvasId } = run
@@ -1665,29 +1745,29 @@ export async function claimRun(runId: string, here: boolean): Promise<ClaimedRun
 
   const actor = actions.resolveActor({ name: role.name, kind: 'agent' })
   const connection = runnerKey(pick)
-  const cards = card ? actions.takeQueuedCardsFor(canvasId, role.name, payer, connection, new Set([card.id])) : []
-  const drawing = ask?.design ? actions.takeDesignAsk(ask.id, role.name) : undefined
+  const cards = card ? await task.takeQueuedCardsFor(canvasId, role.name, payer, connection, new Set([card.id])) : []
+  const drawing = ask?.design ? await chat.takeDesignAsk(ask.id, role.name) : undefined
   const asks =
-    ask && !ask.design ? actions.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
+    ask && !ask.design ? await chat.takeChatAsksFor(canvasId, role.name, payer, connection, new Set([ask.id])) : []
   const alone = !card && !ask
+  const feedback = alone ? await feedbackOwner.takeFeedbackFor(canvasId, role.name, payer, connection) : []
   const comments = alone ? actions.takeAgentCommentsFor(canvasId, role.name, payer, connection) : []
-  const feedback = alone ? actions.takeFeedbackFor(canvasId, role.name, payer, connection) : []
   if (!cards.length && !drawing && !asks.length && !comments.length && !feedback.length) return nothing()
   if (alone) runs.moveRun(run.id, 'running')
 
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
-    for (const c of cards) failUnpaidCard(canvasId, c)
-    for (const m of asks) failUnpaidAsk(m)
-    if (drawing) refuseAsk(drawing, actor, NO_ACCOUNT)
+    for (const c of cards) await failUnpaidCard(canvasId, c)
+    for (const m of asks) await failUnpaidAsk(m)
+    if (drawing) await refuseAsk(drawing, actor, NO_ACCOUNT)
     for (const c of comments) actions.failComment(c.id, NO_ACCOUNT)
-    for (const f of feedback) actions.failTaskFeedback(f.id, NO_ACCOUNT)
+    for (const f of feedback) await feedbackOwner.failTaskFeedback(f.id, NO_ACCOUNT)
     if (alone) runs.moveRun(run.id, 'failed', { error: NO_ACCOUNT })
     return { status: 'nothing' }
   }
   /* whoever asked may have lost the right to edit since the chat turn */
   const refusal = drawing && drawRefusal(drawing)
   if (refusal) {
-    refuseAsk(drawing, actor, refusal)
+    await refuseAsk(drawing, actor, refusal)
     return { status: 'nothing' }
   }
   const claim = { canvasId, role, payer, picked, actor }
@@ -1702,8 +1782,10 @@ export const openSession = (claim: DesignClaim | ChatClaim): Session =>
   'asks' in claim ? chatSession(claim) : designSession(claim)
 
 /** Work a claimed run here, as inline does. */
-const workHere = (claim: DesignClaim | ChatClaim): Promise<void> =>
-  'asks' in claim ? drive(chatSession(claim)) : workDesign(claim)
+const workHere = async (claim: DesignClaim | ChatClaim): Promise<void> => {
+  if ('asks' in claim) await drive(chatSession(claim))
+  else await workDesign(claim)
+}
 
 /** A run nothing can work now is looked at again after this long, or as soon
  *  as something changes on its canvas (callWorkers). */
@@ -1712,8 +1794,14 @@ export const LATER_MS = 30_000
 /** Work one run this process's runner holds: in separate mode, one that only
  *  runs here (`web-only`). */
 export async function workRun({ id, canvasId }: Pick<LeaseRow, 'id' | 'canvasId'>, runner: Runner) {
-  await store.load(canvasId)
-  const release = store.hold(canvasId)
+  let release = () => {}
+  if (canvasOwnerRust()) {
+    await holdCanvasInOwner(canvasId, true).catch(() => {})
+    release = () => void holdCanvasInOwner(canvasId, false).catch(() => {})
+  } else {
+    await store.load(canvasId)
+    release = store.hold(canvasId)
+  }
   try {
     const claimed = await claimRun(id, true)
     if (claimed.status === 'claimed') await workHere(claimed.claim)
@@ -1726,11 +1814,11 @@ export async function workRun({ id, canvasId }: Pick<LeaseRow, 'id' | 'canvasId'
 
 /** The session of a run at work when this process stopped, as it was saved.
  *  Undefined when there is nothing left to go on with. */
-export function reviveSession(run: Run, saved: SavedSession): Session | undefined {
+export async function reviveSession(run: Run, saved: SavedSession): Promise<Session | undefined> {
   if (run.state !== 'running') return undefined
   const { canvasId } = run
   const card = run.taskId ? actions.getTasks(canvasId).find((t) => t.id === run.taskId && t.queuedBy) : undefined
-  const ask = run.chatMessageId ? actions.findChatMessage(run.chatMessageId) : undefined
+  const ask = run.chatMessageId ? await chat.findChatMessage(run.chatMessageId) : undefined
   const role = roleByAgentName(run.agent) ?? roleById(DEFAULT_ROLE_ID)!
   const claim = {
     canvasId,
@@ -1775,34 +1863,34 @@ function queueReviews(canvasId: string) {
 
 /** A queued run whose work is over leaves the queue: its comments were taken or
  *  withdrawn, or its card or ask ended and the run was not told. */
-function closeIfIdle(runId: string) {
+async function closeIfIdle(runId: string) {
   const run = runs.getRun(runId)
   if (run?.state !== 'queued') return
   const card = run.taskId ? actions.getTasks(run.canvasId).find((t) => t.id === run.taskId) : undefined
-  const ask = run.chatMessageId ? actions.findChatMessage(run.chatMessageId) : undefined
+  const ask = run.chatMessageId ? await chat.findChatMessage(run.chatMessageId) : undefined
   const waits = runs.isReviewRun(run)
-    ? waitingWork(run) !== undefined
+    ? (await waitingWork(run)) !== undefined
     : (card && !card.endedAt && !card.failedAt) || (ask && !ask.answeredAt && !ask.failedAt)
   if (!waits) runs.moveRun(runId, 'stopped', { reason: 'Nothing was left to look at.' })
 }
 
 /** Inline opens a review run as it starts it. One still queued was left by
  *  separate mode: it is worked with its comments, and closed without them. */
-function closeIdleReviews(canvasId: string) {
-  for (const run of runs.openRuns(canvasId)) if (runs.isReviewRun(run)) closeIfIdle(run.id)
+async function closeIdleReviews(canvasId: string) {
+  for (const run of runs.openRuns(canvasId)) if (runs.isReviewRun(run)) await closeIfIdle(run.id)
 }
 
-function failUnpaidCard(canvasId: string, card: AgentTask) {
+async function failUnpaidCard(canvasId: string, card: AgentTask) {
   runs.emit(runLifecycle.cardRun(canvasId, card).id, {
     type: 'error',
     payload: { reason: NO_ACCOUNT, retryable: false },
   })
-  actions.failCard(canvasId, card.id, NO_ACCOUNT)
+  await task.failCard(canvasId, card.id, NO_ACCOUNT)
 }
 
-function failUnpaidAsk(ask: ChatMessage) {
+async function failUnpaidAsk(ask: ChatMessage) {
   runs.emit(runLifecycle.chatRun(ask).id, { type: 'error', payload: { reason: NO_ACCOUNT, retryable: false } })
-  actions.failChatAsk(ask.id, NO_ACCOUNT)
+  await chat.failChatAsk(ask.id, NO_ACCOUNT)
 }
 
 /** The definitions of these tools, whichever loop offers them. */
@@ -2151,7 +2239,11 @@ function endChatTurn(runState: RunState) {
 
 /** Take an ask on as design work: checked, kept with the ask, and drawn by
  *  the design loop once the chat turn ends. The text answers the tool call. */
-function startDesign(canvasId: string, runState: RunState, input: Record<string, unknown>): string | Error {
+async function startDesign(
+  canvasId: string,
+  runState: RunState,
+  input: Record<string, unknown>,
+): Promise<string | Error> {
   const open = (runState.chatAsks ?? []).filter((m) => !m.design)
   const ask = open.find((m) => m.id === input.message_id) ?? (open.length === 1 ? open[0] : undefined)
   if (!ask)
@@ -2170,7 +2262,7 @@ function startDesign(canvasId: string, runState: RunState, input: Record<string,
   const missing = named.filter((id) => store.getFrame(id)?.canvasId !== canvasId)
   if (missing.length) return new Error(`no such frame on this canvas: ${missing.join(', ')}`)
   const frameIds = [...new Set(named.length ? named : contextFrameIds(ask.context))].slice(0, MAX_CONTEXT_FRAMES)
-  if (!actions.planAskDesign(ask.id, { brief, frameIds })) return new Error('that ask was stopped meanwhile')
+  if (!(await chat.planAskDesign(ask.id, { brief, frameIds }))) return new Error('that ask was stopped meanwhile')
   endChatTurn(runState)
   return 'design started: your design run takes over from this brief. Your turn is done, say nothing more about it.'
 }
@@ -2205,14 +2297,14 @@ export async function execChatTool(
       }
       const refError = await planReferenceError(clean.screens, runState)
       if (refError) return fail(refError)
-      const message = postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), clean.summary, {
+      const message = await postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), clean.summary, {
         ...clean,
         status: 'proposed',
       })
       if (!message) return fail('could not post to the chat')
       const root = chatThreadId(message)
       /* the new plan supersedes every still-open plan in the thread */
-      actions.reviseChatPlans(canvasId, root, message.id)
+      await chat.reviseChatPlans(canvasId, root, message.id)
       runState.planProposed = true
       askedInChat(runState, root, {
         type: 'plan',
@@ -2223,14 +2315,14 @@ export async function execChatTool(
     case 'ask_in_chat': {
       const question = String(input.question ?? '').trim()
       if (!question) return fail('question required')
-      const message = postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), question)
+      const message = await postAgentChat(canvasId, actor, chatAskFor(runState, input.message_id), question)
       if (!message) return fail('could not post to the chat')
       const ask = questionAsk(message.text, input)
       askedInChat(runState, chatThreadId(message), { ...ask, payload: { ...ask.payload, messageId: message.id } })
       return ok('question posted — a human answers in chat; your turn is done')
     }
     case 'start_design': {
-      const started = startDesign(canvasId, runState, input)
+      const started = await startDesign(canvasId, runState, input)
       return started instanceof Error ? fail(started.message) : ok(started)
     }
     case 'find_references': {
@@ -2325,14 +2417,22 @@ async function chatKickoff(asks: ChatMessage[], frameList: string, notes: readon
 /** The chat loop's side of the canvas: asks answered in their threads. */
 function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
   const { canvasId, role, payer, picked, actor, asks } = claim
-  const askRunIds = asks.map((m) => runLifecycle.chatRun(m).id)
+  const claimed = asks.map((m) => runLifecycle.chatRun(m))
+  const askRunIds = claimed.map((run) => run.id)
+  /* Rust gives the worker a copy of each ask. Stop changes the run, not
+     that copy. A retry in a batch belongs to the next attempt. */
+  const askStopped = (message: ChatMessage, index: number) => {
+    const original = claimed[index]!
+    const current = runs.getRun(original.id)
+    return Boolean(message.failedAt) || current?.state === 'stopped' || current?.attempt !== original.attempt
+  }
   /* every ask of the run was stopped (stopChatAsk): the run lets go of its
      model call and settles nothing */
   const { meter, trace, canceled, signal, stopped, save, release } = sessionBase(
     claim,
     'chat',
     askRunIds,
-    () => asks.every((m) => m.failedAt),
+    () => asks.every(askStopped),
     saved,
   )
   if (!saved) for (const id of askRunIds) runs.setRunEffort(id, picked.effort)
@@ -2391,6 +2491,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
     over: canceled,
     gate,
     runTool,
+    ownerLost: () => false,
 
     attach: () => bindExecution(meter.id, askRunIds),
 
@@ -2398,7 +2499,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
       console.log(
         `[resident] chat run start canvas=${canvasId} agent=${role.name} model=${picked.label}${picked.userId ? ` on=${picked.userId}` : ''} asks=${asks.length}`,
       )
-      actions.setAgentStatus(canvasId, actor, 'Reading the chat…')
+      task.setAgentStatus(canvasId, actor, 'Reading the chat…')
       const repoUserId = payer || canvas?.ownerId
       const repoLink = repoUserId ? await linkFor(repoUserId, canvasId).catch(() => undefined) : undefined
       if (repoLink && repoUserId) runState.repoUserId = repoUserId
@@ -2506,7 +2607,7 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
     text: trace.onText,
 
     interrupted(attempt) {
-      actions.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
+      task.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
     },
 
     turn({ content, usage }) {
@@ -2528,8 +2629,8 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
       const finished = end === 'finished'
       const refused = end === 'refused'
       const crashed = end === 'crashed'
-      if (refused) actions.setAgentStatus(canvasId, actor, 'Could not take that ask')
-      if (error) actions.setAgentStatus(canvasId, actor, 'Hit a snag — waiting for a retry')
+      if (refused) task.setAgentStatus(canvasId, actor, 'Could not take that ask')
+      if (error) task.setAgentStatus(canvasId, actor, 'Hit a snag — waiting for a retry')
       close(canceled() ? 'stopped' : finished ? 'done' : 'failed')
       if (canceled()) return
       console.log(
@@ -2546,29 +2647,29 @@ function chatSession(claim: ChatClaim, saved?: SavedSession): Session {
       const closing = finished ? summary : reason
       for (const [i, m] of asks.entries()) {
         /* an ask stopped mid-run stays stopped */
-        if (m.failedAt) continue
+        if (askStopped(m, i)) continue
         /* taken on as design work, however the turn ended after it: the same run
        goes on in the design loop */
         if (m.design) {
-          actions.handAskToDesign(m.id)
+          await chat.handAskToDesign(m.id)
           continue
         }
         if (runLifecycle.openAskOf(askRunIds[i]!)) {
           /* its question or plan is in the thread, however the run ended after it */
-          actions.awaitChatAnswer(m.id)
+          await chat.awaitChatAnswer(m.id)
           continue
         }
         const root = chatThreadId(m)
         if (closing && !posted.has(root)) {
-          postLastLine(canvasId, actor, m, closing, saved !== undefined)
+          await postLastLine(canvasId, actor, m, closing, saved !== undefined)
           posted.add(root)
         }
         if (finished) {
-          actions.answerChatAsk(m.id)
+          await chat.answerChatAsk(m.id)
           continue
         }
         runs.emit(askRunIds[i]!, { type: 'error', payload: { reason, retryable: true } })
-        actions.failChatAsk(m.id, reason)
+        await chat.failChatAsk(m.id, reason)
       }
     },
 
@@ -2600,7 +2701,7 @@ async function runChat(
   /* With no free tier the server's key never pays — the asks still fail
      visibly with the fix, like claimed cards do. */
   if (!picked.userId && RESIDENT_TASK_LIMIT <= 0) {
-    for (const m of asks) failUnpaidAsk(m)
+    for (const m of asks) await failUnpaidAsk(m)
     stalled.add(key)
     return 'no-model'
   }
@@ -2608,8 +2709,8 @@ async function runChat(
     stalled.add(key)
     return 'no-model'
   }
-  await drive(chatSession({ canvasId, role, payer, picked, actor, asks }))
-  return 'ran'
+  const outcome = await drive(chatSession({ canvasId, role, payer, picked, actor, asks }))
+  return outcome === 'owner-down' ? 'owner-down' : 'ran'
 }
 
 export type CommentOutcome = { ok: true; summary: string } | { ok: false; reason: string }
@@ -3029,7 +3130,12 @@ async function readableFrame(
   if (target !== canvasId && (!runState.payerId || !canReadCanvas(runState.payerId, target))) {
     return `canvas ${target} is not one the requester can read`
   }
-  const canvas = target === canvasId ? store.getCanvas(canvasId) : await store.load(target)
+  const canvas =
+    target === canvasId
+      ? (runState.owner?.canvas ?? store.getCanvas(canvasId))
+      : runState.owner
+        ? await readOwnerCanvas(target).catch(() => undefined)
+        : await store.load(target)
   const frame = canvas?.frames.find((f) => f.id === frameId)
   if (!frame) {
     return target === canvasId ? 'frame not found on this canvas' : `frame ${frameId} not found on canvas ${target}`
@@ -3052,9 +3158,11 @@ function residentContext(canvasId: string, actor: Actor, runState: RunState): To
     surface: 'resident',
     userId: runState.payerId,
     actor: () => actor,
-    canvas: (id) => (id === canvasId && store.getCanvas(canvasId)) || failure('canvas not found'),
+    owner: runState.owner,
+    canvas: (id) =>
+      (id === canvasId && (runState.owner?.canvas ?? store.getCanvas(canvasId))) || failure('canvas not found'),
     frame: (id) => {
-      const frame = store.getFrame(id)
+      const frame = runState.owner ? runState.owner.frame(id) : store.getFrame(id)
       return frame && frame.canvasId === canvasId ? frame : failure('frame not found on this canvas')
     },
     noCanvas: () => failure('canvas not found'),
@@ -3117,6 +3225,8 @@ export async function execTool(
   if (!checked.ok) return fail(checked.error)
 
   try {
+    /* people keep editing while the run works: each tool starts from the owner's current canvas */
+    await runState.owner?.refresh()
     /* a tool of the shared registry: its own handler, checked against its own input */
     const tool = sharedTool(block.name)
     if (tool) {
@@ -3181,7 +3291,7 @@ export async function execTool(
         )
       }
       case 'begin_frame_rewrite': {
-        const f = store.getFrame(input.frame_id)
+        const f = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
         if (!f || f.canvasId !== canvasId) return fail('frame not found on this canvas')
         runState.rewriteDrafts.set(input.frame_id, '')
         actions.agentOnFrame(canvasId, actor, f.id)
@@ -3190,7 +3300,7 @@ export async function execTool(
         )
       }
       case 'append_frame_rewrite': {
-        const f = store.getFrame(input.frame_id)
+        const f = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
         if (!f || f.canvasId !== canvasId) return fail('frame not found on this canvas')
         if (!runState.rewriteDrafts.has(input.frame_id)) return fail('no rewrite draft; call begin_frame_rewrite first')
         const raw = block.input as { chunk?: unknown }
@@ -3206,20 +3316,21 @@ export async function execTool(
         return ok(`appended ${raw.chunk.length} characters; draft is now ${draft.length} characters`)
       }
       case 'commit_frame_rewrite': {
-        const f = store.getFrame(input.frame_id)
+        const f = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
         if (!f || f.canvasId !== canvasId) return fail('frame not found on this canvas')
         const draft = runState.rewriteDrafts.get(input.frame_id)
         if (draft === undefined) return fail('no rewrite draft; call begin_frame_rewrite first')
         const html = completeHtml(draft)
         if (!html)
           return fail('rewrite draft is not a complete HTML document ending in </html>; append the missing content')
-        actions.updateFrame(input.frame_id, { html }, actor)
+        if (runState.owner) await runState.owner.setFrameHtml(input.frame_id, html)
+        else actions.updateFrame(input.frame_id, { html }, actor)
         runState.rewriteDrafts.delete(input.frame_id)
         runState.mutatedFrames.add(input.frame_id)
         runState.verifiedFrames.delete(input.frame_id)
         const lint = await lintNote(input.frame_id, actor, runState)
-        const written = store.getFrame(input.frame_id)
-        const reuse = written ? componentWriteNotes(written, { review: true }) : []
+        const written = runState.owner ? runState.owner.frame(input.frame_id) : store.getFrame(input.frame_id)
+        const reuse = written && !runState.owner ? componentWriteNotes(written, { review: true }) : []
         return ok(
           [`committed ${html.length} characters — the new design is revealing to viewers now${lint}`, ...reuse].join(
             '\n',
@@ -3243,7 +3354,9 @@ export async function execTool(
       }
       case 'post_drift_finding': {
         const raw = block.input as { frame_id?: unknown; severity?: unknown; text?: unknown; x?: unknown; y?: unknown }
-        const frame = store.getFrame(String(raw.frame_id ?? ''))
+        const frame = runState.owner
+          ? runState.owner.frame(String(raw.frame_id ?? ''))
+          : store.getFrame(String(raw.frame_id ?? ''))
         if (!frame || frame.canvasId !== canvasId) return fail('no such frame on this canvas')
         if ((runState.driftFindings ?? 0) >= MAX_DRIFT_FINDINGS)
           return fail(

@@ -1,0 +1,13 @@
+[package]
+name = "render-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"
+sha2 = "0.10"
+tungstenite = "0.28"

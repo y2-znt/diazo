@@ -12,6 +12,20 @@ function isRefusedForGood(err: unknown): boolean {
   return /^2[23]/.test(codeOf(err) ?? '')
 }
 
+const WRITE_TABLE =
+  /\b(?:insert\s+into|update|delete\s+from)\s+(?:only\s+)?(?:"?[a-z_][a-z0-9_]*"?\.)?"?([a-z_][a-z0-9_]*)"?/i
+
+/** The table a failed write names, when Postgres or its query carries one. */
+export function writeTable(err: unknown): string | undefined {
+  if (err instanceof WriteLost) return writeTable(err.cause)
+  if (err instanceof DrizzleQueryError) {
+    const named = WRITE_TABLE.exec(err.query)?.[1]
+    if (named) return named.toLowerCase()
+  }
+  const table = (err as { table?: unknown } | null)?.table
+  return typeof table === 'string' ? table.toLowerCase() : undefined
+}
+
 /** A write that is lost: made again, it would be refused again. */
 export class WriteLost extends Error {
   constructor(cause: unknown) {

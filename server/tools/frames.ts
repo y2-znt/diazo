@@ -4,18 +4,20 @@ import * as workspaces from '../workspaces.ts'
 import { store } from '../store.ts'
 import { findInCanvas } from '../canvasFind.ts'
 import { findInLibrary } from '../libraryQueries.ts'
-import { lintAndStore } from '../lint.ts'
+import { lintAndStore, lintFrame } from '../lint.ts'
 import { checkAndStore, checkOutcomeForAgent } from '../frameChecks.ts'
 import { MAX_LAYER_SELECTOR_CHARS, layerExport } from '../layerExport.ts'
 import { CodeLinkError, SET_CODE_LINK_DESCRIPTION, setCodeLinkTool } from '../codeLinks.ts'
 import { componentWriteNotes } from '../componentTools.ts'
 import { componentSystemPlan } from '../reuseNotes.ts'
-import { updateFrameMeta, type FrameMetaPatch } from '../pageTools.ts'
+import { pageListText, updateFrameMeta, type FrameMetaPatch } from '../pageTools.ts'
+import { readOwnerCanvas } from '../canvasOwner.ts'
+import { normalizeRotation } from '../../shared/frameRotation.ts'
 import { previewToolMeta } from '../chatgptApp.ts'
 import { COMPOSE_CHECK } from '../guide.ts'
 import { CODE_LINK_MAX_EXPORT, CODE_LINK_MAX_PATH } from '../../shared/codeLinks.ts'
 import { DEFAULT_EXPORT_SCALE, MAX_EXPORT_SCALE, MIN_EXPORT_SCALE } from '../../shared/exportScale.ts'
-import { framePageId } from '../../shared/pages.ts'
+import { canvasPages, framePageId } from '../../shared/pages.ts'
 import type { Actor, Canvas, Frame } from '../../shared/types.ts'
 import { createFrameInput } from './placement.ts'
 import { frameSummary } from './frameSummary.ts'
@@ -173,6 +175,13 @@ export const FRAME_TOOLS: ToolDefinition[] = [
         })
         if (typeof document !== 'string') return document
         const input = createFrameInput({ name, width, height, html: document, x, y }, ctx.run.placement, canvas)
+        if (ctx.owner) {
+          const f = await ctx.owner.createFrame(input)
+          const lint = await residentWrote(ctx, f.id, actor)
+          return textReply(
+            `created frame ${f.id} ("${f.name}", ${Math.round(f.width)}x${Math.round(f.height)}) — it is revealing to viewers now${lint}`,
+          )
+        }
         const f = actions.createFrame(canvas.id, input, actor)
         if (!f) return ctx.noCanvas(canvas.id)
         const lint = await residentWrote(ctx, f.id, actor)
@@ -222,6 +231,11 @@ export const FRAME_TOOLS: ToolDefinition[] = [
           tooLong: `set_frame_html is limited to ${MAX_REWRITE_CHUNK_CHARS} characters. Use begin_frame_rewrite, append_frame_rewrite chunks, and commit_frame_rewrite.`,
         })
         if (typeof document !== 'string') return document
+        if (ctx.owner) {
+          await ctx.owner.setFrameHtml(found.id, document)
+          const lint = await residentWrote(ctx, found.id, actor)
+          return textReply(`applied — the new design is revealing to viewers now${lint}`)
+        }
         actions.updateFrame(found.id, { html: document }, actor)
         const lint = await residentWrote(ctx, found.id, actor)
         const written = store.getFrame(found.id)
@@ -248,6 +262,39 @@ export const FRAME_TOOLS: ToolDefinition[] = [
     async handler(ctx, { frame_id, agent_name }) {
       const f = ctx.frame(frame_id)
       if (isFailure(f)) return f
+      if (ctx.owner) {
+        const lint = await lintFrame(f)
+        await ctx.owner.lintFrame(f.id, lint)
+        if (ctx.run) {
+          ctx.run.lintResult(f.id, lint)
+          return compactJson({
+            score: lint.score,
+            errors: lint.errors,
+            warnings: lint.warnings,
+            engine: lint.engine,
+            issues: lint.issues.map((i) => ({
+              rule: i.ruleId,
+              severity: i.severity,
+              message: i.message,
+              ...(i.elementId ? { element: i.elementId } : {}),
+              ...(i.selector ? { selector: i.selector } : {}),
+              ...(i.detail ? { detail: i.detail } : {}),
+            })),
+          })
+        }
+        return prettyJson({
+          ok: true,
+          frame: frameSummary(f),
+          lint: {
+            score: lint.score,
+            errors: lint.errors,
+            warnings: lint.warnings,
+            engine: lint.engine,
+            checkedAt: lint.checkedAt,
+            issues: lint.issues,
+          },
+        })
+      }
       const lint = await lintAndStore(f.id, ctx.actor(agent_name))
       if (ctx.run) {
         if (!lint) return failure('lint could not run on this frame')
@@ -457,7 +504,14 @@ async function findForRun(
   const own = ctx.run?.canvasId ?? ''
   const target = canvasId?.trim() || own
   if (target !== own && !ctx.run?.canRead(target)) return failure(`canvas ${target} is not one the requester can read`)
-  const canvas = target === own ? store.getCanvas(own) : await store.load(target)
+  const canvas =
+    target === own && ctx.owner
+      ? ctx.owner.canvas
+      : ctx.owner
+        ? await readOwnerCanvas(target).catch(() => undefined)
+        : target === own
+          ? store.getCanvas(own)
+          : await store.load(target)
   if (!canvas) return failure('canvas not found')
   const query = given.trim()
   if (!query) return failure('query required')
@@ -480,8 +534,15 @@ async function findForRun(
 
 /** edit_frame_html in a resident run: its own words, the run's bookkeeping, a prose answer. */
 async function editForRun(ctx: ToolContext, f: Frame, find: string, replace: string): Promise<ToolOutcome> {
-  if (typeof f.html !== 'string') return failure('frame HTML is unavailable; retry after the frame reloads')
   if (!find) return failure('find must be a non-empty exact HTML string')
+  const actor = ctx.actor()
+  if (ctx.owner) {
+    await ctx.owner.editFrameHtml(f.id, find, replace)
+    ctx.run?.frameChanged(f.id)
+    const lint = ctx.run ? await ctx.run.lintNote(f.id, actor) : ''
+    return textReply(`applied${lint}`)
+  }
+  if (typeof f.html !== 'string') return failure('frame HTML is unavailable; retry after the frame reloads')
   /* in the form get_frame_html showed, or the expanded one if that is what was copied */
   const edited = replaceOnce(f, find, replace)
   if ('occurrences' in edited)
@@ -490,7 +551,6 @@ async function editForRun(ctx: ToolContext, f: Frame, find: string, replace: str
         ? `"find" text occurs ${edited.occurrences} times — include more surrounding context to make it unique`
         : '"find" text not found — call get_frame_html and copy the exact text',
     )
-  const actor = ctx.actor()
   actions.updateFrame(f.id, { html: edited.html }, actor)
   ctx.run?.frameChanged(f.id)
   const written = store.getFrame(f.id)
@@ -511,6 +571,45 @@ async function moveForRun(
   patch: FrameMetaPatch,
   actor: Actor,
 ): Promise<ToolOutcome> {
+  if (ctx.owner) {
+    const arrangementOf = (frame: Frame) =>
+      [
+        frame.name,
+        framePageId(canvas, frame),
+        frame.x,
+        frame.y,
+        frame.width,
+        frame.height,
+        !!frame.locked,
+        frame.rotation ?? 0,
+      ].join('\u0000')
+    const before = { width: f.width, height: f.height, arrangement: arrangementOf(f) }
+    const clean: FrameMetaPatch = {
+      name: filled(patch.name),
+      pageId: filled(patch.pageId),
+      x: finite(patch.x),
+      y: finite(patch.y),
+      width: finite(patch.width),
+      height: finite(patch.height),
+      locked: patch.locked,
+      rotation: finite(patch.rotation),
+    }
+    for (const key of Object.keys(clean) as (keyof FrameMetaPatch)[]) if (clean[key] === undefined) delete clean[key]
+    if (!Object.keys(clean).length) return failure('nothing to update')
+    if (clean.pageId !== undefined && !canvasPages(canvas).some((page) => page.id === clean.pageId))
+      return failure(`no page ${clean.pageId} on this canvas — the pages are: ${pageListText(canvas)}`)
+    if (clean.rotation !== undefined) {
+      if (!Number.isFinite(clean.rotation)) return failure('rotation must be a finite number of degrees')
+      clean.rotation = normalizeRotation(clean.rotation)
+    }
+    const frame = await ctx.owner.updateFrameMeta(f.id, clean)
+    let lint = ''
+    if (frame.width !== before.width || frame.height !== before.height) lint = await residentWrote(ctx, frame.id, actor)
+    if (arrangementOf(frame) !== before.arrangement) ctx.run?.arrangeWrite()
+    return textReply(
+      `frame ${frame.id} is now "${frame.name}" on page ${framePageId(canvas, frame)} at (${Math.round(frame.x)}, ${Math.round(frame.y)}), ${Math.round(frame.width)}x${Math.round(frame.height)}${frame.locked ? ', locked' : ''}${lint}`,
+    )
+  }
   /* the store updates the frame object in place, so what it was is read first */
   const arrangement = (frame: Frame) =>
     [

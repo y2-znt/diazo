@@ -1,0 +1,1 @@
+update workspaces set status = $2, plan = $3, interval = $4, seats = $5::int, stripe_customer_id = $6, stripe_subscription_id = $7, current_period_end = $8::bigint, cancel_at_period_end = $9, billing_event_at = $10::bigint, updated_at = $11 where id = $1 returning id

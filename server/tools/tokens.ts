@@ -58,8 +58,8 @@ export const TOKEN_TOOLS: ToolDefinition[] = [
     handler(ctx, { canvas_id, types, name_pattern, format }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
-      let tokens = store.getTokens(canvas.id)
-      const themes = store.getTokenThemes(canvas.id)
+      let tokens = ctx.owner ? (canvas.tokens ?? []) : store.getTokens(canvas.id)
+      const themes = ctx.owner ? (canvas.tokenThemes ?? []) : store.getTokenThemes(canvas.id)
       if (types?.length) tokens = tokens.filter((t) => types.includes(t.type))
       if (name_pattern) {
         const re = new RegExp(`^${name_pattern.split('*').map(escapeRegExp).join('.*')}$`, 'i')
@@ -116,11 +116,11 @@ export const TOKEN_TOOLS: ToolDefinition[] = [
         .max(200),
       agent_name: agentName,
     },
-    handler(ctx, { canvas_id, tokens, agent_name }) {
+    async handler(ctx, { canvas_id, tokens, agent_name }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
       const actor = ctx.actor(agent_name)
-      const results = actions.createTokens(canvas.id, tokens, actor)
+      const results = ctx.owner ? await ctx.owner.createTokens(tokens) : actions.createTokens(canvas.id, tokens, actor)
       if (!results) return ctx.noCanvas(canvas.id)
       return tokenResults(ctx, results, canvas.id, actor)
     },
@@ -153,15 +153,15 @@ export const TOKEN_TOOLS: ToolDefinition[] = [
         .max(200),
       agent_name: agentName,
     },
-    handler(ctx, { canvas_id, tokens, agent_name }) {
+    async handler(ctx, { canvas_id, tokens, agent_name }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
       const actor = ctx.actor(agent_name)
-      const results = actions.setTokens(
-        canvas.id,
-        tokens.map(({ new_name, ...rest }) => ({ ...rest, ...(new_name !== undefined ? { newName: new_name } : {}) })),
-        actor,
-      )
+      const edits = tokens.map(({ new_name, ...rest }) => ({
+        ...rest,
+        ...(new_name !== undefined ? { newName: new_name } : {}),
+      }))
+      const results = ctx.owner ? await ctx.owner.setTokens(edits as never) : actions.setTokens(canvas.id, edits, actor)
       if (!results) return ctx.noCanvas(canvas.id)
       return tokenResults(ctx, results, canvas.id, actor)
     },
@@ -185,12 +185,14 @@ export const TOKEN_TOOLS: ToolDefinition[] = [
         .describe('Themes to rename first; their values follow. List the new name in `themes`.'),
       agent_name: agentName,
     },
-    handler(ctx, { canvas_id, themes, renames, agent_name }) {
+    async handler(ctx, { canvas_id, themes, renames, agent_name }) {
       const canvas = ctx.canvas(canvas_id)
       if (isFailure(canvas)) return canvas
       const actor = ctx.actor(agent_name)
       try {
-        const set = actions.setTokenThemes(canvas.id, themes, actor, renames ?? [])
+        const set = ctx.owner
+          ? await ctx.owner.setTokenThemes(themes, renames ?? [])
+          : actions.setTokenThemes(canvas.id, themes, actor, renames ?? [])
         if (!set) return ctx.noCanvas(canvas.id)
         if (ctx.surface === 'resident') {
           ctx.run?.tokenWrites(1)

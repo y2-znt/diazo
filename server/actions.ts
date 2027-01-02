@@ -5,6 +5,7 @@ import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import { prepareChunk, prepareFrameHtml, referencesComponent } from './components.ts'
 import { COMPONENT_ATTR, type ComponentDef, type ComponentIssue } from '../shared/components.ts'
 import { maxPages, PageLimitError, store } from './store.ts'
+import { env } from './env.ts'
 import * as persist from './db/persist.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as externalRuns from './externalRuns.ts'
@@ -16,6 +17,7 @@ import {
   isResumable,
   isReviewRun,
   moveRun,
+  onRunForgotten,
   runForChat,
   runForTask,
   setRunEffort,
@@ -117,6 +119,7 @@ import {
 } from '../shared/chat.ts'
 import type {
   Actor,
+  Canvas,
   CanvasGuide,
   ActorKind,
   ActivityItem,
@@ -160,7 +163,7 @@ let resident: Promise<typeof import('./resident.ts')> | undefined
 const loadResident = () => (resident ??= import('./resident.ts'))
 
 /** This canvas has work for the resident agent. */
-function wakeAgent(canvasId: string) {
+export function wakeAgent(canvasId: string) {
   loadResident()
     .then((r) => r.onFeedback(canvasId))
     .catch(() => {})
@@ -219,6 +222,37 @@ function resumes(run: Run | undefined): boolean {
   return run?.state === 'running' && isResumable(run)
 }
 
+export interface InterruptedFeedbackWrite {
+  canvasId: string
+  id: string
+  failedAt: number
+  failureReason: string
+}
+
+let interruptedFeedbackWrites: InterruptedFeedbackWrite[] = []
+
+export function takeInterruptedFeedbackWrites(): InterruptedFeedbackWrite[] {
+  const writes = interruptedFeedbackWrites
+  interruptedFeedbackWrites = []
+  return writes
+}
+
+export interface InterruptedTaskWrite {
+  canvasId: string
+  id: string
+  endedAt?: number
+  failedAt?: number
+  failureReason?: string
+}
+
+let interruptedTaskWrites: InterruptedTaskWrite[] = []
+
+export function takeInterruptedTaskWrites(): InterruptedTaskWrite[] {
+  const writes = interruptedTaskWrites
+  interruptedTaskWrites = []
+  return writes
+}
+
 /** Work that was mid-flight when the process last died (deploy, crash,
  *  dev restart) and that nothing will resume: at boot it becomes a visible,
  *  retryable failure instead of sitting "in progress" forever. A card or an
@@ -239,15 +273,29 @@ function failInterruptedWork() {
         /* a live status row from the dead process — just close it out */
         t.endedAt = now
       }
-      persist.saveTask(canvasId, t)
+      if (env.CANVAS_OWNER === 'rust') {
+        interruptedTaskWrites.push({
+          canvasId,
+          id: t.id,
+          ...(t.endedAt !== undefined ? { endedAt: t.endedAt } : {}),
+          ...(t.failedAt !== undefined ? { failedAt: t.failedAt } : {}),
+          ...(t.failureReason !== undefined ? { failureReason: t.failureReason } : {}),
+        })
+      } else {
+        persist.saveTask(canvasId, t)
+      }
     }
   }
-  for (const [, list] of feedbackLog) {
+  for (const [canvasId, list] of feedbackLog) {
     for (const f of list) {
       if (f.deliveredAt && !f.completedAt && !f.failedAt) {
         f.failedAt = now
         f.failureReason = reason
-        persist.saveFeedback(f)
+        if (env.CANVAS_OWNER === 'rust') {
+          interruptedFeedbackWrites.push({ canvasId, id: f.id, failedAt: now, failureReason: reason })
+        } else {
+          persist.saveFeedback(f)
+        }
       }
     }
   }
@@ -803,7 +851,7 @@ async function stampSaved(frameId: string, id: string): Promise<boolean> {
       .then(
         () => {
           /* deleted while the write was out: the write must not bring it back */
-          if (!store.getFrame(frameId)) persist.deleteFrame(frameId)
+          if (!store.getFrame(frameId)) persist.deleteFrame(frame.canvasId, frameId)
           for (const stamp of carried) pending.ids.delete(stamp)
           if (!pending.ids.size && unsavedStamps.get(frameId) === pending) unsavedStamps.delete(frameId)
         },
@@ -1421,6 +1469,81 @@ function trimCommentLog(list: ElementComment[]) {
   list.splice(0, list.length, ...kept)
 }
 
+/** A comment row Rust committed (DIA-60-5): memory only, in the same
+ *  newest-first window as postComment. The room message comes from Rust. */
+export function rustCommentAdded(canvasId: string, comment: ElementComment): void {
+  const list = commentLog.get(canvasId) ?? []
+  if (list.some((c) => c.id === comment.id)) return
+  list.unshift(comment)
+  trimCommentLog(list)
+  commentLog.set(canvasId, list)
+}
+
+/** Comments changed by the Rust owner (DIA-61): memory only, same window. */
+export function rustCommentsUpdated(canvasId: string, comments: readonly ElementComment[]): void {
+  const list = commentLog.get(canvasId)
+  if (!list) return
+  for (const comment of comments) {
+    const index = list.findIndex((c) => c.id === comment.id)
+    const current = list[index]
+    if (current) list[index] = keepAgentState(current, comment)
+  }
+}
+
+/** Until DIA-215, only Node knows what the agent did with a comment: a pin
+ *  Rust moved keeps it, so finished work is not asked for again. */
+function keepAgentState(current: ElementComment, next: ElementComment): ElementComment {
+  if (isMark(next) || next.resolvedAt) return next
+  const { forAgent, targetAgent, claimedBy, claimedAt, failedAt, failureReason, resolvedBy, resolvedAt } = current
+  return { ...next, forAgent, targetAgent, claimedBy, claimedAt, failedAt, failureReason, resolvedBy, resolvedAt }
+}
+
+/** Comments the Rust owner committed (DIA-207): memory only, updating or
+ *  adding each in the same newest-first window as postComment. */
+export function rustCommentsUpserted(canvasId: string, comments: readonly ElementComment[]): void {
+  if (!comments.length) return
+  const list = commentLog.get(canvasId) ?? []
+  for (const comment of comments) {
+    const index = list.findIndex((c) => c.id === comment.id)
+    if (index >= 0) list[index] = comment
+    else list.push(comment)
+  }
+  list.sort((a, b) => b.at - a.at)
+  trimCommentLog(list)
+  commentLog.set(canvasId, list)
+}
+
+/** Draft marks dropped by the Rust owner (DIA-206): memory only. */
+export function rustCommentsRemoved(canvasId: string, ids: readonly string[]): void {
+  const list = commentLog.get(canvasId)
+  if (!list?.length || !ids.length) return
+  const gone = new Set(ids)
+  commentLog.set(
+    canvasId,
+    list.filter((comment) => !gone.has(comment.id)),
+  )
+}
+
+/** A review the Rust owner started or changed (DIA-206): memory only. */
+export function rustReviewSaved(review: Review, created: boolean): void {
+  const list = reviewLog.get(review.canvasId) ?? []
+  const index = list.findIndex((item) => item.id === review.id)
+  if (index >= 0) list[index] = review
+  else if (created) list.unshift(review)
+  else list.push(review)
+  reviewLog.set(review.canvasId, list)
+}
+
+/** A review the Rust owner emptied and removed (DIA-206): memory only. */
+export function rustReviewRemoved(canvasId: string, id: string): void {
+  const list = reviewLog.get(canvasId)
+  if (!list) return
+  reviewLog.set(
+    canvasId,
+    list.filter((review) => review.id !== id),
+  )
+}
+
 export function getReviews(canvasId: string): Review[] {
   return reviewLog.get(canvasId) ?? []
 }
@@ -1549,7 +1672,7 @@ export function deleteMark(markId: string): boolean {
     list.filter((c) => !gone.includes(c)),
   )
   for (const c of gone) {
-    persist.deleteComment(c.id)
+    persist.deleteComment(mark.canvasId, c.id)
     broadcast(mark.canvasId, { type: 'comment:deleted', id: c.id })
   }
   if (!reviewMarks(review).length) {
@@ -1557,7 +1680,7 @@ export function deleteMark(markId: string): boolean {
       review.canvasId,
       getReviews(review.canvasId).filter((r) => r.id !== review.id),
     )
-    persist.deleteReview(review.id)
+    persist.deleteReview(review.canvasId, review.id)
   }
   return true
 }
@@ -1848,6 +1971,271 @@ function trimChatLog(list: ChatMessage[]): ChatMessage[] {
   const kept = list.filter((m, i) => i < CHAT_LOG_CAP || held.has(m.id))
   for (const m of list.slice(CHAT_LOG_CAP)) if (!held.has(m.id)) chatById.delete(m.id)
   return kept
+}
+
+/** the last line each run was answered with: Rust sends a line again when it
+ *  did not hear back, and a run is answered with it once */
+const answeredWith = new Map<string, string>()
+onRunForgotten((runId) => answeredWith.delete(runId))
+
+/** A chat line and the ask lines reopened by it, committed by the Rust owner
+ *  (DIA-208): Node's memory, runs and wake-up follow, without writing rows. */
+export function rustChatCommitted(
+  message: ChatMessage,
+  reopened: readonly ChatMessage[],
+  answerRunIds: readonly string[],
+): void {
+  const canvasId = message.canvasId
+  const list = chatLog.get(canvasId) ?? []
+  for (const m of [message, ...reopened]) {
+    const index = list.findIndex((item) => item.id === m.id)
+    if (index >= 0) list[index] = m
+    else list.unshift(m)
+    chatById.set(m.id, m)
+  }
+  list.sort((a, b) => b.at - a.at)
+  if (list.length > CHAT_LOG_CAP) {
+    for (const dropped of list.splice(CHAT_LOG_CAP)) chatById.delete(dropped.id)
+  }
+  chatLog.set(canvasId, list)
+  for (const id of answerRunIds) {
+    const run = getRun(id)
+    if (!run || answeredWith.get(id) === message.id) continue
+    answeredWith.set(id, message.id)
+    runLifecycle.answered(run, message)
+  }
+  if (message.forAgent) runLifecycle.chatAsked(message)
+  if (message.forAgent || answerRunIds.length) wakeAgent(canvasId)
+}
+
+/** A chat action committed by the Rust owner (DIA-209): Node's memory and
+ *  run lifecycle follow, without writing a chat row. */
+export interface RustChatAction {
+  canvasId: string
+  action: 'plan-edited' | 'plan-referenced' | 'plan-canceled' | 'plan-launched' | 'ask-retried' | 'ask-stopped'
+  chatMessage: ChatMessage
+  chatThread?: ChatMessage[]
+  planMessage?: ChatMessage
+  planThread?: ChatMessage[]
+  by?: string
+}
+
+export function rustChatAction(event: RustChatAction): void {
+  const { canvasId, action, chatMessage, by } = event
+  const list = chatLog.get(canvasId) ?? []
+  const messages = [
+    ...(event.chatThread ?? []),
+    ...(event.planThread ?? []),
+    chatMessage,
+    ...(event.planMessage ? [event.planMessage] : []),
+  ]
+  for (const message of messages) {
+    const index = list.findIndex((item) => item.id === message.id)
+    if (index >= 0) list[index] = message
+    else list.unshift(message)
+    chatById.set(message.id, message)
+  }
+  list.sort((a, b) => b.at - a.at)
+  const kept = trimChatLog(list)
+  chatLog.set(canvasId, kept)
+  if (action === 'plan-canceled') {
+    runLifecycle.planDecided(chatMessage, event.chatThread ?? [chatMessage], 'stopped', by ?? '')
+    return
+  }
+  if (action === 'plan-launched') {
+    runLifecycle.planDecided(chatMessage, event.chatThread ?? [chatMessage], 'done', by ?? '')
+    return
+  }
+  if (action === 'ask-retried') {
+    runLifecycle.chatRetried(chatMessage)
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'ask-stopped') {
+    runLifecycle.chatStopped(chatMessage, by ?? '')
+    if (event.planMessage) {
+      runLifecycle.planDecided(event.planMessage, event.planThread ?? [event.planMessage], 'stopped', by ?? '')
+    }
+    logActivity(
+      canvasId,
+      resolveActor({ name: by ?? '', kind: 'user' }),
+      `stopped a chat ask: “${chatMessage.text.slice(0, 120)}”`,
+    )
+    tellCardStopped(canvasId)
+  }
+}
+
+export interface RustTaskAction {
+  canvasId: string
+  action:
+    | 'queued'
+    | 'claimed'
+    | 'handed-off'
+    | 'done'
+    | 'failed'
+    | 'stopped'
+    | 'retried'
+    | 'route-changed'
+    | 'waits'
+    | 'status'
+  tasks: AgentTask[]
+  task?: AgentTask
+  context?: { threadId?: string; pageId?: string; kind?: RunKind }
+  by?: string
+  actor?: Actor
+  reason?: string
+  status?: string
+  created?: boolean
+}
+
+/** A task change committed by the Rust owner (DIA-209): Node's memory, runs
+ *  and events follow, without writing a `tasks` row. */
+export function rustTaskAction(event: RustTaskAction): void {
+  const { canvasId, action, tasks, task, by, actor } = event
+  let list = taskLog.get(canvasId) ?? []
+  for (const changed of tasks) {
+    const index = list.findIndex((item) => item.id === changed.id)
+    if (index >= 0) list[index] = changed
+    else list.unshift(changed)
+  }
+  list = trimTaskLog(list)
+  taskLog.set(canvasId, list)
+  if (action === 'queued') {
+    for (const queued of tasks) {
+      const run = runLifecycle.cardQueued(canvasId, queued, event.context ?? {})
+      setRunRoute(run.id, queued.route)
+      logActivity(
+        canvasId,
+        resolveActor({ name: queued.queuedBy, kind: 'user' }),
+        queued.route
+          ? `left a card for ${queued.route.agent ?? 'an outside agent'}: “${queued.status}”`
+          : `queued a card for ${pipelineOf(queued).map(roleName).join(' → ')}: “${queued.status}”`,
+      )
+    }
+    if (tasks.length) wakeAgent(canvasId)
+    return
+  }
+  if (action === 'claimed') {
+    for (const claimed of tasks) runLifecycle.cardClaimed(canvasId, claimed)
+    return
+  }
+  if (action === 'handed-off') {
+    if (!task) return
+    runLifecycle.cardHandedOff(canvasId, task)
+    const pipeline = pipelineOf(task)
+    logActivity(
+      canvasId,
+      actor ?? resolveActor({ name: by ?? '', kind: 'agent' }),
+      `handed “${task.status}” to ${roleName(pipeline[task.stage ?? 0])}`,
+    )
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'done') {
+    if (!task) return
+    runLifecycle.cardDone(canvasId, task)
+    emitCanvasEvent(canvasId, { type: 'task.completed', task })
+    return
+  }
+  if (action === 'failed') {
+    if (!task) return
+    const reason = event.reason ?? ''
+    runLifecycle.cardFailed(canvasId, task, reason)
+    emitCanvasEvent(canvasId, { type: 'task.failed', task, reason })
+    tellCardStopped(canvasId)
+    return
+  }
+  if (action === 'stopped') {
+    if (!task) return
+    const who = by ?? ''
+    const reason = event.reason ?? task.failureReason ?? `Stopped by ${who}.`
+    runLifecycle.cardStopped(canvasId, task, who)
+    runLifecycle.cardFailed(canvasId, task, reason)
+    emitCanvasEvent(canvasId, { type: 'task.failed', task, reason })
+    logActivity(canvasId, resolveActor({ name: who, kind: 'user' }), `stopped a card: “${task.status}”`)
+    tellCardStopped(canvasId)
+    return
+  }
+  if (action === 'retried') {
+    if (!task) return
+    runLifecycle.cardRetried(canvasId, task, by ?? '')
+    logActivity(canvasId, resolveActor({ name: by ?? '', kind: 'user' }), `retried a card: “${task.status}”`)
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'route-changed') {
+    if (!task) return
+    const run = runLifecycle.cardRun(canvasId, task)
+    setRunRoute(run.id, task.route)
+    logActivity(
+      canvasId,
+      resolveActor({ name: by ?? '', kind: 'user' }),
+      task.route
+        ? `left “${task.status}” for ${task.route.agent ?? 'an outside agent'}`
+        : `gave “${task.status}” back to ${stageAgent(task)}`,
+    )
+    if (!task.route) wakeAgent(canvasId)
+    return
+  }
+  if (action === 'waits') {
+    if (!task) return
+    runLifecycle.cardWaits(canvasId, task)
+    logActivity(canvasId, resolveActor({ name: by ?? '', kind: 'agent' }), `has a question about “${task.status}”`)
+    return
+  }
+  if (action === 'status') {
+    if (!actor) return
+    const clean = (event.status ?? '').trim()
+    agentTouch(canvasId, actor.name, undefined, clean || null, actor.owner)
+    if (event.created && clean) logActivity(canvasId, actor, `is working on: ${clean}`)
+  }
+}
+
+export interface RustFeedbackAction {
+  canvasId: string
+  action: 'added' | 'claimed' | 'failed' | 'completed' | 'retried'
+  feedbacks: TaskFeedback[]
+  feedback?: TaskFeedback
+  by?: string
+}
+
+/** A feedback change committed by the Rust owner (DIA-209): Node's memory,
+ *  decisions and activity follow, without writing a `feedback` row. */
+export function rustFeedbackAction(event: RustFeedbackAction): void {
+  const { canvasId, action, feedbacks } = event
+  const list = feedbackLog.get(canvasId) ?? []
+  for (const changed of feedbacks) {
+    const index = list.findIndex((item) => item.id === changed.id)
+    if (index >= 0) list[index] = changed
+    else list.unshift(changed)
+  }
+  if (list.length > 100) list.length = 100
+  feedbackLog.set(canvasId, list)
+  const feedback = event.feedback ?? feedbacks[0]
+  if (action === 'added') {
+    if (!feedback) return
+    logActivity(
+      canvasId,
+      resolveActor({ name: feedback.from, kind: 'user' }),
+      `left feedback on ${feedback.agentName}’s task: “${feedback.text}”`,
+    )
+    wakeAgent(canvasId)
+    return
+  }
+  if (action === 'completed') {
+    if (!feedback) return
+    captureDecision(canvasId, {
+      text: feedback.text,
+      source: 'feedback',
+      from: feedback.from,
+      agentName: feedback.claimedBy,
+    })
+    return
+  }
+  if (action === 'retried') {
+    logActivity(canvasId, resolveActor({ name: event.by ?? '', kind: 'user' }), 'retried agent feedback')
+    wakeAgent(canvasId)
+  }
 }
 
 /** The ask of an answered run is open again, for the agent to carry on. */
@@ -3914,10 +4302,7 @@ export function deleteFrame(
   return frame
 }
 
-/** Remove a canvas with everything attached to it; viewers are told to leave. */
-export function deleteCanvas(canvasId: string): boolean {
-  const c = store.deleteCanvas(canvasId)
-  if (!c) return false
+function forgetCanvas(canvasId: string, c: Canvas) {
   for (const f of c.frames) {
     thumbs.purge(f.id)
     bursts.delete(f.id)
@@ -3931,6 +4316,22 @@ export function deleteCanvas(canvasId: string): boolean {
   activityLog.delete(canvasId)
   decisionLog.delete(canvasId)
   proposalLog.delete(canvasId)
+}
+
+/** Remove a canvas with everything attached to it; viewers are told to leave. */
+export function deleteCanvas(canvasId: string): boolean {
+  const c = store.deleteCanvas(canvasId)
+  if (!c) return false
+  forgetCanvas(canvasId, c)
+  return true
+}
+
+/** Rust deleted the rows (canvas owner trial, DIA-60-7): memory, room and
+ *  logs follow here, nothing is written. */
+export function forgetRustDeletedCanvas(canvasId: string): boolean {
+  const c = store.deleteCanvas(canvasId, false)
+  if (!c) return false
+  forgetCanvas(canvasId, c)
   return true
 }
 
@@ -3960,6 +4361,29 @@ export function renameCanvas(canvasId: string, name: string, actor: Actor) {
   broadcast(canvasId, { type: 'canvas:renamed', name, actor })
   logActivity(canvasId, actor, `renamed the canvas to “${name}”`)
   return canvas
+}
+
+/** Rust renamed the canvas and its memory already has the new name: the
+ *  room and the log follow (canvas owner trial, DIA-60-7). */
+export function rustRenamedCanvas(canvasId: string, name: string, actor: Actor) {
+  broadcast(canvasId, { type: 'canvas:renamed', name, actor })
+  logActivity(canvasId, actor, `renamed the canvas to “${name}”`)
+}
+
+/** Rust set or reset the thumbnail (canvas owner trial, DIA-60-7). */
+export function rustSetCanvasThumbnail(
+  canvasId: string,
+  frameId: string | null,
+  frameName: string | undefined,
+  actor: Actor,
+) {
+  broadcast(canvasId, { type: 'canvas:thumbnail', frameId, actor })
+  logActivity(
+    canvasId,
+    actor,
+    frameName ? `set “${frameName}” as the canvas thumbnail` : 'reset the canvas thumbnail',
+    frameName ? (frameId ?? undefined) : undefined,
+  )
 }
 
 /* ------------------------------------------------------------------ */
@@ -4097,8 +4521,8 @@ export function setSkill(
 
 /** The `# Canvas skills` block an agent's prompt carries: the list it picks
  *  from, then the full text of the skills the ask names as `/name`. */
-export function skillsBrief(canvasId: string, askText: string): string {
-  const skills = store.getSkills(canvasId)
+export function skillsBrief(canvasId: string, askText: string, canvas?: Canvas): string {
+  const skills = canvas ? (canvas.skills ?? []) : store.getSkills(canvasId)
   if (!skills.length) return ''
   const invoked = invokedSkills(askText, skills)
   const list = skills.map((s) => `- ${s.name}: ${s.description}`).join('\n')

@@ -25,3 +25,6 @@ storybook-static/
 .workflow/extensions/
 # Stip state files are written by its engine
 .workflow/**/state.json
+
+# Cargo build output of the root workspace
+target/

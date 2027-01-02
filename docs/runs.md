@@ -80,6 +80,9 @@ whole answer once at the end of the turn.
   `server/jobHost.ts` serves a session over HTTP and `server/runMcp.ts` its tools over MCP;
   `server/jobClient.ts` and `server/agentWorker.ts` are the worker's side, `server/jobContract.ts`
   what they say to each other. Migration `0091_agent_jobs` adds the `agent_jobs` table.
+  With Rust in front, `crates/diazo-server/src/job_host.rs` answers `/agent-jobs` and owns the
+  `agent_jobs` writes, calling Node's internal job host for the session and its tools until
+  DIA-213.
 - `server/runLifecycle.ts` maps the existing card and chat changes in `server/actions.ts` onto
   run states (queued, claimed, handed off, done, failed, stopped, retried, answered).
 - `server/runTrace.ts` follows one resident execution in `server/resident.ts`: streamed text,
@@ -101,7 +104,11 @@ whole answer once at the end of the turn.
   streaming a design into, so a client that joins or reconnects sees them too.
 - `GET /api/canvases/:id/runs` lists a canvas's recent runs; `GET /api/runs/:runId?after=<seq>`
   reads a run and a page of its events after `seq` (`nextAfter` when there is more). Both need
-  view access to the canvas, like the chat and the task list.
+  view access to the canvas, like the chat and the task list. Under `CANVAS_OWNER=rust` Rust
+  serves these reads, the runs list, replay, reviewed frames, usage and the room's `runs` and
+  `pendingFrames` from Postgres while Node still writes the run rows (DIA-210). Node relays its
+  live `run`, `run:event` and `run:frame` messages to the native room; Rust strips costs for
+  non-editors and withholds them from guests (DIA-211).
 - What a run cost (`costUsd`, on the row and in `usage` events) is for editors, like
   `GET /api/canvases/:id/usage`. `server/runCost.ts` takes it out of every REST answer and room
   message for anyone else.
@@ -486,11 +493,14 @@ is a new owner) and `lease_until` says until when.
   ready.", and its model turn is aborted.
 - **Shutdown.** On `SIGTERM` the runner claims nothing new and lets running executions finish
   for `DOOP_RUNNER_GRACE_MS` (default 25 s). It then ends the leases still held, so the next
-  runner resumes them at once instead of waiting for them to run out.
+  runner resumes them at once instead of waiting for them to run out. With `RUST_SERVER_BIN`
+  set, the Rust server then has 5 s to finish the open requests, and what they wrote is saved.
 
 One log line marks each move: `[runner] claim`, `settle`, `release`, `resume`, `fail`,
 `timeout`, `lost` and `skip`, with the run and canvas ids. `GET /healthz` reports
 `runner: { mode, cap, executing, waiting, held, draining }`, and in separate mode `onWorkers`.
+With `RUST_SERVER_URL` set ([ADR 0017](adr/0017-try-rust-for-the-backend-one-route-at-a-time.md)),
+`/healthz` omits `runner` while the Rust server answers.
 
 ## Resume
 
@@ -533,10 +543,17 @@ There is one loop (`server/agentLoop.ts`) and one interface behind it (`LoopHost
 directly, a worker over HTTP. A deploy of the web process no longer cuts the work in progress, and
 long work does not share a process with the people on the canvas.
 
-| Process | Owns                                                                                          | Writes in the database                         |
-| ------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Web     | The canvas, cards, chat, comments; the tools; the prompt; how a run settles; its state events | Everything it wrote before; `agent_jobs.state` |
-| Worker  | The model loop: the turns, the retries of a model call, the order of the tool calls           | Leases (`runs.lease_*`); its `agent_jobs` rows |
+| Process | Owns                                                                                          | Writes in the database                                                              |
+| ------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Web     | The canvas, cards, chat, comments; the tools; the prompt; how a run settles; its state events | Everything it wrote before; `agent_jobs.state` (through Rust when Rust is in front) |
+| Worker  | The model loop: the turns, the retries of a model call, the order of the tool calls           | Leases (`runs.lease_*`); its `agent_jobs` rows                                      |
+
+With Rust in front (`RUST_SERVER_BIN` and a database), Rust answers `/agent-jobs/<id>/<verb>`: it
+checks the token and lease, owns the `agent_jobs` writes and sends the `doop_run_control` wake and
+stop notifications. Node's internal job host still builds the job, runs its tools and writes the
+run's state, events and outcomes until DIA-213; the worker and its contract do not change.
+Separate mode is not supported under `CANVAS_OWNER=rust` yet: keep `DOOP_AGENT_RUNNER=inline`;
+Node and the worker refuse to start with that combination.
 
 ### Run a worker
 
@@ -620,9 +637,16 @@ the token. Send it as `Authorization: Bearer <token>` with every request below.
 - `job` holds `kind` (`design` or `chat`), `canvasId`, `system` (text blocks; `cache` marks a prefix worth
   caching), `tools` (name, description, `input_schema`), `prompt` (the first user message: text, or text
   and image blocks as the Messages API has them), `maxTurns` and `maxTokens` (the output of one turn).
+
+- For an expired ChatGPT token, POST `{}` to `refresh-chatgpt` with the same job authorization.
+  The web server refreshes the job payer's connection. On `{ result: null }`, read the fresh
+  credentials from Postgres. A failure returns `{ error: { message } }`.
 - `model` is `{ payerId?, pick? }`: whose connection to use, and the provider, model and effort they
   picked. It is never a credential. The worker finds that in `model_accounts`, or in its own environment
-  for the server's key. Refresh a ChatGPT token only with that account's row locked (`for update`).
+  for the server's key. In Node-only mode with separate workers, a row lock serializes refreshes.
+  With Rust in front, the single web process shares one in-flight refresh per user and Rust saves
+  the result if the stored refresh token still matches. If saving fails after the provider has
+  rotated the token, the user may need to reconnect.
 - `wait` (with `retryMs`): not now. `kept`: the web process works this run itself and has taken its
   lease. `gone`: nothing is left to do, and the web process has written the run's row again if it still
   said `queued`. After any of the three, go to step 5.

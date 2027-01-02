@@ -2,6 +2,7 @@ import { env } from './env.ts'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
+import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
 import { integrations } from './db/schema.ts'
 import { createAsset, fetchRemote } from './assets.ts'
@@ -20,7 +21,7 @@ import type { PullFilter } from '../shared/automations.ts'
  * pull fails with `reconnect`, which the Runs list turns into a button.
  */
 
-const GRAPH = 'https://graph.facebook.com/v21.0'
+const GRAPH = env.META_API_URL
 const DIALOG = 'https://www.facebook.com/v21.0/dialog/oauth'
 const SCOPES = 'ads_read'
 const STATE_TTL_MS = 15 * 60_000
@@ -200,6 +201,7 @@ export async function connect(userId: string, code: string): Promise<MetaConnect
     .values({ id: nanoid(8), userId, provider: 'meta', connectedAt: now, ...fresh })
     .onConflictDoUpdate({ target: [integrations.userId, integrations.provider], set: fresh })
     .returning()
+  await undoIfAccountGone(userId, () => disconnect(userId))
   return row!
 }
 

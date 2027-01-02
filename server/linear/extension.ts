@@ -8,6 +8,7 @@ import { linearWebhookRouter } from './webhook.ts'
 import { getIssue, LinearError, listIssues, listIssuesInput } from './client.ts'
 import { automationTeams, createAutomationIssue } from './automation.ts'
 import { AutomationPullError } from '../extensions.ts'
+import { connectionsAway } from '../rustOwned.ts'
 
 export const linearExtension: ServerExtension = {
   id: 'linear',
@@ -53,6 +54,7 @@ export const linearExtension: ServerExtension = {
       }
     })
     router.post('/token', async (req, res, next) => {
+      if (connectionsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
       const input = z.object({ token: z.string() }).safeParse(req.body)
       if (!input.success) return res.status(400).json({ error: 'Enter a Linear personal API key.' })
       try {
@@ -64,6 +66,7 @@ export const linearExtension: ServerExtension = {
       }
     })
     router.delete('/', async (req, res, next) => {
+      if (connectionsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
       try {
         await disconnectAgent(req.user!.id)
         await disconnect(req.user!.id)

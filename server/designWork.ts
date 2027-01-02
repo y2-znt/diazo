@@ -2,8 +2,10 @@ import type { RunAsk } from '../shared/runs.ts'
 import type { Actor, AgentTask, ChatMessage } from '../shared/types.ts'
 import { framePageId } from '../shared/pages.ts'
 import { canEditCanvas } from './access.ts'
-import * as actions from './actions.ts'
+import { findChatMessage, getTasks } from './actions.ts'
 import { postAgentChat, postLastLine } from './agentChat.ts'
+import * as chat from './chatOwner.ts'
+import * as task from './taskOwner.ts'
 import { contextPage } from './askContext.ts'
 import * as runLifecycle from './runLifecycle.ts'
 import * as runs from './runs.ts'
@@ -34,11 +36,11 @@ export interface DesignJob {
   /** it ended under the loop: a person stopped it, or it failed */
   over: () => boolean
   /** put a question to the person, where they answer it */
-  ask: (question: QuestionAsk) => void
+  ask: (question: QuestionAsk) => void | Promise<void>
   /** the turn ended on that question: the run waits for the answer */
-  wait: () => void
-  done: (summary: string) => void
-  fail: (reason: string) => void
+  wait: () => void | Promise<void>
+  done: (summary: string) => void | Promise<void>
+  fail: (reason: string) => void | Promise<void>
 }
 
 export function cardJob(canvasId: string, card: AgentTask, actor: Actor): DesignJob {
@@ -48,12 +50,22 @@ export function cardJob(canvasId: string, card: AgentTask, actor: Actor): Design
     runId,
     label: `the card “${cutText(card.status, LABEL_CHARS)}”`,
     text: card.status,
-    over: () => Boolean(card.failedAt || card.endedAt),
+    /* Rust gives the worker a copy: read the card Node keeps in step. */
+    over: () => {
+      const current = getTasks(canvasId).find((item) => item.id === card.id)
+      return Boolean(current?.failedAt || current?.endedAt)
+    },
     ask: (question) => runLifecycle.agentAsked([runId], question),
-    wait: () => void actions.awaitCardAnswer(canvasId, card.id, actor.name),
+    wait: async () => {
+      await task.awaitCardAnswer(canvasId, card.id, actor.name)
+    },
     /* a card moves to the next agent in its pipeline, or finishes here */
-    done: () => void actions.advanceCard(canvasId, card.id, actor),
-    fail: (reason) => void actions.failCard(canvasId, card.id, reason),
+    done: async () => {
+      await task.advanceCard(canvasId, card.id, actor)
+    },
+    fail: async (reason) => {
+      await task.failCard(canvasId, card.id, reason)
+    },
   }
 }
 
@@ -67,22 +79,27 @@ export function askJob(ask: ChatMessage, actor: Actor, revived = false): DesignJ
     runId,
     label: `the ask “${cutText(ask.text, LABEL_CHARS)}”`,
     text: [ask.text, ask.design?.brief ?? ''].join('\n'),
-    over: () => Boolean(ask.failedAt || ask.answeredAt),
-    ask: (question) => {
-      const line = postAgentChat(canvasId, actor, ask, question.payload.text)
+    over: () => {
+      const current = findChatMessage(ask.id)
+      return Boolean(current?.failedAt || current?.answeredAt)
+    },
+    ask: async (question) => {
+      const line = await postAgentChat(canvasId, actor, ask, question.payload.text)
       runLifecycle.agentAsked(
         [runId],
         line ? { ...question, payload: { ...question.payload, messageId: line.id } } : question,
       )
     },
-    wait: () => void actions.awaitChatAnswer(ask.id),
-    done: (summary) => {
-      if (summary) postLastLine(canvasId, actor, ask, summary, revived)
-      actions.answerChatAsk(ask.id)
+    wait: async () => {
+      await chat.awaitChatAnswer(ask.id)
     },
-    fail: (reason) => {
-      postLastLine(canvasId, actor, ask, reason, revived)
-      actions.failChatAsk(ask.id, reason)
+    done: async (summary) => {
+      if (summary) await postLastLine(canvasId, actor, ask, summary, revived)
+      await chat.answerChatAsk(ask.id)
+    },
+    fail: async (reason) => {
+      await postLastLine(canvasId, actor, ask, reason, revived)
+      await chat.failChatAsk(ask.id, reason)
     },
   }
 }
@@ -97,10 +114,10 @@ export function drawRefusal(ask: ChatMessage): string | undefined {
 }
 
 /** An ask the loop will not start: it fails in its thread, and its run with it. */
-export function refuseAsk(ask: ChatMessage, actor: Actor, reason: string) {
+export async function refuseAsk(ask: ChatMessage, actor: Actor, reason: string): Promise<void> {
   const job = askJob(ask, actor)
   runs.emit(job.runId, { type: 'error', payload: { reason, retryable: false } })
-  job.fail(reason)
+  await job.fail(reason)
 }
 
 /** The page a new frame of this ask goes on: the one the person was on. */

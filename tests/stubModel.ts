@@ -206,9 +206,9 @@ export class StubModel {
     })
   }
 
-  static async start(): Promise<StubModel> {
+  static async start(port = 0): Promise<StubModel> {
     const stub = new StubModel()
-    await new Promise<void>((resolve) => stub.server.listen(0, '127.0.0.1', resolve))
+    await new Promise<void>((resolve) => stub.server.listen(port, '127.0.0.1', resolve))
     return stub
   }
 

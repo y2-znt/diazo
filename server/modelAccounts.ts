@@ -4,8 +4,10 @@ import { modelLine, newestOfLines } from '../shared/modelLines.ts'
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { and, asc, eq, like, sql } from 'drizzle-orm'
+import { undoIfAccountGone } from './accountGone.ts'
 import { db } from './db/index.ts'
 import { modelAccounts } from './db/schema.ts'
+import { ModelAccountsUnavailable, rustAway, rustOwnsSettings, writeModelAccountInRust } from './rustOwned.ts'
 import {
   DEEPSEEK_MODELS,
   DEFAULT_ANTHROPIC_MODEL,
@@ -427,6 +429,11 @@ async function savePick(
   account: Pick<ModelAccount, 'userId' | 'kind'>,
   pick: { model: string } | { reasoningEffort: string } | { enabled: boolean },
 ): Promise<void> {
+  if (rustOwnsSettings()) {
+    const written = await writeModelAccountInRust(account.userId, { op: 'pick', data: { kind: account.kind, ...pick } })
+    if (!written) throw new Error('the connected account changed — pick again')
+    return
+  }
   const written = await db
     .update(modelAccounts)
     .set({ ...pick, updatedAt: Date.now() })
@@ -447,12 +454,17 @@ async function save(account: Omit<ModelAccount, 'connectedAt' | 'enabled'>): Pro
     refreshToken: account.refreshToken ?? null,
     expiresAt: account.expiresAt ?? null,
     apiKey: account.apiKey ?? null,
-    model: account.model ?? null,
+    model: account.model ?? (await listedModel({ ...account, enabled: true, connectedAt: now })) ?? null,
     reasoningEffort: account.effort ?? null,
     /* a connection, or a reconnection, is meant to be used */
     enabled: true,
     connectedAt: now,
     updatedAt: now,
+  }
+  if (rustOwnsSettings()) {
+    if (!(await writeModelAccountInRust(row.userId, { op: 'save', data: row })))
+      throw new Error('this account was deleted')
+    return
   }
   await db
     .insert(modelAccounts)
@@ -468,14 +480,19 @@ async function save(account: Omit<ModelAccount, 'connectedAt' | 'enabled'>): Pro
         refreshToken: row.refreshToken,
         expiresAt: row.expiresAt,
         apiKey: row.apiKey,
-        model: row.model,
-        reasoningEffort: row.reasoningEffort,
+        model: row.kind === 'chatgpt' ? row.model : sql`coalesce(${modelAccounts.model}, ${row.model})`,
+        reasoningEffort: row.kind === 'chatgpt' ? row.reasoningEffort : modelAccounts.reasoningEffort,
         updatedAt: row.updatedAt,
       },
     })
+  await undoIfAccountGone(row.userId, () => disconnect(row.userId, row.kind))
 }
 
 export async function disconnect(userId: string, kind: AccountKind): Promise<void> {
+  if (rustOwnsSettings()) {
+    await writeModelAccountInRust(userId, { op: 'disconnect', kind })
+    return
+  }
   await db.delete(modelAccounts).where(and(eq(modelAccounts.userId, userId), eq(modelAccounts.kind, kind)))
 }
 
@@ -497,8 +514,15 @@ interface RefreshedTokens {
 async function saveRefreshedTokens(
   userId: string,
   tokens: RefreshedTokens,
+  previous: string,
   on: Pick<typeof db, 'update'> = db,
 ): Promise<void> {
+  if (rustOwnsSettings()) {
+    if (!(await writeModelAccountInRust(userId, { op: 'refresh', data: { ...tokens }, previous }))) {
+      throw new Error('the connected account changed — reconnect it')
+    }
+    return
+  }
   try {
     await on
       .update(modelAccounts)
@@ -719,7 +743,6 @@ async function exchangeAndSave(
     refreshToken: tokens.refresh_token,
     expiresAt: Date.now() + (tokens.expires_in ?? 3600) * 1000,
   })
-  await startOnListed(userId, 'chatgpt')
 }
 
 /* ---------------------------------------------------------------- */
@@ -1019,14 +1042,12 @@ const KEY_SHAPES: Partial<Record<BuiltinAccountKind, { test(key: string): boolea
  * ago ("GPT-5.6 Terra") only says which line it is ("GPT-6.1 Terra" today). The
  * default itself stands when the list cannot be read.
  */
-async function startOnListed(userId: string, kind: BuiltinAccountKind): Promise<void> {
-  const account = await getAccount(userId, kind)
-  if (!account || account.model) return
+async function listedModel(account: ModelAccount): Promise<string | undefined> {
   const usual = accountModelFor(account)
   const { models, live } = await modelCatalogFor(account, [])
   if (!live || !usual) return
   const first = newestOfLines(models).get(modelLine(modelNameForId(usual)).line) ?? models[0]
-  if (first && first.id !== usual) await savePick(account, { model: first.id })
+  return first && first.id !== usual ? first.id : undefined
 }
 
 async function connectKey(userId: string, kind: BuiltinAccountKind, apiKey: string): Promise<void> {
@@ -1042,7 +1063,6 @@ async function connectKey(userId: string, kind: BuiltinAccountKind, apiKey: stri
     /* a rotation keeps the chosen model and effort */
     ...(previous ? { model: previous.model, effort: previous.effort } : {}),
   })
-  await startOnListed(userId, kind)
 }
 
 export function connectApiKey(userId: string, apiKey: string): Promise<void> {
@@ -1102,6 +1122,18 @@ export async function connectCustomProvider(
   secrets: CustomProviderSecrets,
 ): Promise<CustomProviderKind> {
   const kind = newCustomKind()
+  const provider = {
+    kind,
+    apiKey: secrets.apiKey || null,
+    custom: config,
+    customHeaders: secrets.headers && Object.keys(secrets.headers).length ? JSON.stringify(secrets.headers) : null,
+    model: config.models[0]?.id ?? null,
+  }
+  if (rustOwnsSettings()) {
+    const written = await writeModelAccountInRust(userId, { op: 'createCustom', data: provider })
+    if (!written) throw new Error(`You can connect at most ${MAX_CUSTOM_PROVIDERS} custom providers`)
+    return kind
+  }
   const now = Date.now()
   /* count and insert under a per-person lock, so two adds racing at nine
      cannot both see room for a tenth */
@@ -1116,16 +1148,13 @@ export async function connectCustomProvider(
     }
     await tx.insert(modelAccounts).values({
       userId,
-      kind,
-      apiKey: secrets.apiKey || null,
-      custom: config,
-      customHeaders: secrets.headers && Object.keys(secrets.headers).length ? JSON.stringify(secrets.headers) : null,
-      model: config.models[0]?.id ?? null,
+      ...provider,
       enabled: true,
       connectedAt: now,
       updatedAt: now,
     })
   })
+  await undoIfAccountGone(userId, () => disconnect(userId, kind))
   return kind
 }
 
@@ -1138,14 +1167,22 @@ export async function updateCustomProvider(
   config: CustomProviderConfig,
   secrets: CustomProviderSecrets,
 ): Promise<void> {
+  const patch = {
+    custom: config,
+    ...(secrets.apiKey !== undefined ? { apiKey: secrets.apiKey || null } : {}),
+    ...(secrets.headers !== undefined
+      ? { customHeaders: Object.keys(secrets.headers).length ? JSON.stringify(secrets.headers) : null }
+      : {}),
+  }
+  if (rustOwnsSettings()) {
+    const written = await writeModelAccountInRust(userId, { op: 'editCustom', data: { kind, ...patch } })
+    if (!written) throw new Error('that provider is not connected')
+    return
+  }
   const written = await db
     .update(modelAccounts)
     .set({
-      custom: config,
-      ...(secrets.apiKey !== undefined ? { apiKey: secrets.apiKey || null } : {}),
-      ...(secrets.headers !== undefined
-        ? { customHeaders: Object.keys(secrets.headers).length ? JSON.stringify(secrets.headers) : null }
-        : {}),
+      ...patch,
       updatedAt: Date.now(),
     })
     .where(and(eq(modelAccounts.userId, userId), eq(modelAccounts.kind, kind)))
@@ -1161,10 +1198,23 @@ const REFRESH_MARGIN_MS = 120_000
 /** A ChatGPT account with a live access token, refreshing it if it is close
  *  to expiry. Throws when the connection has gone stale for good — the caller
  *  surfaces that as "reconnect your ChatGPT account". */
-export async function withFreshToken(account: ModelAccount): Promise<ModelAccount> {
+export async function withFreshToken(account: ModelAccount, refreshOnWeb?: () => Promise<void>): Promise<ModelAccount> {
   if (account.kind !== 'chatgpt') return account
   if (!account.refreshToken) throw new Error('ChatGPT connection is missing its refresh token — reconnect it')
   if ((account.expiresAt ?? 0) - REFRESH_MARGIN_MS > Date.now() && account.accessToken) return account
+  if (refreshOnWeb) {
+    await refreshOnWeb()
+    const live = await getAccount(account.userId, 'chatgpt')
+    if (!live?.accessToken || !live.enabled) throw new Error('the connected account changed — reconnect it')
+    return {
+      ...account,
+      accessToken: live.accessToken,
+      refreshToken: live.refreshToken,
+      expiresAt: live.expiresAt,
+      accountId: live.accountId,
+      plan: live.plan,
+    }
+  }
   /* callers racing one refresh share only the new credentials: each keeps its
      own model and effort, since two tasks may run different picks */
   return { ...account, ...(await refreshedTokens(account)) }
@@ -1176,7 +1226,7 @@ function refreshedTokens(account: ModelAccount): Promise<RefreshedTokens> {
   if (inFlight) return inFlight
   const { userId } = account
   const refresh =
-    env.DOOP_AGENT_RUNNER === 'separate' && env.DATABASE_URL
+    (env.DOOP_AGENT_RUNNER === 'separate' && env.DATABASE_URL) || rustOwnsSettings()
       ? refreshLocked(userId)
       : spendRefreshToken(userId, account.refreshToken!)
   const task = refresh.finally(() => refreshing.delete(userId))
@@ -1190,6 +1240,23 @@ const LOCKED_REFRESH_MS = 30_000
 /** The same with a worker beside this process: the account's row is locked for
  *  the time of the refresh, and whoever comes second finds it done. */
 export async function refreshLocked(userId: string): Promise<RefreshedTokens> {
+  // With Rust in front, only this web process renews tokens, including for workers.
+  // The promise in refreshing serializes them without holding a database connection over HTTP.
+  if (rustOwnsSettings()) {
+    if (rustAway()) throw new ModelAccountsUnavailable()
+    const account = await getAccount(userId, 'chatgpt')
+    if (!account?.refreshToken) throw new Error('ChatGPT connection is missing its refresh token — reconnect it')
+    if (account.accessToken && account.expiresAt && account.expiresAt - REFRESH_MARGIN_MS > Date.now()) {
+      return {
+        accessToken: account.accessToken,
+        refreshToken: account.refreshToken,
+        expiresAt: account.expiresAt,
+        accountId: account.accountId,
+        plan: account.plan,
+      }
+    }
+    return spendRefreshToken(userId, account.refreshToken, { signal: AbortSignal.timeout(LOCKED_REFRESH_MS) })
+  }
   return db.transaction(async (tx) => {
     const [row] = await tx
       .select()
@@ -1235,6 +1302,6 @@ async function spendRefreshToken(
     ...(auth.chatgpt_account_id ? { accountId: auth.chatgpt_account_id } : {}),
     ...(auth.chatgpt_plan_type ? { plan: auth.chatgpt_plan_type } : {}),
   }
-  await saveRefreshedTokens(userId, fresh, on)
+  await saveRefreshedTokens(userId, fresh, refreshToken, on)
   return fresh
 }

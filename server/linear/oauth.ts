@@ -2,6 +2,7 @@ import { env } from '../env.ts'
 import { createHash, randomBytes } from 'node:crypto'
 import { and, eq, gt, lt } from 'drizzle-orm'
 import { z } from 'zod'
+import { undoIfAccountGone } from '../accountGone.ts'
 import { db } from '../db/index.ts'
 import { linearInstallations, linearOAuthStates } from '../db/schema.ts'
 import { LinearError, linearQuery } from './client.ts'
@@ -66,6 +67,47 @@ async function exchange(form: Record<string, string>) {
   }
 }
 
+export interface LinearGrant {
+  organizationId: string
+  appUserId: string
+  name: string
+  accessToken: string
+  refreshToken: string
+  expiresAt: number
+}
+
+/** Saves the installation a successful exchange and identity lookup granted.
+ *  Node keeps the row (worker token rotation, sealing, account-gone undo);
+ *  Rust calls this through its internal route after its own exchange. */
+export async function saveInstallation(userId: string, grant: LinearGrant) {
+  // Never let a second installer silently take over another person's model billing.
+  const [existing] = await db.select().from(linearInstallations).where(eq(linearInstallations.userId, userId))
+  if (existing && existing.organizationId !== grant.organizationId) {
+    throw new LinearError('Disconnect your current Linear agent workspace before installing another.', 409)
+  }
+  const values = {
+    userId,
+    appUserId: grant.appUserId,
+    name: grant.name,
+    accessToken: grant.accessToken,
+    refreshToken: grant.refreshToken,
+    expiresAt: grant.expiresAt,
+    connectedAt: Date.now(),
+  }
+  const rows = await db
+    .insert(linearInstallations)
+    .values({ organizationId: grant.organizationId, ...values })
+    .onConflictDoUpdate({
+      target: linearInstallations.organizationId,
+      set: values,
+      setWhere: eq(linearInstallations.userId, userId),
+    })
+    .returning()
+  if (!rows.length)
+    throw new LinearError('This Linear workspace already has a Diazo installer. Ask them to disconnect it first.', 409)
+  await undoIfAccountGone(userId, () => db.delete(linearInstallations).where(eq(linearInstallations.userId, userId)))
+}
+
 export async function finishInstall(userId: string, state: string, code: string) {
   if (!agentEnabled()) throw new LinearError('The Linear agent is not configured.', 400)
   const [roundTrip] = await db
@@ -94,29 +136,12 @@ export async function finishInstall(userId: string, state: string, code: string)
       organization: z.object({ id: z.string(), name: z.string() }),
     }),
   )
-  // Never let a second installer silently take over another person's model billing.
-  const [existing] = await db.select().from(linearInstallations).where(eq(linearInstallations.userId, userId))
-  if (existing && existing.organizationId !== identity.organization.id) {
-    throw new LinearError('Disconnect your current Linear agent workspace before installing another.', 409)
-  }
-  const values = {
-    userId,
+  await saveInstallation(userId, {
+    organizationId: identity.organization.id,
     appUserId: identity.viewer.id,
     name: identity.organization.name,
     ...tokens,
-    connectedAt: Date.now(),
-  }
-  const rows = await db
-    .insert(linearInstallations)
-    .values({ organizationId: identity.organization.id, ...values })
-    .onConflictDoUpdate({
-      target: linearInstallations.organizationId,
-      set: values,
-      setWhere: eq(linearInstallations.userId, userId),
-    })
-    .returning()
-  if (!rows.length)
-    throw new LinearError('This Linear workspace already has a Diazo installer. Ask them to disconnect it first.', 409)
+  })
 }
 
 export async function getInstallation(userId: string) {

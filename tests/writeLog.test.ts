@@ -1,7 +1,17 @@
 import { DrizzleQueryError } from 'drizzle-orm'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { loggable, WriteLost } from '../server/db/failure.ts'
-import { asJob, follow, landed, swallow, unfollow } from '../server/db/writeLog.ts'
+import {
+  allLanded,
+  asJob,
+  follow,
+  followAll,
+  landed,
+  RECENT_MS,
+  swallow,
+  unfollow,
+  waitedFor,
+} from '../server/db/writeLog.ts'
 
 /**
  * The writes nobody waits for, when a worker has to be told that they are in
@@ -103,5 +113,35 @@ describe('any other write', () => {
     await landed('not followed')
     expect(made).toEqual([])
     expect(console.error).toHaveBeenCalledTimes(2)
+  })
+})
+
+/* last: there is no way back from a stop */
+describe('the writes of a process that stops', () => {
+  it('have all landed once the database is back, those refused just before the signal included', async () => {
+    const refusals = (count: number) => vi.waitFor(() => expect(console.error).toHaveBeenCalledTimes(count))
+    away = gone()
+    write('long before')
+    await refusals(1)
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + RECENT_MS })
+    onTestFinished(() => void vi.useRealTimers())
+    write('just before')
+    away = refusedForGood()
+    write('never')
+    await refusals(3)
+    away = undefined
+    await waitedFor('row', () => save('waited for'))
+    away = gone()
+    await expect(waitedFor('row', () => save('told that it failed'))).rejects.toThrow('Connection terminated')
+    made.length = 0
+    write('under way')
+    followAll()
+    write('after')
+    await expect(allLanded()).rejects.toThrow('Connection terminated')
+    away = undefined
+    await allLanded()
+    expect(made).toEqual(['just before', 'never', 'waited for', 'under way', 'after'])
+    await allLanded()
+    expect(made).toHaveLength(5)
   })
 })

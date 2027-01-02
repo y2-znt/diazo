@@ -1,6 +1,6 @@
 import { CHAT_HISTORY_LINES, chatThreadId } from '../shared/chat.ts'
 import type { Actor, ChatMessage, ChatPlan } from '../shared/types.ts'
-import * as actions from './actions.ts'
+import * as chat from './chatOwner.ts'
 import { contextNote } from './askContext.ts'
 import * as runFrames from './runFrames.ts'
 import * as runs from './runs.ts'
@@ -14,14 +14,14 @@ import * as runs from './runs.ts'
 const RUNS_RECALLED = 12
 
 /** A line of the agent in the thread of `ref`, or in a thread of its own. */
-export function postAgentChat(
+export async function postAgentChat(
   canvasId: string,
   actor: Pick<Actor, 'name'>,
   ref: ChatMessage | undefined,
   text: string,
   plan?: ChatPlan,
-): ChatMessage | undefined {
-  return actions.postChatMessage(canvasId, {
+): Promise<ChatMessage | undefined> {
+  return chat.postChatMessage(canvasId, {
     from: actor.name,
     agent: true,
     text,
@@ -35,10 +35,16 @@ export function postAgentChat(
 
 /** The agent's last line on an ask. `revived`: a restart cut its session off,
  *  maybe while this very line was being posted, so one already there stands. */
-export function postLastLine(canvasId: string, actor: Actor, ask: ChatMessage, text: string, revived: boolean) {
-  const last = revived ? actions.chatThread(canvasId, chatThreadId(ask)).at(-1) : undefined
+export async function postLastLine(
+  canvasId: string,
+  actor: Actor,
+  ask: ChatMessage,
+  text: string,
+  revived: boolean,
+): Promise<void> {
+  const last = revived ? (await chat.chatThread(canvasId, chatThreadId(ask))).at(-1) : undefined
   if (last?.agent && last.from === actor.name && last.text === text.trim()) return
-  postAgentChat(canvasId, actor, ask, text)
+  await postAgentChat(canvasId, actor, ask, text)
 }
 
 /** An ask as the agent reads it: who, their words, what they pointed at. */
@@ -76,7 +82,7 @@ async function framesLeft(canvasId: string, threadId: string): Promise<string[]>
 
 /** The thread so far, and the frames its earlier runs left. */
 export async function threadSections(canvasId: string, threadId: string, title: string): Promise<string[]> {
-  const lines = actions.chatThread(canvasId, threadId).slice(-CHAT_HISTORY_LINES)
+  const lines = (await chat.chatThread(canvasId, threadId)).slice(-CHAT_HISTORY_LINES)
   const said = lines.map((m) => {
     const words = m.plan ? `[design plan — ${m.plan.status}] ${m.plan.summary}` : m.text
     return `- ${m.from}${m.agent ? ' (agent)' : ''}: ${words}${pointedAt(m)}`

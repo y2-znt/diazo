@@ -24,10 +24,12 @@ export interface ToolReply {
   error?: { message: string }
 }
 
+type WorkerRig = Pick<SeparateRig, 'pg' | 'web'>
+
 /** A worker of twenty lines. */
 export class HandWorker {
   private constructor(
-    private readonly rig: SeparateRig,
+    private readonly rig: WorkerRig,
     readonly run: Run,
     readonly jobId: string,
     readonly token: string,
@@ -36,23 +38,22 @@ export class HandWorker {
   static readonly owner = 'runner:by-hand'
 
   /** Lease the run, then write the hash of a token of our own beside it. */
-  static async take(rig: SeparateRig, run: Run): Promise<HandWorker> {
-    const now = Date.now()
-    const taken = await until(
-      () =>
-        rig.pg.query(
-          `update runs set lease_owner = $1, lease_until = $2
+  static async take(rig: WorkerRig, run: Run): Promise<HandWorker> {
+    const taken = await until(async () => {
+      const at = Date.now()
+      const rows = await rig.pg.query<{ id: string }>(
+        `update runs set lease_owner = $1, lease_until = $2
            where id = $3 and state = 'queued' and lease_until <= $4 returning id`,
-          [HandWorker.owner, now + 60_000, run.id, now],
-        ),
-      'the run to be free',
-    )
+        [HandWorker.owner, at + 60_000, run.id, at],
+      )
+      return rows.length ? rows : undefined
+    }, 'the run to be free')
     expect(taken).toHaveLength(1)
     const jobId = randomBytes(8).toString('hex')
     const token = randomBytes(32).toString('base64url')
     await rig.pg.query(
       'insert into agent_jobs (id, run_id, owner, token_hash, created_at) values ($1, $2, $3, $4, $5)',
-      [jobId, run.id, HandWorker.owner, createHash('sha256').update(token).digest('hex'), now],
+      [jobId, run.id, HandWorker.owner, createHash('sha256').update(token).digest('hex'), Date.now()],
     )
     return new HandWorker(rig, run, jobId, token)
   }

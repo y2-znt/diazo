@@ -215,6 +215,7 @@ export default tseslint.config(
   {
     ignores: [
       'dist/',
+      'target/',
       'node_modules/',
       'desktop/src-tauri/target/',
       'desktop/src-tauri-chromium/target/',

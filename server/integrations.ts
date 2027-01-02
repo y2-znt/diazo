@@ -2,6 +2,7 @@ import express from 'express'
 import * as meta from './meta.ts'
 import { extensions, OAuthStartError, type OAuthCallbackQuery, type OAuthConnect } from './extensions.ts'
 import { DESKTOP_CONNECT_PATH, isDesktopState, markDesktopState, unmarkDesktopState } from '../shared/desktopConnect.ts'
+import { connectionsAway } from './rustOwned.ts'
 
 /**
  * The Integrations page's surface, mounted at /api/integrations (behind the
@@ -53,6 +54,7 @@ const metaOAuth: OAuthConnect = {
 }
 
 integrationsRouter.delete('/meta', async (req, res) => {
+  if (connectionsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
   await meta.disconnect(req.user!.id)
   res.json(await statusFor(req.user!.id))
 })
@@ -90,10 +92,15 @@ async function finishOrExplain(id: string, oauth: OAuthConnect, userId: string, 
   }
 }
 
+/** The round trips whose state or row Rust writes: Node leaves them alone while Rust is away. */
+const RUST_ROUND_TRIPS = new Set(['meta', 'linear', 'slack'])
+
 for (const [id, oauth] of oauthConnections) {
   /* `desktop: true` marks the state so the provider's redirect is relayed
      back to the app instead of finishing in the browser */
   integrationsRouter.post(`/${id}/start`, async (req, res, next) => {
+    if ((id === 'linear' || id === 'slack') && connectionsAway())
+      return void res.status(503).json({ error: 'the server is not available, try again' })
     try {
       const url = await oauth.start(req.user!.id)
       res.json({ url: req.body?.desktop === true ? markDesktopState(url) : url })
@@ -105,11 +112,15 @@ for (const [id, oauth] of oauthConnections) {
   })
 
   integrationsRouter.get(`/${id}/callback`, async (req, res) => {
+    if (RUST_ROUND_TRIPS.has(id) && connectionsAway())
+      return void res.status(503).json({ error: 'the server is not available, try again' })
     res.redirect(await finishOrExplain(id, oauth, req.user!.id, callbackQuery(req.query)))
   })
 
   /* the desktop app finishing a round trip the system browser relayed to it */
   integrationsRouter.post(`/${id}/complete`, async (req, res) => {
+    if (RUST_ROUND_TRIPS.has(id) && connectionsAway())
+      return void res.status(503).json({ error: 'the server is not available, try again' })
     const query = callbackQuery(req.body?.query)
     if (query.state) query.state = unmarkDesktopState(query.state)
     res.set('Cache-Control', 'no-store')

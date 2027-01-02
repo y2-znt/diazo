@@ -65,9 +65,19 @@ MuPDF (the mupdf npm package, WebAssembly; PDF import in the browser)
   AGPL-3.0. Copyright Artifex Software, Inc.
   Loaded as a separate chunk by src/lib/pdfImport.ts.
 
+PostgreSQL 18 (/opt/postgres in the Docker image, scripts/fetch-postgres.mjs)
+  PostgreSQL License. Copyright The PostgreSQL Global Development Group and
+  the Regents of the University of California.
+  Built by https://github.com/theseus-rs/postgresql-binaries, with the
+  libraries it needs (OpenSSL, ICU, libxml2, Kerberos, zstd, lz4
+  and others), each under its own license.
+
+nss_wrapper (libnss_wrapper.so in the Docker image)
+  BSD 3-Clause License. Copyright the cwrap project.
+
 Every other dependency is installed from npm (package.json, bun.lock) or
-crates.io (desktop/src-tauri/Cargo.toml, Cargo.lock) and keeps the license its
-package declares. Each package's license text ships inside the package.
+crates.io (Cargo.toml and Cargo.lock at the root, for the Rust server, and in
+desktop/src-tauri) and keeps the license its package declares. Each package's license text ships inside the package.
 
 Specifications followed
 -----------------------

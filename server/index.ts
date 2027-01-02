@@ -12,6 +12,8 @@ import { wireLibraryDescribe } from './libraryDescribe.ts'
 import { hydrateCurations, resumeCurations } from './libraryCuration.ts'
 import { resumeApplies } from './libraryCurationApply.ts'
 import { env } from './env.ts'
+import { forwardToRust } from './rustForward.ts'
+import { listenBehindRust, RUST_DRAIN_MS, rustIsInFront, stopRust, temporaryVersionsFile } from './rustFront.ts'
 import {
   changeInstances,
   componentDetail,
@@ -40,7 +42,8 @@ import { lintDocKey } from '../shared/lintDocument.ts'
 import type { CommentAnchorInput } from '../shared/comments.ts'
 import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
-import { localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
+import { localAgentInternalRouter, localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
+import { canvasVersion, openCanvasVersions, readsVersions } from './canvasVersions.ts'
 import { FrameHtmlNotLoadedError } from './frameHtml.ts'
 import { deleteLink, linkFor, localRepo, localRepoRouter, putLink } from './localRepo.ts'
 import {
@@ -74,9 +77,11 @@ import { BUILT_BODY_LIMIT, handleBuiltDelivery } from './builtRoutes.ts'
 import { compareFrameWithUrl, driftErrorMessage, getComparison, listComparisons } from './drift.ts'
 import { classifyDriftUrl } from '../shared/drift.ts'
 import { usageReport } from './agentRuns.ts'
-import { RUN_PAGE_MAX, findRun, flushRuns, getRun, hydrateRuns, listRuns, readRun, roomRuns, wireRuns } from './runs.ts'
+import { RUN_PAGE_MAX, findRun, getRun, hydrateRuns, listRuns, readRun, roomRuns, wireRuns } from './runs.ts'
 import * as externalRuns from './externalRuns.ts'
-import { flushRunFrames, hydrateRunFrames, pendingFrames, removedFrame, wireRunFrames } from './runFrames.ts'
+import { LAST_SAVE_MS, finishCanvasWrites } from './lastSave.ts'
+import { beginCanvasWork, canvasWritesClosed, drainCanvas, resumeCanvasWrites } from './canvasDrain.ts'
+import { hydrateRunFrames, pendingFrames, removedFrame, wireRunFrames } from './runFrames.ts'
 import { decide, refusalOf, reviewFrames, rollBackExecution } from './runReview.ts'
 import { hydrateOpenAsks, openAskOf } from './runLifecycle.ts'
 import { AskContextError, checkAskContext } from './askContext.ts'
@@ -84,10 +89,11 @@ import type { AskContext } from '../shared/askContext.ts'
 import { isReviewDecision, type Run, type RunFrames } from '../shared/runs.ts'
 import { queueDeps } from './runQueue.ts'
 import { agentRunner, runnerMode } from './residentRunner.ts'
-import { openChannel, requestWake } from './runBridge.ts'
+import { openChannel } from './runBridge.ts'
 import { JOBS_PATH } from './jobContract.ts'
+import { HTTP_CLOSE_MS, httpCloser } from './closeHttp.ts'
 import { agentJobsRouter, drainJobs, followJobs, forgetJobs, liveJobs } from './jobHost.ts'
-import { linkWorkers } from './workerLink.ts'
+import { linkWorkers, wakeWorkers } from './workerLink.ts'
 import { runTimeline } from './runReplay.ts'
 import { DuelInputError, listDuels, pickDuel, startDuel, startMotionDuel } from './duels.ts'
 import { handleGeminiCloudMcp } from './geminiCloudMcp.ts'
@@ -99,16 +105,20 @@ import path from 'node:path'
 import express from 'express'
 import compression from 'compression'
 import { eq, inArray } from 'drizzle-orm'
+import { APIError } from 'better-auth/api'
 import { toNodeHandler, fromNodeHeaders } from 'better-auth/node'
 import { oAuthDiscoveryMetadata } from 'better-auth/plugins'
 import { WebSocketServer, WebSocket } from 'ws'
+import { RoomLink, sendToAll, sendWithCanvas, type RoomSocket } from './roomLink.ts'
 import { GuideLimitError, maxPages, PageLimitError, store } from './store.ts'
 import { parseGuide } from '../shared/guides.ts'
 import { getImage, getLayerSvg } from './previews.ts'
 import { LayerNotFoundError, layerRefFromQuery, layerSelector } from './layerExport.ts'
-import { followFrameWrites } from './thumbs.ts'
+import { followFrameWrites, invalidate as invalidateThumbs } from './thumbs.ts'
 import { parsePreviewWidth } from '../shared/framePreview.ts'
 import * as actions from './actions.ts'
+import * as taskOwner from './taskOwner.ts'
+import * as feedbackOwner from './feedbackOwner.ts'
 import { changeCardRoute, ROUTE_PROBLEM } from './cardRouting.ts'
 import { messageWithoutCost, pageWithoutCost, withoutCost } from './runCost.ts'
 import { parseRunListQuery, runList, RunListError } from './runList.ts'
@@ -138,14 +148,20 @@ import {
   isAdmin,
   roomMessageNeeds,
 } from './access.ts'
-import { isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
+import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, isBanned, loginProvidersConfig } from './auth.ts'
+import { clearDeletionCommitted, deletionCommitted, forgetLatecomers } from './accountDeletion.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
 import { buildInfo } from './buildInfo.ts'
 import { maySeeUpdates, updateStatus } from './updateCheck.ts'
 import { communityRouter, parseListing, publishableFrames } from './community.ts'
+import { canvasOwnerInternalRouter, emitOwnerRoomMessage } from './canvasOwner.ts'
+import { chatInternalRouter } from './chatInternal.ts'
+import { commentInternalRouter } from './commentInternal.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
+import { automationsInternalRouter } from './automationsInternal.ts'
+import { serviceWebhooksInternalRouter } from './serviceWebhooksInternal.ts'
 import { startMcpTokenPrune } from './mcpTokens.ts'
 import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
 import { extensions } from './extensions.ts'
@@ -154,7 +170,7 @@ import { isSignOff, requestedStatus } from '../shared/frameStatuses.ts'
 import * as billing from './billing.ts'
 import * as demo from './demo.ts'
 import { loggable } from './db/failure.ts'
-import { db, initDb } from './db/index.ts'
+import { closeDb, databaseUrl, db, initDb } from './db/index.ts'
 import { resealSecrets } from './secretBackfill.ts'
 import { encryptionConfigured } from './secretBox.ts'
 import * as authSchema from './db/auth-schema.ts'
@@ -194,15 +210,27 @@ import { exportComposition } from './motionTools.ts'
 import { placeImage, placedImageResult } from './placeImage.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
+import {
+  ModelAccountsUnavailable,
+  automationsAway,
+  canvasRoleFromRust,
+  jobsAway,
+  rustAway,
+  rustOwnsJobs,
+  type RustCanvasRole,
+} from './rustOwned.ts'
+import { CANVAS_NOT_AVAILABLE, RUST_CANVAS_OFF, RustCanvasUnavailable, canvasGate } from './canvasOwnerMode.ts'
+import { RustOwnedTableWrite } from './db/writeAudit.ts'
 import * as mcpConnections from './mcpConnections.ts'
 import * as backgrounds from './backgrounds.ts'
 import * as storage from './storage.ts'
 import * as github from './github.ts'
 import * as githubApp from './githubApp.ts'
+import { LinearError } from './linear/client.ts'
+import { SlackError } from './slack/client.ts'
 import { seed } from './seed.ts'
 import * as allowance from './allowance.ts'
 import * as modelAccounts from './modelAccounts.ts'
-import { getLocalAgentPreference } from './localAgentPreferences.ts'
 import { serverTierInfo } from './agentModel.ts'
 import { imageModelAvailability, serverImageGenEnabled } from './imageGen.ts'
 import { setImagePref } from './imagePrefs.ts'
@@ -218,10 +246,8 @@ import {
   parseCustomProviderConfig,
   CUSTOM_API_TYPES,
 } from '../shared/customProvider.ts'
-import { setStoredDefault } from './agentDefaults.ts'
-import { getAcpPreference } from './acpAgentPreferences.ts'
-import { acpAgentOf, isAcpRunnerProvider } from '../shared/acpAgent.ts'
-import { isRunnerProvider, parseRunnerPick } from '../shared/agentRunner.ts'
+import { agentDefaultInternalRouter, agentDefaultRouter } from './agentDefaultRoutes.ts'
+import { parseRunnerPick } from '../shared/agentRunner.ts'
 import { findInCanvas } from './canvasFind.ts'
 import { findInLibrary } from './libraryQueries.ts'
 import type { CanvasFindResult } from '../shared/canvasFind.ts'
@@ -263,105 +289,162 @@ const BUILD_ID = (() => {
 })()
 
 /* boot: connect the DB, hydrate memory, import pre-DB store.json once */
+const canvasOwnerRust = env.CANVAS_OWNER === 'rust'
+if (canvasOwnerRust && (!env.RUST_SERVER_BIN || !env.DATABASE_URL)) {
+  console.error('[canvas-owner] CANVAS_OWNER=rust needs RUST_SERVER_BIN and DATABASE_URL')
+  process.exit(1)
+}
+if (canvasOwnerRust && runnerMode === 'separate') {
+  console.error(
+    '[runner] DOOP_AGENT_RUNNER=separate is not supported with CANVAS_OWNER=rust yet: keep DOOP_AGENT_RUNNER=inline.',
+  )
+  process.exit(1)
+}
 await initDb()
 await backgrounds.initBackgrounds()
 initAuth()
 await syncAdmins() // ADMIN_EMAILS -> user.role, for accounts that already exist
-let data = await persist.hydrate()
-if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
+/* With Rust owning the canvases, Node holds no canvas as its truth: no hydrate,
+   no legacy import, no repairs, no start-up writes. */
+let data = canvasOwnerRust ? persist.emptyHydrated() : await persist.hydrate()
+if (!canvasOwnerRust && data.canvases.length === 0 && (await persist.importLegacyJson())) {
   data = await persist.hydrate()
 }
-store.init(data.canvases)
+const versionsFile = env.CANVAS_VERSIONS_FILE ?? (env.RUST_SERVER_BIN && temporaryVersionsFile())
+if (versionsFile) openCanvasVersions(versionsFile)
+if (!canvasOwnerRust) store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await libraries.hydrateLibraries() // canvas.library, before the first canvas is sent
 libraries.wireLibraries()
-void libraries.purgeDisabledLibraries().catch((error: unknown) => console.error('[libraries] purge failed', error))
-libraryIndex.wireIndexer()
-/* stored frame previews go stale on a design write, and the stage images
-   someone looked at re-render ahead of the next zoom-out (thumbs.ts) */
-followFrameWrites()
-wireLibraryDescribe() // AI descriptions, only on libraries that turned them on
-/* full index runs a restart cut off go on in the background */
-void Promise.all(libraryIndex.resumeIndexing(libraries.allLibraries()))
-/* thumbnails missing from storage: after each index run, and once at boot
-   for every library already indexed */
-libraryIndex.onLibraryIndexed((canvasId) => libraryThumbQueue.schedulePrewarm(canvasId))
-libraryThumbQueue.prewarmAtBoot(
-  libraries
-    .allLibraries()
-    .filter((record) => record.indexState?.status === 'done')
-    .map((record) => record.canvasId),
-)
-await hydrateCurations() // AI library curations; the ones a restart cut off go on
-resumeCurations()
-resumeApplies()
+if (!canvasOwnerRust) {
+  void libraries.purgeDisabledLibraries().catch((error: unknown) => console.error('[libraries] purge failed', error))
+  libraryIndex.wireIndexer()
+  /* stored frame previews go stale on a design write, and the stage images
+     someone looked at re-render ahead of the next zoom-out (thumbs.ts) */
+  followFrameWrites()
+  wireLibraryDescribe() // AI descriptions, only on libraries that turned them on
+  /* full index runs a restart cut off go on in the background */
+  void Promise.all(libraryIndex.resumeIndexing(libraries.allLibraries()))
+  /* thumbnails missing from storage: after each index run, and once at boot
+     for every library already indexed */
+  libraryIndex.onLibraryIndexed((canvasId) => libraryThumbQueue.schedulePrewarm(canvasId))
+  libraryThumbQueue.prewarmAtBoot(
+    libraries
+      .allLibraries()
+      .filter((record) => record.indexState?.status === 'done')
+      .map((record) => record.canvasId),
+  )
+  await hydrateCurations() // AI library curations; the ones a restart cut off go on
+  resumeCurations()
+  resumeApplies()
+}
 await hydrateInstanceSettings() // the sign-in policy, read on every signup
 await webhooks.hydrateWebhooks()
-await recoverSpeechJobs()
-await recoverBlenderOps()
+if (!canvasOwnerRust) {
+  await recoverSpeechJobs()
+  await recoverBlenderOps()
+}
 await hydrateFonts() // before the first request: frame writes add the faces they use
 billing.reportBillingConfig()
 /* before the logs: a queued card's run must be found when it is picked up,
    the claims outside agents held are restored from their rows, and the runs
    a restart cut off either wait for the runner to resume them or fail here
    as their cards do below */
-await hydrateRuns()
-await hydrateRunFrames()
-await hydrateOpenAsks()
-externalRuns.hydrateClaims(await queueDeps.loadClaims())
-actions.hydrateLogs(data)
+if (!canvasOwnerRust) {
+  await hydrateRuns()
+  await hydrateRunFrames()
+  await hydrateOpenAsks()
+  externalRuns.hydrateClaims(await queueDeps.loadClaims())
+  actions.hydrateLogs(data)
+} else {
+  /* DIA-60-9: only the run execution path wakes under CANVAS_OWNER=rust. Its
+     work rows are Node's; every canvas read and write goes through Rust. */
+  const work = await persist.hydrateRunWork()
+  await hydrateRuns()
+  await hydrateRunFrames()
+  await hydrateOpenAsks()
+  externalRuns.hydrateClaims(await queueDeps.loadClaims())
+  actions.hydrateLogs({
+    tasks: work.tasks,
+    feedback: work.feedback,
+    comments: new Map(),
+    chat: new Map(),
+    activity: new Map(),
+    decisions: new Map(),
+    proposals: new Map(),
+    reviews: new Map(),
+  })
+}
 /* render jobs the restart orphaned are already marked failed by hydrate;
    the in-memory pool mirrors the table for the REST routes */
 initRenderJobs(data.renderJobs)
-seed()
+if (!canvasOwnerRust) seed()
 
 /* Cards and chat asks still in the queue get their pickup after boot. Those a
    restart interrupted are not among them: the runner resumes their runs, or
    hydration marked them failed until a human retries. */
-{
+const pickUpQueuedWork = () => {
   const pending = actions.canvasesWithQueuedWork()
   pending.forEach((canvasId, i) => {
     setTimeout(
       () => {
         import('./resident.ts').then((r) => r.onFeedback(canvasId)).catch(() => {})
       },
-      5_000 + i * 30_000,
+      canvasOwnerRust ? 500 + i * 500 : 5_000 + i * 30_000,
     )
   })
   if (pending.length) console.log(`[resident] ${pending.length} canvas(es) with queued work — starting after boot`)
+}
+if (!canvasOwnerRust) pickUpQueuedWork()
+
+let workerLinkStarted = false
+/** Link the web process to its workers, or to Rust when Rust owns the job
+ *  host. Runs once, once Rust answers when it owns the routes. */
+async function startWorkerLink(): Promise<void> {
+  if (workerLinkStarted) return
+  workerLinkStarted = true
+  if (rustOwnsJobs()) {
+    linkWorkers(undefined)
+    followJobs()
+    await wakeWorkers()
+    return
+  }
+  const channel = await openChannel()
+  linkWorkers(channel)
+  followJobs()
+  await wakeWorkers()
 }
 
 /* The run queue (docs/runs.md): this process's runner resumes the runs whose
    lease ran out (a restart cut them off) and, inline, executes the agent's
    work. Separate, workers execute it and call this process for the canvas
    (server/jobHost.ts); Postgres carries what this process tells them. */
-if (runnerMode === 'separate') {
-  if (!env.DATABASE_URL) {
-    console.error(
-      '[runner] DOOP_AGENT_RUNNER=separate needs DATABASE_URL: an embedded PGlite cannot be shared with a worker.',
-    )
-    process.exit(1)
+if (!canvasOwnerRust) {
+  if (runnerMode === 'separate') {
+    if (!env.DATABASE_URL) {
+      console.error(
+        '[runner] DOOP_AGENT_RUNNER=separate needs DATABASE_URL: an embedded PGlite cannot be shared with a worker.',
+      )
+      process.exit(1)
+    }
+    if (!rustOwnsJobs()) await startWorkerLink()
+  } else if (!rustOwnsJobs()) {
+    forgetJobs().catch((err: unknown) => console.error('[jobs] could not close the accesses of workers', loggable(err)))
   }
-  const channel = await openChannel()
-  linkWorkers(channel)
-  followJobs()
-  await requestWake(channel)
-} else {
-  forgetJobs().catch((err: unknown) => console.error('[jobs] could not close the accesses of workers', loggable(err)))
-}
-agentRunner.start()
-console.log(`⟡ agent runner      ${runnerMode}, ${agentRunner.cap} at once`)
+  agentRunner.start()
+  console.log(`⟡ agent runner      ${runnerMode}, ${agentRunner.cap} at once`)
 
-/* asset bookkeeping (no deletion): every upload records its canvas, and
-   asset_refs tracks which frames reference which assets — kept in sync on
-   every durable frame write, rebuilt here from the stored frames. Nothing
-   is ever deleted; asset_refs is the ledger any future cleanup would be
-   built on. */
-reconcileAssetRefs()
-  .then((n) => n && console.log(`[assets] reconciled ${n} asset ref(s)`))
-  .catch((e) => console.error('[assets] reconcile failed', e))
-/* image descriptions for agents: recover the backlog and listen for new assets. */
-void imageDescriptions.startImageDescriptions(broadcast)
+  /* asset bookkeeping (no deletion): every upload records its canvas, and
+     asset_refs tracks which frames reference which assets — kept in sync on
+     every durable frame write, rebuilt here from the stored frames. Nothing
+     is ever deleted; asset_refs is the ledger any future cleanup would be
+     built on. */
+  reconcileAssetRefs()
+    .then((n) => n && console.log(`[assets] reconciled ${n} asset ref(s)`))
+    .catch((e) => console.error('[assets] reconcile failed', e))
+  /* image descriptions for agents: recover the backlog and listen for new assets. */
+  void imageDescriptions.startImageDescriptions(broadcast)
+}
 
 /* One stray rejection must never take down the multiplayer server: Node's
    default is to exit, which turned a single aborted analytics upload into
@@ -374,17 +457,43 @@ process.on('unhandledRejection', (reason) => {
 /* Shutting down: the runner starts nothing new and gives running runs up to
    DOOP_RUNNER_GRACE_MS, then ends their leases so the next process resumes
    them; what a worker asked for is answered and its next requests are sent
-   away until that process is up; then the debounced frame writes are flushed
+   away until that process is up; then the HTTP server closes, and only then
+   are the debounced writes flushed, so that nothing is accepted after them
    — with a hard-exit timeout so a wedged DB can never keep the process (and
    the port) alive */
+/** Set once the HTTP server exists. */
+let closeHttp = async () => {}
+let shuttingDown = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(sig, () => {
-    setTimeout(() => process.exit(0), env.DOOP_RUNNER_GRACE_MS + 1500).unref()
+  /* on, not once: Ctrl+C reaches this process twice when it runs under tsx, and
+     without a handler the second one would end it during the stop */
+  process.on(sig, () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    const ownPostgres = databaseUrl !== undefined && !env.DATABASE_URL
+    const rustDrain = env.RUST_SERVER_BIN ? RUST_DRAIN_MS : 0
+    const lastSave = ownPostgres ? LAST_SAVE_MS : 0
+    setTimeout(
+      () => {
+        console.error('[db] shutdown timed out before every write was verified; forcing exit')
+        process.exit(0)
+      },
+      env.DOOP_RUNNER_GRACE_MS + rustDrain + HTTP_CLOSE_MS + lastSave + 1500,
+    ).unref()
     Promise.all([agentRunner.drain(), drainJobs(env.DOOP_RUNNER_GRACE_MS)])
-      .catch((err) => console.error('runner drain on shutdown failed', err))
-      .then(() => Promise.all([flushRuns(), flushRunFrames()]))
-      .then(() => persist.flush((id) => store.getFrame(id)))
-      .catch((err) => console.error('flush on shutdown failed', err))
+      .catch((err) => console.error('runner drain on shutdown failed', loggable(err)))
+      // Rust first: the last requests it lets finish still need this server
+      .then(() => {
+        // or it waits for the page of everyone who has Home open
+        userEvents.endStreams()
+        return stopRust()
+      })
+      .then(() => closeHttp())
+      .catch((err) => console.error('closing the http server on shutdown failed', loggable(err)))
+      .then(() => finishCanvasWrites(ownPostgres))
+      .catch((err) => console.error('flush on shutdown failed', loggable(err)))
+      .then(closeDb)
+      .catch((err) => console.error('closing the database failed', loggable(err)))
       .finally(() => process.exit(0))
   })
 }
@@ -392,7 +501,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 /* ------------------------------------------------- realtime rooms */
 
 interface Conn {
-  ws: WebSocket
+  ws: RoomSocket
   canvasId: string
   /** the session's user — the role is re-read from it on every message, so
    *  a link changed mid-visit takes effect without a reconnect. Unset for a
@@ -440,16 +549,21 @@ function forGuest(msg: ServerMessage): ServerMessage | null {
   return msg.type === 'presence:join' ? { ...msg, presence: guestPresence(msg.presence) } : msg
 }
 
-const conns = new Map<WebSocket, Conn>()
+const conns = new Map<RoomSocket, Conn>()
 
 function room(canvasId: string): Conn[] {
   return [...conns.values()].filter((c) => c.canvasId === canvasId)
 }
 
 /* a workspace changed its frame statuses: its open canvases hear the new list */
-workspaces.onFrameStatusesChanged((workspaceId) =>
-  actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId))),
-)
+workspaces.onFrameStatusesChanged((workspaceId) => {
+  actions.broadcastFrameStatuses(workspaceId, new Set([...conns.values()].map((c) => c.canvasId)))
+})
+
+/* a workspace lost or gained a member: open rooms re-read who may stay */
+workspaces.onCanvasesAccessChanged((canvasIds) => {
+  for (const canvasId of canvasIds) refreshRoomRoles(canvasId)
+})
 
 /** A changed profile photo reaches every room the person is in: their
  *  presence is re-announced with the new face (a join for a known clientId
@@ -489,8 +603,8 @@ function refreshRoomRoles(canvasId: string) {
   }
 }
 
-function send(ws: WebSocket, msg: ServerMessage) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
+function send(ws: RoomSocket, msg: ServerMessage) {
+  if (ws.readyState === WebSocket.OPEN) sendToAll([ws], JSON.stringify(msg))
 }
 
 /** A room message as this member may see it: what a run cost is for editors.
@@ -500,12 +614,23 @@ function forMember(conn: Conn, msg: ServerMessage, priceless: ServerMessage): Se
 }
 
 function broadcast(canvasId: string, msg: ServerMessage, excludeClientId?: string) {
+  if (canvasOwnerRust && (msg.type === 'run' || msg.type === 'run:event' || msg.type === 'run:frame')) {
+    emitOwnerRoomMessage(canvasId, msg)
+    return
+  }
   const priceless = messageWithoutCost(msg)
+  const guest = forGuest(msg)
+  /* a message is written once, however many see the same */
+  const readers = new Map<ServerMessage, RoomSocket[]>()
   for (const c of room(canvasId)) {
     if (excludeClientId && c.presence.clientId === excludeClientId) continue
-    const shown = c.userId ? forMember(c, msg, priceless) : forGuest(msg)
-    if (shown) send(c.ws, shown)
+    const shown = c.userId ? forMember(c, msg, priceless) : guest
+    if (!shown) continue
+    const sockets = readers.get(shown)
+    if (sockets) sockets.push(c.ws)
+    else readers.set(shown, [c.ws])
   }
+  for (const [shown, sockets] of readers) sendToAll(sockets, JSON.stringify(shown))
 }
 
 /* Agents show up in presence while they are actively calling tools. */
@@ -560,22 +685,25 @@ function agentTouch(
   }
 }
 
-setInterval(() => {
-  const now = Date.now()
-  for (const [canvasId, byName] of agentPresences) {
-    for (const [name, p] of byName) {
-      /* an agent with a posted status is likely thinking between tool calls —
-         keep it (and its status) on screen longer before expiring */
-      if (now - p.lastSeen > (p.status ? 60_000 : 20_000)) {
-        byName.delete(name)
-        broadcast(canvasId, { type: 'presence:leave', clientId: p.clientId })
-        actions.endAgentTasks(canvasId, p.name) // an agent that went silent is no longer "working on" anything
+if (!canvasOwnerRust) {
+  setInterval(() => {
+    if (canvasWritesClosed()) return
+    const now = Date.now()
+    for (const [canvasId, byName] of agentPresences) {
+      for (const [name, p] of byName) {
+        /* an agent with a posted status is likely thinking between tool calls —
+           keep it (and its status) on screen longer before expiring */
+        if (now - p.lastSeen > (p.status ? 60_000 : 20_000)) {
+          byName.delete(name)
+          broadcast(canvasId, { type: 'presence:leave', clientId: p.clientId })
+          actions.endAgentTasks(canvasId, p.name) // an agent that went silent is no longer "working on" anything
+        }
       }
     }
-  }
-  /* a claimed card outlives its agent's presence, up to CLAIM_IDLE_MS */
-  for (const { canvasId, agent } of externalRuns.idleClaims(now)) actions.endAgentTasks(canvasId, agent)
-}, 5000)
+    /* a claimed card outlives its agent's presence, up to CLAIM_IDLE_MS */
+    for (const { canvasId, agent } of externalRuns.idleClaims(now)) actions.endAgentTasks(canvasId, agent)
+  }, 5000)
+}
 
 actions.wire(broadcast, agentTouch)
 wireRuns(broadcast)
@@ -583,8 +711,17 @@ wireRunFrames(broadcast)
 wireDevTasks(broadcast)
 /* a `queued` dev task's launch job lives in this process's memory — after a
    restart nothing can claim it, so it is failed like an expired one */
-void failStaleDevTasks()
-setInterval(() => void failStaleDevTasks(), 60_000).unref()
+const sweepStaleDevTasks = () => {
+  const release = beginCanvasWork()
+  if (!release) return
+  void failStaleDevTasks()
+    .catch((err: unknown) => console.error('[dev-tasks] stale sweep failed', loggable(err)))
+    .finally(release)
+}
+if (!canvasOwnerRust) {
+  sweepStaleDevTasks()
+  setInterval(sweepStaleDevTasks, 60_000).unref()
+}
 wireRenderJobs(broadcast)
 /* after the room has been told: email for the people who were not in it */
 onCanvasEvent(commentNotifications.onCanvasEvent)
@@ -599,12 +736,318 @@ const app = express()
    and secure cookies see https, and OAuth metadata echoes the right origin */
 app.set('trust proxy', 1)
 
+/* CANVAS_OWNER=rust: Node never answers a canvas route Rust owns, even when
+   Rust is down and Node holds the public port. Non-moved canvas features that
+   cannot work without a canvas say so with 503 too. */
+if (canvasOwnerRust) {
+  app.use((req, res, next) => {
+    const gate = canvasGate(req.method, req.path)
+    if (!gate) return next()
+    req.resume()
+    res.status(503).json({ error: gate === 'owned' ? CANVAS_NOT_AVAILABLE : RUST_CANVAS_OFF })
+  })
+}
+
+/* ADR 0019: while canvases are drained for a handover (or handed over), no
+   new write or work is taken; reads still answer. The internal drain routes
+   below keep their secret check and stay reachable. A non-read request that
+   got in before the drain started is counted until its response is over, so
+   the drain waits for it before sealing instead of losing its write. The
+   desktop long polls below write nothing on a canvas: they stay open for
+   twenty seconds and are not counted. */
+app.use((req, res, next) => {
+  if (req.path === '/internal/canvas-drain' || req.path === '/internal/canvas-drain/resume') return next()
+  if (req.path === '/api/local-repo/poll' || req.path === '/api/local-drift/poll') return next()
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  if (canvasWritesClosed()) {
+    req.resume()
+    res.set('Retry-After', '1').status(503).json({ error: 'the server is handing off canvas writes, try again' })
+    return
+  }
+  const done = beginCanvasWork()
+  if (!done) {
+    req.resume()
+    res.set('Retry-After', '1').status(503).json({ error: 'the server is handing off canvas writes, try again' })
+    return
+  }
+  let released = false
+  let responseDone = false
+  let peerClosed = false
+  let holds = 0
+  const release = () => {
+    if (released || !responseDone || holds > 0) return
+    released = true
+    done()
+  }
+  const finish = () => {
+    responseDone = true
+    release()
+  }
+  const locals = res.locals as {
+    holdCanvasWork?: () => () => void
+    finishCanvasWork?: () => void
+  }
+  locals.holdCanvasWork = () => {
+    holds++
+    if (peerClosed) finish()
+    let open = true
+    return () => {
+      if (!open) return
+      open = false
+      holds--
+      release()
+    }
+  }
+  locals.finishCanvasWork = finish
+  const end = res.end.bind(res)
+  res.end = ((...args: unknown[]) => {
+    try {
+      return (end as (...a: unknown[]) => express.Response)(...args)
+    } finally {
+      finish()
+    }
+  }) as typeof res.end
+  res.once('finish', finish)
+  /* a client that cut a full request does not stop the handler; keep it
+   * counted until the handler ends its response, not on this early close.
+   * A handler that holds its work (an MCP tool) is the one that ends it. */
+  res.once('close', () => {
+    peerClosed = true
+    if (!req.complete) {
+      released = true
+      done()
+    } else if (holds > 0) {
+      finish()
+    }
+  })
+  next()
+})
+
 /* `runner`: who executes the agent's runs here and how many it holds now */
-app.get('/healthz', (_req, res) => {
+app.get('/healthz', forwardToRust, (_req, res) => {
   const { cap, executing, waiting, held, draining } = agentRunner.stats()
   const workers = runnerMode === 'separate' ? { onWorkers: liveJobs() } : {}
   res.json({ ok: true, runner: { mode: runnerMode, cap, executing, waiting, held, draining, ...workers } })
 })
+
+/* For the Rust server (ADR 0017): what a person may do on a canvas or on a
+   frame, then the canvas as that role sees it. The version is read with the
+   answer, so the two always belong together. */
+if (versionsFile) {
+  const sayRole = (req: express.Request, res: express.Response, id: string) => {
+    const { user } = req.query
+    if (!readsVersions(req.get('x-diazo-secret')) || typeof user !== 'string') return res.status(404).end()
+    const canvas = store.getCanvas(id)
+    const role = canvas && canvasRole(user, canvas)
+    if (role) res.set({ 'X-Canvas-Role': role, 'X-Canvas-Id': id })
+    res.set('X-Canvas-Version', canvasVersion(id)).status(204).end()
+  }
+  app.use('/internal/users', localAgentInternalRouter, agentDefaultInternalRouter)
+  app.use('/internal/workspaces', workspaces.workspaceInternalRouter)
+  app.use('/internal/canvas-owner', canvasOwnerInternalRouter({ refreshRoomRoles }))
+  app.use('/internal/chat', chatInternalRouter())
+  app.use('/internal/comments', commentInternalRouter())
+  app.use('/internal/automations', automationsInternalRouter())
+  app.use('/internal/webhooks', serviceWebhooksInternalRouter())
+  /* DIA-65: a pass was redeemed by Rust; Node owns `github_connections` and
+     probes GitHub with the installation token, as its own route does. */
+  app.post('/internal/github/connections', express.json({ limit: '10mb' }), async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    const body = (req.body ?? {}) as {
+      canvasId?: unknown
+      repo?: unknown
+      token?: unknown
+      grants?: unknown
+      branch?: unknown
+      createdBy?: unknown
+    }
+    try {
+      const conn = await github.createConnection({
+        canvasId: String(body.canvasId ?? ''),
+        repo: String(body.repo ?? ''),
+        token: typeof body.token === 'string' ? body.token : undefined,
+        grants: Array.isArray(body.grants) ? (body.grants as githubApp.InstallationGrant[]) : undefined,
+        branch: typeof body.branch === 'string' ? body.branch : undefined,
+        createdBy: String(body.createdBy ?? ''),
+      })
+      res.json({ ...github.connectionInfo(conn), frames: 0 })
+    } catch (e) {
+      res.status(400).json({ error: e instanceof Error ? e.message : 'could not connect the repository' })
+    }
+  })
+  app.post('/internal/users/:user/linear-agent/disconnect', async (req, res, next) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    try {
+      const { disconnectAgent } = await import('./linear/jobs.ts')
+      await disconnectAgent(req.params.user)
+      res.status(204).end()
+    } catch (error) {
+      next(error)
+    }
+  })
+  /* DIA-65: Rust exchanged the Linear OAuth code and read the identity; Node
+     owns `linear_installations`, seals its tokens and undoes a vanished account. */
+  app.post('/internal/integrations/linear/install', express.json({ limit: '1mb' }), async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    const body = (req.body ?? {}) as {
+      userId?: unknown
+      organizationId?: unknown
+      appUserId?: unknown
+      name?: unknown
+      accessToken?: unknown
+      refreshToken?: unknown
+      expiresAt?: unknown
+    }
+    try {
+      const { saveInstallation } = await import('./linear/oauth.ts')
+      await saveInstallation(String(body.userId ?? ''), {
+        organizationId: String(body.organizationId ?? ''),
+        appUserId: String(body.appUserId ?? ''),
+        name: String(body.name ?? ''),
+        accessToken: String(body.accessToken ?? ''),
+        refreshToken: String(body.refreshToken ?? ''),
+        expiresAt: Number(body.expiresAt ?? 0),
+      })
+      res.json({ ok: true })
+    } catch (error) {
+      if (error instanceof LinearError) return void res.status(error.status).json({ error: error.message })
+      res.status(500).json({ error: 'Could not install the Linear agent.' })
+    }
+  })
+  app.post('/internal/users/:user/slack-agent/disconnect', async (req, res, next) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    try {
+      const { disconnectAgent } = await import('./slack/jobs.ts')
+      await disconnectAgent(req.params.user)
+      res.status(204).end()
+    } catch (error) {
+      next(error)
+    }
+  })
+  /* DIA-65: Rust exchanged the Slack OAuth code; Node owns `slack_installations`,
+     seals the bot token and undoes the row if the account vanished. */
+  app.post('/internal/integrations/slack/install', express.json({ limit: '1mb' }), async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+    const body = (req.body ?? {}) as {
+      userId?: unknown
+      teamId?: unknown
+      teamName?: unknown
+      botUserId?: unknown
+      botToken?: unknown
+    }
+    try {
+      const { saveInstallation } = await import('./slack/oauth.ts')
+      await saveInstallation(String(body.userId ?? ''), {
+        access_token: String(body.botToken ?? ''),
+        bot_user_id: String(body.botUserId ?? ''),
+        team: { id: String(body.teamId ?? ''), name: String(body.teamName ?? '') },
+      })
+      res.json({ ok: true })
+    } catch (error) {
+      if (error instanceof SlackError) return void res.status(error.status).json({ error: error.message })
+      res.status(500).json({ error: 'Could not install Diazo in Slack.' })
+    }
+  })
+  if (!canvasOwnerRust) {
+    app.get('/internal/canvases/:id/role', (req, res) => sayRole(req, res, req.params.id))
+    app.get('/internal/frames/:id/role', (req, res) => sayRole(req, res, store.getFrame(req.params.id)?.canvasId ?? ''))
+    app.get('/internal/canvases/:id', async (req, res, next) => {
+      const { id } = req.params
+      const { role, pageId } = req.query
+      if (!readsVersions(req.get('x-diazo-secret')) || !isCanvasRole(role)) return res.status(404).end()
+      try {
+        const canvas = await store.load(id)
+        res.set('X-Canvas-Version', canvasVersion(id))
+        if (canvas) sendCanvas(res, canvas, role, pageId)
+        else res.status(404).json({ error: 'not found' })
+      } catch (err) {
+        next(err)
+      }
+    })
+  }
+  /* ADR 0019 step 2: a verified drain of canvas writes. 200 {ok:true}, or 503
+     {ok:false, failed:[{table, error}]} and Node stays (or becomes again) owner. */
+  app.post('/internal/canvas-drain', async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+    const result = await drainCanvas()
+    res.status(result.ok ? 200 : 503).json(result)
+  })
+  app.post('/internal/canvas-drain/resume', async (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+    await resumeCanvasWrites()
+    res.json({ ok: true })
+  })
+  /* DIA-60-3: whether Node holds a live stream or playback for a frame, so a
+     sign-off through the Rust owner is refused while the design is written. */
+  app.get('/internal/frames/:id/streaming', (req, res) => {
+    if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+    res.json({ streaming: actions.isFrameStreaming(req.params.id) })
+  })
+  /* DIA-60-4: previews of frames a token restyle rewrote in Rust are stale,
+     as after Node's own restyle (thumbs.invalidate). */
+  app.post(
+    '/internal/thumbs/invalidate',
+    (req, res, next) => {
+      if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+      next()
+    },
+    express.json({ limit: '1mb' }),
+    (req, res) => {
+      const frames = (req.body as { frames?: unknown } | undefined)?.frames
+      if (
+        !Array.isArray(frames) ||
+        frames.length > 2000 ||
+        !frames.every((id): id is string => typeof id === 'string' && id.length > 0)
+      )
+        return res.status(400).json({ error: 'bad frame list' })
+      for (const id of frames) invalidateThumbs(id)
+      res.status(204).end()
+    },
+  )
+  /* DIA-60-3 and 60-4: mutations committed by the Rust owner, told to the room
+     Node still holds. Only the messages the owner routes produce; a stack
+     arrives as one batch, in order. */
+  const ownerRoomMessages = new Set([
+    'frame:created',
+    'frame:updated',
+    'frame:deleted',
+    'frame:lint',
+    'canvas:pages',
+    'guide',
+    'tokens',
+    'composition',
+    'guidelines',
+    'comment',
+    'chat',
+    'task',
+    'feedback',
+  ])
+  const isOwnerRoomMessage = (value: unknown) =>
+    !!value &&
+    typeof value === 'object' &&
+    typeof (value as { type?: unknown }).type === 'string' &&
+    ownerRoomMessages.has((value as { type: string }).type)
+  app.post(
+    '/internal/rooms/:canvas/emit',
+    (req, res, next) => {
+      if (!readsVersions(req.get('x-diazo-secret'))) return res.status(404).end()
+      next()
+    },
+    express.json({ limit: '12mb' }),
+    (req, res) => {
+      const body = req.body as unknown
+      const messages = Array.isArray(body)
+        ? body
+        : body && typeof body === 'object' && Array.isArray((body as { messages?: unknown }).messages)
+          ? (body as { messages: unknown[] }).messages
+          : [body]
+      if (messages.length === 0 || messages.length > 2000 || !messages.every(isOwnerRoomMessage))
+        return res.status(400).json({ error: 'bad room message' })
+      for (const message of messages) broadcast(req.params.canvas, message as ServerMessage)
+      res.status(204).end()
+    },
+  )
+}
 
 /* how many canvases have their frame HTML in memory (store.load / evictIdle) */
 app.get('/healthz/store', (_req, res) => {
@@ -907,6 +1350,113 @@ app.put('/u/:token', async (req, res) => {
    plugin adds are refused by default rather than discovered later. */
 const MCP_OAUTH_PATHS = /^\/api\/auth\/(mcp\/|oauth2\/(authorize|consent|token))/
 const VIEW_AS_ALLOWED = /^\/api\/auth\/(sign-out|admin\/stop-impersonating)$/
+const SESSION_COOKIE = /^(__Secure-)?better-auth[.-](session_token|session_data|dont_remember|account_data)(\.\d+)?$/
+
+function expireSessionCookies(req: express.Request, res: express.Response) {
+  const names = (req.headers.cookie ?? '')
+    .split(';')
+    .map((part) => part.split('=')[0]?.trim())
+    .filter((name): name is string => Boolean(name && SESSION_COOKIE.test(name)))
+  if (names.length) {
+    res.setHeader(
+      'set-cookie',
+      names.map(
+        (name) =>
+          `${name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax${name.startsWith('__Secure-') ? '; Secure' : ''}`,
+      ),
+    )
+  }
+}
+
+/** The account deletion runs in better-auth's `beforeDelete` and commits its
+ *  transaction there; better-auth stops with an error instead of deleting the
+ *  auth rows a second time. This answers the success the committed deletion
+ *  is, clears the session cookies and runs the post-deletion cleaning. */
+async function handleCommittedDeletion(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+  userId: string,
+) {
+  let status = 200
+  const headers = new Map<string, string | string[]>()
+  const chunks: Buffer[] = []
+  const state = { statusCode: 200, writableEnded: false, headersSent: false, destroyed: false }
+  const shim = {
+    get statusCode() {
+      return state.statusCode
+    },
+    set statusCode(code: number) {
+      state.statusCode = code
+    },
+    get writableEnded() {
+      return state.writableEnded
+    },
+    get headersSent() {
+      return state.headersSent
+    },
+    set headersSent(sent: boolean) {
+      state.headersSent = sent
+    },
+    destroyed: false,
+    setHeader(name: string, value: string | string[]) {
+      headers.set(name.toLowerCase(), value)
+    },
+    getHeader(name: string) {
+      return headers.get(name.toLowerCase())
+    },
+    getHeaderNames() {
+      return [...headers.keys()]
+    },
+    removeHeader(name: string) {
+      headers.delete(name.toLowerCase())
+    },
+    writeHead(code: number) {
+      status = code
+      state.statusCode = code
+      state.headersSent = true
+      return shim
+    },
+    write(chunk: Buffer | string) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      return true
+    },
+    end(chunk?: Buffer | string) {
+      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      state.writableEnded = true
+      return shim
+    },
+    on() {
+      return shim
+    },
+    once() {
+      return shim
+    },
+    off() {
+      return shim
+    },
+  } as unknown as http.ServerResponse
+  try {
+    await toNodeHandler(auth)(req, shim)
+  } catch (error) {
+    clearDeletionCommitted(userId)
+    return next(error)
+  }
+  const committed = deletionCommitted(userId)
+  clearDeletionCommitted(userId)
+  if (committed && status >= 500) {
+    await forgetLatecomers(userId).catch((error: unknown) =>
+      console.error('[account] could not check what a deleted account left', error),
+    )
+    expireSessionCookies(req, res)
+    return res.status(200).json({ success: true, message: 'User deleted' })
+  }
+  for (const [name, value] of headers) res.setHeader(name, value)
+  res.statusCode = status
+  res.writeHead(status)
+  res.end(Buffer.concat(chunks))
+}
+
 app.all('/api/auth/*', async (req, res, next) => {
   /* Admin → Sign-in turned email/password sign-up off: the form is hidden,
      and the call it would make is refused too. Sign-in, password resets and
@@ -917,11 +1467,17 @@ app.all('/api/auth/*', async (req, res, next) => {
       .json({ code: 'SIGNUP_DISABLED', message: 'Sign-up with email and password is off on this instance.' })
   }
   const restricted = MCP_OAUTH_PATHS.test(req.path) || (req.method !== 'GET' && !VIEW_AS_ALLOWED.test(req.path))
+  let sessionUserId: string | undefined
   if (restricted) {
     const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) }).catch(() => null)
     if (session && (session.session as { impersonatedBy?: string | null }).impersonatedBy) {
       return res.status(403).json({ error: 'viewing as another user — read only' })
     }
+    sessionUserId = session?.user.id
+  }
+  if (req.method === 'POST' && req.path === '/api/auth/delete-user') {
+    if (canvasOwnerRust) return res.status(503).json({ error: RUST_CANVAS_OFF })
+    if (sessionUserId) return handleCommittedDeletion(req, res, next, sessionUserId)
   }
   toNodeHandler(auth)(req, res).catch(next)
 })
@@ -953,8 +1509,26 @@ app.post('/api/canvases/:id/built', express.raw({ type: () => true, limit: BUILT
 app.use(express.json({ limit: '10mb' }))
 
 /* the runs workers execute (docs/runs.md, Modes); no session here, each
-   request carries the access of one run. Inline, there is none */
-if (runnerMode === 'separate') app.use(JOBS_PATH, agentJobsRouter())
+   request carries the access of one run. Inline, there is none. With Rust in
+   front, Rust answers `/agent-jobs` and calls this host on the internal path. */
+if (runnerMode === 'separate') {
+  if (rustOwnsJobs()) {
+    app.use(JOBS_PATH, (_req, res, next) => {
+      if (jobsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+      next()
+    })
+    app.use(
+      '/internal/agent-jobs',
+      (req, res, next) => {
+        if (!readsVersions(req.get('x-diazo-secret'))) return void res.status(404).end()
+        next()
+      },
+      agentJobsRouter(),
+    )
+  } else {
+    app.use(JOBS_PATH, agentJobsRouter())
+  }
+}
 app.all('/gemini-cloud/mcp/:id', (req, res, next) => {
   handleGeminiCloudMcp(req, res).catch(next)
 })
@@ -1164,6 +1738,9 @@ app.use('/api', async (req, res, next) => {
     }
     next()
   } catch (err) {
+    if (err instanceof APIError && err.statusCode === 503) {
+      return res.status(503).json({ error: 'the server is not available, try again' })
+    }
     next(err)
   }
 })
@@ -1796,7 +2373,14 @@ app.post('/api/frames/:id/code/write', async (req, res) => {
 
 app.use('/api/admin', adminRouter)
 app.use('/api/community', communityRouter)
-app.use('/api/automations', automationsRouter)
+app.use(
+  '/api/automations',
+  (req, res, next) => {
+    if (automationsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+    next()
+  },
+  automationsRouter,
+)
 app.use('/api/agent-preferences', agentPreferencesRouter)
 app.use('/api/integrations', integrationsRouter)
 app.use('/api/workspaces', workspaces.workspacesRouter)
@@ -1820,33 +2404,26 @@ app.get('/api/agent-runners', (req, res) => {
     .catch(() => res.status(500).json({ error: 'runners unavailable' }))
 })
 
-/* which connection comments, @mentions and automations run on; it has to be
-   one that is connected and on right now */
-app.put('/api/agent-runners/default', async (req, res) => {
-  const provider: unknown = req.body?.provider
-  if (!isRunnerProvider(provider)) return res.status(400).json({ error: 'unknown connection' })
-  try {
-    const userId = req.user!.id
-    const usable =
-      provider === 'claude-local'
-        ? (await getLocalAgentPreference(userId)).enabled
-        : isAcpRunnerProvider(provider)
-          ? (await getAcpPreference(userId, acpAgentOf(provider))).enabled
-          : (await modelAccounts.getAccount(userId, provider))?.enabled
-    if (!usable) return res.status(400).json({ error: 'connect and switch that on first' })
-    await setStoredDefault(userId, provider)
-    res.json(await accountsView(userId))
-    wakeUserWork(userId)
-  } catch {
-    res.status(500).json({ error: 'could not change the default' })
-  }
-})
+/* which connection comments, @mentions and automations run on */
+app.use('/api/agent-runners/default', agentDefaultRouter)
 
 /* ---- the user's own model account: what keeps the Doop Agent running once
    the free tasks are gone. Tokens live server-side and are never returned. */
 
 /* Every account route answers with the whole Settings view (every account,
    on or off, and the default): the client re-renders straight from it. */
+app.use(['/api/model-account', '/api/custom-providers'], (req, res, next) => {
+  // The Settings view only reads Postgres, including while Node holds the public port.
+  if (
+    req.baseUrl.toLowerCase() === '/api/model-account' &&
+    req.path === '/' &&
+    (req.method === 'GET' || req.method === 'HEAD')
+  )
+    return next()
+  if (rustAway()) return res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+})
+
 app.get('/api/model-account', (req, res) => {
   accountsView(req.user!.id)
     .then((view) => res.json(view))
@@ -1883,6 +2460,7 @@ app.patch('/api/model-account/:kind', async (req, res) => {
     /* switching one on can make queued work runnable */
     if (enabled === true) wakeUserWork(userId)
   } catch (e) {
+    if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
     res.status(400).json({ error: e instanceof Error ? e.message : 'could not change that account' })
   }
 })
@@ -1918,6 +2496,7 @@ app.post('/api/model-account/chatgpt', async (req, res) => {
     await modelAccounts.completeChatgptAuth(req.user!.id, String(req.body?.redirect ?? ''))
     res.json(await accountsView(req.user!.id))
   } catch (e) {
+    if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
     res.status(400).json({ error: e instanceof Error ? e.message : 'could not connect that ChatGPT account' })
   }
 })
@@ -1963,6 +2542,7 @@ for (const [kind, connect] of Object.entries(KEY_CONNECTS)) {
       res.json(await accountsView(req.user!.id))
       wakeUserWork(req.user!.id)
     } catch (e) {
+      if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
       res.status(400).json({ error: e instanceof Error ? e.message : 'could not save that API key' })
     }
   })
@@ -2014,6 +2594,7 @@ async function probeSecrets(userId: string, body: Record<string, unknown>) {
 }
 
 function customFailure(res: express.Response, error: unknown, fallback: string) {
+  if (error instanceof ModelAccountsUnavailable) return res.status(503).json({ error: error.message })
   if (error instanceof CustomProviderError || error instanceof CustomProviderUrlError) {
     return res.status(400).json({ error: error.message })
   }
@@ -2087,8 +2668,13 @@ app.post('/api/custom-providers/test', async (req, res) => {
 app.delete('/api/model-account/:kind', async (req, res) => {
   const kind = req.params.kind
   if (!modelAccounts.isAccountKind(kind)) return res.status(400).json({ error: 'unknown account kind' })
-  await modelAccounts.disconnect(req.user!.id, kind)
-  res.json(await accountsView(req.user!.id))
+  try {
+    await modelAccounts.disconnect(req.user!.id, kind)
+    res.json(await accountsView(req.user!.id))
+  } catch (e) {
+    if (e instanceof ModelAccountsUnavailable) return res.status(503).json({ error: e.message })
+    throw e
+  }
 })
 
 /* ---- which image model generate_image draws with (the shared registry;
@@ -2117,7 +2703,13 @@ app.put('/api/image-model', async (req, res) => {
 /* ---- Agent keys: account-scoped bearer credentials for /mcp, the headless
    agent path (see server/agentKeys.ts). The secret appears exactly once, in
    the create response; the list carries only each key's start. The /api
-   session gate above means impersonating admins can look but not mint. */
+   session gate above means impersonating admins can look but not mint. Rust
+   owns the table when it stands in front (ADR 0019). */
+
+app.use('/api/agent-keys', (_req, res, next) => {
+  if (rustAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
+  next()
+})
 
 app.get('/api/agent-keys', async (req, res) => {
   res.json(await agentKeys.listAgentKeys(req.user!.id))
@@ -2269,17 +2861,19 @@ app.post('/api/canvases/:id/duplicate', async (req, res) => {
 /* `?pageId=<id>` opens the canvas on one page: only its frames carry their HTML,
    the rest arrive `htmlDeferred` (GET /api/frames/:id has the HTML of any). With
    no `pageId` every frame is complete, as it always was. */
+function sendCanvas(res: express.Response, c: Canvas, role: CanvasRole | null, pageId: unknown) {
+  const frameStatuses = actions.frameStatusesFor(c.id)
+  if (pageId === undefined) return res.json({ ...c, role, frameStatuses })
+  if (typeof pageId !== 'string' || !canvasPages(c).some((page) => page.id === pageId))
+    return res.status(400).json({ error: 'page not found' })
+  res.json({ ...canvasOpenedOn(c, pageId), role, frameStatuses })
+}
 app.get('/api/canvases/:id', (req, res) => {
   const c = requireCanvasOrRenderGrant(req, res, req.params.id)
   if (!c) return
   /* the caller's own role rides along, so the editor knows to go read-only */
   const role = req.renderGrant ? ('view' as const) : canvasRole(req.user!.id, c)
-  const frameStatuses = actions.frameStatusesFor(c.id)
-  const { pageId } = req.query
-  if (pageId === undefined) return res.json({ ...c, role, frameStatuses })
-  if (typeof pageId !== 'string' || !canvasPages(c).some((page) => page.id === pageId))
-    return res.status(400).json({ error: 'page not found' })
-  res.json({ ...canvasOpenedOn(c, pageId), role, frameStatuses })
+  sendCanvas(res, c, role, req.query.pageId)
 })
 
 /* Community gallery listing — the owner's call alone, like link access.
@@ -2324,7 +2918,7 @@ app.put('/api/canvases/:id/workspace', (req, res) => {
       return res.status(403).json({ error: 'only the canvas owner can move it into a workspace' })
     if (!requireGrowableWorkspace(req, res, target)) return
   }
-  store.setWorkspace(c.id, target ?? undefined)
+  if (!store.setWorkspace(c.id, target ?? undefined)) return res.status(404).json({ error: 'not found' })
   res.json({ ok: true })
 })
 
@@ -2456,7 +3050,7 @@ app.post('/api/canvases/:id/members', async (req, res) => {
   if (!row) return res.status(404).json({ error: 'no Diazo account with that email — ask them to sign up first' })
   if (row.id === c.ownerId) return res.status(400).json({ error: 'the owner already has access' })
   const isNew = !c.memberIds?.includes(row.id)
-  store.addMember(c.id, row.id, req.user!.id)
+  if (!store.addMember(c.id, row.id, req.user!.id)) return res.status(404).json({ error: 'not found' })
   if (isNew) {
     void emailShare(req.user!, row.id, c)
     userEvents.notifyUsers([row.id], { type: 'canvases' })
@@ -2986,15 +3580,41 @@ app.post('/api/canvases/:id/proposals/:pid', (req, res) => {
    URL out. Same createAsset pipeline as the MCP ticket flow — the bytes are
    sniffed for the real type and capped at 5 MB. express.json ignores the
    image content-type, so express.raw here sees the untouched stream. */
+/* DIA-60-5: under the canvas owner trial the edit role is Rust's call; Node
+   stores nothing when Rust does not answer or refuses the decision. */
+async function requireCanvasEditFromRust(req: express.Request, res: express.Response, canvasId: string) {
+  let decision: RustCanvasRole
+  try {
+    decision = await canvasRoleFromRust(canvasId, req.headers.cookie)
+  } catch {
+    res.status(503).json({ error: 'the server is not available, try again' })
+    return false
+  }
+  if (!decision.exists) {
+    res.status(404).json({ error: 'not found' })
+    return false
+  }
+  if (!decision.role) {
+    res.status(403).json({ error: 'this canvas is private — ask the owner for access' })
+    return false
+  }
+  if (decision.role !== 'edit') {
+    res.status(403).json({ error: ROLE_DENIED.edit, role: decision.role })
+    return false
+  }
+  return true
+}
+
 app.post(
   '/api/canvases/:id/assets',
   express.raw({ type: () => true, limit: MAX_ASSET_BYTES + 1024 }),
   async (req, res) => {
-    const c = requireCanvas(req, res, req.params.id, 'edit')
-    if (!c) return
+    if (canvasOwnerRust || env.DIAZO_TEST_CANVAS_OWNER) {
+      if (!(await requireCanvasEditFromRust(req, res, req.params.id))) return
+    } else if (!requireCanvas(req, res, req.params.id, 'edit')) return
     try {
       const asset = await createAsset(Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0), {
-        canvasId: c.id,
+        canvasId: req.params.id,
         ownerId: req.user!.id,
         uploadedBy: req.user!.name,
       })
@@ -3345,7 +3965,7 @@ app.delete('/api/canvases/:id/pages/:pageId/media/:mediaId', async (req, res) =>
   if (!canvas) return
   const media = await persist.getSceneMedia(canvas.id, req.params.mediaId)
   if (!media || media.pageId !== req.params.pageId) return res.status(404).json({ error: 'no such media row' })
-  persist.deleteSceneMedia(canvas.id, media.id)
+  persist.deleteSceneMedia(canvas.id, media.id, media.pageId)
   res.json({ ok: true })
 })
 
@@ -4452,11 +5072,17 @@ app.post(['/api/runs/:runId/frames/:frameId/decision', '/api/runs/:runId/decisio
   }
 })
 
-app.post('/api/comments/:id/resolve', (req, res) => {
+app.post('/api/comments/:id/resolve', async (req, res) => {
   const found = actions.findComment(req.params.id)
   if (!found) return res.status(404).json({ error: 'comment not found' })
   if (!requireCanvas(req, res, found.canvasId, 'comment')) return
-  res.json(actions.resolveComment(req.params.id, req.user!.name, { user: { id: req.user!.id, name: req.user!.name } }))
+  const resolved = actions.resolveComment(req.params.id, req.user!.name, {
+    user: { id: req.user!.id, name: req.user!.name },
+  })
+  if (env.DIAZO_TEST_CANVAS_OWNER && resolved && !(await persist.commentResolutionSaved(resolved).catch(() => false))) {
+    return res.status(503).json({ error: 'the edit was not saved, try again' })
+  }
+  res.json(resolved)
 })
 
 /* drag a thread's pin somewhere else: onto an element, a frame as a whole
@@ -4976,6 +5602,16 @@ if (env.isProduction) {
   app.get('*', (_req, res) => res.sendFile(path.join(dist, 'index.html')))
 }
 
+/* A Node write to a canvas table while Rust owns the canvases is refused
+   by the write audit before it reaches Postgres. */
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err instanceof RustOwnedTableWrite || err instanceof RustCanvasUnavailable) {
+    if (!res.headersSent) res.status(503).json({ error: RUST_CANVAS_OFF })
+    return
+  }
+  next(err)
+})
+
 /* ------------------------------------------------- websocket */
 
 const server = http.createServer(app)
@@ -4986,7 +5622,7 @@ const server = http.createServer(app)
    per socket for the life of the connection, and the messages worth
    compressing are big enough to fill a window on their own. */
 const wss = new WebSocketServer({
-  server,
+  noServer: true,
   path: '/ws',
   perMessageDeflate: {
     threshold: 1024,
@@ -4995,13 +5631,39 @@ const wss = new WebSocketServer({
     zlibDeflateOptions: { level: 3 },
   },
 })
+closeHttp = httpCloser(server, wss)
+wss.on('connection', (ws, req) => serveRoom(ws, fromNodeHeaders(req.headers)))
+server.on('upgrade', (req, socket, head) => {
+  if (canvasOwnerRust) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  const secret = req.headers['x-diazo-secret']
+  if (req.url !== '/internal/rooms' || typeof secret !== 'string' || !readsVersions(secret)) {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
+    return
+  }
+  /* the Rust server, for the connections it holds (ADR 0017) */
+  req.socket.setTimeout(0).setNoDelay(true)
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: diazo-rooms\r\n\r\n')
+  if (head.length) socket.unshift(head)
+  new RoomLink(socket, serveRoom)
+})
+
+/** The canvas shown depends on who opens it and where, and on nothing else but
+ *  what moves its version, as for `GET /internal/canvases/:id`. */
+function sendInit(ws: RoomSocket, who: 'guest' | 'member', msg: Extract<ServerMessage, { type: 'init' }>) {
+  const { id, role } = msg.canvas
+  sendWithCanvas(ws, msg, { key: JSON.stringify([id, who, role, msg.pageId]), version: canvasVersion(id) })
+}
 
 /* A signed-out visitor on a link-shared canvas watches it as a guest
    (guestCanvasRole): view only, silent like a view-as session (no presence,
    no cursor, nothing it sends is relayed) and without the team's
    conversation (GUEST_HIDDEN). Anything else — a private canvas, a missing
    one — is the same 4401, so the sign-in screen does not reveal which. */
-function joinAsGuest(ws: WebSocket, canvasId: string, clientId: string, canvas: Canvas | undefined) {
+function joinAsGuest(ws: RoomSocket, canvasId: string, clientId: string, canvas: Canvas | undefined) {
   const role = canvas && guestCanvasRole(canvas)
   if (!canvas || !role) {
     ws.close(4401, 'unauthorized')
@@ -5010,7 +5672,7 @@ function joinAsGuest(ws: WebSocket, canvasId: string, clientId: string, canvas: 
   const presence: Presence = { clientId, name: '', color: colorFor(clientId), kind: 'user', activeFrameId: null }
   conns.set(ws, { ws, canvasId, presence, silent: true })
   const { guidelines: _guidelines, skills: _skills, references: _references, memberIds: _memberIds, ...shown } = canvas
-  send(ws, {
+  sendInit(ws, 'guest', {
     type: 'init',
     canvas: { ...shown, role, frameStatuses: actions.frameStatusesFor(canvasId) },
     presences: [
@@ -5051,10 +5713,10 @@ function sendFrameHtml(conn: Conn, msg: Extract<ClientMessage, { type: 'frames:l
   for (const batch of frameHtmlBatches(frames)) send(conn.ws, { type: 'frames:html', frames: batch })
 }
 
-wss.on('connection', (ws, upgradeReq) => {
+function serveRoom(ws: RoomSocket, headers: Headers) {
   ws.on('error', () => {})
   /* the session cookie rides the upgrade request; resolve it once */
-  const sessionPromise = auth.api.getSession({ headers: fromNodeHeaders(upgradeReq.headers) }).catch(() => null)
+  const sessionPromise = auth.api.getSession({ headers }).catch(() => null)
 
   ws.on('message', async (raw) => {
     let msg: ClientMessage
@@ -5129,7 +5791,7 @@ wss.on('connection', (ws, upgradeReq) => {
         .map((c) => c.presence)
       const agents = [...(agentPresences.get(msg.canvasId)?.values() ?? [])]
       const pageId = msg.deferHtml === true ? openingPageId(canvas, msg) : undefined
-      send(ws, {
+      sendInit(ws, 'member', {
         type: 'init',
         ...(pageId === undefined ? {} : { pageId }),
         canvas: {
@@ -5161,7 +5823,7 @@ wss.on('connection', (ws, upgradeReq) => {
       broadcast(msg.canvasId, { type: 'presence:join', presence }, presence.clientId)
       /* the demo and the card kick are the owner's team at work — a share
          link visitor without edit rights is only looking */
-      if (role !== 'edit') return
+      if (role !== 'edit' || canvasWritesClosed()) return
       demo.maybePlay(msg.canvasId) // first visit to a fresh signup canvas: the demo agent performs
       /* Start queued cards and asks. Failed/interrupted ones are excluded. */
       if (actions.hasQueuedWork(msg.canvasId)) {
@@ -5245,10 +5907,95 @@ wss.on('connection', (ws, upgradeReq) => {
     if (conn.silent) return // never announced a join, so nothing to leave
     broadcast(conn.canvasId, { type: 'presence:leave', clientId: conn.presence.clientId })
   })
-})
+}
 
-server.listen(PORT, () => {
+const listen = (ready: () => void) => {
+  if (!env.RUST_SERVER_BIN) return void server.listen(PORT, ready)
+  const { PGSSLMODE, BETTER_AUTH_SECRET, BETTER_AUTH_URL, SMTP_HOST, NODE_ENV } = env
+  const shared = {
+    DATABASE_URL: databaseUrl,
+    PGSSLMODE,
+    BETTER_AUTH_SECRET,
+    BETTER_AUTH_URL,
+    SMTP_HOST,
+    SMTP_PORT: String(env.SMTP_PORT),
+    SMTP_USER: env.SMTP_USER,
+    SMTP_PASS: env.SMTP_PASS,
+    SMTP_SECURE: env.SMTP_SECURE ? '1' : '',
+    EMAIL_FROM: env.EMAIL_FROM,
+    WEBHOOK_ALLOW_PRIVATE_URLS: env.WEBHOOK_ALLOW_PRIVATE_URLS ? 'true' : '',
+    NODE_ENV,
+    BILLING_ENABLED: billing.billingEnabled() ? '1' : '',
+    CANVAS_VERSIONS_FILE: versionsFile,
+    CANVAS_OWNER: env.CANVAS_OWNER,
+    DOOP_AGENT_RUNNER: env.DOOP_AGENT_RUNNER,
+    DIAZO_TEST_SESSION_WRITES: env.DIAZO_TEST_SESSION_WRITES ? '1' : '',
+    DIAZO_TEST_CANVAS_LOAD: env.DIAZO_TEST_CANVAS_LOAD ? '1' : '',
+    DIAZO_TEST_CANVAS_EDITS: env.DIAZO_TEST_CANVAS_EDITS ? '1' : '',
+    DIAZO_TEST_CANVAS_OWNER: env.DIAZO_TEST_CANVAS_OWNER ? '1' : '',
+    CANVAS_IDLE_MS: String(env.CANVAS_IDLE_MS),
+    SECRETS_ENCRYPTION_KEYS: env.SECRETS_ENCRYPTION_KEYS.map(({ id, key }) => `${id}:${key.toString('base64')}`).join(
+      ',',
+    ),
+    META_APP_ID: env.META_APP_ID,
+    META_APP_SECRET: env.META_APP_SECRET,
+    META_API_URL: env.META_API_URL,
+    LINEAR_API_URL: env.LINEAR_API_URL,
+    LINEAR_TOKEN_URL: env.LINEAR_TOKEN_URL,
+    LINEAR_CLIENT_ID: env.LINEAR_CLIENT_ID,
+    LINEAR_CLIENT_SECRET: env.LINEAR_CLIENT_SECRET,
+    LINEAR_WEBHOOK_SECRET: env.LINEAR_WEBHOOK_SECRET,
+    SLACK_CLIENT_ID: env.SLACK_CLIENT_ID,
+    SLACK_CLIENT_SECRET: env.SLACK_CLIENT_SECRET,
+    SLACK_SIGNING_SECRET: env.SLACK_SIGNING_SECRET,
+    SLACK_API_URL: env.SLACK_API_URL,
+    GITHUB_APP_ID: env.GITHUB_APP_ID,
+    GITHUB_APP_SLUG: env.GITHUB_APP_SLUG,
+    GITHUB_APP_CLIENT_ID: env.GITHUB_APP_CLIENT_ID,
+    GITHUB_APP_CLIENT_SECRET: env.GITHUB_APP_CLIENT_SECRET,
+    GITHUB_APP_PRIVATE_KEY: env.GITHUB_APP_PRIVATE_KEY,
+    GITHUB_API_URL: env.GITHUB_API_URL,
+    GITHUB_OAUTH_TOKEN_URL: env.GITHUB_OAUTH_TOKEN_URL,
+  }
+  listenBehindRust(server, { bin: env.RUST_SERVER_BIN, port: PORT, env: shared, ownerMode: canvasOwnerRust }, ready)
+}
+
+listen(() => {
   console.log(`⟡ diazo server    http://localhost:${PORT}`)
+  if (rustOwnsJobs() && !canvasOwnerRust) {
+    if (runnerMode === 'separate') {
+      startWorkerLink().catch((err: unknown) => console.error('[worker-link] could not start', loggable(err)))
+    } else {
+      forgetJobs().catch((err: unknown) =>
+        console.error('[jobs] could not close the accesses of workers', loggable(err)),
+      )
+    }
+  }
+  /* a run reads its canvas from Rust: started any earlier, or without it, a queued run fails at once */
+  if (canvasOwnerRust && rustIsInFront()) {
+    void (async () => {
+      if (runnerMode === 'separate') {
+        await startWorkerLink().catch((err: unknown) => console.error('[worker-link] could not start', loggable(err)))
+      } else {
+        await forgetJobs().catch((err: unknown) =>
+          console.error('[jobs] could not close the accesses of workers', loggable(err)),
+        )
+      }
+      try {
+        await taskOwner.reconcileInterruptedTasks()
+      } catch (err) {
+        console.error('[resident] interrupted tasks not reconciled', err)
+      }
+      try {
+        await feedbackOwner.reconcileInterruptedFeedback()
+      } catch (err) {
+        console.error('[resident] interrupted feedback not reconciled', err)
+      }
+      pickUpQueuedWork()
+      agentRunner.start()
+      console.log(`⟡ agent runner      ${runnerMode}, ${agentRunner.cap} at once (canvas owner: rust)`)
+    })()
+  }
   /* frame HTML is loaded per canvas; a canvas nobody has used for
      CANVAS_IDLE_MS gives it back, unless a room, agent or stream is on it.
      Started here, once the room state it asks about exists. */
@@ -5265,7 +6012,7 @@ server.listen(PORT, () => {
   ).unref()
   /* comments anchored before element ids: stamped now, while serving, so a
      slow or failing row can never keep the server from coming up */
-  if (data.legacyCommentSelectors.size > 0) {
+  if (!canvasOwnerRust && data.legacyCommentSelectors.size > 0) {
     actions
       .backfillElementIds(data.legacyCommentSelectors)
       .then(({ stamped, lost, failed }) =>
@@ -5304,7 +6051,7 @@ server.listen(PORT, () => {
       : '⟡ image generation  on for users with a connected ChatGPT/OpenAI account only (set OPENAI_API_KEY to cover everyone else)',
   )
   /* automations fire from here: one tick a minute over the due rows */
-  startScheduler()
+  if (!canvasOwnerRust) startScheduler()
   startMcpTokenPrune()
   for (const extension of extensions) extension.startWorker?.()
 })

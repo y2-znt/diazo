@@ -119,7 +119,10 @@ export interface BrowserRig {
  *  the browser's first render is behind it before tests start. */
 export async function startBrowserRig(): Promise<BrowserRig | null> {
   if (!findBrowserPath()) return null
-  const [launched, built] = await Promise.allSettled([launchBrowser(COLD_START_MS), buildFixtures()])
+  const [launched, built] = await Promise.allSettled([
+    launchBrowser({ timeout: COLD_START_MS, pipe: false }),
+    buildFixtures(),
+  ])
   const browser = launched.status === 'fulfilled' ? launched.value : null
   const builtDir = built.status === 'fulfilled' ? built.value : null
   let server: BuiltServer | null = null
