@@ -56,6 +56,7 @@ use crate::{
     canvas_runs_routes::{self, RunRoutes},
     connections::{self, Connections},
     job_host::{self, JobHost},
+    linear_api::LinearApi,
     local_agents::{self, LocalAgents},
     mail::Mail,
     mcp_connections::McpConnections,
@@ -132,6 +133,7 @@ pub struct Parts {
     pub job_host: Option<Arc<JobHost>>,
     pub rooms: Option<Arc<Rooms>>,
     pub mail: Option<Mail>,
+    pub linear_api: Option<LinearApi>,
     pub webhooks: Option<WebhookOutbound>,
     pub connections: Option<Connections>,
     pub service_webhooks: Option<ServiceWebhooks>,
@@ -275,6 +277,12 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
     }
     if front.parts.mail.is_some() {
         router = router.route("/internal/mail", post(mail_send));
+    }
+    if front.parts.linear_api.is_some() {
+        router = router.route(
+            "/internal/linear/query",
+            post(linear_query_call).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+        );
     }
     if front.parts.webhooks.is_some() {
         router = router
@@ -993,6 +1001,18 @@ async fn mail_send(State(front): State<Front>, headers: HeaderMap, body: Bytes) 
         return StatusCode::NOT_FOUND.into_response();
     };
     mail.send(&headers, &body).await
+}
+
+/// `linearQuery` on Node, when Rust is in front: the Linear request is Rust's.
+async fn linear_query_call(
+    State(front): State<Front>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(linear) = &front.parts.linear_api else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    linear.query(&headers, &body).await
 }
 
 async fn webhook_screen(State(front): State<Front>, headers: HeaderMap, body: Bytes) -> Response {

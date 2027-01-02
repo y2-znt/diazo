@@ -44,6 +44,7 @@ pub mod history;
 pub mod job_host;
 mod jsjson;
 pub mod json;
+pub mod linear_api;
 mod linear_oauth;
 pub mod local_agents;
 pub mod mail;
