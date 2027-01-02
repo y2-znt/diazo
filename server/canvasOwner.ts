@@ -39,6 +39,7 @@ import type {
   ChatMessage,
   Frame,
   GuidelineDoc,
+  ServerMessage,
 } from '../shared/types.ts'
 
 /**
@@ -653,4 +654,35 @@ export async function probeOwner(): Promise<void> {
 /** Keep an open canvas in the owner's memory while a run works on it. */
 export async function holdCanvasInOwner(canvasId: string, add: boolean): Promise<void> {
   await askOwner<unknown>(add ? 'POST' : 'DELETE', `/internal/canvas-owner/${encodeURIComponent(canvasId)}/hold`)
+}
+
+const roomTails = new Map<string, Promise<void>>()
+const roomPending = new Map<string, number>()
+const ROOM_PENDING_MAX = 512
+
+/** Send a live room message Node's own loop produced (runs) to the native
+ *  room in Rust. Messages for one canvas stay in order; the next one waits
+ *  for the one before it, and a failure is only logged. A stuck owner cannot
+ *  grow the queue past ROOM_PENDING_MAX; the missed updates stay readable on
+ *  the run itself. */
+export function emitOwnerRoomMessage(canvasId: string, msg: ServerMessage): void {
+  if (!versionsSecret() || !rustIsInFront()) return
+  const pending = roomPending.get(canvasId) ?? 0
+  if (pending >= ROOM_PENDING_MAX) return
+  roomPending.set(canvasId, pending + 1)
+  const previous = roomTails.get(canvasId) ?? Promise.resolve()
+  const next = previous
+    .then(() => askOwner<void>('POST', `/internal/rooms/${encodeURIComponent(canvasId)}/emit`, msg))
+    .catch((error: unknown) => {
+      if (!ownerUnavailable(error)) console.error('[rooms] a live message was not sent:', error)
+    })
+    .finally(() => {
+      const left = (roomPending.get(canvasId) ?? 1) - 1
+      if (left > 0) roomPending.set(canvasId, left)
+      else roomPending.delete(canvasId)
+    })
+  roomTails.set(canvasId, next)
+  void next.finally(() => {
+    if (roomTails.get(canvasId) === next) roomTails.delete(canvasId)
+  })
 }

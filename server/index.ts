@@ -156,7 +156,7 @@ import { adminRouter } from './admin.ts'
 import { buildInfo } from './buildInfo.ts'
 import { maySeeUpdates, updateStatus } from './updateCheck.ts'
 import { communityRouter, parseListing, publishableFrames } from './community.ts'
-import { canvasOwnerInternalRouter } from './canvasOwner.ts'
+import { canvasOwnerInternalRouter, emitOwnerRoomMessage } from './canvasOwner.ts'
 import { chatInternalRouter } from './chatInternal.ts'
 import { commentInternalRouter } from './commentInternal.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
@@ -614,6 +614,10 @@ function forMember(conn: Conn, msg: ServerMessage, priceless: ServerMessage): Se
 }
 
 function broadcast(canvasId: string, msg: ServerMessage, excludeClientId?: string) {
+  if (canvasOwnerRust && (msg.type === 'run' || msg.type === 'run:event' || msg.type === 'run:frame')) {
+    emitOwnerRoomMessage(canvasId, msg)
+    return
+  }
   const priceless = messageWithoutCost(msg)
   const guest = forGuest(msg)
   /* a message is written once, however many see the same */

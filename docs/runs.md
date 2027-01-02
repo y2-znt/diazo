@@ -106,7 +106,9 @@ whole answer once at the end of the turn.
   reads a run and a page of its events after `seq` (`nextAfter` when there is more). Both need
   view access to the canvas, like the chat and the task list. Under `CANVAS_OWNER=rust` Rust
   serves these reads, the runs list, replay, reviewed frames, usage and the room's `runs` and
-  `pendingFrames` from Postgres while Node still writes the run rows (DIA-210).
+  `pendingFrames` from Postgres while Node still writes the run rows (DIA-210). Node relays its
+  live `run`, `run:event` and `run:frame` messages to the native room; Rust strips costs for
+  non-editors and withholds them from guests (DIA-211).
 - What a run cost (`costUsd`, on the row and in `usage` events) is for editors, like
   `GET /api/canvases/:id/usage`. `server/runCost.ts` takes it out of every REST answer and room
   message for anyone else.

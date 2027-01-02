@@ -443,7 +443,10 @@ async fn owner_emit(
     let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    if !matches!(msg["type"].as_str(), Some("status" | "frame:streaming")) {
+    if !matches!(
+        msg["type"].as_str(),
+        Some("status" | "frame:streaming" | "run" | "run:event" | "run:frame")
+    ) {
         return StatusCode::BAD_REQUEST;
     }
     match owner
