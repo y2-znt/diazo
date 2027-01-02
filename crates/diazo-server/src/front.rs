@@ -40,6 +40,7 @@ use crate::{
     agent_keys::{self, AgentKeys},
     automations::{self, Automations},
     canvas_access::CanvasAccess,
+    canvas_activity::{ActivityWrite, DecisionWrite},
     canvas_cards::{self, CardRoutes},
     canvas_chat::{self, ChatRoutes},
     canvas_components::{self, ComponentRoutes},
@@ -323,6 +324,11 @@ pub fn router(node: &str, parts: Parts) -> Result<Router, String> {
             .route("/internal/canvas-drain", post(canvas_drain))
             .route("/internal/rooms/{canvas}/emit", post(owner_emit))
             .route("/internal/canvas-owner/health", get(owner_health))
+            .route("/internal/canvas-activity/log", post(canvas_activity_log))
+            .route(
+                "/internal/canvas-decisions/write",
+                post(canvas_decision_write),
+            )
             .route(
                 "/internal/canvas-agent/read/{canvas}",
                 get(owner_agent_read),
@@ -471,6 +477,60 @@ async fn owner_emit(
         Err(()) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+async fn canvas_activity_log(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND;
+    }
+    let Ok(write) = serde_json::from_slice::<ActivityWrite>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match owner.log_activity(write).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!(
+                "canvas activity not saved: {}",
+                crate::database::reasons(&*error)
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+async fn canvas_decision_write(
+    State(front): State<Front>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let Some(owner) = front.parts.canvas_owner.as_ref() else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !peer.ip().to_canonical().is_loopback() || !owner.permits(&headers) {
+        return StatusCode::NOT_FOUND;
+    }
+    let Ok(write) = serde_json::from_slice::<DecisionWrite>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match owner.write_decision(write).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!(
+                "canvas decision not saved: {}",
+                crate::database::reasons(&*error)
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
 async fn owner_chat(
     State(front): State<Front>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,

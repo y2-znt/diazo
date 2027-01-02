@@ -85,6 +85,12 @@ jobs:
       - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityCanvasActivityDecisions.test.ts
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server
+      - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityCanvasActivityWrites.test.ts
+        env:
+          DIAZO_SERVER_BIN: target/debug/diazo-server
+      - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityCanvasFeedbackOwner.test.ts
+        env:
+          DIAZO_SERVER_BIN: target/debug/diazo-server
       - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityCanvasRuns.test.ts
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server

@@ -255,7 +255,7 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
       `create or replace function refuse_delete() returns trigger language plpgsql as $$ begin raise exception 'refused for the test'; end $$`,
     )
     await query(
-      'create trigger refuse_activity_delete before delete on activity for each statement execute function refuse_delete()',
+      'create trigger refuse_chat_delete before delete on chat_messages for each statement execute function refuse_delete()',
     )
     try {
       const failed = await ask(rust.port, 'DELETE', `/api/canvases/${first.id}`, owner.header())
@@ -269,7 +269,7 @@ describe.skipIf(!binary)('canvas lifecycle transactions on a real Postgres', () 
       const list = await ask(rust.port, 'GET', '/api/canvases', owner.header())
       expect(json<{ id: string }[]>(list).some((canvas) => canvas.id === first.id)).toBe(true)
     } finally {
-      await query('drop trigger refuse_activity_delete on activity')
+      await query('drop trigger refuse_chat_delete on chat_messages')
       await query('drop function refuse_delete()')
     }
     const deleted = await ask(rust.port, 'DELETE', `/api/canvases/${first.id}`, owner.header())

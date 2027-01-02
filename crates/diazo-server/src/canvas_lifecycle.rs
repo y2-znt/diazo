@@ -74,6 +74,8 @@ const CLAIM: &str = include_str!("../queries/canvas_lifecycle_claim.sql");
 const MEMBER_ADD: &str = include_str!("../queries/canvas_lifecycle_member_add.sql");
 const MEMBER_REMOVE: &str = include_str!("../queries/canvas_lifecycle_member_remove.sql");
 const DELETE_ASSET_REFS: &str = include_str!("../queries/canvas_lifecycle_delete_asset_refs.sql");
+const DELETE_ACTIVITY: &str = include_str!("../queries/canvas_lifecycle_delete_activity.sql");
+const DELETE_DECISIONS: &str = include_str!("../queries/canvas_lifecycle_delete_decisions.sql");
 const DELETE_FRAMES: &str = include_str!("../queries/canvas_lifecycle_delete_frames.sql");
 const DELETE_FRAME_VERSIONS: &str =
     include_str!("../queries/canvas_lifecycle_delete_frame_versions.sql");
@@ -3163,6 +3165,8 @@ async fn delete_rust_rows(
     let id = vec![Param::Text(canvas.to_owned())];
     let steps = [
         (DELETE_ASSET_REFS, id.clone()),
+        (DELETE_ACTIVITY, id.clone()),
+        (DELETE_DECISIONS, id.clone()),
         (DELETE_FRAMES, id.clone()),
         (DELETE_FRAME_VERSIONS, id.clone()),
         (DELETE_COMMENTS, id.clone()),

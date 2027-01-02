@@ -2318,7 +2318,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
         `create or replace function refuse_delete() returns trigger language plpgsql as $$ begin raise exception 'kept'; end $$`,
       )
       await query(
-        `create trigger refuse_activity_delete before delete on activity for each statement execute function refuse_delete()`,
+        `create trigger refuse_chat_delete before delete on chat_messages for each statement execute function refuse_delete()`,
       )
       try {
         const failed = await ask(rust.port, 'DELETE', `/api/canvases/${canvas.id}`, owner.header())
@@ -2327,7 +2327,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
         expect(await query('select 1 from frames where canvas_id = $1', [canvas.id])).toHaveLength(1)
         expect(await query('select 1 from tasks where id = $1', ['del-task'])).toHaveLength(1)
       } finally {
-        await query('drop trigger refuse_activity_delete on activity')
+        await query('drop trigger refuse_chat_delete on chat_messages')
         await query('drop function refuse_delete()')
       }
       const deleted = await ask(rust.port, 'DELETE', `/api/canvases/${canvas.id}`, owner.header())
@@ -2368,7 +2368,7 @@ describe.skipIf(!binary)('canvas lifecycle: Node and Rust write the same canvase
       expect((await owner.get('/api/canvases')).status).toBe(200)
     } finally {
       room.close()
-      await query('drop trigger if exists refuse_activity_delete on activity')
+      await query('drop trigger if exists refuse_chat_delete on chat_messages')
     }
   })
 })
