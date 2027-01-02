@@ -52,6 +52,7 @@ use diazo_server::{
     session::{Sessions, Settings},
     session_writes::SessionWrites,
     web::Web,
+    webhook_outbound::WebhookOutbound,
     workspaces::Workspaces,
 };
 use socket2::SockRef;
@@ -412,6 +413,11 @@ async fn serve_http() -> Result<(), Failure> {
                     let canvases = core
                         .as_ref()
                         .map(|core| canvas_route(&node, core, &canvas_access, !owner_mode));
+                    let allow_private_webhooks = boolean("WEBHOOK_ALLOW_PRIVATE_URLS")?;
+                    let webhooks = Some(WebhookOutbound::new(
+                        versions.clone(),
+                        allow_private_webhooks,
+                    )?);
                     let linear_api = Some(LinearApi::new(
                         versions.clone(),
                         LinearApiConfig {
@@ -516,6 +522,7 @@ async fn serve_http() -> Result<(), Failure> {
                         rooms: Some(rooms),
                         mail: Some(mail),
                         linear_api,
+                        webhooks,
                         connections,
                         service_webhooks,
                         session_preview,
@@ -776,6 +783,22 @@ fn variable(name: &str) -> Result<Option<String>, Failure> {
         // Its own message repeats the value, and it may be a secret.
         Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8").into()),
     }
+}
+
+/// An envalid `bool` variable in Rust: the same true/false spellings.
+fn boolean(name: &str) -> Result<bool, Failure> {
+    Ok(
+        match variable(name)?
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => false,
+            Some("true" | "t" | "yes" | "on" | "1") => true,
+            Some("false" | "f" | "no" | "off" | "0") => false,
+            Some(_) => return Err(format!("{name} is not a boolean").into()),
+        },
+    )
 }
 
 /// What Rust writes needs Postgres and the sessions Node signs; without them,

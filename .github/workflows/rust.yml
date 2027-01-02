@@ -13,6 +13,7 @@ on:
       - 'server/**'
       - 'shared/**'
       - 'tests/harness.ts'
+      - 'tests/handWorker.ts'
       - 'tests/rustParity*.ts'
       - 'tests/rustMigrations.test.ts'
       - 'tests/githubApp.test.ts'
@@ -85,6 +86,9 @@ jobs:
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server
       - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityCanvasRuns.test.ts
+        env:
+          DIAZO_SERVER_BIN: target/debug/diazo-server
+      - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityCanvasRunLive.test.ts
         env:
           DIAZO_SERVER_BIN: target/debug/diazo-server
       - run: EMBEDDED_POSTGRES_BIN=$(node scripts/fetch-postgres.mjs) bunx vitest run tests/rustParityPostgres.test.ts
