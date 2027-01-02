@@ -1349,7 +1349,7 @@ fn inflate(body: &[u8], gzip: bool) -> Option<Vec<u8>> {
 
 /// JSON escaped strings with an unpaired UTF-16 surrogate are valid for
 /// `JSON.parse` but not for serde_json: turn those escapes into U+FFFD.
-fn repair_lone_surrogates(text: &str) -> String {
+pub(crate) fn repair_lone_surrogates(text: &str) -> String {
     fn hex4(bytes: &[u8]) -> Option<u16> {
         let text = std::str::from_utf8(bytes).ok()?;
         u16::from_str_radix(text, 16).ok()

@@ -172,7 +172,7 @@ impl SlackOAuth {
             )
             .await
             .map_err(|_| UNREACHABLE.to_owned())?;
-        let body: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+        let body: Value = parse_slack_body(&answer.body);
         if !answer.status.is_success() {
             return Err(REJECTED.to_owned());
         }
@@ -206,6 +206,16 @@ impl SlackOAuth {
             team_name: team_name.unwrap_or_default().to_owned(),
         })
     }
+}
+
+/// JSON as Node's `response.json()` reads it: a leading BOM is dropped and
+/// an unpaired surrogate escape is kept as U+FFFD, as JSON.parse does.
+fn parse_slack_body(bytes: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(&crate::connections::repair_lone_surrogates(text)))
+        .unwrap_or(Value::Null)
 }
 
 fn hash_state(state: &str) -> String {

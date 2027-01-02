@@ -5,6 +5,7 @@ import { disconnectAgent, startSlackWorker } from './jobs.ts'
 import { slackWebhookRouter } from './webhook.ts'
 import { SlackError } from './client.ts'
 import { postAutomationMessage } from './automation.ts'
+import { connectionsAway } from '../rustOwned.ts'
 
 export const slackExtension: ServerExtension = {
   id: 'slack',
@@ -38,6 +39,7 @@ export const slackExtension: ServerExtension = {
   connectRouter: ({ respondWithStatus }) => {
     const router = express.Router()
     router.delete('/', async (req, res, next) => {
+      if (connectionsAway()) return void res.status(503).json({ error: 'the server is not available, try again' })
       try {
         await disconnectAgent(req.user!.id)
         await respondWithStatus(req, res)

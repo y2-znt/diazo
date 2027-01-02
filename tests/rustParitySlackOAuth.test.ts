@@ -7,7 +7,7 @@
  * Needs the built binary in DIAZO_SERVER_BIN, and is skipped without it.
  */
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request, type OutgoingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -170,6 +170,20 @@ describe.skipIf(!binary)('Node and Rust run the same Slack agent OAuth', () => {
           return reply(404, { ok: false, error: 'unknown_method' })
         }
         const code = body.get('code') ?? ''
+        if (code.startsWith('bom:') || code.startsWith('sur:')) {
+          const team = code.slice(4)
+          const payload = code.startsWith('bom:')
+            ? JSON.stringify({
+                ok: true,
+                access_token: `xoxb-${team}`,
+                token_type: 'bot',
+                bot_user_id: `U-${team}`,
+                team: { id: team, name: 'Bom' },
+              })
+            : `{"ok":true,"access_token":"xoxb-${team}","token_type":"bot","bot_user_id":"U-${team}","team":{"id":"${team}","name":"Sur\\ud800"}}`
+          res.writeHead(200, { 'content-type': 'application/json' })
+          return res.end((code.startsWith('bom:') ? '\ufeff' : '') + payload)
+        }
         if (code === 'drop') {
           req.socket.destroy()
           return
@@ -460,6 +474,26 @@ describe.skipIf(!binary)('Node and Rust run the same Slack agent OAuth', () => {
     }
   })
 
+  it('reads BOM and lone-surrogate Slack responses like Node', async () => {
+    for (const [port, suffix] of [
+      [node.port, 'node'],
+      [rust.port, 'rust'],
+    ] as const) {
+      for (const prefix of ['bom', 'sur'] as const) {
+        const who = await person(`slack-${prefix}-${suffix}@test.dev`)
+        const team = `T-${prefix}-${suffix}`
+        const started = await start(port, who.client)
+        const answer = await callback(port, who.client, started.state, `${prefix}:${team}`)
+        expect(answer.status).toBe(302)
+        expect(answer.headers.location).toBe('/integrations?slack=connected')
+        expect(writtenBy(answer)).toBe(port === rust.port ? 'rust' : 'node')
+        const row = await installation(who.id)
+        expect(row).toMatchObject({ team_id: team })
+        expect(row?.name).toBe(prefix === 'bom' ? 'Bom' : 'Sur\ufffd')
+      }
+    }
+  })
+
   it('completes a desktop round trip under its own session and refuses another account', async () => {
     for (const [port, team, suffix] of [
       [node.port, 'T-desk-node', 'node'],
@@ -585,5 +619,85 @@ describe.skipIf(!binary)('Node and Rust run the same Slack agent OAuth', () => {
       unconfigured.stop()
       await unconfigured.stopped
     }
+  })
+})
+
+describe.skipIf(!binary)('with Rust in front, Slack OAuth is Rust and answers 503 when Rust is away', () => {
+  let dir: string
+  let database: Awaited<ReturnType<typeof startDatabase>>
+  let server: Server
+  let pids: string
+  let broken: string
+  let user: Client
+
+  beforeAll(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'doop-test-slack-front-'))
+    database = await startDatabase()
+    pids = path.join(dir, 'pids')
+    broken = path.join(dir, 'broken')
+    const launcher = path.join(dir, 'rust')
+    writeFileSync(
+      launcher,
+      `#!/bin/sh\necho $$ >> '${pids}'\n[ -e '${broken}' ] && exit 1\nexec '${path.resolve(binary as string)}'\n`,
+    )
+    chmodSync(launcher, 0o755)
+    server = await boot(
+      {
+        RUST_SERVER_BIN: launcher,
+        DATABASE_URL: database.pg.url,
+        BETTER_AUTH_SECRET: 'front-secret-front-secret-front-secret',
+        CANVAS_VERSIONS_FILE: path.join(dir, 'versions'),
+        SLACK_CLIENT_ID: CLIENT_ID,
+        SLACK_CLIENT_SECRET: CLIENT_SECRET,
+        SLACK_SIGNING_SECRET: SIGNING_SECRET,
+        SLACK_API_URL: 'http://127.0.0.1:9',
+        REQUIRE_EMAIL_VERIFICATION: 'false',
+      },
+      undefined,
+      inject('templateDir'),
+    )
+    user = await new Client(server).signUp('front-slack@test.dev', 'Front')
+  }, 240_000)
+
+  afterAll(async () => {
+    server?.stop()
+    await server?.stopped
+    await database?.remove()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('writes state through Rust, then leaves Slack OAuth to 503 from Node when Rust is killed', async () => {
+    const started = await user.post('/api/integrations/slack/start')
+    expect(started.status).toBe(200)
+    expect(started.headers.get('x-powered-by')).toBeNull()
+    const url = new URL(((await started.json()) as { url: string }).url)
+    expect(url.origin + url.pathname).toBe('https://slack.com/oauth/v2/authorize')
+    const states = async () =>
+      (await database.pg.query<{ n: number }>('select count(*)::int as n from slack_oauth_states'))[0]!.n
+    expect(await states()).toBe(1)
+
+    writeFileSync(broken, '')
+    process.kill(Number(readFileSync(pids, 'utf8').trim().split('\n').at(-1)), 'SIGKILL')
+    await until(async () => {
+      const res = await user.get('/api/integrations').catch(() => undefined)
+      return res && res.headers.get('x-powered-by') ? res : undefined
+    }, 'Node holds the public port')
+
+    const error = { error: 'the server is not available, try again' }
+    const offlineStart = await user.post('/api/integrations/slack/start')
+    expect(offlineStart.status).toBe(503)
+    expect(await offlineStart.json()).toEqual(error)
+    const offlineCallback = await user.get('/api/integrations/slack/callback?state=x&code=y')
+    expect(offlineCallback.status).toBe(503)
+    expect(await offlineCallback.json()).toEqual(error)
+    const offlineComplete = await user.post('/api/integrations/slack/complete', {
+      query: { state: 'x', code: 'y' },
+    })
+    expect(offlineComplete.status).toBe(503)
+    expect(await offlineComplete.json()).toEqual(error)
+    const offlineDelete = await user.delete('/api/integrations/slack')
+    expect(offlineDelete.status).toBe(503)
+    expect(await offlineDelete.json()).toEqual(error)
+    expect(await states()).toBe(1)
   })
 })

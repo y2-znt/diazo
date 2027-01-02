@@ -239,9 +239,6 @@ impl Node {
             .ok_or_else(|| "node answered without streaming".into())
     }
 
-    /// Disconnects the Linear agent installation from Node, whose worker owns
-    /// `linear_sessions` and the published cards in memory (`DELETE
-    /// /api/integrations/linear` answered by Rust).
     /// Disconnects the Slack agent installation from Node, which owns
     /// `slack_installations` and the sessions its worker reads.
     pub(crate) async fn slack_agent_disconnect(&self, user: &str) -> Result<(), Failure> {
@@ -276,6 +273,9 @@ impl Node {
         Err(format!("node answered {status}").into())
     }
 
+    /// Disconnects the Linear agent installation from Node, whose worker owns
+    /// `linear_sessions` and the published cards in memory (`DELETE
+    /// /api/integrations/linear` answered by Rust).
     pub(crate) async fn linear_agent_disconnect(&self, user: &str) -> Result<(), Failure> {
         let path = format!("users/{}/linear-agent/disconnect", encoded(user));
         let response = timeout(EVENT_TIMEOUT, self.send(Method::POST, &path)).await??;
