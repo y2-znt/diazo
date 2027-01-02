@@ -39,7 +39,7 @@ export function rustAway(): boolean {
   return rustOwnsSettings() && !rustIsInFront()
 }
 
-/** Connections, written by Rust under the same rules as the settings: `integrations`. */
+/** Connections, written by Rust under the same rules as the settings: `integrations` and `linear_oauth_states`. */
 export function rustOwnsConnections(): boolean {
   return Boolean(env.RUST_SERVER_BIN) && Boolean(databaseUrl) && !rustLeavesDatabase()
 }

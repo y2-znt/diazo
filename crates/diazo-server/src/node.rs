@@ -239,6 +239,30 @@ impl Node {
             .ok_or_else(|| "node answered without streaming".into())
     }
 
+    /// Saves the Linear installation after Rust exchanged the OAuth code and
+    /// read the identity: Node owns the row, seals its tokens and undoes it if
+    /// the account vanished.
+    pub(crate) async fn linear_install(&self, body: &Value) -> Result<Result<(), String>, Failure> {
+        let response = timeout(
+            EFFECT_TIMEOUT,
+            self.send_json(Method::POST, "integrations/linear/install", body),
+        )
+        .await??;
+        let status = response.status();
+        let bytes = to_bytes(Body::new(response.into_body()), SHORT_ANSWER).await?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if status.is_success() {
+            if value.get("ok") == Some(&Value::Bool(true)) {
+                return Ok(Ok(()));
+            }
+            return Err("node answered without ok".into());
+        }
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Ok(Err(error.to_owned()));
+        }
+        Err(format!("node answered {status}").into())
+    }
+
     /// Disconnects the Linear agent installation from Node, whose worker owns
     /// `linear_sessions` and the published cards in memory (`DELETE
     /// /api/integrations/linear` answered by Rust).

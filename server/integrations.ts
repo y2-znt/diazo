@@ -92,10 +92,15 @@ async function finishOrExplain(id: string, oauth: OAuthConnect, userId: string, 
   }
 }
 
+/** The round trips whose state or row Rust writes: Node leaves them alone while Rust is away. */
+const RUST_ROUND_TRIPS = new Set(['meta', 'linear'])
+
 for (const [id, oauth] of oauthConnections) {
   /* `desktop: true` marks the state so the provider's redirect is relayed
      back to the app instead of finishing in the browser */
   integrationsRouter.post(`/${id}/start`, async (req, res, next) => {
+    if (id === 'linear' && connectionsAway())
+      return void res.status(503).json({ error: 'the server is not available, try again' })
     try {
       const url = await oauth.start(req.user!.id)
       res.json({ url: req.body?.desktop === true ? markDesktopState(url) : url })
@@ -107,14 +112,14 @@ for (const [id, oauth] of oauthConnections) {
   })
 
   integrationsRouter.get(`/${id}/callback`, async (req, res) => {
-    if (id === 'meta' && connectionsAway())
+    if (RUST_ROUND_TRIPS.has(id) && connectionsAway())
       return void res.status(503).json({ error: 'the server is not available, try again' })
     res.redirect(await finishOrExplain(id, oauth, req.user!.id, callbackQuery(req.query)))
   })
 
   /* the desktop app finishing a round trip the system browser relayed to it */
   integrationsRouter.post(`/${id}/complete`, async (req, res) => {
-    if (id === 'meta' && connectionsAway())
+    if (RUST_ROUND_TRIPS.has(id) && connectionsAway())
       return void res.status(503).json({ error: 'the server is not available, try again' })
     const query = callbackQuery(req.body?.query)
     if (query.state) query.state = unmarkDesktopState(query.state)
