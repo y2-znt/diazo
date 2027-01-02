@@ -50,7 +50,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   library_item_meta: 'node',
   library_items: 'node',
   linear_installations: 'node',
-  linear_oauth_states: 'node',
+  linear_oauth_states: 'rust',
   linear_sessions: 'node',
   live_activities: 'node',
   live_activity_starters: 'node',
@@ -74,7 +74,7 @@ export const TABLE_OWNERS: Record<string, 'node' | 'rust'> = {
   scene_media: 'node',
   session: 'node',
   slack_installations: 'node',
-  slack_oauth_states: 'node',
+  slack_oauth_states: 'rust',
   slack_sessions: 'node',
   speech_custom_models: 'node',
   speech_installs: 'node',
@@ -166,6 +166,8 @@ export const RUST_TRIAL_TABLES: string[] = [
 export const NODE_WITHOUT_RUST: string[] = [
   'integrations in server/meta.ts',
   'integrations in server/linear/connection.ts',
+  'linear_oauth_states in server/linear/oauth.ts',
+  'slack_oauth_states in server/slack/oauth.ts',
   'acp_agent_preferences in server/acpAgentPreferences.ts',
   'agent_defaults in server/agentDefaults.ts',
   'agent_jobs in server/jobHost.ts',
@@ -188,6 +190,8 @@ export const NODE_WORKER_ROWS: string[] = ['agent_jobs in server/jobClient.ts']
 /** Node's account deletion changes Rust-owned settings and workspaces in the same transaction (ADR 0021). */
 export const NODE_ACCOUNT_DELETION: string[] = [
   'integrations in server/accountDeletion.ts',
+  'linear_oauth_states in server/accountDeletion.ts',
+  'slack_oauth_states in server/accountDeletion.ts',
   'acp_agent_preferences in server/accountDeletion.ts',
   'agent_defaults in server/accountDeletion.ts',
   'agent_keys in server/accountDeletion.ts',
