@@ -5,7 +5,7 @@ import type { WebhookDeliveryResult } from '../shared/webhooks.ts'
 
 /**
  * Outgoing webhook network calls when Rust is in front (DIA-65): the URL
- * screening and the signed POST are Rust's (`webhooks.rs`), while Node keeps
+ * screening and the signed POST are Rust's (`webhook_outbound.rs`), while Node keeps
  * the registry, retries and health. The calls carry the versions secret.
  */
 

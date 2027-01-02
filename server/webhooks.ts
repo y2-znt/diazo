@@ -175,8 +175,10 @@ async function localTargetProblem(raw: string): Promise<string | null> {
 
 export async function targetProblem(raw: string): Promise<string | null> {
   if (webhooksInRust()) {
+    const syntax = urlProblem(raw)
+    if (syntax) return syntax
     try {
-      return await screenWebhookUrlInRust(raw)
+      return await screenWebhookUrlInRust(new URL(raw).href)
     } catch (err) {
       console.error('[webhooks] Rust URL screen failed, using the local check', err)
     }
@@ -491,7 +493,7 @@ async function post(
   }
   if (webhooksInRust()) {
     try {
-      return await postWebhookInRust(hook.url, headers, body)
+      return await postWebhookInRust(new URL(hook.url).href, headers, body)
     } catch (err) {
       console.error('[webhooks] Rust delivery failed', err)
       return { ok: false, status: null, error: 'the server is not available, try again' }

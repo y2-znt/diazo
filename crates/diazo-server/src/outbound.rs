@@ -59,10 +59,14 @@ pub(crate) fn client_config(
 
 impl Outbound {
     pub(crate) fn new() -> Result<Self, Failure> {
+        Self::with_connect_timeout(CONNECT_TIMEOUT)
+    }
+
+    pub(crate) fn with_connect_timeout(connect_timeout: Duration) -> Result<Self, Failure> {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        connector.set_connect_timeout(Some(connect_timeout));
         let https = HttpsConnectorBuilder::new()
             .with_tls_config((*webpki_config()?).clone())
             .https_or_http()

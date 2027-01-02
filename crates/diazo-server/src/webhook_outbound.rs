@@ -75,7 +75,9 @@ impl WebhookOutbound {
         Ok(Self {
             versions,
             allow_private,
-            client: Outbound::new()?,
+            // Longer than the 10 s request timeout, so a silent host is the
+            // request timeout Node reports, not an earlier connect refusal.
+            client: Outbound::with_connect_timeout(Duration::from_secs(12))?,
         })
     }
 
@@ -153,20 +155,15 @@ impl WebhookOutbound {
         body: &[u8],
         timeout_ms: u64,
     ) -> ResultSaid {
-        let problem = target_problem(url, self.allow_private).await;
-        if let Some(error) = problem {
-            return ResultSaid {
-                ok: false,
-                status: None,
-                error: Some(error),
-            };
-        }
-        let Ok(parsed) = parse_url(url) else {
-            return ResultSaid {
-                ok: false,
-                status: None,
-                error: Some(INVALID_URL.to_owned()),
-            };
+        let parsed = match parse_url(url) {
+            Ok(parsed) => parsed,
+            Err(problem) => {
+                return ResultSaid {
+                    ok: false,
+                    status: None,
+                    error: Some(problem.to_owned()),
+                };
+            }
         };
         let send_url = parsed.send_url();
         let refs: Vec<(&str, &str)> = headers
@@ -231,7 +228,7 @@ impl ParsedUrl {
 }
 
 async fn target_problem(raw: &str, allow_private: bool) -> Option<String> {
-    if raw.len() > 2_000 {
+    if raw.len() > 20_000 {
         return Some(TOO_LONG.to_owned());
     }
     let parsed = match parse_url(raw) {
@@ -342,7 +339,9 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, &'static str> {
     if scheme != "http" && scheme != "https" {
         return Err(WRONG_SCHEME);
     }
-    let rest = after[1..].replace('\\', "/");
+    let after = &after[1..];
+    let (before_query, query) = after.split_at(after.find(['?', '#']).unwrap_or(after.len()));
+    let rest = format!("{}{query}", before_query.replace('\\', "/"));
     let rest = rest.trim_start_matches('/');
     if rest.is_empty() {
         return Err(INVALID_URL);

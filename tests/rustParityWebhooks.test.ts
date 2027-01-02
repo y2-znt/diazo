@@ -71,6 +71,15 @@ describe.skipIf(!binary)('Node and Rust screen and send outgoing webhooks the sa
           res.writeHead(500, { 'content-type': 'application/json' })
           return res.end('{"error":"boom"}')
         }
+        if (pathname.includes('slow')) {
+          const timer = setTimeout(() => {
+            if (res.writableEnded) return
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{"ok":true}')
+          }, 3_000)
+          res.on('close', () => clearTimeout(timer))
+          return
+        }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end('{"ok":true}')
       })
@@ -99,6 +108,7 @@ describe.skipIf(!binary)('Node and Rust screen and send outgoing webhooks the sa
     await nodeFront?.stopped
     await database?.remove()
     receiver?.close()
+    receiver?.closeAllConnections?.()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -152,6 +162,37 @@ describe.skipIf(!binary)('Node and Rust screen and send outgoing webhooks the sa
     expect(byRust!.redirected).toEqual(byNode!.redirected)
     expect(byRust!.failed).toEqual(byNode!.failed)
     expect(byRust!.unreachable).toEqual(byNode!.unreachable)
+  })
+
+  it('reaches the same address and path for a URL that new URL() rewrites', async () => {
+    const port = (receiver.address() as AddressInfo).port
+    const seen: Record<string, string[]> = {}
+    for (const [server, side] of [
+      [node, 'node'],
+      [nodeFront, 'rust'],
+    ] as const) {
+      const client = await clientFor(server, `webhooks-odd-${side}@test.dev`)
+      const from = captured.length
+      const answers: string[] = []
+      for (const url of [
+        `${receiverBase}/h\u00e9llo`,
+        `${receiverBase}/q?x=<y>`,
+        `${receiverBase}/q?x=a\\b`,
+        `${receiverBase}/a/../b`,
+        `http://127\u30020\u30020\u30021:${port}/idn`,
+        `${receiverBase}/${'\u00e9'.repeat(1200)}`,
+      ]) {
+        const response = await client.post('/api/webhooks', { url, events: ['comment.created'] })
+        if (response.status !== 200) {
+          answers.push(await response.text())
+          continue
+        }
+        const hook = (await response.json()) as { id: string }
+        answers.push(JSON.stringify(await testHook(client, hook.id)))
+      }
+      seen[side] = [...answers, ...captured.slice(from).map((entry) => entry.path)]
+    }
+    expect(seen.rust).toEqual(seen.node)
   })
 
   it('refuses the same URLs when private addresses are not allowed', async () => {
@@ -224,12 +265,31 @@ describe.skipIf(!binary)('Node and Rust screen and send outgoing webhooks the sa
     const answer = await ask({ 'x-diazo-secret': secret }, { url: 'ftp://x.example.com/' })
     expect(answer.status).toBe(200)
     expect(await answer.json()).toEqual({ problem: wrong })
+    const postBody = JSON.stringify({ url: 'ftp://x.example.com/', headers: {}, body: '{}', timeoutMs: 1000 })
+    const unauthenticated = await fetch(`${nodeFront.base}/internal/webhooks/post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: postBody,
+    })
+    expect(unauthenticated.status).toBe(404)
     const post = await fetch(`${nodeFront.base}/internal/webhooks/post`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-diazo-secret': secret },
-      body: JSON.stringify({ url: 'ftp://x.example.com/', headers: {}, body: '{}', timeoutMs: 1000 }),
+      body: postBody,
     })
     expect(post.status).toBe(200)
     expect(await post.json()).toEqual({ ok: false, status: null, error: wrong })
+    const slow = await fetch(`${nodeFront.base}/internal/webhooks/post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-diazo-secret': secret },
+      body: JSON.stringify({
+        url: `${receiverBase}/slow-internal`,
+        headers: {},
+        body: '{}',
+        timeoutMs: 1000,
+      }),
+    })
+    expect(slow.status).toBe(200)
+    expect(await slow.json()).toEqual({ ok: false, status: null, error: 'no response within 1s' })
   })
 })
